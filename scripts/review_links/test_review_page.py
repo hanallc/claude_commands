@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, tzinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Self, TextIO, cast
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 import unittest
 from dataclasses import replace
@@ -176,7 +177,7 @@ class ReviewPageTests(unittest.TestCase):
             self.assertIn(f'data-type-chip="{kind}"',source)
         for action in ('Answer','Works','Does not work','Ask showrunner to check','Ask question','Send feedback','Mark read'):
             self.assertIn('>'+action+'</button>',source)
-        self.assertIn('>Later</button>',source)
+        self.assertIn('data-later-toggle>Later <span',source)
         self.assertIn('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',source)
         self.assertIn('class="lucide lucide-microscope"',source)
         self.assertIn('data-refresh-seconds="15.0"',source)
@@ -400,12 +401,33 @@ class ReviewPageTests(unittest.TestCase):
                 continue
             with self.subTest(kind=item.type):
                 self.assertEqual(item.actions,expected[item.key])
-                form = review_page.form(item,change_page.ReviewBrowser(token,initial),4)
+                form = review_page.form(item,change_page.ReviewBrowser(token,initial),review_page.CardSettings(4,'In 1 hour'))
                 self.assertIn('Closes the item',form)
                 self.assertIn('The item returns to you',form)
+                self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later',form)
+                for label in ('In 1 hour','This evening','Tomorrow morning','Next week','Choose a time…'):
+                    self.assertIn('<span>'+label+'</span>',form)
                 self.assertIn('type="datetime-local"',form)
-                self.assertIn('value="later">Later',form)
+                self.assertIn('value="later">Save',form)
                 self.assertNotIn('value="skip"',form)
+
+    def test_later_presets_read_their_settings(self) -> None:
+        for minutes, label in ((1,'In 1 minute'),(90,'In 90 minutes'),(60,'In 1 hour'),(120,'In 2 hours')):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(review_page.soon_label(minutes),label)
+        lines = ('# whole: 1..1440','later_soon_minutes=60','later_evening=18:00','later_evening_until=17:00','later_morning=09:00',
+                 'later_week_day=Monday','later_week_time=09:30')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'review_links.conf'
+            _ = path.write_text('\n'.join(lines)+'\n',encoding='utf-8')
+            self.assertEqual(review_page.later_settings(conf.read(path)),
+                             {'soon':60,'evening':1080,'eveningUntil':1020,'morning':540,'weekDay':1,'weekTime':570})
+            for bad in ('later_week_day=Mon','later_morning=9:00'):
+                with self.subTest(bad=bad):
+                    key = bad.split('=')[0]
+                    _ = path.write_text('\n'.join(line for line in lines if not line.startswith(key+'='))+'\n'+bad+'\n',encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError,key):
+                        _ = review_page.later_settings(conf.read(path))
 
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
@@ -700,8 +722,9 @@ const refreshedForm=refreshed.querySelector('[data-type="question"] form');
 refreshedForm.elements.token.value+='-refreshed';refreshedForm.elements.row.value+='-refreshed';
 window.refreshMarkup=refreshed.documentElement.outerHTML;
 window.refreshRequests=[];
+window.posts=[];
 window.fetch=async(_url,options={})=>{
- if(options.method==='POST') return {ok:true,json:async()=>({answer:'works'})};
+ if(options.method==='POST'){window.posts.push(new URLSearchParams(options.body));return {ok:true,json:async()=>({answer:'works'})};}
  window.refreshRequests.push(_url);return {ok:true,text:async()=>window.refreshMarkup};
 };
 </script>""".replace('DONE_MARKUP',json.dumps(done_source).replace('</','<\\/')).replace('MARKUP',json.dumps(source).replace('</','<\\/'))
@@ -778,12 +801,41 @@ window.fetch=async(_url,options={})=>{
 
   check(document.documentElement.scrollWidth<=innerWidth,'no horizontal overflow');
   if(innerWidth<960) check(getComputedStyle(shown()[0]).display==='block','phone rows are cards');
-  const laterForm=fresh.querySelector('form');laterForm.elements.later.value='2099-01-01T09:00';
-  laterForm.requestSubmit(laterForm.querySelector('[value="later"]'));
+  const laterToggle=fresh.querySelector('[data-later-toggle]'),laterMenu=fresh.querySelector('[data-later-menu]');
+  laterToggle.click();
+  const menuItems=()=>[...laterMenu.querySelectorAll('[role=menuitem]')].filter(item=>!item.hidden);
+  const presetTime=name=>laterMenu.querySelector('[data-later-preset="'+name+'"] small').textContent;
+  check(!laterMenu.hidden && laterToggle.getAttribute('aria-expanded')==='true' && document.activeElement===menuItems()[0],
+    'Later opens its menu with the first preset in focus');
+  check(/^[A-Z][a-z]{2} [0-9]{2}:[0-9]{2}$/.test(presetTime('soon')) && /^[A-Z][a-z]{2} 09:00$/.test(presetTime('morning')) &&
+    /^Mon 09:00$/.test(presetTime('week')),'each preset shows its resolved time in the user zone');
+  menuItems()[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
+  check(document.activeElement===menuItems().at(-1),'ArrowUp moves from the first item to the last');
+  menuItems().at(-1).dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
+  check(document.activeElement===menuItems()[0],'ArrowDown moves from the last item to the first');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
+  check(fresh.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
+  laterMenu.querySelector('[data-later-choose]').click();
+  check(!laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===fresh.querySelector('[name="later"]'),
+    'Choose a time shows the date and time field');
+  let submitter='';const watch=event=>{submitter=event.submitter.value;event.preventDefault();event.stopImmediatePropagation();};
+  fresh.querySelector('form').addEventListener('submit',watch,{capture:true});
+  document.activeElement.value='2099-01-01T09:00';
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  fresh.querySelector('form').removeEventListener('submit',watch,{capture:true});
+  check(submitter==='later','Enter in the date and time field saves it as Later');
+  document.activeElement.value='';
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  check(laterMenu.hidden && laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===laterToggle,
+    'Escape closes the menu and returns focus to Later');
+  laterToggle.click();const week=laterMenu.querySelector('[data-later-preset="week"]'),weekAt=Number(week.dataset.at);
+  week.click();
   await new Promise(resolve=>nativeTimeout(resolve,1000));
+  check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')===new Date(weekAt).toISOString(),
+    'a preset sends its time at once');
   check(fresh.hidden,'Later removes the question from the page');
   check(document.querySelector('[data-list-count]').textContent.startsWith('2 for you'),'Later removes the question from the count');
-  const nativeNow=Date.now;Date.now=()=>new Date('2099-01-01T09:00').getTime()+1000;
+  const nativeNow=Date.now;Date.now=()=>weekAt+1000;
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
   const returned=rows().find(row=>row.dataset.type==='question');
   check(!returned.hidden && returned.dataset.state==='For you','Later returns the question with its original state');
