@@ -1,4 +1,4 @@
-"""Check the build rules against the local admission walk.
+"""Check the build rules against the local admission walk and service.
 
 Rule 8 gap for Mac and AWS. The local walk cannot test remote limit isolation.
 The Mac sets capacity in build_targets.py:495 and checks claim overlap in mac_test.py:2285.
@@ -8,18 +8,23 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations, permutations, product
 from pathlib import Path
 from random import Random
 from typing import Literal
 import unittest
+from unittest import mock
 
+from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
+from scripts.build_queue import admission_service as service
+from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_targets import target_config
 from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.mac_test import mac_test
+from scripts.message.unit_labels import UnitLabels
 
 # The Mac limit key name waits for nate (slots-model review, part 3b). It is not decided.
 PROVISIONAL_MAC_LIMIT_KEY = "max_runs.mac.hana"
@@ -30,6 +35,7 @@ MACHINES: tuple[Machine, ...] = ("natedev", "mac", "aws")
 REPOSITORIES = ("claude_commands", "hana", "cargo-liner")
 NOW = 100.0
 MERGE_UNIT = "natemerge"
+PLACE_WAIT_UNITS = ("alpha", "beta", "gamma")
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,105 @@ class BuildRulesTests(unittest.TestCase):
             else:
                 self.assertEqual(decision.state, "admit", "Rule 7: A waiting run must leave room for this run.")
             active[repository] += 1
+
+    @unittest.expectedFailure
+    def test_repository_place_follows_bump_then_arrival(self) -> None:
+        # admission_service.py:2013 uses connection order. This is fixed by slotfix.
+        self.check_repository_place_order(reload_service=False)
+
+    @unittest.expectedFailure
+    def test_repository_place_keeps_arrival_and_bump_after_reload(self) -> None:
+        # admission_service.py:2028 resets the arrival time. This is fixed by slotfix.
+        self.check_repository_place_order(reload_service=True)
+
+    def check_repository_place_order(self, *, reload_service: bool) -> None:
+        for index, arrivals in enumerate(permutations(PLACE_WAIT_UNITS)):
+            bumped = arrivals[1 + index % 2]
+            with self.subTest(arrivals=arrivals, bumped=bumped), AdmissionFixture() as fixture:
+                self.check_repository_place_scenario(fixture, arrivals, bumped, reload_service=reload_service)
+
+    def check_repository_place_scenario(self, fixture: AdmissionFixture, arrivals: tuple[str, ...],
+                                        bumped: str, *, reload_service: bool) -> None:
+        config = fixture.root / "build_admission.conf"
+        host = fixture.server.host
+        _ = config.write_text(config.read_text() + f"\nmax_runs.{host}.fixture=1\nmax_runs.exempt_unit={MERGE_UNIT}\n")
+        holder = self.repository_place_request(fixture, 0, "holder")
+        self.assertEqual(fixture.server.handle_request(self.legacy_slot_request(holder)), [wire.Ok()])
+        _ = fixture.finish_step(holder)
+        self.assertEqual(self.repository_place_owners(fixture), {holder.owner.pid})
+
+        requests: list[wire.AdmitRequest] = []
+        for sequence, unit in enumerate(arrivals, 1):
+            fixture.clock.advance(sequence)
+            request = self.repository_place_request(fixture, PLACE_WAIT_UNITS.index(unit) + 1, unit)
+            requests.append(request)
+            self.wait_for_repository_place(fixture, request)
+        labels = {unit: UnitLabels(unit, unit=unit) for unit in arrivals}
+        with mock.patch.object(memory_admit, "priority_labels", return_value=labels):
+            change = wire.PrioritySetRequest("bump", bumped, "fixture work", MERGE_UNIT)
+            self.assertEqual(fixture.completed_queue_change(change), [wire.Ok()])
+        self.assertEqual(self.repository_place_owners(fixture), {holder.owner.pid})
+
+        if reload_service:
+            first_arrivals = {request.owner.pid: request.since for request in requests}
+            self.assertEqual(self.repository_wait_arrivals(fixture), first_arrivals)
+            priority = service.read_state(fixture.state_dir).priority
+            self.assertIsInstance(priority, records.QueuePriority)
+            fixture.clock.advance(20)
+            fixture.restart()
+            self.assertEqual(fixture.server.priority, priority)
+            restored = {place.owner.pid: place.since for place in fixture.server.places.values()
+                        if place.owner.pid in first_arrivals}
+            for request in reversed(requests):
+                fixture.clock.advance(1)
+                self.wait_for_repository_place(fixture, request)
+            self.assertEqual(self.repository_wait_arrivals(fixture), first_arrivals,
+                             "Rule 12: Reconnect must keep the first arrival times.")
+            self.assertEqual(restored, first_arrivals, "Rule 12: The service must restore the saved places.")
+
+        current = holder.owner.pid
+        wanted = (bumped, *(unit for unit in arrivals if unit != bumped))
+        requests_by_unit = {request.identity.unit: request for request in requests}
+        for unit in wanted:
+            fixture.allow_next_start()
+            fixture.end_fixture_owner(current)
+            _ = fixture.run_pass()
+            current = requests_by_unit[unit].owner.pid
+            self.assertEqual(self.repository_place_owners(fixture), {current},
+                             f"Rule 12: {unit} must take the next repository place.")
+
+    def repository_place_request(self, fixture: AdmissionFixture, sequence: int, unit: str) -> wire.AdmitRequest:
+        owner = fixture.fixture_owner(8_000_000 + sequence, str(sequence + 1))
+        request = fixture.request(owner=owner, need=records.GIB, run=wire.RunIdentity(owner.pid, owner.start_time))
+        verify = records.VerifyCall("test", "verify test", 1, 1)
+        return replace(request, identity=replace(request.identity, session_id="", unit=unit, verify=verify))
+
+    def legacy_slot_request(self, request: wire.AdmitRequest) -> wire.VerifyRunSlotRequest:
+        return wire.VerifyRunSlotRequest(request.owner, "fixture", "", request.identity.unit,
+                                         worktree=request.cwd, verify=request.identity.verify)
+
+    def wait_for_repository_place(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> None:
+        reason = records.RunLimitWait(1, 1, "fixture", fixture.server.host)
+        peer = fixture.connect(self.legacy_slot_request(request))
+        replies = peer.replies()
+        if replies != [wire.Ok()]:
+            self.assertIn(wire.VerifyRunSlotWaiting(reason), replies)
+            return
+        # slotfix acknowledges the legacy request and waits at local memory admission.
+        peer = fixture.connect(request)
+        _ = fixture.run_pass()
+        waits = [reply for reply in peer.replies() if isinstance(reply, wire.Wait)]
+        self.assertTrue(waits, "Rule 7: A waiting run must not take a repository place.")
+        self.assertEqual(waits[-1].snapshot.decision.run_limit, reason)
+
+    def repository_wait_arrivals(self, fixture: AdmissionFixture) -> dict[int, float]:
+        _ = fixture.run_pass()
+        reply, = fixture.server.handle_request(wire.ViewRequest())
+        assert isinstance(reply, wire.ViewReply)
+        return {row["pid"]: row["since"] for _, row in reply.reading.ordered}
+
+    def repository_place_owners(self, fixture: AdmissionFixture) -> set[int]:
+        return {slot.owner.pid for slot in fixture.server.verify_run_slots.values()}
 
     @unittest.expectedFailure
     def test_one_machine_for_the_whole_run(self) -> None:
