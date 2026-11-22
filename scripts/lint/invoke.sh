@@ -593,7 +593,19 @@ sweep_after_step() {
         TOKEN_HELD=0
         run() { run_once "$@"; }
         (
+            local sweep_pid="" previous_job=${!:-}
             if [[ -n "$pin" ]]; then
+                # Put the sweep and the journal reader in one process group.
+                set -m
+                stop_pin_sweep() {
+                    local child="${sweep_pid:-${!:-}}"
+                    trap '' INT TERM HUP
+                    if [[ -n "$child" && "$child" != "$previous_job" ]]; then
+                        kill -s "$1" -- "-$child" 2>/dev/null || true
+                        wait "$child" || true
+                    fi
+                    exit "$2"
+                }
                 trap '
                     trap "" INT TERM HUP
                     exec 75<&-
@@ -602,15 +614,21 @@ sweep_after_step() {
                         flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin" || true
                     fi
                 ' EXIT
-                trap 'exit 130' INT
-                trap 'exit 143' TERM
-                trap 'exit 129' HUP
+                trap 'stop_pin_sweep INT 130' INT
+                trap 'stop_pin_sweep TERM 143' TERM
+                trap 'stop_pin_sweep HUP 129' HUP
             fi
-            if command -v systemd-cat >/dev/null 2>&1; then
-                invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; } || true
-            else
-                invoke_sweep || true
-            fi
+            (
+                set +m
+                if [[ -n "$pin" ]]; then trap - HUP; fi
+                if command -v systemd-cat >/dev/null 2>&1; then
+                    invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; }
+                else
+                    invoke_sweep
+                fi
+            ) &
+            sweep_pid=$!
+            wait "$sweep_pid" || true
         ) </dev/null >/dev/null 2>&1 &
     )
 }

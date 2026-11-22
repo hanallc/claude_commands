@@ -11,14 +11,18 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack
+from itertools import product
 from typing import TypedDict, cast, override
 import unittest
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.nix_env_test_support import NixFixture
+from scripts.lib.process_stat import process_fields
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message.process_test_support import OwnedTestProcesses
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -600,6 +604,7 @@ exit 37
                 if run.poll() is None:
                     run.kill()
 
+    @unittest.skipUnless(sys.platform == "linux", "The fixture uses Linux process descriptors")
     def test_signals_remove_the_script_copy_after_verify_transfers_it(self) -> None:
         bash = shutil.which("bash")
         assert bash is not None
@@ -608,42 +613,60 @@ exit 37
             assert installed is not None
             (self.bin / tool).symlink_to(installed)
         (self.temporary / "lint-sweep").mkdir()
+        journal = self.root / "journal"
+        self.script(journal / "systemd-cat", "import sys\nsys.stdin.buffer.read()\n")
+        self.script(self.bin / "blocked-sweep", '''import os
+import signal
+from pathlib import Path
+Path(os.environ["SWEEP_READY"]).write_text(f"{os.getpid()}\\n")
+signal.pause()
+''')
         sweep = shell_functions(SCRIPTS / "lint/invoke.sh", "sweep_after_step") + '''
 BUILD_HELPER_ROOT="$VERIFY_SCRIPT_PIN/scripts"
-invoke_sweep() {
-    printf '%s\\n' "$BASHPID" > "$SWEEP_READY"
-    IFS= read -r release < "$SWEEP_RELEASE"
-}
+invoke_sweep() { blocked-sweep; }
 SWEEP_EVERY_S=0
 sweep_after_step cargo check
 '''
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            with self.subTest(number=number):
-                pin = self.temporary / f"verify-scripts.{number.name}"
+        for use_journal, number in product((False, True), (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+            with self.subTest(journal=use_journal, number=number), ExitStack() as cleanup:
+                case = f"{use_journal}-{number.name}"
+                pin = self.temporary / f"verify-scripts.{case}"
                 pin.mkdir()
                 (pin / ".sweep-lock").touch()
                 owner = pin / ".verify-owner"
                 owner.touch()
-                ready, release = (self.root / f"{number.name}-{name}" for name in ("ready", "release"))
+                ready = self.root / f"{case}-ready"
                 os.mkfifo(ready)
-                os.mkfifo(release)
-                environment = {**self.env, "PATH": str(self.bin), "XDG_RUNTIME_DIR": str(self.temporary),
-                               "VERIFY_SCRIPT_PIN": str(pin), "SWEEP_READY": str(ready), "SWEEP_RELEASE": str(release)}
-                with ready.open("r+b", buffering=0) as ready_stream, release.open("r+b", buffering=0):
-                    _ = subprocess.run([bash, "-c", sweep], cwd=self.work, env=environment,
-                                       check=True, timeout=TEST_HANG_GUARD_SECS)
-                    self.assertTrue(select.select([ready_stream], [], [], TEST_HANG_GUARD_SECS)[0])
-                    sweep_fd = os.pidfd_open(int(ready_stream.readline()))
-                    try:
-                        _ = owner.rename(pin / ".removing")
-                        signal.pidfd_send_signal(sweep_fd, number)
-                        self.assertTrue(select.select([sweep_fd], [], [], TEST_HANG_GUARD_SECS)[0],
-                                        "The sweep shell did not stop")
-                        self.assertFalse(pin.exists(), "The sweep left the script copy")
-                    finally:
-                        if not select.select([sweep_fd], [], [], 0)[0]:
-                            signal.pidfd_send_signal(sweep_fd, signal.SIGKILL)
-                        os.close(sweep_fd)
+                ready_stream = cleanup.enter_context(ready.open("r+b", buffering=0))
+                owned = OwnedTestProcesses()
+                _ = cleanup.callback(owned.finish)
+                tool_path = os.pathsep.join((str(self.bin), str(journal))) if use_journal else str(self.bin)
+                environment = owned.environment({
+                    **self.env, "PATH": tool_path, "XDG_RUNTIME_DIR": str(self.temporary),
+                    "VERIFY_SCRIPT_PIN": str(pin), "SWEEP_READY": str(ready),
+                })
+                _ = subprocess.run([bash, "-c", sweep], cwd=self.work, env=environment,
+                                   check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertTrue(select.select([ready_stream], [], [], TEST_HANG_GUARD_SECS)[0])
+                command_pid = int(ready_stream.readline())
+                command_fd = os.pidfd_open(command_pid)
+                _ = cleanup.callback(os.close, command_fd)
+                # The test adopts the sweep shell when its launcher exits.
+                shell_pid = command_pid
+                while (parent := int(process_fields(shell_pid)[1])) != os.getpid():
+                    self.assertGreater(parent, 1)
+                    shell_pid = parent
+                self.assertNotEqual(shell_pid, command_pid)
+                shell_fd = os.pidfd_open(shell_pid)
+                _ = cleanup.callback(os.close, shell_fd)
+                _ = owner.rename(pin / ".removing")
+                signal.pidfd_send_signal(shell_fd, number)
+                self.assertTrue(select.select([shell_fd], [], [], 2)[0], "The blocked sweep shell did not stop")
+                result = os.waitid(os.P_PIDFD, shell_fd, os.WEXITED | os.WNOWAIT)
+                assert result is not None
+                self.assertEqual((result.si_code, result.si_status), (os.CLD_EXITED, 128 + number))
+                self.assertTrue(select.select([command_fd], [], [], 0)[0], "The sweep command is still running")
+                self.assertFalse(pin.exists(), "The sweep left the script copy")
 
     def test_nix_refusal_removes_the_script_copy(self) -> None:
         self.prepare_nix_reexec()
