@@ -3330,6 +3330,23 @@ Cause: the fixtures gave their child runs a made-up session id. During natemerge
 
 Tests (each failing first): a busy pool with 4 free tokens gives 4 test threads, not 1; with nested Cargo the run waits for 4 plus 3; a selection of 2 tests waits for 2 test tokens.
 
+### Phase gatedispatch — A failed Mac Linux gate run goes back to the queue, not to natedev  · status: todo
+**From builds, 2026-11-22 10:52 EST (item 191, aws B7 part A; top priority).** Rules touched: 2, 4, 5, 9.
+
+1. Today a gate step placed on the Mac Linux guest falls back inside the gate to the cloud or natedev route when the guest attempt fails (`gate.py` `run_whole_gate`). That run then executes on a machine the queue did not assign.
+2. The queue owns the retry: the gate returns a named outcome with the exact assignment and the failure reason (`ClaimFailure` before launch permission, `ExecutionReport` after it, once cleanup is proven).
+3. The service keeps the original `PlacementRequest` and dispatches the same episode again, only to the machines the caller named.
+4. aws then removes the in-gate fallback. Item 208b uses this same decision path.
+
+Proof: fixture tests, and a run that named natedev and the Mac.
+
+### Phase buildrules — One test holds the build rules  · status: todo
+**From builds, 2026-11-22 10:46 EST (item 208).** Rules touched: 1-10.
+
+1. `scripts/build_queue/test_build_rules.py` drives the real decision (`head_policy`, `admission_walk`) with generated inputs only: machines, repositories, limits, memory, and runs with their named machines.
+2. It checks each rule on each result, in under one second. A rule the current code breaks is a named known break.
+3. Its rule 9 check fails on 07a02fb088 and passes on slotfix.
+
 ### Phase 44dv — Admission tests run on the Mac, with no skip  · status: todo
 **From builds, 2026-11-20 05:30 EST (found by report).** After the group merges; not urgent. User rule: tests run on the Mac too; no Mac skip.
 
