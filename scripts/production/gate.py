@@ -742,6 +742,9 @@ def gate_group_is_live(pid: int, deadline: float) -> bool:
         os.killpg(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # Darwin can deny the probe when the group contains only zombies.
+        pass
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return True
