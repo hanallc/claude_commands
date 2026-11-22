@@ -1,4 +1,9 @@
-"""Check the build rules against the local admission walk."""
+"""Check the build rules against the local admission walk.
+
+Rule 8 gap for Mac and AWS. The local walk cannot test remote limit isolation.
+The Mac sets capacity in build_targets.py:495 and checks claim overlap in mac_test.py:2285.
+The AWS cloud pass applies a shared slot limit in admission_service.py:2753.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -12,7 +17,9 @@ import unittest
 
 from scripts.build_queue import admission_records as records
 from scripts.build_targets import target_config
+from scripts.lib import conf
 from scripts.lint import memory_admit
+from scripts.mac_test import mac_test
 
 
 Machine = Literal["natedev", "mac", "aws"]
@@ -43,6 +50,7 @@ class QueueScenario:
     free_memory: int
     running: tuple[RunningRun, ...]
     waiting: tuple[RunRequest, ...]
+    held_verify_places: Mapping[str, int]
 
 
 def queue_scenarios() -> Iterator[QueueScenario]:
@@ -52,11 +60,12 @@ def queue_scenarios() -> Iterator[QueueScenario]:
     sets_by_machine = {machine: tuple(names for names in named_sets if machine in names) for machine in MACHINES}
     remote_sets = tuple(names for names in named_sets if "natedev" not in names)
     for first, second, third in permutations(REPOSITORIES):
-        for first_limit, first_running, second_limit in product(range(4), range(4), range(1, 5)):
+        for first_limit, first_running, first_held, second_limit in product(range(4), range(2), range(2), range(1, 5)):
             limits = {first: first_limit, second: second_limit, third: random.randrange(4)}
+            held_verify_places = {first: first_held, second: random.randrange(second_limit), third: random.randrange(4)}
             assignments: list[tuple[str, Machine]] = [(first, "mac"), (second, "aws")]
             assignments.extend((first, "natedev") for _ in range(first_running))
-            assignments.extend((second, "natedev") for _ in range(second_limit - 1))
+            assignments.extend((second, "natedev") for _ in range(second_limit - 1 - held_verify_places[second]))
             assignments.extend((third, "natedev") for _ in range(random.randrange(4)))
             running = tuple(
                 RunningRun(RunRequest(pid, repository, random.choice(sets_by_machine[machine]),
@@ -73,7 +82,7 @@ def queue_scenarios() -> Iterator[QueueScenario]:
             free_memory = (sum(run.request.need for run in running if run.machine == "natedev")
                            + sum(run.need for run in waiting if "natedev" in run.machines)
                            + random.randint(1, 8) * records.GIB)
-            yield QueueScenario(limits, free_memory, running, waiting)
+            yield QueueScenario(limits, free_memory, running, waiting, held_verify_places)
 
 
 def local_reservation(run: RunRequest) -> records.Reservation:
@@ -100,7 +109,7 @@ def local_inputs(scenario: QueueScenario) -> records.QueueInputs:
         ordered, tuple(running_step(run) for run in scenario.running),
         tuple(local_reservation(run.request) for run in scenario.running if run.machine == "natedev"),
         records.HostMemory(scenario.free_memory, scenario.free_memory), records.NO_PRESSURE_HOLD,
-        records.ReadyToStart(), NOW, local_machine="natedev",
+        records.ReadyToStart(), NOW, local_machine="natedev", verify_run_counts=scenario.held_verify_places,
     )
 
 
@@ -126,6 +135,7 @@ class BuildRulesTests(unittest.TestCase):
         self.assertEqual([row.waiter["pid"] for row in result.walk], [run.pid for run in waiting],
                          "Rule 7: The walk must account for each local waiter.")
         active = Counter(run.request.repository for run in scenario.running if run.machine == "natedev")
+        active.update(scenario.held_verify_places)
         for run, row in zip(waiting, result.walk, strict=True):
             repository = run.repository
             limit = scenario.limits[repository]
@@ -141,7 +151,8 @@ class BuildRulesTests(unittest.TestCase):
                 self.assertIsInstance(decision.run_limit, records.RunLimitWait,
                                       "Rule 11: The walk must apply the supplied limit.")
                 assert isinstance(decision.run_limit, records.RunLimitWait)
-                self.assertEqual(decision.run_limit.used, used, "Rule 7: A waiting run must consume zero places.")
+                self.assertEqual(decision.run_limit.used, used,
+                                 "Rule 7: Count held places and admitted runs in this repository. A waiter uses zero places.")
                 self.assertEqual(decision.run_limit.limit, limit, "Rule 11: Use the supplied repository limit.")
                 self.assertEqual(decision.state, "hold", "Rule 11: Hold a run when it reaches the supplied limit.")
                 continue
@@ -158,7 +169,10 @@ class BuildRulesTests(unittest.TestCase):
 
     @unittest.expectedFailure
     def test_mac_uses_the_repository_run_limit(self) -> None:
-        # target_config.py:141 reads the Mac capacity from slots.<repository>.
-        settings = {"slots.hana": "3", "max_runs.mac.hana": "1"}
-        slots = target_config.slot_capacity(settings, "hana", missing=target_config.MissingSlotCapacity.SINGLE_SLOT)
-        self.assertEqual(slots, 1, "Rule 6: The Mac must use the repository limit of one run.")
+        # mac_test.py:721 fixes the Mac capacity at one before it reads a setting.
+        paths = mac_test.StatePaths(Path("fixture"), platform="macos")
+        scope = mac_test.RepositoryScope("hana")
+        source = paths.directory / "build_admission.conf"
+        settings = conf.ConfigRead(source, source, conf.settings("max_runs.mac.hana=2\n"), False)
+        slots = mac_test.slot_capacity(paths, scope, configuration=settings)
+        self.assertEqual(slots, 2, "Rules 6 and 11: The Mac must use the configured repository limit.")
