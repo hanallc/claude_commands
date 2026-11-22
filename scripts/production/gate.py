@@ -1071,6 +1071,9 @@ def gate_recovery(repo: Path) -> Generator[GateRecovery]:
                 recovery.finish()
 
 
+PRIVATE_GATE_RECOVERY_PREFIX = "gate-recovery-"
+
+
 @contextmanager
 def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
     """Keep a whole-machine run's recovery files in its own temporary directory."""
@@ -1079,7 +1082,7 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
     if isinstance(current, GateRecovery) and current.repo == str(repo.resolve()) and current.pid == os.getpid():
         yield current
         return
-    for retained in sorted(parent.glob("merge-gate-recovery-*")):
+    for retained in sorted(parent.glob(f"{PRIVATE_GATE_RECOVERY_PREFIX}*")):
         record = retained / "run.json"
         if record.is_file():
             try:
@@ -1092,7 +1095,7 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
     identity = process_start(os.getpid())
     if not isinstance(identity, Started):
         raise GateRefused("the gate has no readable process start")
-    directory = Path(tempfile.mkdtemp(prefix="gate-recovery-", dir=parent))
+    directory = Path(tempfile.mkdtemp(prefix=PRIVATE_GATE_RECOVERY_PREFIX, dir=parent))
     recovery = GateRecovery(directory / "run.json", str(repo.resolve()), os.getpid(), identity.start)
     recovery.private_directory = True
     try:

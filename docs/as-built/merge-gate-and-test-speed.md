@@ -551,7 +551,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The admission service can end a reservation after the gate exits if it finds no active scope.
   A later gate confirms that the prior direct child disappeared and the group stopped.
   Recovery performs a recorded merge rollback only after it proves that all recorded groups stopped.
-  A whole-machine run checks retained private records in the same temporary root.
+  A whole-machine run stores its private record in a `gate-recovery-*` folder.
+  The next run checks those folders in the same temporary root.
   The gate blocks SIGINT during cleanup and through the refusal report.
   The gate CLI and its compatibility entry points keep that mask through exit.
   A library call restores the incoming mask after its own cleanup.

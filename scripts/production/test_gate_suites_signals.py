@@ -58,7 +58,7 @@ class GateProcessStateTests(unittest.TestCase):
         self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), incoming)
 
     def test_recovery_keeps_canaries_and_saved_gate_folders(self) -> None:
-        root = Path(tempfile.mkdtemp(prefix="gate-recovery-test-")).resolve()
+        root = Path(tempfile.mkdtemp(prefix="test-gate-recovery-")).resolve()
         self.addCleanup(shutil.rmtree, root)
         home = root / "home"
         directory = root / "recovery"
@@ -289,8 +289,6 @@ sys.stdin.read(1)
         program = f'''import json
 from pathlib import Path
 import signal
-import sys
-from contextlib import contextmanager
 
 with open(Path({str(Path(gate.__file__).parents[2])!r}) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {{"__file__": package_root.name}})
@@ -299,17 +297,16 @@ from scripts.production import gate
 from scripts.production.gate_test_support import MergeGateFixture
 
 MergeGateFixture.setUpClass()
-allocate = build_folders.temporary_build_folder
+allocate = build_folders.allocate_temporary_build_folder
 
-@contextmanager
-def hold_nested_gate(request):
-    with allocate(request) as folder:
-        Path({str(record)!r}).write_text(json.dumps([
-            str(MergeGateFixture.fixture_root.parent), str(folder)]))
-        signal.pause()
-        yield folder
+def hold_nested_gate(request, cleanup):
+    folder = allocate(request, cleanup)
+    Path({str(record)!r}).write_text(json.dumps([
+        str(MergeGateFixture.fixture_root.parent), str(folder)]))
+    signal.pause()
+    return folder
 
-build_folders.temporary_build_folder = hold_nested_gate
+build_folders.allocate_temporary_build_folder = hold_nested_gate
 gate.run_suites(Path.cwd(), full=True)
 '''
         helper = self.bin / "nested-gate.py"
