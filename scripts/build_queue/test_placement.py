@@ -1035,6 +1035,104 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(fixture.connect(consume_permission("late-old-consumption", remote, claim)).replies()[0].__class__,
                                  wire.DispatchStatus)
 
+    def test_silent_guest_excludes_other_slots_and_keeps_the_named_local_candidate(self) -> None:
+        with PlacementFixture() as fixture:
+            first = placement_request(fixture)
+            guest = replace(first.constraints.candidates[0].destination, provider="ssh", target="mac-linux")
+            first = replace(first, constraints=replace(first.constraints, candidates=(
+                placement.PlacementCandidate(guest), local_candidate(fixture))))
+            _ = publish_candidate(fixture, first)
+            attempt = assignment_for(fixture, first)
+            peer = placement_request(fixture, since=first.since + 1)
+            second_slot = replace(guest, scope=RepositoryScope("hana", slot=1), slot=1)
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(
+                placement.PlacementCandidate(second_slot),), selection=placement.PinnedHost("mac-linux")))
+            _ = publish_candidate(fixture, peer)
+
+            failure = wire.ClaimFailure("guest-silent", attempt, "mac_linux_no_answer")
+            closed, = fixture.server.handle_request(failure)
+            assert isinstance(closed, wire.DispatchStatus)
+            self.assertEqual((closed.assignment, closed.state),
+                             (attempt, placement.ClosedAssignment("mac_linux_no_answer")))
+            replacement, = fixture.server.handle_request(first)
+            assert isinstance(replacement, wire.LocalPlacementGranted), replacement
+            self.assertEqual((replacement.assignment.episode, replacement.assignment.since,
+                              replacement.assignment.destination.target), (first.episode, first.since, "natedev"))
+            self.assertNotEqual(replacement.assignment.attempt, attempt.attempt)
+
+            waited, = fixture.server.handle_request(peer)
+            assert isinstance(waited, wire.PlacementWait), waited
+            excluded = (placement.CandidateEligibility(second_slot, placement.TemporaryExclusion("mac_linux_no_answer")),)
+            self.assertEqual((waited.episode, waited.since, waited.eligibility), (peer.episode, peer.since, excluded))
+            fixture.clock.advance(0.01)
+            _ = publish_candidate(fixture, peer, placement.TemporaryExclusion("unreachable"))
+            failed_read, = fixture.server.handle_request(peer)
+            assert isinstance(failed_read, wire.PlacementWait), failed_read
+            self.assertEqual(failed_read.eligibility, excluded)
+            fixture.clock.advance(0.01)
+            _ = publish_candidate(fixture, peer)
+            self.assertEqual(fixture.server.handle_request(failure), [closed])
+            self.assertEqual(fixture.server.handle_request(first), [replacement])
+            recovered = assignment_for(fixture, peer)
+            self.assertEqual((recovered.destination, recovered.since), (second_slot, peer.since))
+
+    def test_silent_guest_only_waits_at_its_original_place(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture, since=fixture.clock.now() - 60)
+            guest = replace(request.constraints.candidates[0].destination, provider="ssh", target="mac-linux")
+            request = replace(request, constraints=replace(request.constraints, candidates=(
+                placement.PlacementCandidate(guest),), selection=placement.PinnedHost("mac-linux")))
+            _ = publish_candidate(fixture, request)
+            attempt = assignment_for(fixture, request)
+            _ = fixture.server.handle_request(wire.ClaimFailure("guest-silent", attempt, "mac_linux_no_answer"))
+            waited, = fixture.server.handle_request(request)
+            assert isinstance(waited, wire.PlacementWait), waited
+            self.assertEqual((waited.episode, waited.since), (request.episode, request.since))
+            self.assertEqual(waited.eligibility, (
+                placement.CandidateEligibility(guest, placement.TemporaryExclusion("mac_linux_no_answer")),))
+            self.assertEqual(fixture.server.placement_requests[request.episode], request)
+            self.assertFalse(fixture.caller_reservations())
+
+    def test_guest_silence_report_requires_the_matching_settled_attempt(self) -> None:
+        with PlacementFixture() as fixture:
+            submitted = placement_request(fixture)
+            guest = replace(submitted.constraints.candidates[0].destination, provider="ssh", target="mac-linux")
+            submitted = replace(submitted, constraints=replace(submitted.constraints,
+                candidates=(placement.PlacementCandidate(guest),)))
+            _ = publish_candidate(fixture, submitted)
+            assigned = assignment_for(fixture, submitted)
+            failure = wire.ClaimFailure("guest-silent", assigned, "mac_linux_no_answer")
+            closed = wire.DispatchStatus(assigned, placement.ClosedAssignment(failure.reason),
+                                         placement.PermissionAvailable(), retry=placement.RetryAt(submitted.since))
+            for reply in (replace(closed, assignment=replace(assigned, attempt="stale")),
+                          replace(closed, state=placement.CurrentAssignment()),
+                          replace(closed, state=placement.ClosedAssignment("cancelled")),
+                          replace(closed, permission=placement.PermissionConsumed(submitted.since))):
+                with (self.subTest(reply=reply), mock.patch.object(client, "_query", return_value=reply),
+                      self.assertRaises(wire.AdmissionUnavailable)):
+                    _ = client.claim_failure(failure)
+            with mock.patch.object(client, "_query", return_value=closed):
+                self.assertEqual(client.claim_failure(failure), closed)
+
+            assignment_file = fixture.root / "guest-assignment"
+            report_file = fixture.root / "guest-failure"
+            client.write_assignment(assignment_file, wire.Assignment(assigned))
+            arguments = ["claim-failed", "--assignment-file", str(assignment_file), "--report-file", str(report_file)]
+            stale = replace(failure, assignment=replace(assigned, attempt="stale"))
+            _ = report_file.write_text(wire.encode_request(stale))
+            with (mock.patch.object(client, "_query") as query, redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(client.main(arguments), 2)
+                self.assertEqual(output.getvalue(), "")
+                query.assert_not_called()
+
+            _ = report_file.write_text(wire.encode_request(failure))
+            with (mock.patch.object(client, "_query", return_value=closed) as query,
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(client.main(arguments), 0)
+                self.assertEqual(wire.parse_reply(output.getvalue()), closed)
+                query.assert_called_once_with(failure)
+
     def test_remote_selection_releases_only_its_unused_continuation_without_spacing(self) -> None:
         with PlacementFixture() as fixture:
             leaving_run, staying_run = fixture.run_owner(), fixture.run_owner()

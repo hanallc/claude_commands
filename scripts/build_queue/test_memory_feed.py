@@ -2254,6 +2254,32 @@ process.stdout.write(JSON.stringify({
                         self.assertNotIn("mac_state", row)
                     self.assertEqual(row.get("mac_text"), "")
 
+    def test_a_waiting_guest_run_shows_its_named_target_and_silence_once(self) -> None:
+        from scripts.build_queue.test_placement import PlacementFixture, assignment_for, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            guest = replace(request.constraints.candidates[0].destination, target="mac-linux", provider="ssh")
+            request = replace(request, local=wire.LocalAdmissionUnavailable("guest only"), route=target_config.PinnedTarget("mac-linux"),
+                constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(guest),),
+                                    selection=placement.PinnedHost("mac-linux")))
+            _ = publish_candidate(fixture, request)
+            assigned = assignment_for(fixture, request)
+            _ = fixture.server.handle_request(wire.ClaimFailure("guest-silent", assigned, "mac_linux_no_answer"))
+            _ = fixture.server.handle_request(request)
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            decoded = wire.parse_reply(wire.encode_reply(reply))
+            assert isinstance(decoded, wire.ViewReply)
+        with mock.patch.object(admission_client, "view", return_value=decoded.reading):
+            page = memory_feed.reading()
+        waiting, = page["waiters"]
+        self.assertEqual((waiting["pid"], waiting["since"]), (request.owner.pid, request.since))
+        self.assertEqual(waiting.get("targets"), ["mac-linux"])
+        self.assertEqual(waiting.get("runs_on"), "mac-linux only")
+        self.assertEqual(waiting.get("because"), "mac-linux (the Mac does not answer)")
+        self.assertFalse(any(row.get("machine") == guest.host for row in page["walk"]))
+
     def test_target_notes_name_what_holds_the_mac_only_for_a_mac_only_step_while_something_holds_it(self) -> None:
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):

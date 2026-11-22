@@ -528,9 +528,14 @@ def finish_step(path: Path, status: int, reason: str = "", *,
 
 def claim_failure(request: wire.ClaimFailure) -> wire.DispatchStatus:
     reply = _query(request)
-    if isinstance(reply, wire.DispatchStatus):
-        return reply
-    raise wire.AdmissionUnavailable("invalid claim failure answer")
+    if not isinstance(reply, wire.DispatchStatus) or reply.assignment != request.assignment:
+        raise wire.AdmissionUnavailable("the service did not identify the failed attempt")
+    if request.reason == "mac_linux_no_answer" and (
+            reply.state != placement.ClosedAssignment(request.reason)
+            or not isinstance(reply.permission, placement.PermissionAvailable)
+            or not isinstance(reply.retry, placement.RetryAt)):
+        raise wire.AdmissionUnavailable("the service did not settle the failed Mac guest attempt")
+    return reply
 
 
 def consume_permission(request: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
@@ -1934,6 +1939,7 @@ class ClientArguments(argparse.Namespace):
     parent_episode: str = ""
     call_started: float = 0.0
     assignment_file: Path = Path()
+    report_file: Path | None = None
     token: str = "none"
     writes_tree: bool = False
     local_only: bool = False
@@ -2202,7 +2208,9 @@ def main(argv: list[str] | None = None) -> int:
     _ = prerequisite_parser.add_argument("--token", choices=TOKEN_REQUIRED_CHOICES, required=True)
     failed_parser = subcommands.add_parser("claim-failed")
     _ = failed_parser.add_argument("--assignment-file", type=Path, required=True)
-    _ = failed_parser.add_argument("--reason", required=True)
+    failure = failed_parser.add_mutually_exclusive_group(required=True)
+    _ = failure.add_argument("--reason")
+    _ = failure.add_argument("--report-file", type=Path)
     mine_parser = subcommands.add_parser("mine")
     _ = mine_parser.add_argument("session_id")
     for name in ("width", "token-wait"):
@@ -2256,8 +2264,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "claim-failed":
             reply = read_assignment(args.assignment_file)
-            print(wire.encode_reply(claim_failure(wire.ClaimFailure(
-                uuid.uuid4().hex, reply.assignment, args.reason))), end="")
+            if args.report_file is None:
+                report = wire.ClaimFailure(uuid.uuid4().hex, reply.assignment, args.reason)
+            else:
+                report = wire.parse_request(args.report_file.read_bytes())
+                if (not isinstance(report, wire.ClaimFailure) or not report.request_id
+                        or report.assignment != reply.assignment or report.reason != "mac_linux_no_answer"
+                        or report.assignment.destination.provider != "ssh"
+                        or report.assignment.destination.target != "mac-linux"
+                        or not isinstance(report.claim, placement.NoProviderClaim)):
+                    raise wire.AdmissionUnavailable("the gate report does not match the Mac guest assignment")
+            print(wire.encode_reply(claim_failure(report)), end="")
             return 0
         if args.command in ("place-step", "cancel-placement"):
             return _place_step(args, output)

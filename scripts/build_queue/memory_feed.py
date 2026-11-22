@@ -2998,6 +2998,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         named = local_step_name(shown_waiter, owner, names, labels, ci_label, job)
         if isinstance(named, NoNamedStep):
             continue
+        notes = NO_TARGET_NOTES if ci_label else target_notes(waiter.route, routes, waiter.step, waiter.folder, waiter.package)
+        if (not ci_label and waiter.route == target_config.PinnedTarget("mac-linux")
+                and cause == admission_records.ReadingUnavailable("the Mac does not answer")):
+            notes["because"] = "mac-linux (the Mac does not answer)"
+            reason = "waiting for a named machine"
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
@@ -3009,8 +3014,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
                         "why": wait_why(waiter.reason),
                         **local_call_notes(waiter),
-                        **(NO_TARGET_NOTES if ci_label else target_notes(
-                            waiter.route, routes, waiter.step, waiter.folder, waiter.package)),
+                        **notes,
                         # A waiting step names its slot, so the Disks page names the slot's work as this row does.
                         **slot_place(build_slot_number(waiter.folder, host_name(), slot_roots, home=slot_homes[host_name()]),
                                      waiter.folder, host_name()),

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import cache
+from importlib import import_module
 import os
 from pathlib import Path
 import select
@@ -68,6 +69,21 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 from scripts.accounts import outage_alerts
 
 
+MAC_LINUX_NO_ANSWER = "mac_linux_no_answer"
+
+
+class MacLinuxGuestProbe(Protocol):
+    """The AWS route owns the guest settings and the two-hop probe."""
+
+    GUEST_REF_TIMEOUT_SECONDS: float
+    GuestUnavailable: type[RuntimeError]
+
+    def read_settings(self, registry: conf.ConfigRead, /) -> object: ...
+    def read_guest_main(self, settings: object, /) -> object: ...
+
+
+def mac_linux_guest_probe() -> MacLinuxGuestProbe:
+    return cast(MacLinuxGuestProbe, cast(object, import_module("scripts.build_targets.mac_linux")))
 
 
 @dataclass
@@ -2835,12 +2851,43 @@ class AdmissionServer:
         return wire.CloudQueueRead(reading.view, reading.explanation, reading.ordered, reading.diagnostics,
             tuple(rows), slots, cloud_gate_stale_pushes=configuration.cloud_gate_stale_pushes)
 
+    def _guest_wait_reading(self, reading: records.QueueRead) -> records.QueueRead:
+        """Publish silent guest waits that have no local admission row."""
+        rows: dict[str, wire.PlacementRequest] = {}
+        for request in self.placement_requests.values():
+            candidates = self.placement_eligibility.get(request.episode, ())
+            if (any(candidate.eligibility == placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
+                    for candidate in candidates)
+                    and {candidate.destination.target for candidate in candidates
+                         if not isinstance(candidate.eligibility, placement.FixedExclusion)} == {"mac-linux"}
+                    and self._placement_waiting(request)):
+                rows[records.waiter_owner(self._placement_row(request))] = request
+        if not rows:
+            return reading
+        represented = {records.waiter_owner(row) for _, row in reading.ordered}
+        waiting = list(reading.view.waiting)
+        ordered = list(reading.ordered)
+        for path, row in self._queue_order()[0]:
+            owner = records.waiter_owner(row)
+            request = rows.get(owner)
+            if owner in represented or request is None:
+                continue
+            identity = request.identity
+            waiting.append(records.WaitingStep(row["pid"], identity.session_id, identity.name,
+                identity.step or request.profile.step, identity.folder or request.profile.worktree,
+                row["since"], row["need"], records.ReadingUnavailable("the Mac does not answer"), identity.unit,
+                project=gate.step_project(request.profile.repo), run=row.get("build_run", NoLiveBuildRun()),
+                route=target_config.PinnedTarget("mac-linux"), verify=identity.verify, job=identity.job))
+            ordered.append((path, row))
+        return replace(reading, view=replace(reading.view, waiting=tuple(waiting)), ordered=ordered)
+
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         remote: list[records.RunningStep] = []
         waiting_episodes = {waiting.request.placement_episode for waiting in self.verify_run_waiters.values()}
         for key, saved in self.assignments.items():
             assignment = saved.assignment
-            if assignment.destination.provider == "local":
+            if (assignment.destination.provider == "local"
+                    or saved.state == placement.ClosedAssignment(MAC_LINUX_NO_ANSWER)):
                 continue
             if (assignment.episode in waiting_episodes
                     and isinstance(saved.permission, placement.PermissionAvailable)
@@ -2917,7 +2964,7 @@ class AdmissionServer:
         if verify_steps:
             reading = replace(reading, view=replace(reading.view, waiting=(*reading.view.waiting, *verify_steps)),
                               ordered=[*reading.ordered, *verify_order])
-        reading = self._placement_reading(reading)
+        reading = self._placement_reading(self._guest_wait_reading(reading))
         reading = self._cloud_reading(reading, self.configuration)
         view = wire.ViewReply(reading)
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
@@ -3145,6 +3192,11 @@ class AdmissionServer:
             configuration = _provider_configuration()
             target = configuration.target(key.destination.target, key.settings)
             if isinstance(target, target_config.SshTarget):
+                if key.destination.target == "mac-linux":
+                    try:
+                        return mac_linux_guest_probe().GUEST_REF_TIMEOUT_SECONDS
+                    except ModuleNotFoundError:
+                        return configuration.read("mac_test").number("probe_timeout_s")
                 settings = configuration.read(target.settings)
                 if key.destination.provider == "ssh":
                     transport = configuration.transport(target)
@@ -3223,7 +3275,7 @@ class AdmissionServer:
                                  key: placement.HostEvidenceKey) -> placement.HostEvidence:
         destination = key.destination
         self.placement_host_keys[(request.episode, destination)] = key
-        if destination.provider == 'ssh':
+        if destination.provider == 'ssh' and destination.target != "mac-linux":
             from scripts.aws_target import hana_placement
 
             configuration = _provider_configuration()
@@ -3320,6 +3372,8 @@ class AdmissionServer:
         request = self.host_requests[key]
         if destination.provider not in ("mac", "ssh"):
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "provider uses its existing admission path")
+        if destination.provider == "ssh" and destination.target == "mac-linux":
+            return self._read_mac_linux_guest(key)
         target = records.effective_target(destination.target, key.settings)
         if isinstance(target, records.UnregisteredTarget):
             return placement.HostEvidenceUnavailable(key, self.clock.now(), "target is no longer configured")
@@ -3397,6 +3451,20 @@ class AdmissionServer:
             executions.append((reference, self._observe_provider_execution(request, destination, reference,
                 record["remote_host"], record.get("instance_generation", ""), configuration)))
         return placement.FreshHostEvidence(key, self.clock.now(), generation, eligibility, tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)
+
+    def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        registry = conf.read("build_targets", load=conf.read_bytes)
+        if registry.text("enabled.mac-linux", recover_invalid=False) != "on":
+            return placement.FreshHostEvidence(key, self.clock.now(), "", placement.TemporaryExclusion("off"))
+        try:
+            guest = mac_linux_guest_probe()
+        except ImportError as error:
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
+        try:
+            _ = guest.read_guest_main(guest.read_settings(registry))
+        except (guest.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
+        return placement.FreshHostEvidence(key, self.clock.now(), "", placement.AllowedHost())
 
     def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                                     reference: placement.ProviderClaimReference, host: str, generation: str,
@@ -3701,7 +3769,8 @@ done
                 return placement.RetryAt(0)
         return retry
 
-    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
+    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
+                               mac_linux_refused_at: float,
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder]:
         result: list[placement.CandidateEligibility] = []
         local_holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
@@ -3726,6 +3795,14 @@ done
                     local_holder = evidence.holder
                 permitted = (evidence.eligibility if isinstance(evidence, placement.FreshHostEvidence)
                              else placement.EvidenceNeeded(evidence.reason))
+                if (destination.provider == "ssh" and destination.target == "mac-linux"
+                        and mac_linux_refused_at != float("-inf")
+                        and (not isinstance(evidence, placement.FreshHostEvidence)
+                             or evidence.observed_at <= mac_linux_refused_at
+                             or not isinstance(evidence.eligibility, placement.AllowedHost))):
+                    permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
+                    if isinstance(evidence, placement.FreshHostEvidence):
+                        _ = self._host_evidence_reader(evidence.key, self._waiting_pass_interval())
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     from scripts.mac_test.mac_test import scopes_overlap
 
@@ -3834,6 +3911,10 @@ done
         self._refresh_host_observations()
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
+        mac_linux_refused_at = max((report.received_at for saved in self.assignments.values()
+            if saved.assignment.destination.target == "mac-linux"
+            and isinstance(report := saved.terminal_report, placement.TerminalAttemptReport)
+            and report.outcome == placement.PrelaunchRefused(MAC_LINUX_NO_ANSWER)), default=float("-inf"))
         for saved in self.assignments.values():
             if saved.assignment.destination.provider == "local":
                 continue
@@ -3858,7 +3939,7 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
-            candidates, local_holder = self._candidate_eligibility(request, keys)
+            candidates, local_holder = self._candidate_eligibility(request, keys, mac_linux_refused_at)
             self.placement_eligibility[request.episode] = candidates
             self.local_hold_holders[request.episode] = local_holder
             admission = self._placement_admission(request)
@@ -4508,6 +4589,21 @@ done
                     and isinstance(saved.state, placement.CurrentAssignment)):
                 if isinstance(saved.terminal_report, placement.TerminalAttemptReport):
                     return [self._placement_status(assignment, 'the attempt already has a terminal report', check_lifetime=False)]
+                if request.reason == MAC_LINUX_NO_ANSWER:
+                    destination = assignment.destination
+                    if destination.provider != "ssh" or destination.target != "mac-linux":
+                        return [self._placement_status(assignment, "the attempt is not for the Mac Linux guest",
+                                                       check_lifetime=False)]
+                    if (not isinstance(request.claim, placement.NoProviderClaim)
+                            or not isinstance(saved.provider, placement.NoProviderClaim)):
+                        return [self._placement_status(assignment, "the Mac guest claim remains unsettled",
+                                                       check_lifetime=False)]
+                    at = self.clock.now()
+                    report = placement.TerminalAttemptReport(placement.PrelaunchRefused(request.reason),
+                                                              placement.DispatchPathSettled(), at)
+                    self._close_placement(replace(saved, terminal_report=report), request.reason, placement.RetryAt(at))
+                    _ = self._pass_when_open(self._take_configuration())
+                    return [self._placement_status(assignment, check_lifetime=False)]
                 if isinstance(request.claim, placement.ProviderClaimReference):
                     from scripts.mac_test.mac_test import scopes_overlap
 
