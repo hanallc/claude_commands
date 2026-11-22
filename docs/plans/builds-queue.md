@@ -3347,6 +3347,16 @@ Proof: the buildrules test checks rule 4 as a plain rule, and a real run that na
 2. It checks each rule on each result, in under one second. A rule the current code breaks is a named known break.
 3. Its rule 9 check fails on 07a02fb088 and passes on slotfix.
 
+### Phase gatedispatch — A gate that finds the Mac silent goes back to its other lines, not red  · status: todo
+**From builds, 2026-11-22 11:29 EST (bob; item 191 gap 1(b) part ii).** Rules touched (version 2): 3, 5.
+
+1. Today a gate step placed on the Mac Linux guest falls back inside the gate to the cloud or natedev route when the guest attempt fails (`gate.py` `run_whole_gate`), or ends red. It then runs on a machine the queue did not assign, or not at all.
+2. When the Mac does not answer before the arm (launch permission), the gate returns a named outcome (`ClaimFailure` with the exact assignment). The run goes back to the queue and stands in its other named lines (rule 3). The silent Mac takes no new run (rule 5). The run is never red for this cause.
+3. The service keeps the original `PlacementRequest` and dispatches the same episode again, only to the machines the caller named. Item 208b (routeonce) uses this same decision path.
+4. aws then removes the in-gate fallback.
+
+Proof: fixture tests, and a run that named natedev and the Mac, with the Mac silent.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
