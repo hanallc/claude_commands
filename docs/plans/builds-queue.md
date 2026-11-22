@@ -3330,18 +3330,18 @@ Cause: the fixtures gave their child runs a made-up session id. During natemerge
 
 Tests (each failing first): a busy pool with 4 free tokens gives 4 test threads, not 1; with nested Cargo the run waits for 4 plus 3; a selection of 2 tests waits for 2 test tokens.
 
-### Phase gatedispatch — A failed Mac Linux gate run goes back to the queue, not to natedev  · status: todo
-**From builds, 2026-11-22 10:52 EST (item 191, aws B7 part A; top priority).** Rules touched: 2, 4, 5, 9.
+### Phase routeonce — The queue chooses one machine for each whole run (item 208b)  · status: todo
+**From builds, 2026-11-22 10:54 EST (bob).** Design now, beside buildrules; code starts when slotback and slotfix are on main. Rules touched (version 2): 3, 4, 5, 7, 15.
 
-1. Today a gate step placed on the Mac Linux guest falls back inside the gate to the cloud or natedev route when the guest attempt fails (`gate.py` `run_whole_gate`). That run then executes on a machine the queue did not assign.
-2. The queue owns the retry: the gate returns a named outcome with the exact assignment and the failure reason (`ClaimFailure` before launch permission, `ExecutionReport` after it, once cleanup is proven).
-3. The service keeps the original `PlacementRequest` and dispatches the same episode again, only to the machines the caller named.
-4. aws then removes the in-gate fallback. Item 208b uses this same decision path.
+1. Today `route_test` (`scripts/direct/verify.sh`) asks the queue for a machine at each cargo step, so the steps of one run can go to different machines (rule 4 break).
+2. The queue chooses the machine once for the run. Each step of the run uses that machine, and the run keeps its place between steps (rule 7).
+3. A machine that fails during the run sends the run back to its named lines (rule 5). This uses the same decision path; no second one.
+4. Nothing new is built on the open points: memory order on natedev, two machines free at once, a caller that names no machine.
 
-Proof: fixture tests, and a run that named natedev and the Mac.
+Proof: the buildrules test checks rule 4 as a plain rule, and a real run that named natedev and the Mac.
 
 ### Phase buildrules — One test holds the build rules  · status: todo
-**From builds, 2026-11-22 10:46 EST (item 208).** Rules touched: 1-10.
+**From builds, 2026-11-22 10:46 EST (item 208).** Rules touched (version 2): 1-14.
 
 1. `scripts/build_queue/test_build_rules.py` drives the real decision (`head_policy`, `admission_walk`) with generated inputs only: machines, repositories, limits, memory, and runs with their named machines.
 2. It checks each rule on each result, in under one second. A rule the current code breaks is a named known break.
