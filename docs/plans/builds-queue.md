@@ -3347,6 +3347,13 @@ Proof: the buildrules test checks rule 4 as a plain rule, and a real run that na
 2. It checks each rule on each result, in under one second. A rule the current code breaks is a named known break.
 3. Its rule 9 check fails on 07a02fb088 and passes on slotfix.
 
+### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
+**From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
+
+1. A waiting client prints "admission service restarted; waiting again" only once per run (`scripts/build_queue/admission_client.py:1016`, `:1167`). After a second service reload it prints only "build queue not reachable; trying for 1 min" and then nothing. Cables p11 lint showed that line for 1 h 22 min while it waited in the queue, and it read like a hang.
+2. Print the reconnect line after each reconnect. Keep one line for each reload.
+3. Test: `test_admission_client.py:2686` asserts the count for two reloads (2, not 1).
+
 ### Phase 44dv — Admission tests run on the Mac, with no skip  · status: todo
 **From builds, 2026-11-20 05:30 EST (found by report).** After the group merges; not urgent. User rule: tests run on the Mac too; no Mac skip.
 
