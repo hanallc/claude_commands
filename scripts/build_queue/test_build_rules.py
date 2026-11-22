@@ -10,9 +10,11 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import combinations, permutations, product
+import os
 from pathlib import Path
 from random import Random
-from typing import Literal
+from tempfile import TemporaryDirectory
+from typing import Literal, override
 import unittest
 from unittest import mock
 
@@ -132,6 +134,16 @@ def local_policy(scenario: QueueScenario) -> records.AdmissionPolicy:
 
 
 class BuildRulesTests(unittest.TestCase):
+    repository_place_regressions: tuple[str, ...] = ()
+
+    @override
+    def setUp(self) -> None:
+        test = self.id().rsplit(".", 1)[-1]
+        if test == "test_repository_place_follows_bump_then_arrival":
+            self.repository_place_regressions = self.repository_place_checks(reload_service=False)
+        elif test == "test_repository_place_keeps_arrival_and_bump_after_reload":
+            self.repository_place_regressions = self.repository_place_checks(reload_service=True)
+
     def test_local_walk_preserves_the_build_rules(self) -> None:
         for index, scenario in enumerate(queue_scenarios()):
             with self.subTest(scenario=index):
@@ -172,21 +184,29 @@ class BuildRulesTests(unittest.TestCase):
     @unittest.expectedFailure
     def test_repository_place_follows_bump_then_arrival(self) -> None:
         # admission_service.py:2013 uses connection order. This is fixed by slotfix.
-        self.check_repository_place_order(reload_service=False)
+        self.assertEqual(self.repository_place_regressions, (), "Rule 12: Use the bump and arrival order.")
 
     @unittest.expectedFailure
     def test_repository_place_keeps_arrival_and_bump_after_reload(self) -> None:
         # admission_service.py:2028 resets the arrival time. This is fixed by slotfix.
-        self.check_repository_place_order(reload_service=True)
+        self.assertEqual(self.repository_place_regressions, (), "Rule 12: Reconnect must keep the first arrival times.")
 
-    def check_repository_place_order(self, *, reload_service: bool) -> None:
+    def repository_place_checks(self, *, reload_service: bool) -> tuple[str, ...]:
+        """Run the fixture in setUp so its errors stay outside expectedFailure."""
+        regressions: list[str] = []
         for index, arrivals in enumerate(permutations(PLACE_WAIT_UNITS)):
             bumped = arrivals[1 + index % 2]
-            with self.subTest(arrivals=arrivals, bumped=bumped), AdmissionFixture() as fixture:
-                self.check_repository_place_scenario(fixture, arrivals, bumped, reload_service=reload_service)
+            try:
+                with TemporaryDirectory() as directory, mock.patch.dict(os.environ, CONF_DIR=directory):
+                    with AdmissionFixture(root=Path(directory)) as fixture:
+                        regressions.extend(self.check_repository_place_scenario(
+                            fixture, arrivals, bumped, reload_service=reload_service))
+            except AssertionError as error:
+                raise RuntimeError(f"Repository place fixture failed for {arrivals} with bump {bumped}: {error}") from error
+        return tuple(regressions)
 
     def check_repository_place_scenario(self, fixture: AdmissionFixture, arrivals: tuple[str, ...],
-                                        bumped: str, *, reload_service: bool) -> None:
+                                        bumped: str, *, reload_service: bool) -> list[str]:
         config = fixture.root / "build_admission.conf"
         host = fixture.server.host
         _ = config.write_text(config.read_text() + f"\nmax_runs.{host}.fixture=1\nmax_runs.exempt_unit={MERGE_UNIT}\n")
@@ -205,13 +225,15 @@ class BuildRulesTests(unittest.TestCase):
         with mock.patch.object(memory_admit, "priority_labels", return_value=labels):
             change = wire.PrioritySetRequest("bump", bumped, "fixture work", MERGE_UNIT)
             self.assertEqual(fixture.completed_queue_change(change), [wire.Ok()])
+        priority = fixture.server.priority
+        assert isinstance(priority, records.QueuePriority)
+        self.assertEqual([entry["unit"] for entry in priority.entries], [bumped])
         self.assertEqual(self.repository_place_owners(fixture), {holder.owner.pid})
 
         if reload_service:
             first_arrivals = {request.owner.pid: request.since for request in requests}
             self.assertEqual(self.repository_wait_arrivals(fixture), first_arrivals)
-            priority = service.read_state(fixture.state_dir).priority
-            self.assertIsInstance(priority, records.QueuePriority)
+            self.assertEqual(service.read_state(fixture.state_dir).priority, priority)
             fixture.clock.advance(20)
             fixture.restart()
             self.assertEqual(fixture.server.priority, priority)
@@ -220,20 +242,28 @@ class BuildRulesTests(unittest.TestCase):
             for request in reversed(requests):
                 fixture.clock.advance(1)
                 self.wait_for_repository_place(fixture, request)
-            self.assertEqual(self.repository_wait_arrivals(fixture), first_arrivals,
-                             "Rule 12: Reconnect must keep the first arrival times.")
+            reconnected = self.repository_wait_arrivals(fixture)
+            self.assertEqual(reconnected.keys(), first_arrivals.keys())
+            if reconnected != first_arrivals:
+                return [f"{arrivals}: first arrivals {first_arrivals}, after reconnect {reconnected}"]
             self.assertEqual(restored, first_arrivals, "Rule 12: The service must restore the saved places.")
 
         current = holder.owner.pid
         wanted = (bumped, *(unit for unit in arrivals if unit != bumped))
-        requests_by_unit = {request.identity.unit: request for request in requests}
-        for unit in wanted:
+        units_by_pid = {request.owner.pid: request.identity.unit for request in requests}
+        granted: list[str] = []
+        for _ in wanted:
             fixture.allow_next_start()
             fixture.end_fixture_owner(current)
             _ = fixture.run_pass()
-            current = requests_by_unit[unit].owner.pid
-            self.assertEqual(self.repository_place_owners(fixture), {current},
-                             f"Rule 12: {unit} must take the next repository place.")
+            current, = self.repository_place_owners(fixture)
+            granted.append(units_by_pid[current])
+        actual = tuple(granted)
+        if reload_service:
+            self.assertEqual(actual, wanted, "Rule 12: Reload must keep the grant order.")
+        if actual != wanted:
+            return [f"{arrivals}: expected grant order {wanted}, actual grant order {actual}"]
+        return []
 
     def repository_place_request(self, fixture: AdmissionFixture, sequence: int, unit: str) -> wire.AdmitRequest:
         owner = fixture.fixture_owner(8_000_000 + sequence, str(sequence + 1))
@@ -250,13 +280,16 @@ class BuildRulesTests(unittest.TestCase):
         peer = fixture.connect(self.legacy_slot_request(request))
         replies = peer.replies()
         if replies != [wire.Ok()]:
-            self.assertIn(wire.VerifyRunSlotWaiting(reason), replies)
+            self.assertTrue(replies)
+            self.assertEqual(replies, [wire.VerifyRunSlotWaiting(reason)] * len(replies))
             return
         # slotfix acknowledges the legacy request and waits at local memory admission.
         peer = fixture.connect(request)
         _ = fixture.run_pass()
-        waits = [reply for reply in peer.replies() if isinstance(reply, wire.Wait)]
-        self.assertTrue(waits, "Rule 7: A waiting run must not take a repository place.")
+        replies = peer.replies()
+        waits = [reply for reply in replies if isinstance(reply, wire.Wait)]
+        self.assertTrue(replies)
+        self.assertEqual(waits, replies)
         self.assertEqual(waits[-1].snapshot.decision.run_limit, reason)
 
     def repository_wait_arrivals(self, fixture: AdmissionFixture) -> dict[int, float]:
