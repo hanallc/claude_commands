@@ -378,7 +378,9 @@ class MergeGateFixture(unittest.TestCase):
 
     @classmethod
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
-        return config_environment(directory)
+        environment = config_environment(directory)
+        pin_gate_root(directory / "build_folders.conf", Path("/tmp").resolve())
+        return environment
 
     @classmethod
     @override
@@ -389,8 +391,8 @@ class MergeGateFixture(unittest.TestCase):
             _ = environment.pop(key, None)
         environment.update(cls.fixture_configuration(configuration))
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
-        private = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="mg-", dir="/tmp"))).resolve()
-        pin_gate_root(configuration / "build_folders.conf", private)
+        tmpfs = build_folders.tmpfs_temporary_parent()
+        private = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="mg-", dir=tmpfs)))
         parent = gate.gate_test_parent(private)
         parent.mkdir(mode=0o700)
         directory = cls.enterClassContext(build_folders.temporary_build_folder(
