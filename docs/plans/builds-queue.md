@@ -3367,6 +3367,24 @@ Proof: fixture tests, and a run that named natedev and the Mac, with the Mac sil
 
 Proof: fixture tests (reboot, gone process group, unrelated cargo, each queue kind under a block), and one real Mac reboot or stopped run.
 
+### Phase guestkeep — A guest run's Mac claim stays held until the guest end is proven  · status: todo
+**From builds and bob, 2026-11-22 12:25-12:28 EST (aws guest-claim ask; item 191).** Rules touched (version 2): 5, 7. One line item with 44fj and aws guest-claim; one joined tip, one proof, one hash.
+
+1. `scripts/build_queue/mac_run.py` `held()` makes a random `ClaimIdentity` and releases the Mac claim on every exit. At the guest unreachable bound the gate ends red, but the run has not proven its end (rule 7).
+2. `held(repo, target, work, gate_job, *, attempt: str)`: the guest attempt id becomes `ClaimIdentity.attempt`.
+3. On `mac_linux.GuestEndUnproven`, `held()` keeps the claim and saves `exc.armed.to_record()` with it. The next claim gives needs-cleanup, so the gate says "not started".
+4. The kept GUEST claim is released only when `mac_linux.prove_kept_guest_end(ArmedGuestAttempt.from_record(saved))` gives `GuestEndProven`. Generic cleanup and takeover never release it. Every other exit releases as today.
+
+Proof: fixture tests for each case; the joined tip's guest proof (natest).
+
+### Phase testsock — Admission test sockets stay under the test temp folder  · status: todo
+**From verify's 44fj review, 2026-11-22 12:38 EST (pre-existing).** Rules touched (version 2): 18 (item 205 class: a test outside the model). After item 191 work.
+
+1. `scripts/build_queue/admission_test_support.py:374` makes test sockets under `/tmp/test-sockets`. `TMPDIR=/build` does not move them, so a test writes outside `/build`.
+2. Make the sockets under the test's own temp folder, within the socket path length limit.
+
+Proof: the admission modules pass with `TMPDIR=/build`, and no test writes under `/tmp/test-sockets`.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
