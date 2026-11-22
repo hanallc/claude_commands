@@ -21,6 +21,9 @@ from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.mac_test import mac_test
 
+# The Mac limit key name waits for nate (slots-model review, part 3b). It is not decided.
+PROVISIONAL_MAC_LIMIT_KEY = "max_runs.mac.hana"
+
 
 Machine = Literal["natedev", "mac", "aws"]
 MACHINES: tuple[Machine, ...] = ("natedev", "mac", "aws")
@@ -173,6 +176,6 @@ class BuildRulesTests(unittest.TestCase):
         paths = mac_test.StatePaths(Path("fixture"), platform="macos")
         scope = mac_test.RepositoryScope("hana")
         source = paths.directory / "build_admission.conf"
-        settings = conf.ConfigRead(source, source, conf.settings("max_runs.mac.hana=2\n"), False)
+        settings = conf.ConfigRead(source, source, conf.settings(f"{PROVISIONAL_MAC_LIMIT_KEY}=2\n"), False)
         slots = mac_test.slot_capacity(paths, scope, configuration=settings)
         self.assertEqual(slots, 2, "Rules 6 and 11: The Mac must use the configured repository limit.")
