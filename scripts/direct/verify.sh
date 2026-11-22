@@ -455,14 +455,15 @@ finish_verify_script_pin() {
     trap 'cleanup_signal=SIGTERM' TERM
     trap 'cleanup_signal=SIGHUP' HUP
     if mv -- "$VERIFY_OWNED_PIN/.verify-owner" "$VERIFY_OWNED_PIN/.removing" 2>/dev/null; then
-        flock -x -F "$VERIFY_OWNED_PIN/.sweep-lock" rm -rf -- "$VERIFY_OWNED_PIN" 2>/dev/null &
+        # Status 75 gives removal to the sweep that holds the copy.
+        flock -x -n -E 75 -F "$VERIFY_OWNED_PIN/.sweep-lock" rm -rf -- "$VERIFY_OWNED_PIN" 2>/dev/null &
         cleanup_pid=$!
         if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
         if [[ -n "$cleanup_signal" ]]; then
             kill -KILL "$cleanup_pid" 2>/dev/null || true
             wait "$cleanup_pid" 2>/dev/null || true
             cause="cleanup interrupted by $cleanup_signal"
-        elif (( cleanup_status != 0 )); then
+        elif (( cleanup_status != 0 && cleanup_status != 75 )); then
             cause="cleanup lock or removal failed"
         fi
         if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
@@ -1696,18 +1697,6 @@ case "$CMD" in
     *) usage; exit 2 ;;
 esac
 
-finish_verify_detach() {
-    local status="$1"
-    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
-        exit "$status"
-    fi
-    case "$status" in
-        0|4|125|126) exit "$status" ;;
-        3) ;;
-        *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
-    esac
-}
-
 # A native worker's command dies with its turn, and a worker that waits on
 # one spends a model call per wait. So a worker's call detaches: detached_runs.py
 # runs this same call under a supervisor outside the worker's process group,
@@ -1724,7 +1713,14 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != 
     DETACH_STATUS=0
     verify_helper "$DETACHED_RUNS_SCRIPT" start --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
-    finish_verify_detach "$DETACH_STATUS"
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
+        exit "$DETACH_STATUS"
+    fi
+    case "$DETACH_STATUS" in
+        0|4|125|126) exit "$DETACH_STATUS" ;;
+        3) ;;
+        *) echo "verify.sh: detached_runs.py could not detach this run (exit $DETACH_STATUS); running attached" >&2 ;;
+    esac
 fi
 
 # Set the run identity after detachment so the run owns its queue place.
@@ -2105,6 +2101,7 @@ if [[ "$CMD" == test ]]; then
 fi
 RUN_LOG=""
 RUN_LOG_PIDS=()
+RUN_LOG_STDERR=""
 VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
@@ -2256,9 +2253,19 @@ cancel_tree_run() {
     if [[ -s "$TREE_WATCH_DIR/fired.path" ]]; then changed_path=" ($(< "$TREE_WATCH_DIR/fired.path"))"; fi
     printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
     note_event cancelled "${RUN_STARTED}" "$(( SECONDS - RUN_STARTED ))" "" 0 "$TREE_CHANGED_STATUS"
-    verify_helper "$BUILD_FOLDERS_SCRIPT" remove "$TREE_WATCH_DIR"
-    TREE_WATCH_DIR=""
     exit "$TREE_CHANGED_STATUS"
+}
+
+remove_tree_watch() {
+    [[ -n "$TREE_WATCH_DIR" ]] || return 0
+    local folder="$TREE_WATCH_DIR" remove_status=0
+    TREE_WATCH_DIR=""
+    verify_helper "$BUILD_FOLDERS_SCRIPT" remove "$folder" || remove_status=$?
+    # Status 1 retains the folder. Status 2 prints its own error.
+    if (( remove_status > 2 )); then
+        printf 'verify.sh: cannot remove the tree watch folder %s (status %s).\n' "$folder" "$remove_status" >&2
+    fi
+    return 0
 }
 
 start_tree_watch() {
@@ -2266,7 +2273,7 @@ start_tree_watch() {
     [[ -z "$TREE_WATCH_PID" ]] || return 0
     TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$")"
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
-    [[ -s "$TREE_WATCH_DIR/start" ]] || { verify_helper "$BUILD_FOLDERS_SCRIPT" remove "$TREE_WATCH_DIR"; TREE_WATCH_DIR=""; return 0; }
+    [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
     local scope=()
     if [[ "$CMD" == test ]]; then if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi; fi
     trap 'cancel_tree_run' USR2
@@ -2278,8 +2285,7 @@ start_tree_watch() {
 finish_tree_watch() {
     stop_tree_watch
     cancel_tree_run
-    [[ -z "$TREE_WATCH_DIR" ]] || verify_helper "$BUILD_FOLDERS_SCRIPT" remove "$TREE_WATCH_DIR"
-    TREE_WATCH_DIR=""
+    remove_tree_watch
 }
 
 # Match the checkout selection for Python on standard input.
@@ -4423,6 +4429,9 @@ run_log_tee() {
 start_run_log() {
     exec > >(run_log_tee)
     RUN_LOG_PIDS+=("$!")
+    # Keep the caller's error stream for the interruption message.
+    exec 76>&2
+    RUN_LOG_STDERR=76
     exec 2> >(run_log_tee >&2)
     RUN_LOG_PIDS+=("$!")
 }
@@ -4488,8 +4497,7 @@ verify_cleanup() {
     if [[ -n "${DOC_COPY_OWNER_PID:-}" ]]; then step_close_checkout stop; fi
     if [[ -n "${COPY_RUN_WATCH_PID:-}" ]]; then collect_child "$COPY_RUN_WATCH_PID" TERM; fi
     stop_tree_watch
-    [[ -z "$TREE_WATCH_DIR" ]] || verify_helper "$BUILD_FOLDERS_SCRIPT" remove "$TREE_WATCH_DIR"
-    TREE_WATCH_DIR=""
+    remove_tree_watch
     lint_copy_drop
     if [[ "$STEP_RECORD_ACTIVE" == 1 ]]; then
         publish_step_state waiting_hold || true
@@ -4535,14 +4543,21 @@ verify_cleanup() {
 verify_exit() {
     EXIT_STATUS=$1
     set +e
+    local outcome=error
     if (( EXIT_STATUS == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then
         EXIT_STATUS=128
+        outcome=interrupted
+        trap '' PIPE
         interrupt_hold_wait
-        verify_cleanup interrupted
     elif (( EXIT_STATUS == 0 )); then
-        verify_cleanup completed
-    else
-        verify_cleanup error
+        outcome=completed
+    fi
+    verify_cleanup "$outcome"
+    if [[ "$outcome" == interrupted ]]; then
+        # Limit the write when the caller's error stream is full.
+        VERIFY_PY_HELPER=VERIFY_EXIT_DIAGNOSTIC "$PY" "$VERIFY_START_DIR/../lib/time_limit.py" 1 0 \
+            printf 'verify.sh: interrupted before %s completed (status %s).\n' "$CMD" "$EXIT_STATUS" \
+            >&"${RUN_LOG_STDERR:-2}" 2>/dev/null
     fi
     finish_verify_run "$EXIT_STATUS"
     exit "$EXIT_STATUS"

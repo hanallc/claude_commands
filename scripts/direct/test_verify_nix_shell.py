@@ -14,6 +14,7 @@ import sys
 from typing import TypedDict, cast, override
 import unittest
 
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -410,7 +411,7 @@ signal.pause()
         _ = live.write_text(traced)
         _ = (scripts / "lint/invoke.sh").write_text(
             'if [[ ${1:-} == --prepare-temp ]]; then return 0; fi\n'
-            + shell_functions(VERIFY, "finish_tree_watch")
+            + shell_functions(VERIFY, "finish_tree_watch", "remove_tree_watch")
             + '''stop_tree_watch() { :; }
 cancel_tree_run() { :; }
 BUILD_FOLDERS_SCRIPT="$BUILD_HELPER_ROOT/lib/build_folders.py"
@@ -553,7 +554,7 @@ exit 0
         assert flock is not None
         self.script(self.bin / "flock", '''import os, sys
 from pathlib import Path
-if sys.argv[1] == "-x":
+if sys.argv[1:3] == ["-x", "-n"]:
     Path(os.environ["SWEEP_CLEANUP"]).write_text("1")
 ''' + f"os.execv({flock!r}, [{flock!r}, *sys.argv[1:]])\n")
         self.script(self.bin / "systemd-cat", "import sys\nsys.stdin.buffer.read()\n")
@@ -588,14 +589,15 @@ exit 37
                 with (copy / ".sweep-lock").open("rb") as lock:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _ = os.write(release, b"1")
                 output, errors = run.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(run.returncode, 37, output + errors)
+                _ = os.write(release, b"1")
+                wait_until(lambda: not copy.exists(), self.temporary)
                 self.assertEqual(Path(self.env["SWEEP_RESULT"]).read_bytes(), stamp)
                 self.assertFalse(copy.exists())
             finally:
+                _ = os.write(release, b"1")
                 if run.poll() is None:
-                    _ = os.write(release, b"1")
                     run.kill()
 
     def test_nix_refusal_removes_the_script_copy(self) -> None:

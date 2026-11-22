@@ -78,6 +78,7 @@ scripts/lib/time_limit.py
 scripts/lib/transcripts.py
 scripts/lib/unit_runs.py
 scripts/lib/user_zone.py
+scripts/lib/verify_script_pin.py
 scripts/lint/build_shape.py
 scripts/lint/memory_admit.py
 scripts/mac_test/abandoned_sessions.py

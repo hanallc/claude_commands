@@ -583,19 +583,29 @@ sweep_after_step() {
         done
         unset COPIES_COMMAND_LEASE_FDS COPIES_MIRROR_LEASE_FDS
         unset DOC_COPY_LEASE_FD NUMBERED_COPY_LOCK_FD COPIES_STEP_SOURCE_LOCK_FD
-        # The sweep holds the copy until its last process closes this descriptor.
+        if [[ "${RUN_LOG_STDERR:-}" == 76 ]]; then exec 76>&-; fi
+        local pin=""
         if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "$BUILD_HELPER_ROOT" == "$VERIFY_SCRIPT_PIN/scripts" ]]; then
-            local pin_sweep_fd
-            exec {pin_sweep_fd}<"$VERIFY_SCRIPT_PIN/.sweep-lock" || exit 2
-            flock -s "$pin_sweep_fd" || exit 2
+            pin="$VERIFY_SCRIPT_PIN"
+            exec 75<"$pin/.sweep-lock" || exit 2
+            flock -s 75 || exit 2
         fi
         TOKEN_HELD=0
         run() { run_once "$@"; }
-        if command -v systemd-cat >/dev/null 2>&1; then
-            invoke_sweep </dev/null 2>&1 | { systemd-cat -t lint-sweep || cat; } >/dev/null 2>&1 &
-        else
-            invoke_sweep </dev/null >/dev/null 2>&1 &
-        fi
+        (
+            if command -v systemd-cat >/dev/null 2>&1; then
+                invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; } || true
+            else
+                invoke_sweep || true
+            fi
+            if [[ -n "$pin" ]]; then
+                exec 75<&-
+                # The attached owner leaves this marker when a sweep holds the copy.
+                if [[ -f "$pin/.removing" ]]; then
+                    flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin"
+                fi
+            fi
+        ) </dev/null >/dev/null 2>&1 &
     )
 }
 
