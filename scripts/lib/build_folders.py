@@ -199,6 +199,11 @@ def inherited_temporary_parent() -> Path:
     return Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
 
 
+def system_temporary_parent() -> Path:
+    """Return the configured system temporary parent."""
+    return Path(_settings().text("roots.system"))
+
+
 def tmpfs_temporary_parent() -> Path:
     """Keep nested work under the caller's tmpfs folder."""
     root = Path(_settings().text("roots.gate"))
@@ -210,7 +215,7 @@ def _parent(parent: BuildFolderParent) -> Path:
     if isinstance(parent, InheritedTemporaryParent):
         return inherited_temporary_parent()
     if isinstance(parent, SystemTemporaryParent):
-        return Path(_settings().text("roots.system"))
+        return system_temporary_parent()
     if isinstance(parent, UnitRunParent):
         from scripts.lib import unit_runs
 

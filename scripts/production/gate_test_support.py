@@ -379,7 +379,7 @@ class MergeGateFixture(unittest.TestCase):
     @classmethod
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = config_environment(directory)
-        pin_gate_root(directory / "build_folders.conf", Path("/tmp").resolve())
+        pin_gate_root(directory / "build_folders.conf", build_folders.system_temporary_parent().resolve())
         return environment
 
     @classmethod

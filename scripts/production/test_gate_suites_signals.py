@@ -58,7 +58,8 @@ class GateProcessStateTests(unittest.TestCase):
         self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), incoming)
 
     def test_recovery_keeps_canaries_and_saved_gate_folders(self) -> None:
-        root = Path(tempfile.mkdtemp(prefix="test-gate-recovery-")).resolve()
+        parent = build_folders.tmpfs_temporary_parent()
+        root = Path(tempfile.mkdtemp(prefix="test-gate-recovery-", dir=parent)).resolve()
         self.addCleanup(shutil.rmtree, root)
         home = root / "home"
         directory = root / "recovery"
