@@ -661,7 +661,8 @@ sweep_after_step cargo check
                 _ = cleanup.callback(os.close, shell_fd)
                 _ = owner.rename(pin / ".removing")
                 signal.pidfd_send_signal(shell_fd, number)
-                self.assertTrue(select.select([shell_fd], [], [], 2)[0], "The blocked sweep shell did not stop")
+                self.assertTrue(select.select([shell_fd], [], [], TEST_HANG_GUARD_SECS)[0],
+                                "The blocked sweep shell did not stop")
                 result = os.waitid(os.P_PIDFD, shell_fd, os.WEXITED | os.WNOWAIT)
                 assert result is not None
                 self.assertEqual((result.si_code, result.si_status), (os.CLD_EXITED, 128 + number))
