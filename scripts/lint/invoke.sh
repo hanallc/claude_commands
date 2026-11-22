@@ -593,17 +593,23 @@ sweep_after_step() {
         TOKEN_HELD=0
         run() { run_once "$@"; }
         (
+            if [[ -n "$pin" ]]; then
+                trap '
+                    trap "" INT TERM HUP
+                    exec 75<&-
+                    # Verify leaves this marker when the sweep holds the copy.
+                    if [[ -f "$pin/.removing" ]]; then
+                        flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin" || true
+                    fi
+                ' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                trap 'exit 129' HUP
+            fi
             if command -v systemd-cat >/dev/null 2>&1; then
                 invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; } || true
             else
                 invoke_sweep || true
-            fi
-            if [[ -n "$pin" ]]; then
-                exec 75<&-
-                # The attached owner leaves this marker when a sweep holds the copy.
-                if [[ -f "$pin/.removing" ]]; then
-                    flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin"
-                fi
             fi
         ) </dev/null >/dev/null 2>&1 &
     )

@@ -600,6 +600,51 @@ exit 37
                 if run.poll() is None:
                     run.kill()
 
+    def test_signals_remove_the_script_copy_after_verify_transfers_it(self) -> None:
+        bash = shutil.which("bash")
+        assert bash is not None
+        for tool in ("flock", "rm"):
+            installed = shutil.which(tool)
+            assert installed is not None
+            (self.bin / tool).symlink_to(installed)
+        (self.temporary / "lint-sweep").mkdir()
+        sweep = shell_functions(SCRIPTS / "lint/invoke.sh", "sweep_after_step") + '''
+BUILD_HELPER_ROOT="$VERIFY_SCRIPT_PIN/scripts"
+invoke_sweep() {
+    printf '%s\\n' "$BASHPID" > "$SWEEP_READY"
+    IFS= read -r release < "$SWEEP_RELEASE"
+}
+SWEEP_EVERY_S=0
+sweep_after_step cargo check
+'''
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(number=number):
+                pin = self.temporary / f"verify-scripts.{number.name}"
+                pin.mkdir()
+                (pin / ".sweep-lock").touch()
+                owner = pin / ".verify-owner"
+                owner.touch()
+                ready, release = (self.root / f"{number.name}-{name}" for name in ("ready", "release"))
+                os.mkfifo(ready)
+                os.mkfifo(release)
+                environment = {**self.env, "PATH": str(self.bin), "XDG_RUNTIME_DIR": str(self.temporary),
+                               "VERIFY_SCRIPT_PIN": str(pin), "SWEEP_READY": str(ready), "SWEEP_RELEASE": str(release)}
+                with ready.open("r+b", buffering=0) as ready_stream, release.open("r+b", buffering=0):
+                    _ = subprocess.run([bash, "-c", sweep], cwd=self.work, env=environment,
+                                       check=True, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertTrue(select.select([ready_stream], [], [], TEST_HANG_GUARD_SECS)[0])
+                    sweep_fd = os.pidfd_open(int(ready_stream.readline()))
+                    try:
+                        _ = owner.rename(pin / ".removing")
+                        signal.pidfd_send_signal(sweep_fd, number)
+                        self.assertTrue(select.select([sweep_fd], [], [], TEST_HANG_GUARD_SECS)[0],
+                                        "The sweep shell did not stop")
+                        self.assertFalse(pin.exists(), "The sweep left the script copy")
+                    finally:
+                        if not select.select([sweep_fd], [], [], 0)[0]:
+                            signal.pidfd_send_signal(sweep_fd, signal.SIGKILL)
+                        os.close(sweep_fd)
+
     def test_nix_refusal_removes_the_script_copy(self) -> None:
         self.prepare_nix_reexec()
         self.env["DIRENV_FAIL"] = "1"
