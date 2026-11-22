@@ -32,6 +32,18 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 @final
 class GateProcessStateTests(unittest.TestCase):
+    def test_group_probe_permission_error_checks_for_live_members(self) -> None:
+        pid = 1234
+        rows = (("zombie only", f"{pid} Z+\n", False),
+                ("live member", f"{pid} Z+\n{pid} S\n", True))
+        for name, output, live in rows:
+            with (self.subTest(name=name),
+                  mock.patch.object(os, "killpg", side_effect=PermissionError) as probe,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                      args=["ps"], returncode=0, stdout=output))):
+                self.assertIs(gate.gate_group_is_live(pid, float("inf")), live)
+                probe.assert_called_once_with(pid, 0)
+
     @gate_test_support.needs_default_sigint
     def test_library_restores_the_signal_mask_and_raises_the_cleanup_failure(self) -> None:
         incoming = signal.pthread_sigmask(signal.SIG_BLOCK, set())

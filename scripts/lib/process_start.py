@@ -86,9 +86,7 @@ def process_start_before(pid: int, deadline: float) -> ProcessStart:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return Unreadable("process start deadline expired")
-    if sys.platform == "darwin":
-        return _darwin_process_start(pid, min(5, remaining))
-    return process_start(pid)
+    return _darwin_process_start(pid, min(5, remaining)) if sys.platform == "darwin" else process_start(pid)
 
 
 def _darwin_process_start(pid: int, timeout: float) -> ProcessStart:
@@ -131,6 +129,13 @@ def proc_table_start(pid: int, proc_root: Path) -> ProcessStart:
         return Unreadable(str(error))
 
 
+def process_group_has_live_members(pid: int, *, timeout: float) -> bool:
+    """Check whether the group has any members that can run."""
+    result = subprocess.run(["ps", "-ax", "-o", "pgid=", "-o", "stat="],
+                            capture_output=True, text=True, check=True, timeout=timeout)
+    members = (line.split() for line in result.stdout.splitlines())
+    return any(int(group) == pid and not state.startswith("Z") for group, state in members)
+
 
 class ProcessExited:
     """The observed process ended or its PID belongs to a later process."""
@@ -171,20 +176,22 @@ def observe_process_exit(pid: int, deadline: float, *, expected_start: str = "")
         return None if math.isinf(deadline) else max(0, deadline - time.monotonic())
 
     try:
-        if sys.platform == "darwin":
-            with closing(select.kqueue()) as queue:
-                event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
-                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                      fflags=select.KQ_NOTE_EXIT)
-                _ = queue.control([event], 0, 0)
+        open_queue = select.kqueue if sys.platform == "darwin" else None
+        make_exit_event = (lambda: select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                                fflags=select.KQ_NOTE_EXIT)) if sys.platform == "darwin" else None
+        open_pidfd = os.pidfd_open if sys.platform != "darwin" else None
+        if callable(open_queue) and callable(make_exit_event):
+            with closing(open_queue()) as queue:
+                _ = queue.control([make_exit_event()], 0, 0)
                 identity = read_identity()
                 if not isinstance(identity, Started):
                     return identity
                 if identity.start != observed.start:
                     return ProcessExited()
                 ready = bool(queue.control(None, 1, remaining()))
-        else:
-            descriptor = os.pidfd_open(pid)
+        elif callable(open_pidfd):
+            descriptor = open_pidfd(pid)
             try:
                 identity = read_identity()
                 if not isinstance(identity, Started):
@@ -194,6 +201,8 @@ def observe_process_exit(pid: int, deadline: float, *, expected_start: str = "")
                 ready = bool(select.select([descriptor], [], [], remaining())[0])
             finally:
                 os.close(descriptor)
+        else:
+            return Unreadable("process exit observation is unavailable")
     except ProcessLookupError:
         return ProcessExited()
     except (AttributeError, OSError) as error:

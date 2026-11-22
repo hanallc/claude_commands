@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import errno
+import platform
 import re
 import secrets
 import shutil
@@ -2003,7 +2004,7 @@ OWNER_MARKER = ".build-folder-owner.json"
 
 
 def build_owner_boot_identity() -> str:
-    if sys.platform != "darwin":
+    if platform.system() != "Darwin":
         return boot_identity()
     try:
         return subprocess.run(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], check=True,
@@ -2054,12 +2055,12 @@ def run_build_command(command: Sequence[str], *, path: Path, environment: Mappin
                     send_process_group(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                while True:
-                    try:
-                        send_process_group(child.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(0.01)
+                except PermissionError:
+                    if process_start.process_group_has_live_members(child.pid, timeout=5):
+                        raise
+                else:
+                    while process_start.process_group_has_live_members(child.pid, timeout=5):
+                        time.sleep(0.01)
             else:
                 while True:
                     children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()

@@ -76,7 +76,9 @@ from typing import Literal, Never, TextIO, cast
 
 from scripts.agents import remote
 from scripts.lib import process_group
-from scripts.lib.process_start import Gone, Started, Unreadable, Zombie, process_start, process_start_before
+from scripts.lib.process_start import (
+    Gone, Started, Unreadable, Zombie, process_group_has_live_members, process_start, process_start_before,
+)
 from scripts.copies import copies
 from scripts.lib import build_folders, cancellation, conf, land_main, main_push_lock, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
@@ -749,10 +751,7 @@ def gate_group_is_live(pid: int, deadline: float) -> bool:
     if remaining <= 0:
         return True
     try:
-        result = subprocess.run(["ps", "-ax", "-o", "pgid=", "-o", "stat="], capture_output=True,
-                                text=True, check=True, timeout=remaining)
-        members = [line.split() for line in result.stdout.splitlines()]
-        return any(int(group) == pid and not state.startswith("Z") for group, state in members)
+        return process_group_has_live_members(pid, timeout=remaining)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise GateRefused(f"cannot check gate group {pid}: {error}") from error
 
