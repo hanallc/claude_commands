@@ -3362,9 +3362,10 @@ Proof: fixture tests, and a run that named natedev and the Mac, with the Mac sil
 
 1. A Mac claim with `cleanup_pending` and a dead holder reads busy (`admission_service.py:3740-3744`). Only the natedev watcher frees it, 15 min after its first idle reading once ssh works (`mac_test.py:1400`, `:1550`). nate's own cargo, rustc and nextest on the Mac count as activity and restart the 15 min. A reboot alone frees nothing.
 2. Free the claim as soon as the Mac proves that the claim's run ended: the Mac boot time is later than the claim start, or the claim's own process group is gone. Processes outside the claim do not count for it.
-3. verify owns mac_test and claim_state: verify reviews.
+3. A Mac block stops every new Mac command. Today the placement worker still sends the Mac queue kinds shot, install and probe during a block: it checks busy, not blocked (`admission_service.py:3341`; `mac_queue_run.py:330`).
+4. verify owns mac_test and claim_state: verify reviews.
 
-Proof: fixture tests (reboot, gone process group, unrelated cargo), and one real Mac reboot or stopped run.
+Proof: fixture tests (reboot, gone process group, unrelated cargo, each queue kind under a block), and one real Mac reboot or stopped run.
 
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
