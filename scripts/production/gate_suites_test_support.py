@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from typing import override
 
-from scripts.production.merge_gate_test_support import MergeGateFixture, SUITE_MODULE
+from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE
 
 
 # Keep the shared fixture unchanged for its other subjects. These jobs still run
@@ -17,7 +17,7 @@ CONCURRENCY_POLL = '''            deadline = time.monotonic() + TEST_HANG_GUARD_
                     self.fail("runner never released the module")
                 time.sleep(0.01)'''
 CONCURRENCY_EVENT = '''            import subprocess
-            helper = Path(os.environ["MERGE_GATE_TEST_WAIT"])
+            helper = Path(os.environ["GATE_TEST_WAIT"])
             subprocess.run([str(helper.parents[1] / "scripts/lib/py"), str(helper),
                             "file", str(state / (str(os.getpgrp()) + ".released"))],
                            check=True, timeout=TEST_HANG_GUARD_SECS)'''
@@ -31,7 +31,7 @@ OVERLAP_POLL = '''            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
                     self.fail("module processes never overlapped")
                 time.sleep(0.01)'''
 OVERLAP_EVENT = '''            import subprocess
-            helper = Path(os.environ["MERGE_GATE_TEST_WAIT"])
+            helper = Path(os.environ["GATE_TEST_WAIT"])
             subprocess.run([str(helper.parents[1] / "scripts/lib/py"), str(helper), "overlap", str(state)],
                            check=True, timeout=TEST_HANG_GUARD_SECS)'''
 
@@ -57,8 +57,8 @@ class GateSuitesFixture(MergeGateFixture):
     def bind_fixture(self, root: Path) -> None:
         super().bind_fixture(root)
         self.environment["LINT_CONFIG_FILE"] = str(root / "lint.conf")
-        self.environment["MERGE_GATE_PYTHON"] = sys.executable
-        self.environment["MERGE_GATE_TEST_WAIT"] = str(self.bin / "wait-for-state.py")
+        self.environment["GATE_PYTHON"] = sys.executable
+        self.environment["GATE_TEST_WAIT"] = str(self.bin / "wait-for-state.py")
 
     @override
     def build_fixture(self, root: Path) -> None:

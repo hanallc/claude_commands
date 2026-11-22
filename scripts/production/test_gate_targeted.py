@@ -4,32 +4,35 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import ClassVar, override
 from unittest import mock
 
-from scripts.production import merge_gate, targeted_test
+from scripts.production import gate, targeted_test
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib import build_folders
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.affected_modules import NoCertifiedBase
-from scripts.production.merge_gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.lint.memory_test_support import write_config_fixture
 
 
 class TargetedTestTests(MergeGateFixture):
-    suite_mode: ClassVar[merge_gate.SuiteMode] = merge_gate.SuiteMode.TARGETED_TEST
+    suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.TARGETED
 
     @override
     def setUp(self) -> None:
         super().setUp()
         # The fixture's main branch has no merge gate pass.
-        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "merge_gate.conf",
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
                                  "landing_branches=fixture-landing\nscan_roots=\n")
 
     def test_targeted_runner_holds_and_removes_its_test_folder(self) -> None:
         allocated: list[Path] = []
 
-        def run(args: merge_gate.GateArguments, mode: merge_gate.SuiteMode) -> int:
-            self.assertIs(mode, merge_gate.SuiteMode.TARGETED_TEST)
+        def run(args: gate.GateArguments, mode: gate.SuiteMode) -> int:
+            self.assertIs(mode, gate.SuiteMode.TARGETED)
             self.assertEqual(args.gate_job, StepJob("test-affected"))
             path = Path(os.environ["TMPDIR"])
             allocated.append(path)
@@ -38,13 +41,36 @@ class TargetedTestTests(MergeGateFixture):
             return 7
 
         with mock.patch.dict(os.environ, {**self.environment, "TMPDIR": str(self.root)}):
-            with mock.patch.object(merge_gate, "run_tests_only", side_effect=run):
-                self.assertEqual(targeted_test.main(["--repo", str(self.checkout)]), 7)
+            with mock.patch.object(gate, "run_tests_only", side_effect=run):
+                self.assertEqual(gate.main(["--affected", "--repo", str(self.checkout)]), 7)
             self.assertEqual(os.environ["TMPDIR"], str(self.root))
         path, = allocated
         self.assertFalse(path.exists())
         self.assertFalse(path.with_name(path.name + ".lease.json").exists())
         self.assertFalse(path.with_name(path.name + ".lock").exists())
+
+        with self.subTest(entry="script"):
+            startup = self.root / "startup"
+            self.write(startup / "sitecustomize.py", '''import argparse
+import sys
+
+original_exit = argparse.ArgumentParser.exit
+
+def checked_exit(parser, status=0, message=None):
+    from scripts.production import gate, merge_gate
+    print("gate module identity:", gate is merge_gate is sys.modules["__main__"])
+    original_exit(parser, status, message)
+
+argparse.ArgumentParser.exit = checked_exit
+''')
+            environment = {**self.environment, "PYTHONPATH": os.pathsep.join(
+                (str(startup), str(Path(__file__).resolve().parents[2])))}
+            result = subprocess.run([sys.executable, str(gate.__file__), "--help"],
+                                    cwd=self.checkout, env=environment, capture_output=True,
+                                    text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("gate module identity: True", result.stdout)
+            self.assertIn("--affected", result.stdout)
 
         for explicit_exit in (False, True):
             with self.subTest(explicit_exit=explicit_exit):
@@ -52,9 +78,7 @@ class TargetedTestTests(MergeGateFixture):
                 reported_folder.unlink(missing_ok=True)
                 preamble = f"""from contextlib import contextmanager
 import runpy
-from scripts.lib import testing_folders
-
-open_folder = testing_folders.test_run_folder
+open_folder = gate.test_run_folder
 
 @contextmanager
 def interrupt_folder_cleanup():
@@ -67,21 +91,21 @@ def interrupt_folder_cleanup():
             Path({str(reported_folder)!r}).write_text(str(folder))
 
 def refuse_cleanup(*args, **kwargs):
-    boundary = merge_gate.ACTIVE_GATE_FAILURE.get()
+    boundary = gate.ACTIVE_GATE_FAILURE.get()
     boundary.begin_cleanup()
-    error = merge_gate.GateRefused("fixture cleanup deadline")
+    error = gate.GateRefused("fixture cleanup deadline")
     boundary.cleanup_failure = error
     raise error
 
-run_tests = merge_gate.run_tests_only
+run_tests = gate.run_tests_only
 
 def exit_after_refusal(*args, **kwargs):
     raise SystemExit(run_tests(*args, **kwargs))
 
-testing_folders.test_run_folder = interrupt_folder_cleanup
-merge_gate.run_gate_suites = refuse_cleanup
+gate.test_run_folder = interrupt_folder_cleanup
+gate.run_gate_suites = refuse_cleanup
 if {explicit_exit!r}:
-    merge_gate.run_tests_only = exit_after_refusal
+    gate.run_tests_only = exit_after_refusal
 runpy.run_path({str(Path(targeted_test.__file__).resolve())!r}, run_name="__main__")
 """
                 result = self.run_gate(own_process=True, preamble=preamble)
@@ -96,9 +120,9 @@ runpy.run_path({str(Path(targeted_test.__file__).resolve())!r}, run_name="__main
         original, = self.pass_records()
         self.write(self.checkout / "scripts" / "added_folder" / "test_added.py", SUITE_MODULE)
         _ = self.commit(self.checkout, "new test folder")
-        tree = merge_gate.clean_test_tree(self.checkout)
+        tree = gate.clean_test_tree(self.checkout)
         folders = sorted([*self.suites, "added_folder"])
-        ledger = merge_gate.PassedTreeLedger(self.checkout, "tests-only", tree, folders)
+        ledger = gate.PassedTreeLedger(self.checkout, "tests-only", tree, folders)
         with mock.patch.dict(os.environ, self.environment):
             # The old full pass cannot certify an ancestor after a folder is added.
             self.assertIsInstance(ledger.certified_base(), NoCertifiedBase)
@@ -134,7 +158,7 @@ runpy.run_path({str(Path(targeted_test.__file__).resolve())!r}, run_name="__main
             self.assertIn("message: skipped (not affected)", result.stdout)
             self.assertNotIn("tests reused from", result.stdout)
         self.assertEqual([record["kind"] for record in self.pass_records()], ["full", "affected", "affected"])
-        self.assertEqual(self.gate_run_records()[-1]["step"], "targeted-test")
+        self.assertEqual(self.gate_run_records()[-1]["step"], "test-affected")
 
     @gate_suites("lib", "hooks", "message")
     def test_a_nightly_red_marker_keeps_selection_by_the_four_rules(self) -> None:
