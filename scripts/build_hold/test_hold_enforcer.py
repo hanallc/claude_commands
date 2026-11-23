@@ -1140,6 +1140,9 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 5.0)),
                       mock.patch.object(detached_runs, "_run", side_effect=run),
                       mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
+                      # The fixture has no staff file; this test checks the stop, not the pass completion.
+                      mock.patch.object(detached_runs, "_complete_worker_dispatch",
+                                        return_value=detached_runs.CompletionReplay.HANDLED),
                       mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
                     saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
                     saved["result_suppressed"] = True
