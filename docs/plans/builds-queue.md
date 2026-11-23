@@ -3385,6 +3385,30 @@ Proof: fixture tests for each case; the joined tip's guest proof (natest).
 
 Proof: the admission modules pass with `TMPDIR=/build`, and no test writes under `/tmp/test-sockets`.
 
+### Phase bumpwords — A bump names who asked and carries the user's words  · status: todo
+**From builds, 2026-11-23 07:41 and 07:48 PST (point 7).** Rules touched (version 2): 12. With Phase onerun; one hash.
+
+1. Now a priority entry has `set_by` (the session id, or "user" from a plain shell) and a fixed `why`, "the user's bump" (`scripts/build_queue/build_queue.py:45`, `admission_records.queue_command_actor`). It does not say which staff member asked, or what the user said.
+2. `build_queue.py bump <selector> --words "<the user's words>"` stores the words verbatim in `why`. The service resolves `set_by` to the staff name and keeps the session id.
+3. A bump without `--words` is refused (exit 3), with two exceptions:
+   - A staff member with standing words in config. A new key, `bump_standing_words.<staff name>`, holds them; natemerge has "natemerge can bump at will" (rule 12). The entry stores those words.
+   - A plain shell with no session (actor "user"): nate typed it.
+4. `/build:bump` in a session: the session passes the command the user typed as `--words`, so a user bump never needs more typing.
+5. The Builds page and the bump output show the name and the words of each entry. `bump clear` takes the same `--words` rule.
+
+Proof: tests for words stored verbatim, refusal without words, both exceptions, and the page text; a state-check of a live state copy (old entries keep their `why`).
+
+### Phase onerun — A bump can raise one run alone  · status: todo
+**From builds, 2026-11-23 07:41 PST (point 6).** Rules touched (version 2): 12, 13. With Phase bumpwords; one hash.
+
+1. Now a bump adds the unit of the selected step to the priority list, so every run of that unit moves (`build_queue.py:45`).
+2. `build_queue.py bump --run <position>` raises only the run of the selected waiting step. The entry holds the run identity (pid and start time, as rule 13 keys a run) and the unit for its text.
+3. The entry ends when its run ends. The service removes it in the same pass that sees the run end, and no stale entry stays.
+4. A unit entry and a run entry can both exist. A run entry ranks with the unit entries in the order of the list.
+5. `/build:bump` and the Builds page name a run entry by its unit and step, with "(one run)".
+
+Proof: tests for one run raised while another run of the same unit keeps its place, the entry ending with its run, and the page text.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
