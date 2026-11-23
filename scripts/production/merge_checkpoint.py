@@ -818,13 +818,28 @@ def tests(request: MergeRequest, paths: tuple[str, ...], merge_head: str) -> str
                             before_merge_tip=before_merge_tip, ledger=request.parent_production)
 
 
+def new_gate_log(scratch: Path, commit: str) -> Path:
+    """Make an empty test log for one gate run.
+
+    The name holds the start time, so a rerun with the same first row keeps the log of each earlier run.
+    """
+    scratch.mkdir(parents=True, exist_ok=True)
+    started = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run = 1
+    while True:
+        log = scratch / f"merge_{commit[:7]}_{started}{'' if run == 1 else f'-{run}'}_test.log"
+        try:
+            with log.open("x", encoding="utf-8"):
+                return log
+        except FileExistsError:
+            run += 1
+
+
 def checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...], checkpoint: str,
                      merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], scratch: Path,
                      merge_head: str, flaky_tests: frozenset[str], *, before_merge_tip: str = "",
                      ledger: ProductionDocument | None = None) -> str:
-    scratch.mkdir(parents=True, exist_ok=True)
-    log = scratch / f"merge_{checkpoint[:7]}_test.log"
-    _ = log.write_text("", encoding="utf-8")
+    log = new_gate_log(scratch, checkpoint)
     # A resumed merge resets to a pushed tip that holds the checkpoint, so that tip is no base to compare.
     has_base = bool(before_merge_tip) and git(production.checkout, "merge-base", "--is-ancestor",
                                                 checkpoint, before_merge_tip).returncode == 1
@@ -1754,21 +1769,18 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         test_tip = (batch_checkout.expected_tip if isinstance(batch_checkout, ResetBatchCheckout)
                     else good(git(request.production.checkout, "rev-parse", "HEAD"), "test"))
 
-        batch_log = request.scratch / f"merge_{request.commit[:7]}_test.log"
-        batch_test_started = False
+        batch_log: Path | None = None
 
         def retest(paths: tuple[str, ...], test_tip: str) -> None:
-            nonlocal tests_green, batch_test_started
+            nonlocal tests_green, batch_log
             if request.bump:
                 return
             try:
                 if isinstance(request.kind, CodeCheckpoint):
                     with merge_gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
                         if isinstance(batch_checkout, ResetBatchCheckout):
-                            if not batch_test_started:
-                                batch_log.parent.mkdir(parents=True, exist_ok=True)
-                                _ = batch_log.write_text("", encoding="utf-8")
-                                batch_test_started = True
+                            if batch_log is None:
+                                batch_log = new_gate_log(request.scratch, request.commit)
                             def paths_for_row(row: MergeRequest) -> tuple[str, ...]:
                                 if row == request:
                                     return checkpoint_paths
@@ -2334,9 +2346,7 @@ def run_recorded_batch(resume_record: BatchResumeRecord) -> int:
     published_tip = good(git(production.checkout, "rev-parse", f"origin/{production.merge_branch}"), "merge")
     rollback = ResetBatchCheckout(production, start_tip, start_tip, published_tip, resume_record)
     first = requests[0]
-    log = first.scratch / f"merge_{first.commit[:7]}_test.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    _ = log.write_text("", encoding="utf-8")
+    log = new_gate_log(first.scratch, first.commit)
     return run_batch_attempt(requests, log, resume_record, rollback) or resumed
 
 

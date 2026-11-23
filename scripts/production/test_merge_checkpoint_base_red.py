@@ -43,7 +43,8 @@ class BaseRedTests(MergeCheckpointFixture):
         self.production_doc(merge_tests_line=MERGE_TEST)
 
     def merge_log(self, sha: str) -> str:
-        return (self.root / "scratch" / f"merge_{sha[:7]}_test.log").read_text(encoding="utf-8")
+        logs = sorted((self.root / "scratch").glob(f"merge_{sha[:7]}_*_test.log"), key=lambda log: log.stat().st_mtime_ns)
+        return "".join(log.read_text(encoding="utf-8") for log in logs)
 
     def test_a_red_already_on_main_goes_to_the_merge_director_and_holds_the_unit(self) -> None:
         self.red_files({"src/main-red.txt": "main_red"})

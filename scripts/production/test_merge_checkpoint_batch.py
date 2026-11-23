@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,11 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment,
 )
+
+
+def gate_log_pattern(scratch: Path, commit: str) -> str:
+    """Match the test log of one gate run of the row."""
+    return re.escape(str(scratch / f"merge_{commit[:7]}_")) + r"\d{8}-\d{6}(-\d+)?_test\.log"
 
 
 def setUpModule() -> None:
@@ -962,7 +968,7 @@ raise SystemExit(1)
         self.assertIn(f"phase 2 ({beta[:12]}): this row's tests include no reported red step", notices[1])
         for notice in notices:
             self.assertIn("package alpha-proof", notice)
-            self.assertIn(str(self.state / f"merge_{alpha[:7]}_test.log"), notice)
+            self.assertRegex(notice, gate_log_pattern(self.state, alpha))
         self.assertEqual(self.events("verify.sh"), [["test", "alpha-proof"]])
         self.assertEqual(self.events("checkpoint-test"), [])
 
@@ -1200,7 +1206,7 @@ raise SystemExit(1)
                 self.assertIn("red: failed — merge test 1 failed", result.stdout)
                 for notice in notices:
                     self.assertIn("this row's tests include a red step; repair merge test 1", notice)
-                    self.assertIn(str(self.state / f"merge_{alpha[:7]}_test.log"), notice)
+                    self.assertRegex(notice, gate_log_pattern(self.state, alpha))
                 if change == "clean checkout":
                     self.assertNotIn("rollback failed:", result.stdout)
                     self.assert_rolled_back(start)

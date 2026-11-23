@@ -51,9 +51,32 @@ class CheckpointTreeCancelTests(unittest.TestCase):
             self.assertIn("resubmit", message.lower())
             self.assertNotIn("repair", stopped.exception.message.lower())
             self.assertNotIn("red: failed", output.getvalue())
-            log = (root / "scratch/merge_abcdef0_test.log").read_text()
+            log, = (root / "scratch").glob("merge_abcdef0_*_test.log")
+            log = log.read_text()
             self.assertIn("EXIT=77", log)
             self.assertNotIn("known flake", production.log.read_text() if production.log.exists() else "")
+
+    def test_two_gates_of_the_same_first_row_keep_two_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            production = ProductionDocument(root / "production.md", "fixture", "merge", root,
+                                            root / "production.log", ZoneInfo("UTC"))
+            command = ["verify.sh", "test", "sample"]
+            step = checkpoint_gate.CheckpointTestStep("package sample", command, root)
+            for status, text in ((1, "the first gate is red\n"), (0, "the second gate passes\n")):
+                result = subprocess.CompletedProcess(command, status, text, "")
+                with (patch.object(checkpoint_gate, "test_steps", return_value=[step]),
+                      patch.object(checkpoint_gate, "run_test_command", return_value=result),
+                      patch.object(merge_checkpoint, "undo_unpushed_merge"),
+                      redirect_stdout(StringIO())):
+                    try:
+                        _ = merge_checkpoint.checkpoint_tests(production, (), "abcdef0123", (),
+                                frozenset(), root / "scratch", "merged-head", frozenset())
+                    except (checkpoint_gate.Stop, checkpoint_gate.RedCheckpointTests):
+                        pass
+            logs = sorted((root / "scratch").glob("merge_abcdef0_*_test.log"), key=lambda log: log.stat().st_mtime_ns)
+            self.assertEqual([("the first gate is red" in log.read_text(), "the second gate passes" in log.read_text())
+                              for log in logs], [(True, False), (False, True)])
 
     def test_cancelled_checkpoint_test_is_not_retried_or_rolled_back(self) -> None:
         self.assert_checkpoint_cancellation((77,))
