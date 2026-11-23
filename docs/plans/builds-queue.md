@@ -3409,6 +3409,15 @@ Proof: tests for words stored verbatim, refusal without words, both exceptions, 
 
 Proof: tests for one run raised while another run of the same unit keeps its place, the entry ending with its run, and the page text.
 
+### Phase handoffrow — A run keeps a queue row from its first-step handoff to its command's admission  · status: todo
+**From builds, 2026-11-23 08:01 PST (point 5: next, not now).** Rules touched (version 2): 13. After Phase handoffend. The accounts move fix covers the harm from the move side.
+
+1. copies.py releases its first-step grant at the handoff (`first_step.py` `handoff`). Until the command in the copy sends its own first step, the session has no row in the view, so `stop_resume._build_holders` sees no step.
+2. The between-steps row (`admission_service.py`, the `plan.runs` loop near line 1043) needs `ScopeProcesses` evidence for the run. A `copies.py run` in a Claude Bash shell may have none (not proven; record `/session/accounts/.../stepmove/cause.md`, Path B).
+3. First prove why the row was missing on 11-23 (reservation 2188394-70951713-...). Then make the run hold a "between steps" row from the handoff until its command's admission or the run's end.
+
+Proof: a test with a handoff and a later admission shows the row in each view between them; a test with a run that ends after the handoff shows no stale row.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
