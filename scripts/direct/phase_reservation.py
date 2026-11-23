@@ -427,27 +427,37 @@ class _ModelWorktreePath(NamedTuple):
     path: Path
 
 
+class _OffModelPath(ValueError):
+    """The checkout path does not match the worktree model."""
+
+
 def _model_worktree_path(root: Path) -> _ModelWorktreePath | ValueError:
     """Return the model path and its names, or the error that explains the mismatch."""
     try:
-        repo, unit, short_name = root.relative_to(copy_record.worktree_root()).parts
+        worktree_root = copy_record.worktree_root()
+        parts = root.relative_to(worktree_root).parts if root.is_relative_to(worktree_root) else ()
+        if len(parts) != 3:
+            return _OffModelPath(f"the checkout is not at {worktree_root / '<repo>/<unit>/<short name>'}")
+        repo, unit, short_name = parts
         model_path = build_folders.worktree_path(repo, unit, short_name).absolute()
         if root != model_path.resolve():
-            return ValueError("the checkout is outside the worktree model")
+            return _OffModelPath("the checkout is outside the worktree model")
     except ValueError as error:
         return error
     return _ModelWorktreePath(repo, unit, short_name, model_path)
 
 
-def _require_model_worktree(
-    root: Path, owner_unit: str, *,
-    fix: str = "Restore the recorded branch, or run worktrees.py make <repo word> <unit> <new short name>.",
-) -> None:
+def _check_model_worktree(root: Path, owner_unit: str, *, is_unit_home: bool = False) -> None:
     from scripts.worktree import worktrees
 
     try:
         model = _model_worktree_path(root)
         if isinstance(model, ValueError):
+            if is_unit_home and isinstance(model, (_OffModelPath, build_folders.InvalidFolderForm)):
+                git_root = repository_root(root)
+                if git_root is not None and git_root.resolve() == root:
+                    print(f"phase_reservation: warning: {root}: {model}. {MOVE_UNIT_HOME}", file=sys.stderr)
+                    return
             raise model
         repo, unit, short_name, model_path = model
         if unit != owner_unit and not worktrees.has_unit_word(owner_unit, unit):
@@ -462,6 +472,8 @@ def _require_model_worktree(
             raise ValueError(
                 f"the checkout does not belong to the main checkout for {repo!r} on its recorded branch {record.branch!r}")
     except (OSError, ValueError, worktrees.Refused) as error:
+        fix = (MOVE_UNIT_HOME if is_unit_home
+               else "Restore the recorded branch, or run worktrees.py make <repo word> <unit> <new short name>.")
         raise StateRefused(f"{root}: {error}. {fix}") from error
 
 
@@ -570,7 +582,7 @@ def _record_claim_checkout(
 
     is_home = root == home.root
     if not is_home:
-        _require_model_worktree(root, home.unit)
+        _check_model_worktree(root, home.unit)
     if replacing:
         _require_checkout_move(directory)
     has_retained_baseline = _validate_retained_baseline(directory, root)
@@ -1111,7 +1123,7 @@ def _claim_command(args: argparse.Namespace) -> int:
     try:
         unit, home_path = _phase_run_home(directory)
         home = _PhaseRunHome(unit, home_path.resolve())
-        _require_model_worktree(home.root, home.unit, fix=MOVE_UNIT_HOME)
+        _check_model_worktree(home.root, home.unit, is_unit_home=True)
         requested = repository_root(start)
         root = None
         if requested is not None or _has_recorded_checkout(directory):

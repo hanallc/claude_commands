@@ -185,8 +185,9 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.record_clone("2", clone)
         directory = phase_reservation.phase_directory(self.session, "2")
         foreign = make_fixture_worktree(self.first, "other-unit", "p3")
-        for requested, reason in ((clone, f"{str(clone)!r} is not in the subpath of"),
-                                  (self.main, f"{str(self.main)!r} is not in the subpath of"),
+        model = self.session.parent / "worktrees" / "<repo>" / "<unit>" / "<short name>"
+        off_model = f"the checkout is not at {model}"
+        for requested, reason in ((clone, off_model), (self.main, off_model),
                                   (foreign, "the checkout is for unit 'other-unit'")):
             with self.subTest(requested=requested):
                 code, errors = self.claim("2", requested)
@@ -364,30 +365,56 @@ class WorktreeAttributionTests(unittest.TestCase):
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         self.assert_model_worktree_refused("2", self.second, "recorded branch 'reservation-p2'")
 
-    def test_claim_refuses_an_off_model_home(self) -> None:
-        row = next(row for row in staff.snapshot().rows if row.kind == "unit")
-        _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.main), expected=row.worktree)
-        self.assert_model_worktree_refused(
-            "1", self.main, "Move the unit home into the worktree model by the showrunner's order.")
+    def assert_off_model_home_warning(self, phase: str, home: Path, checkout: Path) -> None:
+        code, errors = self.claim(phase, checkout)
+        self.assertEqual(code, 0, errors)
+        model = self.session.parent / "worktrees" / "<repo>" / "<unit>" / "<short name>"
+        self.assertEqual(
+            errors, f"phase_reservation: warning: {home}: the checkout is not at {model}. " +
+            f"{phase_reservation.MOVE_UNIT_HOME}\n")
+        self.assertNotIn("unpack", errors)
+        self.assertNotIn("subpath", errors)
 
-    def test_claim_refuses_an_off_model_home_with_a_valid_separate_checkout(self) -> None:
+    def test_claim_warns_for_an_off_model_home(self) -> None:
+        shallow_home = self.session.parent / "worktrees" / "claude-natedev-accounts"
+        _ = subprocess.run(["git", "clone", "-q", str(self.main), str(shallow_home)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        for phase, home in (("1", self.main), ("2", shallow_home)):
+            with self.subTest(home=home):
+                row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+                _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", home), expected=row.worktree)
+                self.assert_off_model_home_warning(phase, home, home)
+                directory = phase_reservation.phase_directory(self.session, phase)
+                worktree = directory / phase_reservation.WORKTREE_FILE
+                self.assertFalse(worktree.exists())
+                self.assertEqual(phase_reservation.phase_worktree(directory).root, home)
+                self.assert_off_model_home_warning(phase, home, self.second)
+                self.assertEqual(worktree.read_text(), f"{self.second}\n")
+
+    def test_claim_warns_for_an_off_model_home_with_a_valid_separate_checkout(self) -> None:
         row = next(row for row in staff.snapshot().rows if row.kind == "unit")
         _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.main), expected=row.worktree)
-        errors = self.assert_claim_refused("1", self.second)
-        self.assertIn(str(self.main), errors)
-        self.assertIn(phase_reservation.MOVE_UNIT_HOME, errors)
+        self.assert_off_model_home_warning("1", self.main, self.second)
+        directory = phase_reservation.phase_directory(self.session, "1")
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), f"{self.second}\n")
 
     def test_claim_refuses_a_home_without_a_git_checkout(self) -> None:
         home = self.session.parent / "non-git-home"
         subdirectory = home / "src"
         subdirectory.mkdir(parents=True)
         row = next(row for row in staff.snapshot().rows if row.kind == "unit")
-        _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", home), expected=row.worktree)
+        location = staff.PresentWorktree("natedev", home)
+        _ = staff.set_worktree(row.id, location, expected=row.worktree)
         for requested in (home, subdirectory):
             with self.subTest(requested=requested):
                 errors = self.assert_claim_refused("1", requested)
                 self.assertIn(str(home), errors)
                 self.assertIn(phase_reservation.MOVE_UNIT_HOME, errors)
+
+        git_subdirectory = self.main / "src"
+        git_subdirectory.mkdir()
+        _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", git_subdirectory), expected=location)
+        self.assert_model_worktree_refused("1", git_subdirectory, phase_reservation.MOVE_UNIT_HOME)
 
     def test_claim_refuses_a_model_home_without_a_worktree_record(self) -> None:
         worktrees.record_file(self.first).unlink()
