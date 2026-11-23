@@ -3385,20 +3385,18 @@ Proof: fixture tests for each case; the joined tip's guest proof (natest).
 
 Proof: the admission modules pass with `TMPDIR=/build`, and no test writes under `/tmp/test-sockets`.
 
-### Phase bumpwords — A bump names who asked and carries the user's words  · status: todo
+### Phase bumpwords — A bump names who asked and carries the user's words  · status: done (0ac9b99251, queue-bumpwords-1)
 **From builds, 2026-11-23 07:41 and 07:48 PST (point 7).** Rules touched (version 2): 12. With Phase onerun; one hash.
 
 1. Now a priority entry has `set_by` (the session id, or "user" from a plain shell) and a fixed `why`, "the user's bump" (`scripts/build_queue/build_queue.py:45`, `admission_records.queue_command_actor`). It does not say which staff member asked, or what the user said.
 2. `build_queue.py bump <selector> --words "<the user's words>"` stores the words verbatim in `why`. The service resolves `set_by` to the staff name and keeps the session id.
-3. A bump without `--words` is refused (exit 3), with two exceptions:
-   - A staff member with standing words in config. A new key, `bump_standing_words.<staff name>`, holds them; natemerge has "natemerge can bump at will" (rule 12). The entry stores those words.
-   - A plain shell with no session (actor "user"): nate typed it.
+3. A bump or clear without `--words` is refused (exit 3). The one exception is a plain shell with no session (actor "user"): nate typed it, and the entry stores "typed by nate in a plain shell". No config key holds standing words (builds, 08:14 PST: no new key). natemerge passes nate's standing words itself: `--words "natemerge can bump at will"` (rule 12).
 4. `/build:bump` in a session: the session passes the command the user typed as `--words`, so a user bump never needs more typing.
 5. The Builds page and the bump output show the name and the words of each entry. `bump clear` takes the same `--words` rule.
 
 Proof: tests for words stored verbatim, refusal without words, both exceptions, and the page text; a state-check of a live state copy (old entries keep their `why`).
 
-### Phase onerun — A bump can raise one run alone  · status: todo
+### Phase onerun — A bump can raise one run alone  · status: done (0ac9b99251, with bumpwords)
 **From builds, 2026-11-23 07:41 PST (point 6).** Rules touched (version 2): 12, 13. With Phase bumpwords; one hash.
 
 1. Now a bump adds the unit of the selected step to the priority list, so every run of that unit moves (`build_queue.py:45`).
@@ -3417,6 +3415,25 @@ Proof: tests for one run raised while another run of the same unit keeps its pla
 3. First prove why the row was missing on 11-23 (reservation 2188394-70951713-...). Then make the run hold a "between steps" row from the handoff until its command's admission or the run's end.
 
 Proof: a test with a handoff and a later admission shows the row in each view between them; a test with a run that ends after the handoff shows no stale row.
+
+### Phase programscope — A program scope in a detached run names itself to its cargo calls  · status: todo
+**From stepscope review finding F001 and accounts, 2026-11-23 10:47 PST.** Rules touched (version 2): 13. After Phase bumpwords. Item 253 (accounts fced58e80a) does not merge before this phase is on main. No user-set behavior changes.
+
+1. In a detached run, `queue_place.py` starts a program scope in the run's slice (`probe_scope_prefix`, `program_start.scope_start`) and sets `BUILDLOG_RESERVED_STEP` (`child_environment`). It exports no `BUILDLOG_STEP_SCOPE`.
+2. A cargo call by PATH in that program (gate.py, hand_made*.py, ci_cargo_front.py, bulk_rename.py) then matches no step scope. The cargo wrapper sends it to `queue_place.py`, which refuses it as nested inside its own reservation.
+3. Export `BUILDLOG_STEP_SCOPE` for the program scope, so the wrapper starts that cargo at once (stepscope 95bb3a68c1). Keep `cargo_folder.py:73` and the wrapper's folder step correct when the variable is set.
+
+Proof: a test in which a program started by `queue_place()` under a detached slice runs a cargo call that starts at once; the same call outside that scope still takes the queue path.
+
+### Phase ciplace — A Hana CI step keeps the queue place of its job start (item 255, step 2)  · status: todo
+**From builds, 2026-11-23 10:48 PST (item 255).** Rules touched (version 2): 11, 12. After Phase programscope. Builds on resources cideadline 74aa21af93 (the job-start read). No user-set behavior changes; the rank over bumps is nate's review item 47 and is not in this phase.
+
+1. Measure (11-16 to 11-23, read only): each Hana CI job cancelled at GitHub's 6-hour limit spent 250 to 350 min in the natedev queue. A job has 4 to 6 cargo steps, and each step waited 30 to 200 min.
+2. Cause: each CI step joins the queue as a new step, so it waits behind every step that waits at that time. Over 31 CI waits of 60 min or more, 48% of the steps that went first were older arrivals, 18% were priority heads, and 35% were backfill.
+3. A CI step sends its job start time (`ci_cargo_front.py`, the one job-start read) as its queue place, the same rule that Phase 11 gives to later steps of one verify.sh run. Make no second job-start read.
+4. The waiting row shows the job start and the time left to the 6-hour limit.
+
+Proof: a test with an older waiting step and a CI step whose job started before it: the CI step ranks first; a test with no job start keeps the arrival place; a state-check of a live state copy.
 
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
