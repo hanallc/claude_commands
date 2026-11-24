@@ -26,7 +26,9 @@ Check the light mode and phone width yourself when the change needs them.
    ```
    - A pair shows its two images side by side on one card, with one caption, one Feedback field and one set of answer buttons. On a narrow window the before image is on top.
    - Use `--change` for a change review row, such as `sdlc/C12`. Use `--phase` for phase work.
-   - Use `--list-item L<n>` if the image needs an answer for an item in morty's List.
+   - Use `--list-item L<n>` to link the picture to a List item. Registration also searches old List folders.
+   - A linked answer updates the item and goes to its producer and the picture owner.
+   - An answer from an open card still goes to the recipients after the owner deletes the picture.
    - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
    - It copies the images, so you can delete the source files after it prints `registered`.
 4. Give the user the `Image link:` that the command prints for each image or pair. Write it as the full URL in plain text, never as a Markdown link or a wikilink.

@@ -1899,6 +1899,10 @@ def unread_answer_ids(item: ListItem) -> frozenset[str]:
                      if isinstance(change.what, QuestionAnswered))
 
 
+def _clear_unread(item: ListItem) -> ListItem:
+    return replace(item, unread_since=NoTimestamp.UNSET)
+
+
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
               update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate = ReadCurrentUpdate.CURRENT,
               page_request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
@@ -1916,7 +1920,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update:
             return item
-        read = replace(item, unread_since=NoTimestamp.UNSET)
+        read = _clear_unread(item)
         if not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _start_working(read, moment, source)
@@ -1939,6 +1943,11 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
     return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
 
 
+def _close_asks(item: ListItem, ask_ids: set[str], moment: datetime, reference: str) -> ListItem:
+    return replace(item, asks=tuple(replace(ask, closed=moment, go_id=reference) if ask.ask_id in ask_ids else ask
+                                    for ask in item.asks))
+
+
 def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str) -> ListEdit:
     """Close the ask with the go id; mark the item read when no answerable ask stays open.
 
@@ -1949,8 +1958,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         _open(item)
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError("This ask is no longer open.")
-        closed = replace(item, asks=tuple(replace(ask, closed=moment, go_id=go_id) if ask.ask_id == ask_id else ask
-                                          for ask in item.asks))
+        closed = _close_asks(item, {ask_id}, moment, go_id)
         return replace(closed, state=ItemState.WORKING) if _waits_for_nate(closed, moment) else closed
 
     def event(changed: ListItem) -> GoGiven:
@@ -2320,7 +2328,23 @@ def _list_question_target(keeper: staff.StaffId, item: ListItem, recipient: staf
                                            recipient, keeper=keeper, alert_owner=owner)
 
 
-def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str) -> staff.StaffId:
+def image_list_keeper(identity: str) -> staff.StaffId:
+    """Find the List folder that holds this item, including old folders."""
+    if re.fullmatch(r"L[1-9][0-9]*", identity) is None:
+        raise ListError("Use a List item id such as L324.")
+    candidates = tuple(record_store.owner_state_paths(
+        record_store.state_root(), f"list/{identity}.md", strict=True))
+    if not candidates:
+        raise ListError(f"No List item {identity}.")
+    if len(candidates) != 1:
+        raise ListError(f"More than one List folder holds {identity}.")
+    keeper = staff.StaffId(candidates[0].parent.parent.name)
+    _ = load(keeper, identity)
+    return keeper
+
+
+def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str, *,
+                      image_id: str, approved: bool) -> staff.StaffId:
     """Save the answer before delivery. Return the producer for this answer."""
     _ = _request_id(key)
     store = _store(keeper)
@@ -2331,16 +2355,22 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
                 sync_folder(store.folder())
                 return entry.producer
         moment = now()
-        changes: ItemChanges = {}
-        if item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED):
+        producer = staff.snapshot().by_id(item.producer)
+        producer_name = producer.name if producer is not None else item.producer
+        changes: ItemChanges = {"next_step": f"{producer_name}: act on nate's answer to picture {image_id}"}
+        keeps_delivery = item.state is ItemState.DELIVERED and approved
+        if item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED) and not keeps_delivery:
             changes["state"] = ItemState.WORKING
-        if item.state != ItemState.CLOSED and item.eta is EtaStatus.WAITING_FOR_NATE:
+        if item.eta is EtaStatus.WAITING_FOR_NATE and not keeps_delivery:
             changes["eta"] = EtaStatus.NO_TIME_YET
-        log = item.log
-        if changes:
-            log = (*log, ItemChange(moment, FieldChange("Updated", {**changes}), _IMAGE_ANSWER_SOURCE))
+        picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
+        asks = {ask.ask_id for ask in open_asks(item) if picture.search(ask.what) or picture.search(ask.why)}
+        changed = _close_asks(_clear_unread(item), asks, moment, key)
+        log = (*item.log, ItemChange(moment, FieldChange("Updated", {**changes}), _IMAGE_ANSWER_SOURCE))
+        if item.unread_since is not NoTimestamp.UNSET:
+            log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
         answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
-        _save(store, replace(item, **changes, updated=moment, log=(*log, answer)))
+        _save(store, replace(changed, **changes, updated=moment, log=(*log, answer)))
         return answer.producer
 
 

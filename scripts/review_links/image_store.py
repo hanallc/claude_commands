@@ -14,7 +14,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
-from scripts.production import change_routing
+from scripts.production import change_routing, delivery_state
 from scripts.review_links import question_record
 
 CHANGE_FOLDER = "change-images"
@@ -29,34 +29,109 @@ LOCK = ".review-link-images.lock"
 MIN_OUTPUT_IMAGE_HEIGHT = 160
 
 
-class ImageRecord(TypedDict):
+class ImageReference(TypedDict):
     id: str
+    owner: str
+    registered_at: str
+    list_item: NotRequired[str]
+    list_keeper: NotRequired[str]
+
+
+class ImageRecord(ImageReference):
     file: str
     caption: str
-    owner: str
     subject: str
-    registered_at: str
-    # A before and after pair keeps the after image in `file` and the before image here.
+    # A pair keeps its second image in file and its first image here.
     before: NotRequired[str]
-    # Set when the owner received the user's answer; the page hides the image until the owner deletes it.
+    # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
-    list_item: NotRequired[str]
+
+
+class ImageAnswer(TypedDict):
+    message: str
+    answered: list[str]
+    recipients: list[str]
+    confirmed: list[str]
+
+
+class ImageAnswers(ImageReference):
+    attempts: dict[str, ImageAnswer]
+
+
+def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
+    if (fields.get("id") != identity or not isinstance(owner := fields.get("owner"), str)
+            or not isinstance(registered := fields.get("registered_at"), str)):
+        raise ValueError(f"{identity}: invalid image record")
+    reference: ImageReference = {"id": identity, "owner": owner, "registered_at": registered}
+    if "list_item" in fields:
+        item = fields["list_item"]
+        if not isinstance(item, str) or not _LIST_ITEM_ID.fullmatch(item):
+            raise ValueError(f"{identity}: invalid List item id")
+        reference["list_item"] = item
+    if "list_keeper" in fields:
+        keeper = fields["list_keeper"]
+        if (not isinstance(keeper, str) or not keeper or keeper in (".", "..")
+                or Path(keeper).name != keeper or "list_item" not in fields):
+            raise ValueError(f"{identity}: invalid List keeper id")
+        reference["list_keeper"] = keeper
+    return reference
+
+
+def new_answers(record: ImageReference) -> ImageAnswers:
+    answers: ImageAnswers = {"id": record["id"], "owner": record["owner"], "registered_at": record["registered_at"],
+                             "attempts": {}}
+    if "list_item" in record:
+        answers["list_item"] = record["list_item"]
+    if "list_keeper" in record:
+        answers["list_keeper"] = record["list_keeper"]
+    return answers
+
+
+def _answers_path(directory: Path, identity: str) -> Path:
+    if not IDENTITY.fullmatch(identity):
+        raise ValueError("Invalid image ID.")
+    return directory / f".review-link-image-answers-{identity}.json"
+
+
+def _texts(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(text, str) for text in cast(list[object], value)):
+        raise ValueError("Expected a list of text values in the image answer record.")
+    return cast(list[str], value)
+
+
+def read_answers(directory: Path, identity: str) -> ImageAnswers:
+    """Read a picture reference and its answer attempts under the image lock."""
+    fields = delivery_state.read_fields(_answers_path(directory, identity))
+    attempts = fields.get("attempts")
+    if not isinstance(attempts, dict):
+        raise ValueError(f"{identity}: invalid image answer record")
+    answers: ImageAnswers = {**image_reference(fields, identity), "attempts": {}}
+    for key, attempt in cast(dict[str, object], attempts).items():
+        if not isinstance(attempt, dict):
+            raise ValueError(f"{identity}: invalid image answer attempt")
+        fields = cast(dict[str, object], attempt)
+        if not isinstance(message := fields.get("message"), str):
+            raise ValueError(f"{identity}: missing image answer message")
+        answers["attempts"][key] = {"message": message, "answered": _texts(fields.get("answered")),
+                                    "recipients": _texts(fields.get("recipients")),
+                                    "confirmed": _texts(fields.get("confirmed"))}
+    return answers
+
+
+def write_answers(directory: Path, answers: ImageAnswers) -> None:
+    atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
 
 
 def read_record(folder: Path) -> ImageRecord:
     if folder.is_symlink() or (folder / RECORD).is_symlink():
         raise ValueError(f"{folder.name}: not a regular image record")
-    value = cast(object, json.loads((folder / RECORD).read_text(encoding="utf-8")))
-    if not isinstance(value, dict):
+    fields = delivery_state.read_fields(folder / RECORD)
+    texts = ("file", "caption", "subject")
+    if any(not isinstance(fields.get(key), str) for key in texts):
         raise ValueError(f"{folder.name}: invalid image record")
-    fields = cast(dict[str, object], value)
-    texts = ("id", "file", "caption", "owner", "subject", "registered_at")
-    if any(not isinstance(fields.get(key), str) for key in texts) or fields["id"] != folder.name:
-        raise ValueError(f"{folder.name}: invalid image record")
-    record: ImageRecord = {"id": cast(str, fields["id"]), "file": cast(str, fields["file"]),
-                           "caption": cast(str, fields["caption"]), "owner": cast(str, fields["owner"]),
-                           "subject": cast(str, fields["subject"]), "registered_at": cast(str, fields["registered_at"])}
+    record: ImageRecord = {**image_reference(fields, folder.name), "file": cast(str, fields["file"]),
+                           "caption": cast(str, fields["caption"]), "subject": cast(str, fields["subject"])}
     for key in ("before", "feedback_at"):
         value = fields.get(key)
         if value is not None and not isinstance(value, str):
@@ -65,11 +140,6 @@ def read_record(folder: Path) -> ImageRecord:
         record["before"] = before
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
-    if "list_item" in fields:
-        list_item = fields["list_item"]
-        if not isinstance(list_item, str) or not _LIST_ITEM_ID.fullmatch(list_item):
-            raise ValueError(f"{folder.name}: invalid List item id")
-        record["list_item"] = list_item
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):
@@ -130,7 +200,7 @@ class ImageQuestionStore:
 
 def register_file(image: Path, folder: Path, caption: str = "", owner: str = "", subject: str = "",
                   *, before: Path | None = None, identity: str = "", private: bool = False,
-                  list_item: str | None = None) -> ImageRecord:
+                  list_item: str | None = None, list_keeper: str | None = None) -> ImageRecord:
     """Publish one image or a pair with one record and one atomic folder rename."""
     if list_item is not None and not _LIST_ITEM_ID.fullmatch(list_item):
         raise ValueError("Use a List item id such as L324.")
@@ -156,6 +226,8 @@ def register_file(image: Path, folder: Path, caption: str = "", owner: str = "",
             record["before"] = files["before"]
         if list_item is not None:
             record["list_item"] = list_item
+        if list_keeper is not None:
+            record["list_keeper"] = list_keeper
         for stem, source in sources:
             target = draft / files[stem]
             if private:
