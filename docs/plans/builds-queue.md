@@ -2440,7 +2440,7 @@ User 2026-11-13, via builds: "under duration in the running section - it shouldn
 
 **Files:** `scripts/build_queue/memory_live.html` and its page tests.
 
-### Phase 44aj — drain finishes existing work, then holds; clear stops all work at once  · status: todo
+### Phase 44aj — drain finishes existing work, then holds; clear stops all work at once  · status: done (2147f210be, on main; natedev only)
 **Depends on:** the 44 re-land (44c lets a kept run pass the service hold). The drain part starts on 16a9610e7; the hold part waits for builds' answers to A1–A5.
 
 User 2026-11-13 (item 35, via morty and builds): "hold | drain are two alternatives. hold clears the waiting queue immediately and enters the held state. drain finishes existing queued and running work, then enters the held state. Both prevent new natedev work from running until explicit release. Do not use hold --drain as the new interface. Fast-track this through queue. Update commands, documentation and tests consistently. Preserve the existing immediate hold behavior for running work; report any ambiguity before changing it. Keep the live proof as a separate user-approved step." Proposal: `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/proposals/drain_hold.md`.
@@ -3425,15 +3425,42 @@ Proof: a test with a handoff and a later admission shows the row in each view be
 
 Proof: a test in which a program started by `queue_place()` under a detached slice runs a cargo call that starts at once; the same call outside that scope still takes the queue path.
 
-### Phase ciplace — A Hana CI step keeps the queue place of its job start (item 255, step 2)  · status: todo
+### Phase ciplace — A Hana CI step keeps the queue place of its job start (item 255, step 2)  · status: done (e864791228, on main)
 **From builds, 2026-11-23 10:48 PST (item 255).** Rules touched (version 2): 11, 12. After Phase programscope. Builds on resources cideadline 74aa21af93 (the job-start read). No user-set behavior changes; the rank over bumps is nate's review item 47 and is not in this phase.
 
 1. Measure (11-16 to 11-23, read only): each Hana CI job cancelled at GitHub's 6-hour limit spent 250 to 350 min in the natedev queue. A job has 4 to 6 cargo steps, and each step waited 30 to 200 min.
-2. Cause: each CI step joins the queue as a new step, so it waits behind every step that waits at that time. Over 31 CI waits of 60 min or more, 48% of the steps that went first were older arrivals, 18% were priority heads, and 35% were backfill.
+2. Cause: each CI step joins the queue as a new step, so it waits behind every step that waits at that time. Over 57 CI waits of 60 min or more, split at the 44br deploy (11-18 10:38Z): before it, 448 older arrivals, 30 newer heads and 179 newer starts that can be backfill; after it, 665 older arrivals and 1000 newer starts that ranked ahead (a unit run keeps the place of its first step, priority, moved rows). No start passed a CI step that waited for memory after 11-18; the loss is queue order. The first count read `is_head=false` as backfill; Phase headflag fixes that record.
 3. A CI step sends its job start time (`ci_cargo_front.py`, the one job-start read) as its queue place, the same rule that Phase 11 gives to later steps of one verify.sh run. Make no second job-start read.
 4. The waiting row shows the job start and the time left to the 6-hour limit.
 
 Proof: a test with an older waiting step and a CI step whose job started before it: the CI step ranks first; a test with no job start keeps the arrival place; a state-check of a live state copy.
+
+### Phase reqdrop — The service drops a request whose client left before its pass  · status: todo
+**From the load measure, 2026-11-23 (queue).** After slice 2 of item 191 is on main. One combined proof with slice 2's follow-ups.
+
+1. A placement or admit request whose connection closed before the pass reads it is dropped; no reply is built and no state is written.
+2. Test: a client that closes at once leaves no reply work and no saved change.
+
+**Files:** `scripts/build_queue/admission_service.py`, `test_admission_service.py`.
+
+### Phase headkeep — A copies.py run keeps its head place from its source step until its gate joins  · status: todo
+**From builds, 2026-11-23 18:04, 18:16 and 18:31 PST.** After Phase reqdrop. Owner queue; verify owns the `first_step.py` part.
+
+1. Measure: at 18:00:07 PST verify d9aeda6857 got the head grant for its 3 s source step, released it, and its gate joined at 18:02:04; report's source step did the same at 18:00:12. resources took the slot. At 18:30 four runs waited on natedev memory while Mac Linux was free.
+2. A copies.py run keeps its head place (or its slot) from the source step until its `gate.py` joins. No other run takes the slot in that gap.
+3. A run that loses its slot after its source step keeps the head place and is placed again on the first free target.
+4. Tests for both cases.
+
+**Files:** `scripts/copies/copies.py`, `scripts/build_queue/first_step.py` (verify), `scripts/build_queue/admission_service.py`, their tests.
+
+### Phase runkill — Each run on the Builds page has a Kill control  · status: todo
+**From builds, 2026-11-23 18:55 PST (List item L193).** After Phase headkeep; starts when item 191 is on main.
+
+1. Each run row on the Builds page has a Kill control.
+2. The control posts to a new route in `scripts/review_links/serve.py`. The route stops the run through its run record, never by pid alone or by pattern.
+3. Tests for the route and the page control.
+
+**Files:** `scripts/review_links/serve.py`, `scripts/build_queue/memory_live.html`, `scripts/build_queue/memory_feed.py`, their tests.
 
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
