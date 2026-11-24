@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from itertools import permutations
 from pathlib import Path
-from typing import ClassVar, cast, override
+from typing import ClassVar, Literal, cast, override
 from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
 
@@ -29,7 +29,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
-from scripts.production import delivery_state, staff, unrouted_alert
+from scripts.production import delivery_state, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
@@ -665,6 +665,60 @@ class ImagesTests(ImagesFixture):
                     + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))])
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
                 self.assertNotIn(record["id"], images.render(self.status).decode())
+
+    def test_linked_answers_save_before_delivery_and_survive_owner_delete(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.temporary / "state")}))
+        morty = fixture_member("producer", name="morty")
+        producer = fixture_member("producer", name="shot-producer")
+        owner = self.owner
+        assert owner is not None
+        for action, subject in (("approved", "--phase"), ("feedback", "--change")):
+            with self.subTest(action=action):
+                item = the_list.add(morty.id, "Check the picture", owner=morty.id, source="nate",
+                                    changes={"producer": producer.id, "state": the_list.ItemState.DELIVERED})
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                    self.assertEqual(images.main(["register", "--image", str(self.shot), "--caption", "Check",
+                        "--owner", self.owner_id(), subject, "test/C1", "--list-item", item.id]), 0)
+                record, = images.records(self.root)
+                self.assertEqual(record.get("list_item"), item.id)
+                words = "Check the two rows.\nKeep this text."
+                received: list[tuple[str, str]] = []
+                producer_online = action == "approved"
+
+                def receive(recipient: str, _sender: str, message: str, *, key: str,
+                            recipient_key: str) -> Literal["skipped"] | None:
+                    saved = the_list.load(morty.id, item.id)
+                    self.assertIs(list_page.list_chip(saved.state, parked=False, open_question=False),
+                                  list_page.ListChip.WORKING)
+                    self.assertTrue(any(isinstance(entry.what, str) and words in entry.what for entry in saved.log))
+                    self.assertIn(words, message)
+                    self.assertIn(f"List item: {item.id}", message)
+                    if recipient_key == producer.id and not producer_online:
+                        raise RuntimeError("producer offline")
+                    if (recipient_key, key) in received:
+                        return "skipped"
+                    received.append((recipient_key, key))
+                    if action == "approved" and recipient == f"session:{owner.current_session}":
+                        images.delete(self.root, record["id"])
+                    return None
+
+                body = self.feedback_body(record, words, action)
+                with patch.object(change_page, "send_message", side_effect=receive):
+                    if action == "feedback":
+                        with self.assertRaisesRegex(images.AnswerNotSent, "producer offline"):
+                            self.submit(body)
+                        saved = the_list.load(morty.id, item.id)
+                        producer_online = True
+                        self.submit(body)
+                        self.assertEqual(the_list.load(morty.id, item.id), saved)
+                        images.delete(self.root, record["id"])
+                    else:
+                        self.submit(body)
+                self.assertEqual([target for target, _ in received], [owner.id, producer.id])
+                self.assertEqual(len({key for _, key in received}), 1)
+                self.assertEqual(images.records(self.root), [])
+                saved = the_list.load(morty.id, item.id)
+                self.assertTrue(any(isinstance(entry.what, str) and words in entry.what for entry in saved.log))
 
     def test_a_card_from_before_i21_that_posts_not_approved_gets_a_clear_refusal(self) -> None:
         record = self.register()

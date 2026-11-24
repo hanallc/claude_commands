@@ -89,6 +89,23 @@ class TheListTests(unittest.TestCase):
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
 
+    def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
+        item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WAITING_FOR_NATE,
+                                 "eta": the_list.EtaStatus.WAITING_FOR_NATE, "next_step": "Check the results."})
+        key = "review:" + "a" * 64
+        words = "Image 000000000001 approved.\nKeep the first row."
+        self.assertEqual(the_list.save_image_answer(MORTY.id, item.id, key, words), BOB.id)
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.WORKING)
+        self.assertIs(saved.eta, the_list.EtaStatus.NO_TIME_YET)
+        self.assertEqual(saved.next_step, item.next_step)
+        self.assertEqual(the_list.unread_update(saved), the_list.unread_update(item))
+        self.assertEqual(saved.log[-1].what, words)
+        later = the_list.update(MORTY.id, item.id, {"producer": MORTY.id,
+                                "state": the_list.ItemState.WAITING_FOR_NATE}, source="morty")
+        self.assertEqual(the_list.save_image_answer(MORTY.id, item.id, key, words), BOB.id)
+        self.assertEqual(the_list.load(MORTY.id, item.id), later)
+
     def test_log_field_changes_replays_linked_delivery(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         delivered = the_list.UnparkedForDelivery(the_list.LinkedChangeDelivered("sdlc/C1"))

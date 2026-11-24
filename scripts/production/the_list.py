@@ -135,6 +135,13 @@ class ItemChange:
 
 
 @dataclass(frozen=True)
+class _ImageAnswerChange(ItemChange):
+    what: str
+    key: str
+    producer: staff.StaffId
+
+
+@dataclass(frozen=True)
 class UnreadUpdate:
     """Identify the unread update that a feedback request can mark read."""
 
@@ -247,6 +254,7 @@ class Ask:
 
 
 PAGE_SOURCE = "nate via List"
+_IMAGE_ANSWER_SOURCE = "nate via Images"
 _LEGACY_RECEIPT = "List request receipt: "
 _LEGACY_FEEDBACK = "Feedback to morty: "
 feedback_claims: set[tuple[Path, str]] = set()
@@ -808,7 +816,10 @@ def _validate(item: ListItem) -> None:
                         ("evidence", item.evidence), ("done_when", item.done_when)):
         _ = _field_text(value, name)
     for change in item.log:
-        if isinstance(change.what, str):
+        if isinstance(change, _ImageAnswerChange):
+            if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
+                raise ListError("invalid image answer log")
+        elif isinstance(change.what, str):
             _log_line(change.what, "log text")
         if isinstance(change.what, (PageFeedback, PageRequest, QuestionRequestReceipt, UnparkNoChangeReceipt)):
             _validate_page_source(change.source)
@@ -1108,6 +1119,9 @@ def _read_log_line(line: str, number: int) -> ItemChange:
         match fields:
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number)
+            case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
+                return _ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+                                          staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number)
                 content = PageParkingChange("Parked", parking.fields, _request_id(request))
@@ -1224,6 +1238,14 @@ def _require_active_open_producers(items: Sequence[ListItem]) -> None:
             raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
 
 
+def _stored_log_line(entry: ItemChange) -> str:
+    fields = _log_content(entry.what)
+    if isinstance(entry, _ImageAnswerChange):
+        fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
+    return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
+                              ensure_ascii=False)
+
+
 def _save(store: record_store.NumberedRecords, item: ListItem) -> None:
     _validate(item)
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
@@ -1242,8 +1264,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem) -> None:
     if item.asks:
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
     body = "## Next step\n\n" + item.next_step
-    log = "\n".join("- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source,
-                                         **_log_content(entry.what)}, ensure_ascii=False) for entry in item.log)
+    log = "\n".join(_stored_log_line(entry) for entry in item.log)
     for key, text, heading, following in (("next_step", item.next_step, "Latest status", item.latest_status),
                                           ("latest_status", item.latest_status, "Evidence", item.evidence),
                                           ("evidence", item.evidence, "Done when", item.done_when),
@@ -1846,7 +1867,9 @@ def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
 
 
 def _own_page_entry(entry: ItemChange) -> bool:
-    """Find nate's own List page entries: a read, his words and the request receipts. They are not unread content."""
+    """Find nate's own page entries. They do not change the unread update."""
+    if entry.source == _IMAGE_ANSWER_SOURCE:
+        return True
     return entry.source == PAGE_SOURCE and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
                                             or _is_feedback(entry) or is_page_request_receipt(entry))
 
@@ -2295,6 +2318,30 @@ def _list_question_target(keeper: staff.StaffId, item: ListItem, recipient: staf
     owner = None if isinstance(item.owner, UnassignedOwner) else item.owner
     return change_page.list_question_target(_store(keeper).path(item.id), item.id, item.number, item.title,
                                            recipient, keeper=keeper, alert_owner=owner)
+
+
+def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str) -> staff.StaffId:
+    """Save the answer before delivery. Return the producer for this answer."""
+    _ = _request_id(key)
+    store = _store(keeper)
+    with store.locked():
+        item = load(keeper, identity)
+        for entry in reversed(item.log):
+            if isinstance(entry, _ImageAnswerChange) and entry.key == key:
+                sync_folder(store.folder())
+                return entry.producer
+        moment = now()
+        changes: ItemChanges = {}
+        if item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED):
+            changes["state"] = ItemState.WORKING
+        if item.state != ItemState.CLOSED and item.eta is EtaStatus.WAITING_FOR_NATE:
+            changes["eta"] = EtaStatus.NO_TIME_YET
+        log = item.log
+        if changes:
+            log = (*log, ItemChange(moment, FieldChange("Updated", {**changes}), _IMAGE_ANSWER_SOURCE))
+        answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
+        _save(store, replace(item, **changes, updated=moment, log=(*log, answer)))
+        return answer.producer
 
 
 def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) -> PageFeedback:

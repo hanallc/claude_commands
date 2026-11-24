@@ -21,7 +21,7 @@ from urllib.parse import parse_qs
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import staff
+from scripts.production import staff, the_list
 from scripts.review_links import staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, review_link
@@ -55,7 +55,7 @@ class ImageReview:
 
 
 class AnswerNotSent(Exception):
-    """No try reached the owner; the image stays on the page."""
+    """The server could not save or send the answer."""
 
 
 def images_root(root: Path) -> Path:
@@ -132,23 +132,30 @@ def waiting_images(request: console.NewsRequest, *, status: change_page.Delivery
 
 
 def register(image: Path, caption: str, owner: staff.StaffId, subject: str,
-             *, before: Path | None = None) -> image_store.ImageRecord:
+             *, before: Path | None = None, list_item: str | None = None) -> image_store.ImageRecord:
     """Register one image or a before and after pair for its staff owner."""
     if not caption.strip():
         raise ValueError("the caption is empty; say the change in the fewest plain words that stay accurate")
-    if staff.snapshot().by_id(owner) is None:
+    members = staff.snapshot()
+    if members.by_id(owner) is None:
         raise ValueError(f"no staff record for owner {owner}")
+    if list_item is not None:
+        _ = the_list.load(the_list.producer_id(members, "morty"), list_item)
     return image_store.register_file(image, images_root(review_link.review_root().resolve()),
-                                     caption, str(owner), subject, before=before)
+                                     caption, str(owner), subject, before=before, list_item=list_item)
 
 
 def delete(root: Path, identity: str) -> None:
     if not image_store.IDENTITY.fullmatch(identity):
         raise ValueError(f"{identity}: not an image id")
-    folder = images_root(root) / identity
-    if folder.is_symlink() or not folder.is_dir():
+    directory = images_root(root)
+    if not directory.is_dir():
         raise ValueError(f"no image {identity}")
-    shutil.rmtree(folder)
+    folder = directory / identity
+    with file_lock.exclusive(directory / LOCK):
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f"no image {identity}")
+        shutil.rmtree(folder)
 
 
 def console_token(root: Path) -> str:
@@ -283,11 +290,10 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus
         round_id = fields["feedback_round"][0] if "feedback_round" in fields else None
         send_answer(root, identity, action, fields.get("feedback", [""])[0].strip(), round_id=round_id)
         return change_page.NoMessageDelivery()
-    with file_lock.exclusive(images_root(root) / LOCK):
-        try:
-            delete(root, identity)
-        except ValueError as error:
-            raise question_record.AnswerRefused(str(error)) from error
+    try:
+        delete(root, identity)
+    except ValueError as error:
+        raise question_record.AnswerRefused(str(error)) from error
     return change_page.NoMessageDelivery()
 
 
@@ -314,6 +320,7 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
         *((f"Feedback: {feedback}",) if feedback else ()),
         *(f"{label or 'Image'}: {origin}{image_path(record, file)}" for label, file in shown_files(record)),
         f"Caption: {record['caption']}", f"For: {record['subject']}",
+        *((f"List item: {record['list_item']}",) if "list_item" in record else ()),
         "After you act on it, delete the image: "
         + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))
 
@@ -355,9 +362,22 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
         else:
             # A prior attempt can leave the file visible after a failed directory sync.
             atomic_file.sync_folder(folder)
+        owner = staff.StaffId(record["owner"])
+        recipients = (owner,)
+        if "list_item" in record:
+            item = record["list_item"]
+            words = f"Image {identity}: {ANSWERS[answer]}"
+            if feedback:
+                words += "\n" + feedback
+            try:
+                keeper = the_list.producer_id(staff.snapshot(), "morty")
+                producer = the_list.save_image_answer(keeper, item, key, words)
+            except (the_list.ListError, OSError) as error:
+                raise AnswerNotSent(f"Could not save the answer on {item}: {error}") from error
+            if producer != owner:
+                recipients += (producer,)
     settings = conf.read("review_links")
-    owner = staff.StaffId(record["owner"])
-    failures = change_page.send_with_retries(SENDER, (owner,),
+    failures = change_page.send_with_retries(SENDER, recipients,
                                              answer_message(record, answer, feedback), settings.whole("delivery_tries"),
                                              settings.number("delivery_pause_seconds"), key=key)
     if failures:
@@ -597,6 +617,7 @@ def main(arguments: list[str]) -> int:
     subject = add.add_mutually_exclusive_group(required=True)
     _ = subject.add_argument("--change", help="the change id, such as sdlc/C12")
     _ = subject.add_argument("--phase", help="the phase id")
+    _ = add.add_argument("--list-item", help="the item in morty's List, such as L324")
     remove = actions.add_parser("delete", help="remove an image and its folder")
     _ = remove.add_argument("--id", required=True, help="the image id")
     reply = actions.add_parser('answer', help='answer a question and return the image to the user')
@@ -616,7 +637,8 @@ def main(arguments: list[str]) -> int:
             else:
                 parser.error("give --image, or --before and --after")
             record = register(shown, cast(str, args.caption), staff.StaffId(cast(str, args.owner)),
-                              f"Change {change}" if change is not None else f"Phase {phase}", before=before)
+                              f"Change {change}" if change is not None else f"Phase {phase}", before=before,
+                              list_item=cast(str | None, args.list_item))
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))

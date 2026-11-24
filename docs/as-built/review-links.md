@@ -1876,7 +1876,7 @@ The console lists it as **Images**, with the Lucide `image` icon.
 A showrunner or unit registers each image, or a before and after pair, with one command:
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH | --before PATH --after PATH) --caption "TEXT" --owner STAFF_ID (--change ID | --phase ID)
+~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH | --before PATH --after PATH) --caption "TEXT" --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
 - The caption is the change in the fewest plain words that stay accurate. It adds a second line, `Look for: <place>`, only when the change is hard to find.
@@ -1886,6 +1886,8 @@ A showrunner or unit registers each image, or a before and after pair, with one 
   `config/review_links.conf` sets the wait, the terminal rows and the band height.
 - The owner is the staff id that made the image. The command refuses an id that is not in the staff record.
 - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files and refuses an empty caption.
+- Use `--list-item L<n>` to link the image to an existing item in morty's List.
+  The image record stores the List id with the change or phase.
 - It copies the image to `<review root>/images/<12-hex id>/image<suffix>` with a private `.review-link-image.json` record.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
@@ -1954,15 +1956,25 @@ An image leaves the page while each open question has a live sender or confirmed
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or uncertain delivery returns the card with a delivery notice.
 When the owner answers the last open question, the card returns and the console shows a new update.
-The server sends one message to the owner's staff id, resolved to its current session at each try.
+The server sends the answer to the owner's staff id.
+For a linked image, the server saves the verdict and the user's words in the List log before it sends.
+The same List write changes Waiting for nate or Delivered to Working.
+It clears a Waiting for nate ETA on an open item.
+The answer does not mark other updates read or close questions and asks.
+The server sends the same answer to the saved producer of the List item.
+The message includes the List id.
+The server resolves each recipient to its current session at each try.
+A retry uses the same delivery key and List entry.
+One staff id receives one message if it owns the image and is the producer.
 It uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 The first line names the answer: `From the user (via the Images page): ` and then `your image is approved.` or `your image is not approved. The feedback follows.`
 A `Feedback:` line follows when the user wrote text.
 Then come the image link (a `Before:` and an `After:` link for a pair), the caption, the For line and the delete command for the owner to run after it acts.
 After a send, the record gets `feedback_at` and the page hides the image; the image file stays until the owner deletes it.
 A page loaded before the answer buttons can still post a delete, which removes the image folder under `images/.review-link-images.lock` and sends no message.
-When no try reaches the owner, the server answers 503 and writes nothing.
-The card goes back in its place with one line: **Not sent: <reason>**.
+When delivery fails after the retries, the server answers 503.
+The card returns to its place if the image still exists.
+The linked answer stays in the List log if delivery fails or the owner deletes the image.
 An agent deletes an image with this command:
 
 ```sh

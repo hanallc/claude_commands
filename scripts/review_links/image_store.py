@@ -23,6 +23,7 @@ RECORD = ".review-link-image.json"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
+_LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
 # Chrome clips a headless screenshot below about 150 pixels.
 MIN_OUTPUT_IMAGE_HEIGHT = 160
@@ -40,6 +41,7 @@ class ImageRecord(TypedDict):
     # Set when the owner received the user's answer; the page hides the image until the owner deletes it.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
+    list_item: NotRequired[str]
 
 
 def read_record(folder: Path) -> ImageRecord:
@@ -63,6 +65,11 @@ def read_record(folder: Path) -> ImageRecord:
         record["before"] = before
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
+    if "list_item" in fields:
+        list_item = fields["list_item"]
+        if not isinstance(list_item, str) or not _LIST_ITEM_ID.fullmatch(list_item):
+            raise ValueError(f"{folder.name}: invalid List item id")
+        record["list_item"] = list_item
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):
@@ -122,8 +129,11 @@ class ImageQuestionStore:
 
 
 def register_file(image: Path, folder: Path, caption: str = "", owner: str = "", subject: str = "",
-                  *, before: Path | None = None, identity: str = "", private: bool = False) -> ImageRecord:
+                  *, before: Path | None = None, identity: str = "", private: bool = False,
+                  list_item: str | None = None) -> ImageRecord:
     """Publish one image or a pair with one record and one atomic folder rename."""
+    if list_item is not None and not _LIST_ITEM_ID.fullmatch(list_item):
+        raise ValueError("Use a List item id such as L324.")
     sources = (("before", before), ("after", image)) if before is not None else (("image", image),)
     for _, source in sources:
         if source.suffix.casefold() not in SUFFIXES:
@@ -144,6 +154,8 @@ def register_file(image: Path, folder: Path, caption: str = "", owner: str = "",
                                "registered_at": datetime.now(UTC).isoformat(timespec="seconds")}
         if "before" in files:
             record["before"] = files["before"]
+        if list_item is not None:
+            record["list_item"] = list_item
         for stem, source in sources:
             target = draft / files[stem]
             if private:
