@@ -101,7 +101,7 @@ Loop/verbose only:
 
    <what the phase built>
 
-   Change-Review: <what changed for you> | <how to try it: where and what to type> | <what you see>
+   Change-Review: <what changed for you> | <how to try it: where and what to type> | <what you see> | image <id>
    Claude-Session: <session url>
    ```
 
@@ -160,12 +160,12 @@ Loop/verbose only:
    directory, path or command.
 
    Every `checkpoint(...)` commit that changes more than Markdown carries
-   `Change-Review: <what changed for you> | <how to try it: where and what to type> | <what you see>`, one line per visible change, or
+   `Change-Review: <what changed for you> | <how to try it: where and what to type> | <what you see> | image <id>`, one line per visible change, or
    `Change-Review: none — <why nothing visible changes>`. Write each line for a
    person with no context. "Where" names the machine (natedev or the Mac) and
    the session (a terminal, a showrunner session, a unit session, any Claude
    session). Example:
-   `Change-Review: The Units table shows each unit's phase | In a showrunner session on natedev, type /showrunner:units | Each row has a Phase column`.
+   `Change-Review: The Units table shows each unit's phase | In a showrunner session on natedev, type /showrunner:units | Each row has a Phase column | image <id>`.
    A line without all three parts is refused.
    Add ` | after <step>` as a fourth field when the change needs a rebuild, restart or deploy.
    Before the checkpoint, attach one image. Every change review carries one.
@@ -173,8 +173,9 @@ Loop/verbose only:
    Register a screenshot with `change_review.py image --image <png>`.
    Add ` | image <id>` last, after ` | after <step>` when present.
    Use a change image id or an Images page id. A pair supplies its after image.
-   The parser still accepts a line without an image.
-   Example: `Change-Review: The service shows review links | Open the review page | The links appear | after restart`.
+   The commit hook refuses a visible line without an image.
+   Merge checks require the image for commits dated at or after 2026-11-16 00:00 EST, using the Git committer time.
+   Example: `Change-Review: The service shows review links | Open the review page | The links appear | after restart | image <id>`.
    The session that completes the step runs the printed `change_review.py live --merged <hash> --step <step> --repo <checkout> --production <showrunner>` command.
    A change the user can check outside the app counts as visible too: a
    table's columns, a status line, a command's output.
@@ -184,6 +185,8 @@ Loop/verbose only:
    The command requires both arguments and releases only the named step.
 
    After every successful checkpoint commit, enrolled or not, run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py checkpoint --session-dir "${SESSION_DIR}" --phase <phase id> --commit <full hash>`.
+   It refuses a hash that is not a commit in the phase's working dir, and it prints the checkpoint event id.
+   To cancel a wrong checkpoint event, run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py void-checkpoint --session-dir "${SESSION_DIR}" --event-id <event id> --reason "<reason>"`.
    A failed commit is an unsuccessful ending: do not invoke release, leave
    `Active` untouched, and apply <RetainPhaseReservation/>. After a
    successful commit from `Active`, immediately capture the full output of
@@ -332,7 +335,9 @@ successful release in <CheckpointCommit/>, and after <ShrinkCommit/>,
    `git merge-base --is-ancestor origin/<branch> HEAD` fails, do not push. The
    note is `push skipped: origin/<branch> has commits this branch lacks`.
 3. **Push.** `git push -u origin <branch>`; on the default branch,
-   `git push origin HEAD:refs/heads/direct/<plan-slug>`. Never force. Run
+   `git push origin HEAD:refs/heads/direct/<plan-slug>`. Never force any push.
+   After a hash goes to the showrunner, never amend, rebase or force-push that
+   branch; put a later change in a new commit on top. Run
    each step as its own command, never joined to another with `;` or `&&`:
    the allow list covers `git push` alone, and a joined line goes to the
    auto-mode classifier as a whole.

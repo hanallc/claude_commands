@@ -10,9 +10,9 @@ Use `/build:mac block <why>` and `/build:mac unblock` for the Mac.
 
 ## Clear existing work
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --for '<why>'`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
 2. Add `--keep <pid>` for each run that must continue.
-3. Add `--release-eta HH:MM --zone <IANA zone>` only for a measured time later today.
+3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 4. Send the printed notice with `/notify_top_level --here`.
 
 Your fixed staff ID owns the hold.
@@ -21,22 +21,24 @@ The command stops existing queued gates and running work outside the allow rules
 It keeps the sole holder's work, explicit keep entries and their children, user terminal work, and shared sccache work.
 Live Mac or AWS claims also keep their runs.
 Unreadable claim records prevent enforcement until those records become readable.
-Each stopped session gets one release notice to repeat its work.
+The release notifies stopped sessions.
 New natedev work waits until release.
 CI work that the service cannot stop continues if already admitted.
 Other CI requests stay queued until release.
 
 ## Drain existing work
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py drain [target] --for '<why>'`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py drain [target] --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
 2. Add `--keep <pid>` for an additional run that must continue.
-3. Add `--release-eta HH:MM --zone <IANA zone>` only for a measured time later today.
+3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 
-The command keeps existing outermost gates, CI workers, and builds that the enforcer could stop.
+The command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
+A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
 It publishes the hold and repeats discovery before starting the enforcer.
 The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
 A concurrent release ends the command without restoring the hold.
-Existing queued and running work finishes through the same keep list.
+Kept runs finish.
+A gate that only waits in the queue is not kept: it waits for the release like new work.
 New natedev work waits until explicit release.
 Each 60 seconds, the command prints `draining: N runs remain`.
 Completion prints `drained; natedev stays held until release` and returns 0.
@@ -50,6 +52,10 @@ Ctrl-C returns 130 and retains the hold.
 
 Status derives `draining (N runs left)` or `held` from live keep entries.
 It names each queued or running CI job and the time that state began.
+Clear and drain require a future release time in the named zone.
+At that time, status adds `overdue` and the enforcer sends the holder one message.
+The hold stays in force until release.
+Release the hold or repeat clear or drain with a later ETA to end the overdue state.
 `quiet` waits up to ten minutes for every user's cargo and compiler processes to end.
 Load alone does not delay it.
 Exit 1 names remaining builds by user.
@@ -59,7 +65,9 @@ Use a detached run for this wait.
 Release removes the caller's holder file before recording delivery state.
 Another holder keeps the target held.
 The enforcer exits after the last holder file disappears.
-Each waiting session gets one release notice.
+Release skips a recipient when it confirms that both the staff row and the session are absent.
+Release lists a missing session with a staff row under `Not reached`.
+The sender skips closed Codex workers with no route. Their next assignment resumes them.
 On `No hold cycle: broadcast this release to every session.`, use `/notify_top_level --here`.
 On `Not reached, tell them yourself: ...`, tell each named session.
 `release --resume` completes pending notices only when no holder file remains.
@@ -75,7 +83,7 @@ The existing Bash guard uses the same hold and caller check.
 Eligible `verify.sh` test steps can use the Mac while natedev remains held.
 
 Inspect any path named by `state unreadable`.
-Repair your natedev holder record with `clear --for '<why>'`, or remove it with `release`.
+Repair your natedev holder record with `clear --for '<why>' --release-eta HH:MM --zone <IANA zone>`, or remove it with `release`.
 `/build:hold release` sets a damaged release record aside.
 For a damaged Mac claim, check its holder and running job before repairing the file.
 Use `/build:mac block` or `/build:mac unblock` for a Mac block.

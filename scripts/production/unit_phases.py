@@ -7,11 +7,15 @@ Without `--production`, the caller's staff row names the production.
 The phase and task come from the unit's run records.
 """
 from __future__ import annotations
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
     pass
 
+from scripts.direct import pass_record as pass_recorder
+
+import hashlib
 import json
 import sys
 import subprocess
@@ -21,7 +25,8 @@ from contextvars import copy_context
 from pathlib import Path
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from types import MappingProxyType
 from typing import Literal, NamedTuple, TypedDict, cast
 from enum import Enum
 
@@ -29,7 +34,7 @@ from scripts.production import census, live_units
 from scripts.production import session_staff, showrunners, staff, staff_sources, unit_lookup
 from scripts.production.production_doc import Refusal, production_field, read_production
 from scripts.agents import remote
-from scripts.lib import conf
+from scripts.lib import conf, git_files
 from scripts.lib.user_zone import user_zone
 from scripts.production import unit_config
 from scripts.message import session_send
@@ -38,40 +43,12 @@ from scripts.lib.process_failure import failure_detail
 
 from scripts.style import style_config
 from scripts.direct import phase_table, phase_waits
-from scripts.direct import plan_history
+from scripts.direct import plan_history, recorder_state
 
 from scripts.production import display_cells, land_queue, land_runs
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
-
-RunEventsReader = Callable[[Path], list[dict[str, object]]]
-
-
-WORK_EVENT = re.compile(r'"event_type"\s*:\s*"([^"\\]+)"')
-WORK_EVENTS = frozenset(("run_started", "reopened", "phase_started", "phase_finished", "run_finished", "pass_started", "pass_finished",
-                         "activity_started", "activity_finished", "eta_stated", "wait_started", "wait_finished",
-                         "wait_unclosed", "wait_holder_seen", "checkpoint"))
-
-
-def read_work_events(path: Path) -> list[dict[str, object]]:
-    """Read phase, step, ETA, and wait events."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return []
-    events: list[dict[str, object]] = []
-    for line in lines:
-        kind = WORK_EVENT.search(line)
-        if kind is None or kind.group(1) not in WORK_EVENTS:
-            continue
-        try:
-            value = cast(object, json.loads(line))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            events.append(cast(dict[str, object], value))
-    return events
 
 
 def single_spaced(text: str) -> str:
@@ -276,14 +253,15 @@ def status_rows(unit: str, status: str, machine: tuple[str, ...], record: object
                  eta_cell(eta_record, now=now, zone=zone, open_run_phases=phases), plan_eta),), show_plan_eta
     blank = (display_cells.NONE,) * len(machine)
     return tuple((unit, status if index == 0 else display_cells.NONE, *(machine if index == 0 else blank),
-                  progress_cell(record) if index == 0 else display_cells.NONE, phase.phase,
+                  progress_cell(record) if index == 0 else display_cells.NONE,
+                  f"{phase.phase} · {elapsed_text(now - phase.started.timestamp())} elapsed",
                   phase_eta_cell(phase, now=now, zone=zone), plan_eta if index == 0 else display_cells.NONE)
                  for index, phase in enumerate(phases)), show_plan_eta
 
 
 def status_table(rows: list[tuple[str, ...]], *, machines: bool, show_plan_eta: bool, columns: int | None) -> str:
     """Render the status table and its Progress legend."""
-    headers: tuple[str, ...] = ("Unit", "Status", *(("Machine",) if machines else ()), "Progress", "Phase",
+    headers: tuple[str, ...] = ("Unit", "Director", *(("Machine",) if machines else ()), "Progress", "Phase",
                                 "ETA Next", "ETA Plan")
     if not show_plan_eta:
         headers = headers[:-1]
@@ -300,11 +278,11 @@ def status_table(rows: list[tuple[str, ...]], *, machines: bool, show_plan_eta: 
 
 
 class CensusView(NamedTuple):
-    """One census, indexed for the table rows."""
+    """Worker and session rows with machine reachability from one census."""
 
-    sessions: dict[str, census.CensusSession]
-    reachable: frozenset[str]
     workers: dict[staff.StaffId, tuple[census.CensusWorker, ...]]
+    sessions: dict[str, list[census.CensusSession]]
+    unreached_machines: frozenset[str]
 
 
 def census_view(read: census.Census | census.CensusFailed) -> CensusView | census.CensusFailed:
@@ -313,27 +291,69 @@ def census_view(read: census.Census | census.CensusFailed) -> CensusView | censu
     workers: dict[staff.StaffId, list[census.CensusWorker]] = {}
     for worker in read.workers:
         workers.setdefault(worker.parent_staff_id, []).append(worker)
-    return CensusView({session.session: session for session in read.sessions},
-                      frozenset(machine.name for machine in read.machines if machine.reachable),
-                      {parent: tuple(rows) for parent, rows in workers.items()})
+    sessions: dict[str, list[census.CensusSession]] = {}
+    for row in read.sessions:
+        sessions.setdefault(row.session, []).append(row)
+    unreached_machines = frozenset(row.name for row in read.machines
+                                  if row.reachability is census.CensusMachineReachability.NOT_REACHED)
+    return CensusView({parent: tuple(rows) for parent, rows in workers.items()}, sessions, unreached_machines)
 
 
-def _unit_session(unit: live_units.LiveUnit) -> str | None:
-    """Return the staff row's current session, else the session of the Claude in the unit's pane."""
-    if isinstance(unit.member, staff.StaffRow):
-        return unit.member.current_session
-    claude = unit.session.claude if unit.session is not None else None
-    return claude.session_id if isinstance(claude, unit_lookup.LiveClaude) else None
+def _checked_activity(unit: live_units.LiveUnit) -> str:
+    match unit.owner:
+        case (unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude(activity=activity))
+              | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                  claude=unit_lookup.LiveClaude(activity=activity)))):
+            return activity
+        case _:
+            return ""
 
 
-def census_status(view: CensusView | census.CensusFailed, unit: live_units.LiveUnit) -> str:
-    """Return the tile's status word, `exited` for an unlisted unit on a scanned machine, or `—`."""
+class UnprovedDirectorShellWork(NamedTuple):
+    """The evidence cannot confirm the director's shell work."""
+
+
+def _director_shells(view: CensusView | census.CensusFailed, unit: live_units.LiveUnit,
+                     machine: str) -> tuple[census.CensusShell, ...] | UnprovedDirectorShellWork:
     if isinstance(view, census.CensusFailed):
-        return display_cells.NONE
-    session_id = _unit_session(unit)
-    if session_id is not None and (session := view.sessions.get(session_id)) is not None:
-        return session.status or display_cells.NONE
-    return "exited" if (unit.machine or remote.local_machine()) in view.reachable else display_cells.NONE
+        return UnprovedDirectorShellWork() if isinstance(unit.owner, unit_lookup.ProvedLiveUnit) else ()
+    if machine in view.unreached_machines and (unit.machine == machine or isinstance(unit.owner, unit_lookup.ProvedLiveUnit)):
+        return UnprovedDirectorShellWork()
+
+    match unit.owner:
+        case (unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude(session_id=conversation))
+              | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                  identity=unit_lookup.LiveSession(id=conversation)))):
+            generation = unit.owner.generation
+        case _:
+            conversation = unit.member.current_session if isinstance(unit.member, staff.StaffRow) else ""
+            generation = session_staff.NoProvedProcessGeneration()
+
+    candidates = view.sessions.get(conversation, [])
+    if isinstance(generation, session_staff.ProvedProcessGeneration):
+        matches = [row for row in candidates
+                   if row.machine == machine and row.pid == generation.pid and row.process_start == generation.started]
+        if matches:
+            shells = tuple(shell for row in matches for shell in row.shells)
+            if shells or _checked_activity(unit) != "shell":
+                return shells
+    if candidates or _checked_activity(unit) == "shell":
+        return UnprovedDirectorShellWork()
+    return ()
+
+
+def director_status(unit: live_units.LiveUnit) -> str:
+    """Use the checked owner for director presence and activity."""
+    if isinstance(unit.owner, unit_lookup.UnknownUnit):
+        return "unknown"
+    if isinstance(unit.owner, unit_lookup.ProvedAbsentUnit):
+        return "paused" if unit.lifecycle == "paused" else "exited"
+    activity = _checked_activity(unit)
+    if activity in ("idle", "busy"):
+        return activity
+    if unit.status in ("busy", "paused"):
+        return unit.status
+    return "unknown"
 
 
 def plan_phase_rows(fields: BoardPlanRecord) -> list[BoardPlanPhase]:
@@ -371,24 +391,29 @@ def land_text(state: land_queue.LandState, *, now: float, zone: ZoneInfo) -> str
     match state:
         case land_queue.LandRunning():
             return "merging now"
-        case land_queue.InLine(place, failed, carried):
-            text = (f"merges with {place.owner}; " if carried else "")
+        case land_queue.InLine(place, _, carried):
+            text = (f"merges with {place.carrier_name}; " if carried else "")
             text += f"{ordinal(place.number)} in the merge line"
-            return f"{text}; last attempt {try_text(failed, now=now, zone=zone)}" if failed else text
+            return text
         case land_queue.LandEnded(result) if result["landed"]:
             return try_text(result, now=now, zone=zone)
         case land_queue.LandEnded(result):
             return f"did not merge: {try_text(result, now=now, zone=zone)}"
         case land_queue.NotInLine():
-            return "not in the merge line; reason not recorded"
+            return "not in the merge line"
         case land_queue.LineUnused():
             return "merge position not recorded"
 
 
+class CheckpointTimeUnrecorded(NamedTuple):
+    """The checkpoint event has no recorded time."""
+
+
 class SentCommit(NamedTuple):
-    """The commit sent after the phase's last work start."""
+    """The commit and checkpoint time after the phase's last work start."""
 
     commit: str
+    timestamp_epoch: float | CheckpointTimeUnrecorded = CheckpointTimeUnrecorded()
 
 
 class SentCommitUnrecorded(NamedTuple):
@@ -408,7 +433,9 @@ def phase_sent_work(events: list[dict[str, object]]) -> PhaseSentWork:
         kind = event.get("event_type")
         if kind == "checkpoint":
             commit = event.get("checkpoint_commit")
-            return SentCommit(commit) if isinstance(commit, str) and commit else SentCommitUnrecorded()
+            at = event.get("timestamp_epoch")
+            recorded = float(at) if isinstance(at, int | float) and not isinstance(at, bool) else CheckpointTimeUnrecorded()
+            return SentCommit(commit, recorded) if isinstance(commit, str) and commit else SentCommitUnrecorded()
         if kind in WORK_STARTS:
             return NoSentWork()
     return NoSentWork()
@@ -437,25 +464,48 @@ def merge_state_text(state: land_queue.LandState, production: str) -> str:
         return f"{actor} merges it now"
     if isinstance(state, land_queue.InLine):
         return f"{ordinal(state.place.number)} in {actor}'s merge line"
-    if isinstance(state, land_queue.LandEnded):
-        if state.result["landed"]:
-            return f"{actor} merged it"
+    if isinstance(state, land_queue.LandEnded) and not state.result["landed"]:
+        actor = state.result.get("production") or actor
         detail = state.result["detail"].strip()
         conflicts = re.findall(r"Merge conflict in (\S+)", detail)
         cause = ("merge conflict in " + ", ".join(dict.fromkeys(conflicts)) if conflicts else
                  single_spaced(detail.splitlines()[0].split("; log ", 1)[0]) if detail else "failure cause not recorded")
         return f"{actor} cannot merge it: {cause}"
-    if isinstance(state, land_queue.NotInLine):
-        return "Merge submission not in the merge line; reason not recorded"
     return "Merge position not recorded"
+
+
+def checkpoint_result_key(result: land_runs.LandResult) -> tuple[str, str, str]:
+    return result["unit"], result["phase"], result["commit"].lower()
+
+
+def pending_checkpoint_land(land: land_queue.LandView, commit: str) -> land_queue.LandState:
+    """Show merge progress after the checkpoint decision leaves the phase pending."""
+    state = land_queue.land_state(land, commit)
+    if isinstance(state, land_queue.LandEnded) and state.result["landed"]:
+        return land_queue.LineUnused() if isinstance(land.line, land_queue.NoLine) else land_queue.NotInLine()
+    return state
+
+
+class RecordedDestinationLand(NamedTuple):
+    """Merge queue evidence from a checkpoint's recorded destination."""
+
+    production: str
+    view: land_queue.LandView
+
+
+NO_RECORDED_DESTINATION_LANDS: Mapping[str, RecordedDestinationLand] = MappingProxyType({})
 
 
 def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, PhaseSentWork], now: float, zone: ZoneInfo,
                on_main: Callable[[str], bool], unit_waits: Sequence[phase_waits.UnitWait] = (),
                done_ids: tuple[str, ...] = (), phase_titles: tuple[tuple[str, str], ...] = (),
-               production: str = "") -> UnitMergeNotes:
+               production: str = "", merged_ids: Collection[str] = (), dropped_ids: Collection[str] = (),
+               repository_available: bool = True,
+               destination_lands: Mapping[str, RecordedDestinationLand] = NO_RECORDED_DESTINATION_LANDS,
+               checkpoint_merged: Callable[[str, str], bool] | None = None) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
+    hidden = set(merged_ids) | set(dropped_ids)
     titles = dict(phase_titles)
     phase_ids = set(titles) | set(open_sent)
     phase_ids.update(result["phase"] for result in land.results.values() if result["unit"] == unit)
@@ -472,15 +522,26 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
 
     def own(owner: str) -> str:
         phase = owner.removeprefix(prefix) if owner.startswith(prefix) else ""
-        return "" if helper(phase) else phase
+        return "" if helper(phase) or phase in hidden else phase
 
-    open_sent = {phase: sent for phase, sent in open_sent.items() if not helper(phase)}
+    def phase_land(phase: str) -> land_queue.LandView:
+        destination = destination_lands.get(phase)
+        return destination.view if destination is not None else land
+
+    def phase_production(phase: str) -> str:
+        destination = destination_lands.get(phase)
+        return destination.production if destination is not None else production
+
+    def merged(phase: str, commit: str) -> bool:
+        return on_main(commit) if checkpoint_merged is None else checkpoint_merged(phase, commit)
+
+    open_sent = {phase: sent for phase, sent in open_sent.items() if not helper(phase) and phase not in hidden}
     merging: list[str] = []
     items: dict[int, list[str]] = {}
     for phase, sent in open_sent.items():
         if not isinstance(sent, SentCommit):
             continue
-        state = land_queue.land_state(land, sent.commit)
+        state = land_queue.land_state(phase_land(phase), sent.commit)
         if isinstance(state, land_queue.LandRunning):
             merging.append(phase)
         elif isinstance(state, land_queue.InLine):
@@ -494,30 +555,32 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
         if (phase := own(place.owner)) and phase not in items.setdefault(place.number, []):
             items[place.number].append(phase)
     queued = {phase for phases in items.values() for phase in phases}
-    newest: dict[str, land_runs.LandResult] = {}
+    newest_results: dict[str, land_runs.LandResult] = {}
     for result in land.results.values():
         phase = result["phase"]
-        if (result["unit"] == unit and not helper(phase)
-                and (phase not in newest or result["time"] > newest[phase]["time"])):
-            newest[phase] = result
+        if result["unit"] != unit or helper(phase) or phase in hidden:
+            continue
+        previous_result = newest_results.get(phase)
+        if previous_result is None or result["time"] > previous_result["time"]:
+            newest_results[phase] = result
     wait_targets: set[str] = set()
     holds: dict[str, phase_waits.UnitWait] = {}
     for wait in unit_waits:
-        if helper(wait.target):
+        if helper(wait.target) or wait.target in hidden:
             continue
         sent = open_sent.get(wait.target, NoSentWork())
+        result = newest_results.get(wait.target)
         if (wait.target not in done_ids and isinstance(sent, NoSentWork)
-                and wait.target not in queued and wait.target not in merging and wait.target not in newest):
+                and wait.target not in queued and wait.target not in merging and result is None):
             continue
         wait_targets.add(wait.target)
-        result = newest.get(wait.target)
         if (wait.target in queued or wait.target in merging
                 or result is not None and (not isinstance(sent, SentCommit) or result["commit"] == sent.commit)):
             continue
-        if isinstance(sent, SentCommit) and not isinstance(land_queue.land_state(land, sent.commit),
+        if isinstance(sent, SentCommit) and not isinstance(pending_checkpoint_land(phase_land(wait.target), sent.commit),
                                                           land_queue.NotInLine | land_queue.LineUnused):
             continue
-        if isinstance(sent, SentCommit) and on_main(sent.commit):
+        if isinstance(sent, SentCommit) and merged(wait.target, sent.commit):
             continue
         holds[wait.target] = wait
     parts: list[WorkItem] = []
@@ -526,15 +589,19 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
     shown = set(open_merging)
     for phases in open_items.values():
         shown.update(phases)
-    if merging:
-        for index, phase in enumerate(merging):
-            text = merge_state_text(land_queue.LandRunning(), production) if index == 0 else f"Merges with {phase_reference(merging[0])}"
+    running_by_production: dict[str, list[str]] = {}
+    for phase in merging:
+        running_by_production.setdefault(phase_production(phase), []).append(phase)
+    for actor, phases in running_by_production.items():
+        for index, phase in enumerate(phases):
+            text = (merge_state_text(land_queue.LandRunning(), actor) if index == 0
+                    else f"Merges with {phase_reference(phases[0])}")
             parts.append(WorkItem(named(phase), text))
-        if len(merging) > 1:
-            grouped.update(open_merging)
+        if len(phases) > 1:
+            grouped.update(open_merging.intersection(phases))
     for number, phases in sorted(items.items()):
         for index, phase in enumerate(phases):
-            text = (f"{ordinal(number)} in {production or 'the production'}'s merge line" if index == 0
+            text = (f"{ordinal(number)} in {phase_production(phase) or 'the production'}'s merge line" if index == 0
                     else f"Merges with {phase_reference(phases[0])}")
             parts.append(WorkItem(named(phase), text))
         if len(phases) > 1:
@@ -542,19 +609,35 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
     for phase, sent in open_sent.items():
         if isinstance(sent, NoSentWork) or phase in shown:
             continue
-        state = land_queue.land_state(land, sent.commit) if isinstance(sent, SentCommit) else land_queue.LineUnused()
-        text = (unit_wait_state(holds[phase], now=now, zone=zone) if phase in holds
-                else merge_state_text(state, production))
+        state: land_queue.LandState = land_queue.LineUnused()
+        if isinstance(sent, SentCommit):
+            state = land_queue.land_state(phase_land(phase), sent.commit)
+            if isinstance(state, land_queue.LandEnded) and state.result["landed"]:
+                if checkpoint_result_key(state.result) == (unit, phase, sent.commit.lower()):
+                    continue
+                state = pending_checkpoint_land(phase_land(phase), sent.commit)
+        if phase in holds:
+            text = unit_wait_state(holds[phase], now=now, zone=zone)
+        elif isinstance(sent, SentCommit) and isinstance(state, land_queue.NotInLine | land_queue.LineUnused):
+            when = event_time({"timestamp_epoch": sent.timestamp_epoch}, now=now, zone=zone)
+            if not repository_available and phase not in destination_lands:
+                parts.append(WorkItem(named(phase), f"Checkpoint {sent.commit[:9]} at {when}; merge evidence unavailable"))
+                continue
+            actor = phase_production(phase)
+            line = f"{actor}'s merge line" if actor else "the merge line"
+            text = f"Checkpoint {sent.commit[:9]} at {when}; not in {line}"
+        else:
+            text = merge_state_text(state, phase_production(phase))
         parts.append(WorkItem(named(phase), text))
-        pending = pending or not (isinstance(state, land_queue.LandEnded) and state.result["landed"])
+        pending = True
     for phase, wait in holds.items():
         if isinstance(open_sent.get(phase, NoSentWork()), NoSentWork):
             parts.append(WorkItem(named(phase), unit_wait_state(wait, now=now, zone=zone)))
             pending = True
-    for phase, result in newest.items():
+    for phase, result in newest_results.items():
         if (not result["landed"] and phase not in open_sent and phase not in queued and phase not in merging
-                and not on_main(result["commit"])):
-            parts.append(WorkItem(named(phase), merge_state_text(land_queue.LandEnded(result), production or result["production"])))
+                and not merged(phase, result["commit"])):
+            parts.append(WorkItem(named(phase), merge_state_text(land_queue.LandEnded(result), production)))
             pending = True
     return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets))
 
@@ -571,51 +654,25 @@ def completed_unit_phases(events: Sequence[dict[str, object]]) -> dict[str, Phas
             instances[str(event.get("phase_instance_id", ""))] = phase
             phases[phase] = []
             completed.discard(phase)
-        if phase in phases:
+        if phase in phases and phase not in completed:
             phases[phase].append(event)
             if kind == "phase_finished" and event.get("status") == "completed":
                 completed.add(phase)
     return {phase: phase_sent_work(history) for phase, history in phases.items() if phase in completed}
 
 
-class OpenRunPhase(NamedTuple):
-    """The id and current step of a phase that has not finished."""
-
-    phase_id: str
-    step: display_cells.OpenStep | display_cells.NoOpenStep
-
-
-class OpenUnitRun(NamedTuple):
-    """A unit's run with at least one phase still open."""
-
-    started: float
-    path: Path
-    phases: tuple[OpenRunPhase, ...]
-
-
-class NewestUnitRun(NamedTuple):
-    """The newest run found for one unit."""
+class UnitRunStart(NamedTuple):
+    """The recorded start of a unit run."""
 
     started: float
     path: Path
     start: dict[str, object]
 
 
-class NoOpenUnitRun(NamedTuple):
-    """The unit's newest run has no open phase."""
-
-
-class OpenPhaseHistory(NamedTuple):
-    """Keep the events for one phase until it closes."""
-
-    phase_id: str
-    events: list[dict[str, object]]
-
-
-def newest_unit_runs(snapshot: staff.StaffSnapshot) -> dict[staff.StaffId, NewestUnitRun]:
-    """Select each unit's current staff run before newer ad hoc history."""
+def unit_run_history(snapshot: staff.StaffSnapshot) -> dict[staff.StaffId, list[UnitRunStart]]:
+    """Order each unit's runs with its current staff run first."""
     snapshot = staff.StaffSnapshot(staff.active(snapshot, "unit"))
-    newest: dict[staff.StaffId, NewestUnitRun] = {}
+    runs: dict[staff.StaffId, list[UnitRunStart]] = {}
     for path, started_event in plan_history.run_starts():
         try:
             owner = unit_runs.run_owner(started_event, snapshot)
@@ -625,12 +682,12 @@ def newest_unit_runs(snapshot: staff.StaffSnapshot) -> dict[staff.StaffId, Newes
             continue
         started = next((float(value) for value in (started_event.get("run_started_at"), started_event.get("timestamp_epoch"))
                         if isinstance(value, int | float) and not isinstance(value, bool)), 0.0)
-        previous = newest.get(owner.id)
-        current_run = owner.run.path.name if isinstance(owner.run, staff.OpenRun) else ""
-        if previous is None or (path.stem == current_run, started, path.name) > (
-                previous.path.stem == current_run, previous.started, previous.path.name):
-            newest[owner.id] = NewestUnitRun(started, path, started_event)
-    return newest
+        runs.setdefault(owner.id, []).append(UnitRunStart(started, path, started_event))
+    for owner in snapshot.rows:
+        if owner.id in runs:
+            current_run = owner.run.path.name if isinstance(owner.run, staff.OpenRun) else ""
+            runs[owner.id].sort(key=lambda run: (run.path.stem == current_run, run.started, run.path.name), reverse=True)
+    return runs
 
 
 def run_is_finished(events: list[dict[str, object]]) -> bool:
@@ -642,51 +699,22 @@ def run_is_finished(events: list[dict[str, object]]) -> bool:
     return False
 
 
-def open_unit_runs(snapshot: staff.StaffSnapshot, *,
-                   read_run: RunEventsReader = read_work_events,
-                   newest: dict[staff.StaffId, NewestUnitRun] | None = None) -> dict[staff.StaffId, OpenUnitRun]:
-    """Read each unit's staff pointer and retain its open phases."""
-    result: dict[staff.StaffId, OpenUnitRun] = {}
-    for owner in snapshot.find(kind="unit"):
-        if newest is not None:
-            latest = newest.get(owner.id)
-            if latest is None:
-                continue
-            path = latest.path
-        else:
-            if not isinstance(owner.run, staff.OpenRun) or not unit_runs.run_is_open(owner.run.path):
-                continue
-            path = plan_history.run_events_path(owner.run.path)
-        events = read_run(path)
-        if run_is_finished(events):
-            continue
-        start = next((event for event in events if event.get("event_type") == "run_started"), dict[str, object]())
-        started = next((float(value) for value in (start.get("run_started_at"), start.get("timestamp_epoch"))
-                        if isinstance(value, int | float) and not isinstance(value, bool)), 0.0)
-        phases: dict[str, OpenPhaseHistory] = {}
-        current = ""
-        for event in events:
-            kind = event.get("event_type")
-            key = str(event.get("phase_instance_id") or event.get("phase_id") or current)
-            if kind == "phase_started":
-                current = key
-                phases[key] = OpenPhaseHistory(str(event.get("phase_id", "")), [event])
-            elif kind == "phase_finished":
-                _ = phases.pop(key, None)
-            elif key in phases:
-                phases[key].events.append(event)
-        previous = newest.get(owner.id) if newest is not None else None
-        if previous is not None and previous.path == path:
-            started = previous.started
-        if phases:
-            result[owner.id] = OpenUnitRun(started, path, tuple(
-                OpenRunPhase(phase.phase_id, display_cells.open_step(phase.events)) for phase in phases.values()))
-    return result
+class CheckpointRepositoryUnavailable(NamedTuple):
+    """The unit has no readable checkout or recorded merge destination."""
 
 
-def wait_text(found: waits_on.WaitState, land: land_queue.LandView, *, now: float, zone: ZoneInfo) -> str:
+class DependencyHistoryUnavailable(NamedTuple):
+    """The dependency history cannot prove which attempt is current."""
+
+
+DependencyState = waits_on.WaitState | CheckpointRepositoryUnavailable | DependencyHistoryUnavailable
+
+
+def wait_text(found: DependencyState, land: land_queue.LandView, *, now: float, zone: ZoneInfo) -> str:
     """Describe a dependency from the existing local records."""
     match found:
+        case waits_on.OnMain():
+            return "on main"
         case waits_on.PhaseSent(commit, wait):
             state = land_queue.land_state(land, commit)
             if (isinstance(wait, phase_waits.UnitWait)
@@ -696,14 +724,16 @@ def wait_text(found: waits_on.WaitState, land: land_queue.LandView, *, now: floa
         case waits_on.NotOnMain(commit):
             state = land_queue.land_state(land, commit)
             if isinstance(state, land_queue.NotInLine | land_queue.LineUnused):
-                return "absent from the local copy of main"
+                return "not on main yet"
             if isinstance(state, land_queue.InLine | land_queue.LandRunning):
                 return land_text(state, now=now, zone=zone)
-            return f"absent from the local copy of main; {land_text(state, now=now, zone=zone)}"
+            return f"not on main yet; {land_text(state, now=now, zone=zone)}"
         case waits_on.PhaseOpen():
             return "started"
         case waits_on.PhaseNotStarted():
             return "not started"
+        case CheckpointRepositoryUnavailable() | DependencyHistoryUnavailable():
+            return "merge evidence unavailable"
         case _:
             return "dependency not found locally"
 
@@ -713,30 +743,42 @@ def phase_reference(phase: str) -> str:
     return f"phase {phase}" if phase.isdecimal() else phase
 
 
-def dependency_text(reference: str, unit: str, *, title: str = "", merge: bool = False) -> str:
-    """Describe a dependency with its local ID or external unit and title."""
+def dependency_text(reference: str, unit: str, found: DependencyState, *, state: str,
+                    phase_ids: Sequence[str] = ()) -> str:
+    """Name a local or external dependency with its recorded short state."""
     owner, slash, phase = reference.partition("/")
-    action = " to merge" if merge else ""
+    hexadecimal = re.fullmatch(r"[0-9a-fA-F]{7,40}", reference) is not None
+    if reference not in phase_ids and (isinstance(found, waits_on.OnMain | waits_on.NotOnMain) or hexadecimal):
+        if hexadecimal and isinstance(found, waits_on.NotFound):
+            state = "not on main yet"
+        return f"After commit {reference[:9]}; {state}" if hexadecimal else f"After branch {reference}; {state}"
     if not slash or owner == unit:
         target = phase if slash else reference
-        return f"Waits for {phase_reference(target)}{action}"
-    if title:
-        return f"Waits for {owner}{action}: {title}"
-    return f"Waits for {owner} phase {phase}{action}"
+        return f"After {phase_reference(target)}; {state}"
+    return f"After {owner} phase {phase}; {state}"
 
 
-def queued_text(item: unit_queue.QueuedItem, found: waits_on.WaitState | None,
-                land: land_queue.LandView, *, now: float, zone: ZoneInfo, unit: str = "") -> WorkItem:
-    """Separate the queue name from its short dependency state."""
-    target, colon, title = item.text.partition(":")
-    work = capitalized(work_name(target.strip(), queue_title(title)) if colon else queue_title(item.text))
-    if not item.after or found is None or isinstance(found, waits_on.OnMain):
-        return WorkItem(work, "Ready")
+def dependency_state_text(reference: str, unit: str, found: DependencyState,
+                          land: land_queue.LandView, *, now: float, zone: ZoneInfo,
+                          phase_ids: Sequence[str] = ()) -> str:
+    """Use the shared dependency state and preserve any recorded merge hold."""
     if isinstance(found, waits_on.PhaseSent) and isinstance(found.wait, phase_waits.UnitWait):
         state = land_queue.land_state(land, found.commit)
         if isinstance(state, land_queue.NotInLine | land_queue.LineUnused):
-            return WorkItem(work, unit_wait_state(found.wait, now=now, zone=zone))
-    return WorkItem(work, dependency_text(item.after, unit, merge=True))
+            return unit_wait_state(found.wait, now=now, zone=zone)
+    return dependency_text(reference, unit, found, state=wait_text(found, land, now=now, zone=zone), phase_ids=phase_ids)
+
+
+def queued_text(item: unit_queue.QueuedItem, found: DependencyState | None,
+                land: land_queue.LandView, *, now: float, zone: ZoneInfo, unit: str = "",
+                phase_ids: Sequence[str] = ()) -> WorkItem:
+    """Separate the queue name from its short dependency state."""
+    target, colon, title = item.text.partition(":")
+    work = capitalized(work_name(target.strip(), queue_title(title)) if colon else queue_title(item.text))
+    if not item.after or isinstance(found, waits_on.OnMain):
+        return WorkItem(work, "Ready")
+    return WorkItem(work, dependency_state_text(item.after, unit, found if found is not None else waits_on.NotFound(),
+                                               land, now=now, zone=zone, phase_ids=phase_ids))
 
 
 class UnitWorkQueue(NamedTuple):
@@ -758,7 +800,15 @@ def read_work_queue(staff_id: staff.StaffId) -> UnitWorkQueue | UnreadableWorkQu
         return UnreadableWorkQueue()
 
 
-def fallback_plan(member: staff.StaffRow, run: NewestUnitRun, opened: OpenUnitRun | NoOpenUnitRun,
+def local_worktree_exists(tree: staff.PresentWorktree) -> bool:
+    """Confirm that the worktree folder exists on this machine."""
+    try:
+        return tree.machine == remote.local_machine() and tree.path.is_dir()
+    except OSError:
+        return False
+
+
+def fallback_plan(member: staff.StaffRow, run: UnitRunStart, open_ids: set[str],
                   record: object, *, read_plan: Callable[[Path], list[plan_history.PlanPhase]]) -> BoardPlanRecord:
     """Read unfinished plan headings against the newest run's open phases."""
     if not isinstance(member.worktree, staff.PresentWorktree):
@@ -772,10 +822,9 @@ def fallback_plan(member: staff.StaffRow, run: NewestUnitRun, opened: OpenUnitRu
     path = plan_history.resolve_plan_path(member.worktree.path, value)
     if isinstance(record, phase_table.PhaseRecord) and record.plan == path:
         return record_fields(record)
-    running = {phase.phase_id for phase in opened.phases} if isinstance(opened, OpenUnitRun) else set[str]()
     return {"plan": str(path), "phases": [
         {"phase": phase["id"], "title": phase["title"],
-         "status": "done" if phase["done"] else "running" if phase["id"] in running else "todo"}
+         "status": "done" if phase["done"] else "running" if phase["id"] in open_ids else "todo"}
         for phase in read_plan(path)]}
 
 
@@ -791,8 +840,7 @@ class TaskAttempt(NamedTuple):
     scope: str
     title: str
     instance: str
-    outcome: Literal["current", "stopped", "completed"]
-    finished: datetime | phase_table.PhaseNotFinished
+    outcome: Literal["current", "stopped", "completed", "dropped"]
     reason: str
 
 
@@ -815,7 +863,7 @@ def task_facts(record: object, events: Sequence[dict[str, object]]) -> UnitTaskF
         kind = event.get("event_type")
         if kind == "run_started":
             scope = str(event.get("project_plan_doc") or event.get("plan_doc") or "")
-        if kind not in ("phase_started", "phase_finished"):
+        if kind not in ("phase_started", "phase_finished", "phase_dropped"):
             continue
         instance = str(event.get("phase_instance_id") or event.get("phase_id") or "")
         previous = attempts.get(instance)
@@ -824,39 +872,28 @@ def task_facts(record: object, events: Sequence[dict[str, object]]) -> UnitTaskF
             continue
         title = str(event.get("phase_title") or (previous.title if previous is not None else ""))
         task_scope = str(event.get("plan_doc") or event.get("project_plan_doc") or scope)
-        at = event.get("timestamp_epoch")
-        finished = (datetime.fromtimestamp(at, UTC) if kind == "phase_finished" and isinstance(at, int | float)
-                    else phase_table.PhaseNotFinished())
-        outcome: Literal["current", "stopped", "completed"] = (
-            "current" if kind == "phase_started" else "completed" if event.get("status") == "completed" else "stopped")
-        attempts[instance] = TaskAttempt(phase, task_scope, title, instance, outcome, finished,
-                                        single_spaced(str(event.get("reason") or event.get("stop_reason") or "")))
+        outcome: Literal["current", "stopped", "completed", "dropped"] = (
+            "dropped" if kind == "phase_dropped" else "current" if kind == "phase_started"
+            else "completed" if event.get("status") == "completed" else "stopped")
+        attempts[instance] = TaskAttempt(phase, task_scope, title, instance, outcome,
+                                        single_spaced(str(event.get("reason") or "")))
     return UnitTaskFacts(source, rows, tuple(attempts.values()))
 
 
-def past_tasks(facts: UnitTaskFacts, *, zone: ZoneInfo) -> tuple[tuple[str, WorkItem], ...]:
-    """Resolve stopped attempts only through a later completion of the same scoped task."""
-    rows: list[tuple[str, WorkItem]] = []
+def past_tasks(facts: UnitTaskFacts) -> tuple[WorkItem, ...]:
+    """Retain stopped tasks unless a later completion has the same plan scope and phase ID."""
+    rows: list[WorkItem] = []
     shown: set[tuple[str, str]] = set()
     for index, attempt in enumerate(facts.attempts):
         key = (attempt.scope, attempt.phase)
         if attempt.outcome != "stopped" or key in shown:
             continue
+        if any((other.scope, other.phase) == key and other.outcome == "completed"
+               for other in facts.attempts[index + 1:]):
+            continue
         shown.add(key)
-        later = next((other for other in reversed(facts.attempts[index + 1:])
-                      if (other.scope, other.phase) == key and other.outcome == "completed"), None)
-        if later is not None:
-            owner = re.search(r"\bthe ([\w-]+) unit owns " + re.escape(attempt.phase) + r"\b", later.title)
-            if owner:
-                text = f"The {owner.group(1)} unit finished this work"
-            elif isinstance(later.finished, datetime):
-                text = "A later attempt finished on " + later.finished.astimezone(zone).strftime("%d %b").lstrip("0")
-            else:
-                text = "A later attempt finished; finish date not recorded"
-            rows.append(("Done", WorkItem(work_name(attempt.phase, attempt.title), text)))
-        else:
-            rows.append(("Stopped", WorkItem(work_name(attempt.phase, attempt.title),
-                                             "Stopped; " + (attempt.reason or "reason not recorded"))))
+        rows.append(WorkItem(work_name(attempt.phase, attempt.title),
+                             "Stopped; " + (attempt.reason or "reason not recorded")))
     return tuple(rows)
 
 
@@ -885,7 +922,7 @@ class TaskLine(NamedTuple):
 
     work: str
     state_text: str
-    kind: Literal["running", "waiting", "unit_wait", "unexplained", "result"]
+    kind: Literal["running", "own_wait", "waiting", "unit_wait", "unexplained", "result"]
 
 
 class ReadyNext(NamedTuple):
@@ -906,7 +943,7 @@ class NoNextWork(NamedTuple):
 
 
 class NextUnavailable(NamedTuple):
-    """The queue could not establish the next item."""
+    """The next item's state is unavailable."""
 
 
 class NoPlanNext(NamedTuple):
@@ -922,6 +959,7 @@ class NextWork(NamedTuple):
     first: ReadyNext | BlockedNext | NoNextWork | NextUnavailable
     wait_targets: frozenset[str]
     later: tuple[WorkItem, ...] = ()
+    plan_complete: bool = False
 
 
 class UnitBoardState(NamedTuple):
@@ -939,17 +977,26 @@ class UnitBoardState(NamedTuple):
     readable: bool
     workers_unavailable: bool
     no_workers: bool
-    past: tuple[tuple[str, WorkItem], ...] = ()
+    stopped: tuple[WorkItem, ...] = ()
     current_work: str = ""
+    owner: unit_lookup.UnitOwner = unit_lookup.ProvedAbsentUnit()
+    director_work_unknown: bool = False
+
+    @property
+    def nothing_to_do(self) -> bool:
+        """Readable sources show no current task, merge, hold, or next work."""
+        return (not isinstance(self.owner, unit_lookup.UnknownUnit) and not self.director_work_unknown and self.readable
+                and not self.has_open and not self.tasks and not self.merge.entries
+                and not self.held and isinstance(self.next_work.first, NoNextWork))
 
     @property
     def bucket(self) -> str:
-        if (any(task.kind == "running" for task in self.tasks)
+        if isinstance(self.owner, unit_lookup.UnknownUnit):
+            return "unknown"
+        if (any(task.kind in ("running", "own_wait") for task in self.tasks)
                 or self.busy and any(task.kind in ("unexplained", "result") for task in self.tasks)):
             return "working"
-        if self.held or (not self.busy and self.readable and not self.has_open and not self.merge.pending
-                         and not any(task.kind == "unit_wait" for task in self.tasks)
-                         and isinstance(self.next_work.first, NoNextWork)):
+        if (self.held and not self.director_work_unknown) or self.nothing_to_do:
             return "idle"
         if any(task.kind == "waiting" for task in self.tasks):
             return "waiting on other work"
@@ -966,9 +1013,15 @@ def capitalized(text: str) -> str:
 
 
 def queue_title(text: str) -> str:
-    """Keep a queue entry's title: drop its notes in parentheses and every clause after the first semicolon."""
-    without_notes = re.sub(r"\s*\([^()]*\)", "", text)
-    return single_spaced(without_notes.partition(";")[0]).rstrip(" ,.")
+    """Remove balanced notes and later clauses; preserve the entry when cleanup leaves no title."""
+    without_notes = text
+    while True:
+        cleaned = re.sub(r"\s*\([^()]*\)", "", without_notes)
+        if cleaned == without_notes:
+            break
+        without_notes = cleaned
+    title = single_spaced(without_notes.partition(";")[0]).rstrip(" ,.")
+    return title or single_spaced(text)
 
 
 def work_name(phase_id: str, title: str) -> str:
@@ -1068,7 +1121,17 @@ def finished_step_text(events: Sequence[dict[str, object]], *, now: float, zone:
     return f"{label} finished at {when}; director's next step not recorded"
 
 
-def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *,
+def resource_wait_task(work: str, wait: phase_waits.PhaseWait, *, unit: str,
+                       snapshot: staff.StaffSnapshot, now: float, zone: ZoneInfo) -> TaskLine:
+    """Count a resource held by the same unit as the unit's own work."""
+    own = False
+    if isinstance(wait.holder, phase_waits.NamedWaitHolder):
+        member = snapshot.by_member_reference(wait.holder.label)
+        own = (member.name if member is not None else wait.holder.label) == unit
+    return TaskLine(work, wait_state_text(wait, snapshot=snapshot, now=now, zone=zone), "own_wait" if own else "waiting")
+
+
+def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *, unit: str,
                 workers: tuple[census.CensusWorker, ...], snapshot: staff.StaffSnapshot,
                 now: float, zone: ZoneInfo) -> tuple[TaskLine, ...]:
     """Join the selected phase's passes, workers, activities, and waits."""
@@ -1093,7 +1156,7 @@ def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *
                         if wait.pass_instance_id and wait.pass_instance_id == event.get("pass_instance_id")]
         if worker_waits:
             for index, wait in worker_waits:
-                tasks.append(TaskLine(work, wait_state_text(wait, snapshot=snapshot, now=now, zone=zone), "waiting"))
+                tasks.append(resource_wait_task(work, wait, unit=unit, snapshot=snapshot, now=now, zone=zone))
                 used_waits.add(index)
             continue
         role = role_words(str(event.get("pass_kind", "")), worker.name)
@@ -1109,7 +1172,7 @@ def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *
             tasks.append(TaskLine(work, f"{role} runs it", "running"))
     for index, wait in enumerate(waits):
         if index not in used_waits:
-            tasks.append(TaskLine(work, wait_state_text(wait, snapshot=snapshot, now=now, zone=zone), "waiting"))
+            tasks.append(resource_wait_task(work, wait, unit=unit, snapshot=snapshot, now=now, zone=zone))
     activities = director_activities(instance)
     director_waits = any(not wait.pass_instance_id for wait in waits)
     if activities and not director_waits:
@@ -1129,34 +1192,15 @@ def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *
     return tuple(tasks)
 
 
-def shell_waits(view: CensusView | census.CensusFailed, unit: live_units.LiveUnit, *, now: float,
-                zone: ZoneInfo, snapshot: staff.StaffSnapshot, events: list[dict[str, object]],
-                phases: tuple[phase_table.OpenPhase, ...]) -> tuple[TaskLine, ...]:
-    """Describe the director's commands with their recorded resource waits."""
-    if isinstance(view, census.CensusFailed):
-        return ()
-    session_id = _unit_session(unit)
-    session = view.sessions.get(session_id) if session_id is not None else None
-    if session is None:
-        return ()
-    waits = [(phase, wait) for phase in phases for wait in phase_waits.phase_waits(events, phase.instance_id)
-             if not wait.pass_instance_id and (not wait.owner_session or wait.owner_session == session_id)]
-    if waits and session.shells:
-        return tuple(TaskLine(work_name(phase.phase, phase.title),
-                              wait_state_text(wait, snapshot=snapshot, now=now, zone=zone), "waiting")
-                     for phase, wait in waits)
-    return tuple(TaskLine(shell.name, "Runs; the director waits for its result", "running") for shell in session.shells)
-
-
 def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, open_ids: tuple[str, ...],
               read_plan: Callable[[Path], list[plan_history.PlanPhase]],
-              wait_state: Callable[[str], waits_on.WaitState], land: land_queue.LandView,
+              wait_state: Callable[[str], DependencyState], dependency_land: Callable[[str], land_queue.LandView],
               now: float, zone: ZoneInfo, unit_waits: Sequence[phase_waits.UnitWait] = (), unit: str = "",
-              dependency_title: Callable[[str], str] = lambda _: "",
               events: Sequence[dict[str, object]] = (), facts: UnitTaskFacts) -> NextWork:
     """Name every pending task from the cached plan, run, and queue."""
     fields = record_fields(record)
     rows = facts.plan_rows
+    phase_ids = tuple(dict.fromkeys((*open_ids, *(row.get("phase", "") for row in rows))))
     path = fields.get("plan", "")
     has_pending = any(row.get("status") not in ("done", "running", "open")
                       and row.get("phase") not in open_ids for row in rows)
@@ -1175,12 +1219,7 @@ def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, ope
                 continue
             queue_ids.add(target)
             found = wait_state(item.after) if item.after else None
-            entry = queued_text(item, found, land, now=now, zone=zone, unit=unit)
-            held_dependency = (isinstance(found, waits_on.PhaseSent) and isinstance(found.wait, phase_waits.UnitWait)
-                               and isinstance(land_queue.land_state(land, found.commit),
-                                              land_queue.NotInLine | land_queue.LineUnused))
-            if item.after and not isinstance(found, waits_on.OnMain) and not held_dependency:
-                entry = WorkItem(entry.work, dependency_text(item.after, unit, title=dependency_title(item.after), merge=True))
+            entry = queued_text(item, found, dependency_land(item.after), now=now, zone=zone, unit=unit, phase_ids=phase_ids)
             finished = finished_queue_activity(target, events)
             if finished:
                 when = event_time(finished, now=now, zone=zone)
@@ -1189,9 +1228,14 @@ def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, ope
                 targets.add(target)
                 entry = WorkItem(entry.work, unit_wait_state(waits[target], now=now, zone=zone))
             if not items:
-                first = (BlockedNext(unit_wait_reason(waits[target], target), waits[target]) if target in waits
-                         else BlockedNext(entry.state_text)
-                         if item.after and not isinstance(found, waits_on.OnMain) else ReadyNext(entry.work))
+                if target in waits:
+                    first = BlockedNext(unit_wait_reason(waits[target], target), waits[target])
+                elif isinstance(found, CheckpointRepositoryUnavailable | DependencyHistoryUnavailable):
+                    first = NextUnavailable()
+                elif item.after and not isinstance(found, waits_on.OnMain):
+                    first = BlockedNext(entry.state_text)
+                else:
+                    first = ReadyNext(entry.work)
             items.append(entry)
     pending: list[WorkItem] = []
     done = {row.get("phase") for row in rows if row.get("status") == "done"}
@@ -1200,12 +1244,23 @@ def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, ope
         if row.get("status") in ("done", "running", "open") or target in open_ids or target in queue_ids:
             continue
         text = "Not started"
+        unavailable_dependency = False
         detail = details.get(target)
         if detail is not None:
-            dependencies = [dependency for dependency in detail.get("depends_on", ()) if dependency not in done]
-            if dependencies:
-                text = "\n".join(dependency_text(dependency, unit, title=dependency_title(dependency))
-                                 for dependency in dependencies)
+            dependencies = dict.fromkeys(dependency.removeprefix(unit + "/")
+                                         for dependency in detail.get("depends_on", ()))
+            dependency_lines: list[str] = []
+            for dependency in dependencies:
+                if dependency in done:
+                    continue
+                reference = dependency if "/" in dependency else f"{unit}/{dependency}"
+                found = wait_state(reference)
+                unavailable_dependency |= isinstance(found, CheckpointRepositoryUnavailable | DependencyHistoryUnavailable)
+                if not isinstance(found, waits_on.OnMain):
+                    dependency_lines.append(dependency_state_text(dependency, unit, found, dependency_land(reference),
+                                                                  now=now, zone=zone, phase_ids=phase_ids))
+            if dependency_lines:
+                text = "\n".join(dependency_lines)
             elif condition := detail.get("waits_for", ""):
                 condition = re.sub(r"\([^)]*\bis met:[^)]*\)\s*", "", condition)
                 text = f"Waits for {condition.rstrip().rstrip('.')}"
@@ -1214,7 +1269,10 @@ def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, ope
             text = unit_wait_state(waits[target], now=now, zone=zone)
         work = work_name(target, row.get("title", ""))
         if not items and not pending:
-            first = BlockedNext(text, waits.get(target, phase_waits.NO_UNIT_WAIT)) if text != "Not started" else ReadyNext(work)
+            if unavailable_dependency and target not in waits:
+                first = NextUnavailable()
+            else:
+                first = BlockedNext(text, waits.get(target, phase_waits.NO_UNIT_WAIT)) if text != "Not started" else ReadyNext(work)
         pending.append(WorkItem(work, text))
     if isinstance(queue, UnreadableWorkQueue):
         first = NextUnavailable()
@@ -1223,7 +1281,7 @@ def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, ope
     if isinstance(queue, UnreadableWorkQueue):
         empty = "Queue unavailable; next task not recorded"
     return NextWork(tuple(items), pending[0] if pending else NoPlanNext(), empty, first,
-                    frozenset(targets), tuple(pending[1:]))
+                    frozenset(targets), tuple(pending[1:]), complete)
 
 
 
@@ -1253,7 +1311,7 @@ def item_rows(label: str, entries: Sequence[WorkItem | TaskLine], *, numbered: b
 
 
 def state_sentence(text: str) -> str:
-    """Join an entry's state lines into one State cell, so no row has an empty Work cell."""
+    """Join state lines in one task cell before the approved continuation wrap."""
     parts = [line.strip().rstrip(".") for line in text.splitlines() if line.strip()]
     return "; ".join(parts[:1] + [part[:1].lower() + part[1:] if part[1:2].islower() else part for part in parts[1:]])
 
@@ -1273,26 +1331,32 @@ def unit_block(state: UnitBoardState, *, columns: int | None) -> str:
             if line not in lines:
                 lines.append(line)
     current = [WorkItem(work, "\n".join(lines)) for work, lines in states.items()]
+    next_item = state.next_work
+    pending = list(next_item.queue)
+    if isinstance(next_item.plan, WorkItem):
+        pending.append(next_item.plan)
+    pending.extend(next_item.later)
+    if (not current and not state.workers_unavailable and pending
+            and isinstance(next_item.first, BlockedNext) and state.fallback == next_item.first.reason):
+        current.append(pending.pop(0))
+    if state.nothing_to_do:
+        text = "The plan is complete and the queue is empty" if next_item.plan_complete else "No plan or queued work"
+        current = [WorkItem("Nothing to do", text)]
     if not current and not state.workers_unavailable:
-        current.append(WorkItem("Not recorded", state.fallback))
+        current.append(WorkItem("Not recorded", "Director shell work cannot be verified"
+                                if state.director_work_unknown else state.fallback))
     if state.workers_unavailable:
         current.append(WorkItem("Not recorded", "Workers unavailable; who runs cannot be determined"))
     if state.no_workers:
         current.append(WorkItem("Not recorded", "Workers cannot start because no-worker mode is on"))
     rows = item_rows("Now", current[:1])
     rows.extend(item_rows("Also", current[1:]))
-    next_item = state.next_work
-    pending = list(next_item.queue)
-    if isinstance(next_item.plan, WorkItem):
-        pending.append(next_item.plan)
-    pending.extend(next_item.later)
     if pending:
         rows.extend(item_rows("Next", pending[:1]))
         rows.extend(item_rows("Later", pending[1:]))
-    else:
+    elif not state.nothing_to_do:
         rows.extend(item_rows("Next", (WorkItem("Not recorded", next_item.empty),)))
-    for label in ("Stopped", "Done"):
-        rows.extend((label, entry.work, entry.state_text) for kind, entry in state.past if kind == label)
+    rows.extend(("Stopped", entry.work, entry.state_text) for entry in state.stopped)
     headers, rows = display_cells.wrapped(("Item", "Work", "State"), rows, columns, keep=(0, 1, 2))
     lines = [f"**{state.name}**{machine} — {state.bucket}", "",
              "| " + " | ".join(display_cells.escaped(header) for header in headers) + " |",
@@ -1301,27 +1365,99 @@ def unit_block(state: UnitBoardState, *, columns: int | None) -> str:
     return "\n".join(lines)
 
 
+class RepositoryEvidence:
+    """One repository's merge records and cached checkpoint decisions for this render."""
+
+    def __init__(self, repository: Path) -> None:
+        self.repository: Path = repository
+        self.land: land_queue.LandView = land_queue.land_view(repository)
+        self.phase_merges: dict[tuple[str, str], waits_on.PhaseMerge] = waits_on.landed_phases(repository)
+        self.identities: frozenset[waits_on.CommitIdentity] = waits_on.main_commit_identities(repository)
+        self.main_states: dict[str, bool] = {}
+
+    def on_main(self, commit: str) -> bool:
+        """Share the ancestry and copied-checkpoint decision across all board uses."""
+        key = commit.lower()
+        if key not in self.main_states:
+            self.main_states[key] = (waits_on.on_main(self.repository, commit)
+                                     or waits_on.copied_on_main(self.repository, commit, self.identities))
+        return self.main_states[key]
+
+    def names_checkpoint(self, unit: str, phase: str, commit: str) -> bool:
+        merge = self.phase_merges.get((unit, phase))
+        return merge is not None and commit.lower().startswith(merge.checkpoint_commit.lower())
+
+
+def phase_dependency(events: list[dict[str, object]], phase: str) -> waits_on.PhaseSent | waits_on.PhaseOpen | waits_on.PhaseNotStarted:
+    """Read the checkpoint from the latest attempt of the phase."""
+    instance = next((event.get("phase_instance_id") for event in reversed(events)
+                     if event.get("event_type") == "phase_started" and event.get("phase_id") == phase), None)
+    if instance is None:
+        return waits_on.PhaseNotStarted()
+    attempt: list[dict[str, object]] = []
+    for event in events:
+        if event.get("phase_instance_id") == instance:
+            attempt.append(event)
+            if event.get("event_type") == "phase_finished" and event.get("status") == "completed":
+                break
+    sent = phase_sent_work(attempt)
+    if isinstance(sent, SentCommit):
+        hold = next((wait for wait in phase_waits.unit_waits(events) if wait.target == phase), phase_waits.NO_UNIT_WAIT)
+        return waits_on.PhaseSent(sent.commit, hold)
+    return waits_on.PhaseOpen(None)
+
+
 def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
           now: float | None = None, zone: ZoneInfo | None = None,
           snapshot: staff.StaffSnapshot | None = None, census_read: census.Census | census.CensusFailed,
-          columns: int | None = None) -> str:
+          columns: int | None = None, repository: Path = REPOSITORY) -> str:
     """Build each unit's state once for its status row, block and summary bucket."""
     snapshot = plan_history.staff_record() if snapshot is None else snapshot
-    now = plan_history.now_epoch() if now is None else now
+    now = pass_recorder.now_epoch() if now is None else now
     zone = user_zone() if zone is None else zone
     view = census_view(census_read)
-    land = land_queue.land_view(REPOSITORY)
-    events: dict[Path, list[dict[str, object]]] = {}
+    evidence: dict[Path, RepositoryEvidence] = {}
+
+    def repository_evidence(source: Path) -> RepositoryEvidence:
+        if source not in evidence:
+            evidence[source] = RepositoryEvidence(source)
+        return evidence[source]
+
+    current_evidence = repository_evidence(repository)
+    recorded_land = current_evidence.land._replace(carried_running=frozenset(), carried_line={})
+    results = {checkpoint_result_key(row): row for row in recorded_land.results.values()}
+    landed_checkpoints = {(row["unit"], row["phase"]): row["commit"] for row in results.values() if row["landed"]}
+    pending_results = {commit: row for commit, row in recorded_land.results.items() if not row["landed"]}
+    run_histories: dict[Path, plan_history.CompleteRunHistory | plan_history.IncompleteRunHistory] = {}
     plans: dict[Path, list[plan_history.PlanPhase]] = {}
-    plan_failures: dict[Path, str] = {}
+    plan_failures: dict[Path, OSError | UnicodeError] = {}
     queues: dict[staff.StaffId, UnitWorkQueue | UnreadableWorkQueue] = {}
-    wait_states: dict[str, waits_on.WaitState] = {}
-    main_states: dict[str, bool] = {}
+    wait_states: dict[tuple[Path | CheckpointRepositoryUnavailable, str], tuple[DependencyState, land_queue.LandView]] = {}
+    dependency_members = {row.name: row for row in staff.active(snapshot, "unit")}
+    unit_repositories: dict[staff.StaffId, Path | CheckpointRepositoryUnavailable] = {}
+    destination_repositories: dict[str, Path | CheckpointRepositoryUnavailable] = {}
+    common_directories: dict[Path, Path] = {}
+    try:
+        common_directories[git_files.locate(repository).common_dir] = repository
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+    def checkout_source(path: Path) -> Path | CheckpointRepositoryUnavailable:
+        if path == repository:
+            return repository
+        try:
+            checkout = git_files.locate(path)
+        except (OSError, ValueError, RuntimeError):
+            return CheckpointRepositoryUnavailable()
+        return common_directories.setdefault(checkout.common_dir, checkout.toplevel)
+
+    def read_history(path: Path) -> plan_history.CompleteRunHistory | plan_history.IncompleteRunHistory:
+        if path not in run_histories:
+            run_histories[path] = plan_history.read_run_history(path)
+        return run_histories[path]
 
     def read_run(path: Path) -> list[dict[str, object]]:
-        if path not in events:
-            events[path] = plan_history.read_run_events(path)
-        return events[path]
+        return read_history(path).events
 
     def read_plan(path: Path) -> list[plan_history.PlanPhase]:
         if path not in plans:
@@ -1329,7 +1465,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                 plans[path] = plan_history.plan_phases(path)
             except (OSError, UnicodeError) as error:
                 plans[path] = []
-                plan_failures[path] = str(error)
+                plan_failures[path] = error
         return plans[path]
 
     def read_queue(identity: staff.StaffId) -> UnitWorkQueue | UnreadableWorkQueue:
@@ -1337,35 +1473,102 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             queues[identity] = read_work_queue(identity)
         return queues[identity]
 
-    def wait_state(after: str) -> waits_on.WaitState:
-        if after not in wait_states:
-            wait_states[after] = waits_on.state(after, repo=REPOSITORY, snapshot=snapshot, read_run=read_run)
-        return wait_states[after]
+    def member_repository(member: staff.StaffRow) -> Path | CheckpointRepositoryUnavailable:
+        if member.id not in unit_repositories:
+            tree = member.worktree
+            unit_repositories[member.id] = (checkout_source(tree.path)
+                                            if isinstance(tree, staff.PresentWorktree) and local_worktree_exists(tree)
+                                            else CheckpointRepositoryUnavailable())
+        return unit_repositories[member.id]
 
-    def dependency_title(reference: str) -> str:
-        owner, slash, phase = reference.partition("/")
-        if not slash:
-            return ""
-        for row in plan_phase_rows(record_fields(records.get(owner))):
-            if row.get("phase") == phase and row.get("title"):
-                return row.get("title", "")
-        member = next((member for member in snapshot.rows if member.name == owner and member.kind == "unit"), None)
-        if member is not None and isinstance(member.run, staff.OpenRun):
-            history = events.get(plan_history.run_events_path(member.run.path), [])
-            for event in reversed(history):
-                if event.get("phase_id") == phase and event.get("phase_title"):
-                    return str(event["phase_title"])
-        return ""
+    def checkpoint_source(result: land_runs.LandResult | None,
+                          source: Path | CheckpointRepositoryUnavailable) -> Path | CheckpointRepositoryUnavailable:
+        if isinstance(source, Path) or result is None or not (destination := result.get("production")):
+            return source
+        if destination not in destination_repositories:
+            try:
+                destination_repositories[destination] = checkout_source(read_production(destination, record=snapshot).checkout)
+            except (OSError, ValueError, Refusal):
+                destination_repositories[destination] = CheckpointRepositoryUnavailable()
+        return destination_repositories[destination]
 
-    def on_main(commit: str) -> bool:
-        if commit not in main_states:
-            main_states[commit] = waits_on.on_main(REPOSITORY, commit)
-        return main_states[commit]
+    def checkpoint_merged(unit: str, phase: str, commit: str, source: Path | CheckpointRepositoryUnavailable) -> bool:
+        result = results.get((unit, phase, commit.lower()))
+        if result is not None and result["landed"]:
+            return True
+        source = checkpoint_source(result, source)
+        target = repository_evidence(source) if isinstance(source, Path) else current_evidence
+        return target.names_checkpoint(unit, phase, commit) or isinstance(source, Path) and target.on_main(commit)
 
-    unit_snapshot = staff.StaffSnapshot(tuple(unit.member for unit in units if isinstance(unit.member, staff.StaffRow)))
-    newest = newest_unit_runs(unit_snapshot)
-    runs = open_unit_runs(unit_snapshot, read_run=read_run, newest=newest)
+    def pending_land_at(source: Path | CheckpointRepositoryUnavailable) -> land_queue.LandView:
+        land = repository_evidence(source).land if isinstance(source, Path) else recorded_land
+        return land._replace(results=pending_results)
+
+    history = unit_run_history(snapshot)
+    newest = {unit_id: starts[0] for unit_id, starts in history.items()}
+
+    def latest_attempt(member: staff.StaffRow, phase: str) -> (
+            waits_on.PhaseSent | waits_on.PhaseOpen | waits_on.PhaseNotStarted | DependencyHistoryUnavailable):
+        starts = history.get(member.id, ())
+        if not starts:
+            return DependencyHistoryUnavailable() if isinstance(member.run, staff.OpenRun) else waits_on.PhaseNotStarted()
+        current = starts[0]
+        if isinstance(member.run, staff.OpenRun) and current.path != plan_history.run_events_path(member.run.path):
+            return DependencyHistoryUnavailable()
+        for run in starts:
+            if run.started > current.started:
+                continue
+            run_history = read_history(run.path)
+            if isinstance(run_history, plan_history.IncompleteRunHistory):
+                return DependencyHistoryUnavailable()
+            attempt = phase_dependency(run_history.events, phase)
+            if not isinstance(attempt, waits_on.PhaseNotStarted):
+                return attempt
+        return waits_on.PhaseNotStarted()
+
+    def dependency(after: str, source: Path | CheckpointRepositoryUnavailable) -> tuple[DependencyState, land_queue.LandView]:
+        unit_name, slash, phase = after.partition("/")
+        member = dependency_members.get(unit_name) if slash and phase else None
+        if member is not None:
+            source = member_repository(member)
+        key = (source, after)
+        if key not in wait_states:
+            land = recorded_land
+            found: DependencyState = source if isinstance(source, CheckpointRepositoryUnavailable) else waits_on.NotFound()
+            if member is not None:
+                observed = latest_attempt(member, phase)
+                found = observed
+                if isinstance(observed, waits_on.PhaseSent):
+                    commit = observed.commit
+                    if checkpoint_merged(unit_name, phase, commit, source):
+                        found = waits_on.OnMain(commit)
+                    else:
+                        result = results.get((unit_name, phase, commit.lower()))
+                        target = checkpoint_source(result, source)
+                        land = pending_land_at(target)
+                        if (isinstance(target, CheckpointRepositoryUnavailable)
+                                and isinstance(observed.wait, phase_waits.NoUnitWait)
+                                and isinstance(land_queue.land_state(land, commit), land_queue.NotInLine | land_queue.LineUnused)):
+                            found = target
+                elif isinstance(observed, waits_on.PhaseNotStarted):
+                    commit = landed_checkpoints.get((unit_name, phase), "")
+                    if not commit and isinstance(source, Path):
+                        named = repository_evidence(source).phase_merges.get((unit_name, phase))
+                        if named is not None:
+                            commit = named.checkpoint_commit
+                    if commit and checkpoint_merged(unit_name, phase, commit, source):
+                        found = waits_on.OnMain(commit)
+            elif isinstance(source, Path):
+                target = repository_evidence(source)
+                land = target.land
+                commit = waits_on.commit_of(source, after)
+                if commit:
+                    found = waits_on.OnMain(commit) if target.on_main(commit) else waits_on.NotOnMain(commit)
+            wait_states[key] = found, land
+        return wait_states[key]
+
     machines = display_cells.machine_column([unit.machine for unit in units])
+    owner_machine = remote.local_machine()
     no_workers = quota_state.no_worker_mode()
     states: list[UnitBoardState] = []
     table_rows: list[tuple[str, ...]] = []
@@ -1374,7 +1577,12 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         record = records.get(unit.unit)
         progress_record = record
         member = unit.member
-        status = census_status(view, unit)
+        source = member_repository(member) if isinstance(member, staff.StaffRow) else repository
+        unit_evidence = repository_evidence(source) if isinstance(source, Path) else current_evidence
+        repository_available = isinstance(source, Path)
+        land = unit_evidence.land if repository_available else recorded_land
+        on_main: Callable[[str], bool] = unit_evidence.on_main if repository_available else lambda _commit: False
+        status = director_status(unit)
         busy = status == "busy"
         run_events: list[dict[str, object]] = []
         phases: tuple[phase_table.OpenPhase, ...] = ()
@@ -1385,18 +1593,32 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             queue = read_queue(member.id)
             hold = hold_text(member, now=now, zone=zone)
             run = newest.get(member.id)
-            opened = runs.get(member.id, NoOpenUnitRun())
             if run is not None:
                 run_events = read_run(run.path)
+                open_phases: list[dict[str, object]] = []
+                if (isinstance(member.run, staff.OpenRun) and member.run.path.name == run.path.stem
+                        and not run_is_finished(run_events)):
+                    try:
+                        open_phases = recorder_state.read_open_phases(member.run.path)
+                    except ValueError as error:
+                        session_staff.report_anomaly(str(error))
                 planless = not plan_phase_rows(record_fields(record))
                 if planless:
-                    record = fallback_plan(member, run, opened, record, read_plan=read_plan)
+                    open_ids = {value for phase in open_phases if isinstance(value := phase.get("id"), str)}
+                    record = fallback_plan(member, run, open_ids, record, read_plan=read_plan)
                 plan_path = record_fields(record).get("plan", "")
                 if Path(plan_path) in plan_failures:
-                    record = {**record_fields(record), "unavailable": plan_failures[Path(plan_path)]}
-                if isinstance(opened, OpenUnitRun):
+                    error = plan_failures[Path(plan_path)]
+                    if (isinstance(error, FileNotFoundError) and isinstance(member.worktree, staff.PresentWorktree)
+                            and local_worktree_exists(member.worktree)):
+                        record = {"plan": plan_path}
+                    else:
+                        record = {**record_fields(record), "unavailable": str(error)}
+                if open_phases:
                     plan_path = record_fields(record).get("plan", "")
-                    built = phase_table.build_run(Path(plan_path), run_events)
+                    built = phase_table.build_run(
+                        Path(plan_path), run_events, open_instance_ids=recorder_state.open_instance_ids(open_phases),
+                    )
                     positions: dict[str, int] = {row.get("phase", ""): position
                                                  for position, row in enumerate(plan_phase_rows(record_fields(record)))}
                     phases = tuple(sorted((phase for phase in built.phases if isinstance(phase, phase_table.OpenPhase)),
@@ -1410,6 +1632,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         table_rows.extend(rows)
         show_plan_eta = show_plan_eta or plan_eta
         facts = task_facts(record, run_events)
+        latest_attempts = {attempt.phase: attempt for attempt in facts.attempts}
+        dropped = {phase for phase, attempt in latest_attempts.items() if attempt.outcome == "dropped"}
         titles = {row.get("phase", ""): row.get("title", "") for row in facts.plan_rows}
         for attempt in facts.attempts:
             if attempt.phase not in titles or not titles[attempt.phase]:
@@ -1417,31 +1641,52 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         owner = snapshot.parent_of(member) if isinstance(member, staff.StaffRow) else None
         production_name = owner.name if owner is not None else ""
         open_sent = {phase.phase: phase_sent_work([
-            event for event in run_events if event.get("phase_instance_id") == phase.instance_id]) for phase in phases}
-        waits = phase_waits.unit_waits(run_events)
-        done = completed_unit_phases(run_events) if waits else {}
+            event for event in run_events if event.get("phase_instance_id") == phase.instance_id])
+                     for phase in phases if phase.phase not in dropped}
+        waits = [wait for wait in phase_waits.unit_waits(run_events) if wait.target not in dropped]
+        done = {phase: sent for phase, sent in completed_unit_phases(run_events).items() if phase not in dropped}
+        merged_phases = {phase for phase, sent in (done | open_sent).items() if isinstance(sent, SentCommit)
+                         and checkpoint_merged(unit.unit, phase, sent.commit, source)}
+        open_sent.update((phase, sent) for phase, sent in done.items()
+                         if phase not in open_sent and phase not in merged_phases and isinstance(sent, SentCommit))
+        waits = [wait for wait in waits if wait.target not in merged_phases]
         for wait in waits:
-            if wait.target in done and wait.target not in open_sent:
+            if (wait.target in done and wait.target not in open_sent
+                    and not isinstance(done[wait.target], SentCommit)):
                 open_sent[wait.target] = done[wait.target]
+        destination_lands: dict[str, RecordedDestinationLand] = {}
+        if not repository_available:
+            for phase, sent in open_sent.items():
+                if phase in merged_phases or not isinstance(sent, SentCommit):
+                    continue
+                result = results.get((unit.unit, phase, sent.commit.lower()))
+                if result is not None and isinstance(target := checkpoint_source(result, source), Path):
+                    destination_lands[phase] = RecordedDestinationLand(result.get("production", ""), pending_land_at(target))
         merge = unit_lands(unit.unit, land, open_sent=open_sent, now=now, zone=zone, on_main=on_main,
                            unit_waits=waits, done_ids=tuple(done), phase_titles=tuple(titles.items()),
-                           production=production_name)
+                           production=production_name, merged_ids=frozenset(merged_phases), dropped_ids=dropped,
+                           repository_available=repository_available, destination_lands=destination_lands,
+                           checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source))
         open_ids = tuple(dict.fromkeys([*(phase.phase for phase in phases),
                                        *(attempt.phase for attempt in facts.attempts)]))
-        next_item = next_work(queue, record, open_ids=open_ids, read_plan=read_plan, wait_state=wait_state,
-                              land=land, now=now, zone=zone,
+        next_item = next_work(queue, record, open_ids=open_ids, read_plan=read_plan,
+                              wait_state=lambda after: dependency(after, source)[0],
+                              dependency_land=lambda after: dependency(after, source)[1], now=now, zone=zone,
                               unit_waits=tuple(wait for wait in waits if wait.target not in merge.wait_targets),
-                              unit=unit.unit, dependency_title=dependency_title, events=run_events, facts=facts)
+                              unit=unit.unit, events=run_events, facts=facts)
         tasks = tuple(task for phase in phases if isinstance(open_sent[phase.phase], NoSentWork)
-                      for task in phase_tasks(phase, run_events, workers=workers, snapshot=snapshot,
+                      for task in phase_tasks(phase, run_events, unit=unit.unit, workers=workers, snapshot=snapshot,
                                                now=now, zone=zone))
-        shells = shell_waits(view, unit, now=now, zone=zone, snapshot=snapshot, events=run_events, phases=phases)
-        # A shell and a phase can report the same resource wait.
-        tasks += tuple(task for task in shells if not any(existing.work == task.work
-                       and existing.state_text.startswith(task.state_text) for existing in tasks))
+        shells = _director_shells(view, unit, owner_machine)
+        shell_work_unproved = isinstance(shells, UnprovedDirectorShellWork)
+        if not shell_work_unproved:
+            tasks += tuple(TaskLine(shell.name.strip() or "Unnamed background command",
+                                    "Runs in the background", "running") for shell in shells)
         tasks += tuple(TaskLine(wait.target, unit_wait_state(wait, now=now, zone=zone), "unit_wait")
                        for wait in waits if wait.target not in merge.wait_targets | next_item.wait_targets)
-        fallback = hold or finished_step_text(run_events, now=now, zone=zone)
+        open_instances = {phase.instance_id for phase in phases}
+        open_events = [event for event in run_events if event.get("phase_instance_id") in open_instances]
+        fallback = hold or finished_step_text(open_events, now=now, zone=zone)
         if not hold and isinstance(next_item.first, BlockedNext):
             fallback = next_item.first.reason
         readable = (not isinstance(queue, UnreadableWorkQueue) and "unavailable" not in record_fields(record)
@@ -1451,7 +1696,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         current_work = work_name(current.phase, current.title) if current is not None else ""
         states.append(UnitBoardState(unit.unit, machines[index] if machines else "", tasks, next_item, merge,
                                      fallback, bool(hold), busy, bool(phases), readable,
-                                     isinstance(view, census.CensusFailed), no_workers, past_tasks(facts, zone=zone), current_work))
+                                     isinstance(view, census.CensusFailed), no_workers, past_tasks(facts), current_work,
+                                     owner=unit.owner, director_work_unknown=shell_work_unproved))
     buckets = ("working", "waiting to merge", "waiting on other work", "idle", "unknown")
     counts = {bucket: sum(state.bucket == bucket for state in states) for bucket in buckets}
     summary = " · ".join(f"{bucket} {counts[bucket]}" for bucket in buckets if bucket != "unknown" or counts[bucket])
@@ -1482,6 +1728,8 @@ def production_records(doc: Path) -> dict[str, object]:
                 if path not in plans:
                     try:
                         plans[path] = phase_table.build_plan(path, resolver=resolver)
+                    except phase_table.RemovedPlan as error:
+                        plans[path] = {"plan": str(path)} if local_worktree_exists(tree) else {"unavailable": str(error)}
                     except phase_table.NoPlan as error:
                         plans[path] = {"unavailable": str(error)}
                 records[member.name] = plans[path]
@@ -1524,8 +1772,13 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
     if not lines:
         return
     try:
-        target = conf.read("production").text("UNIT_ANOMALIES_TO")
-        done = subprocess.run(session_send.send_argv("--to", target, "--from", "unit_phases.py", "--text", "\n".join(lines),
+        settings = conf.read("production")
+        target = settings.text("UNIT_ANOMALIES_TO")
+        repeat_minutes = settings.number("units_anomaly_repeat_minutes")
+        message = "\n".join(lines)
+        key = "unit-anomalies:" + hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
+        done = subprocess.run(session_send.send_argv("--to", target, "--from", "unit_phases.py", "--text", message,
+                               "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
                                send_script=showrunners.SEND),
                               capture_output=True, text=True, check=False)
         if done.returncode:
@@ -1581,11 +1834,14 @@ def main(arguments: list[str], columns: int | None = None) -> int:
                         if isinstance(census_read, census.CensusFailed):
                             session_staff.report_anomaly(census_read.reason)
                         sections.append(table(product_units, records, zone=production.zone, census_read=census_read,
-                                              columns=columns))
+                                              columns=columns, repository=production.checkout))
                     if ticket_units:
                         from scripts.production import style_units
                         sections.append(style_units.table(ticket_units, records, doc=doc, ledger_paths=paths))
                     output = "\n\n".join(sections)
+        except recorder_state.OldRecorderState as error:
+            print(str(error), file=sys.stderr)
+            return 1
         except (OSError, ValueError, Refusal) as error:
             print(f"unit_phases: {error}", file=sys.stderr)
             return 1

@@ -13,13 +13,13 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.lib import build_folders
 from scripts.direct import plan_history
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, unit_runs
@@ -27,6 +27,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.production import session_staff, staff
 from scripts.production.production_doc import Refusal, production_field
 from scripts.review_links import change_page, review_link
+from scripts.review_links import staff_names
 
 MANIFEST = ".review-link-branches.json"
 PAGE_NAME = "branches.html"
@@ -438,6 +439,7 @@ def render_date(value: str, date_class: str) -> str:
 
 
 def render(page: BranchPage) -> bytes:
+    names = staff_names.read()
     unit_rows: list[str] = []
     unowned_rows: list[str] = []
     for row in page.rows:
@@ -446,7 +448,7 @@ def render(page: BranchPage) -> bytes:
         if isinstance(row, MergedUnitBranch):
             unit_status = (f"active, now on branch {html.escape(row.unit_status.branch)}"
                            if isinstance(row.unit_status, ActiveUnitBranch) else "not active")
-            owner = f"Unit: {html.escape(row.unit)} — {unit_status}\n"
+            owner = f"Unit: {names.html(row.unit)} — {unit_status}\n"
         rows = unit_rows if isinstance(row, MergedUnitBranch) else unowned_rows
         dates_in_order = datetime.fromisoformat(row.commit_date) <= datetime.fromisoformat(row.merge_date)
         date_class = "date-in-order" if dates_in_order else "date-out-of-order"
@@ -535,7 +537,7 @@ def publish(repository: Path) -> str:
 def publish_for(repository: Path, publisher: staff.StaffId) -> PublishedBranchPage:
     listing = list_branches(repository, staff.snapshot(), history_roots())
     root = review_link.review_root()
-    with tempfile.TemporaryDirectory(prefix="review-branches-") as temporary:
+    with build_folders.tool_folder("review-branches") as temporary:
         page = BranchPage(repository.resolve(), listing.rows, secrets.token_urlsafe(), publisher,
                           Path(temporary), listing.unowned_total)
         source = Path(temporary) / PAGE_NAME

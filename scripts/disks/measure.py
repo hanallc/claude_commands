@@ -1,7 +1,8 @@
 """Measure each configured drive into the Disks page data file.
 
 One measure at a time: a second call while a measure runs exits at once.
-Each drive's `du` runs at the lowest CPU and disk priority under a memory cap.
+Each drive's dust walk runs at the lowest CPU priority under a memory cap.
+The drives run at the same time.
 """
 from __future__ import annotations
 
@@ -9,22 +10,24 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePath
 from typing import NotRequired, TypedDict, cast
 
 from scripts.buildlog import disk, filesystem
 from scripts.disks import disks_page
 from scripts.disks.disks_page import DATA_FILE, LOCK_FILE
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 
-# du exits 1 when it cannot read some folders; the folders it read are still valid.
-DU_PARTIAL_EXIT = 1
 LOCK_BUSY_EXIT = 3
 MOUNT_TABLE = Path("/proc/self/mountinfo")
 # The mount table writes a space, a tab, a newline and a backslash in a path as an octal escape.
@@ -49,7 +52,9 @@ class Drive(TypedDict):
 
 
 class DisksData(TypedDict):
+    generation: NotRequired[int]
     measured_at: float
+    render_seconds: float
     keep_bytes: int
     drives: list[Drive]
 
@@ -64,7 +69,9 @@ class Mount:
 
 
 def read_mounts(table: Path = MOUNT_TABLE) -> tuple[Mount, ...]:
-    """This machine's mounts in mount order, or none where the system has no mount table, as on the Mac."""
+    """Read the mounts in mount order from the Linux table or a supplied file."""
+    if sys.platform != "linux" and table == MOUNT_TABLE:
+        return ()
     try:
         lines = table.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -78,7 +85,7 @@ def read_mounts(table: Path = MOUNT_TABLE) -> tuple[Mount, ...]:
 
 def drive_path(path: PurePath, mounts: Sequence[Mount]) -> PurePath:
     """Where the measure finds a path. A path under a mount of a subfolder, such as /session on natedev,
-    is measured under the mount of its whole file system, such as /build/session."""
+    is measured under the mount of its whole file system, such as /home/natepiano/session."""
     # The last mount at a point covers the earlier ones.
     holding = max(((len(mount.point.parts), index, mount) for index, mount in enumerate(mounts)
                    if mount.point == path or mount.point in path.parents), default=None)
@@ -126,35 +133,50 @@ class MeasureSettings:
     memory_max: str
     timeout_seconds: int
     output_folder: Path
+    max_depth: int
+    max_lines: int
 
 
 def read_settings() -> MeasureSettings:
     settings = conf.read("disks")
     return MeasureSettings(settings.words("drives"), settings.whole("measure.keep_bytes"),
                            settings.text("measure.memory_max"), settings.whole("measure.timeout_seconds"),
-                           Path(os.path.expanduser(settings.text("output_folder"))))
+                           Path(os.path.expanduser(settings.text("output_folder"))),
+                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"))
 
 
 Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
 
 
 def run_command(argv: Sequence[str], timeout_seconds: int) -> subprocess.CompletedProcess[str]:
+    if shutil.which("dust") is None:
+        raise FileNotFoundError("dust is not on PATH")
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_seconds, check=False)
 
 
-def du_command(mount: str, settings: MeasureSettings) -> list[str]:
-    """du on one filesystem, at idle disk priority and the lowest CPU priority, inside a memory-capped scope."""
-    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={settings.memory_max}", "--",
-            "nice", "-n", "19", "ionice", "-c3",
-            "du", "-x", "-B1", f"--threshold={settings.keep_bytes}", mount]
+def dust_command(mount: str, settings: MeasureSettings) -> list[str]:
+    """Walk one filesystem with dust under a memory cap at the lowest CPU priority."""
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            *process_stop.scope_slice_args(), "-p", f"MemoryMax={settings.memory_max}", "--",
+            "nice", "-n", "19", "dust", "-x", "-D", "-j", "-P", "-o", "b",
+            "-z", str(settings.keep_bytes - 1),  # Dust keeps sizes above this value, so include the floor.
+            "-d", str(settings.max_depth), "-n", str(settings.max_lines),
+            "--config", str(Path(__file__).with_name("dust.toml")), mount]
 
 
-def parse_du(output: str) -> dict[str, int]:
+class DustFolder(TypedDict):
+    name: str
+    size: str
+    children: list[DustFolder]
+
+
+def parse_dust(output: str) -> dict[str, int]:
     sizes: dict[str, int] = {}
-    for line in output.splitlines():
-        size, separator, path = line.partition("\t")
-        if separator and size.isdigit():
-            sizes[os.path.normpath(path)] = int(size)
+    pending = [cast(DustFolder, json.loads(output))]
+    while pending:
+        folder = pending.pop()
+        sizes[os.path.normpath(folder["name"])] = int(folder["size"].removesuffix("B"))
+        pending.extend(folder["children"])
     return sizes
 
 
@@ -224,40 +246,92 @@ def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int |
     drive["used"], drive["free"] = usage.used, usage.free
     drive["floor"] = floors.get(device)
     try:
-        result = runner(du_command(mount, settings), settings.timeout_seconds)
+        result = runner(dust_command(mount, settings), settings.timeout_seconds)
     except subprocess.TimeoutExpired:
         drive["error"] = f"the measure stopped after {settings.timeout_seconds} seconds"
         return drive
     except OSError as error:
         drive["error"] = f"the measure did not start: {error}"
         return drive
-    sizes = parse_du(result.stdout)
-    if result.returncode not in (0, DU_PARTIAL_EXIT) or not sizes:
+    if result.returncode != 0 or not result.stdout.strip():
         last = (result.stderr.strip().splitlines() or ["no output"])[-1]
-        drive["error"] = f"du exited {result.returncode}: {last}"
+        drive["error"] = f"dust exited {result.returncode}: {last}"
         return drive
+    sizes = parse_dust(result.stdout)
     drive["tree"] = folder_tree(mount, sizes, settings.keep_bytes)
     return drive
 
 
+@dataclass(frozen=True)
+class MeasureReservation:
+    generation: int
+    lock: file_lock.ExclusiveLock
+
+
+class TimerMeasure(Enum):
+    REQUEST = "request"
+
+
 def measure(settings: MeasureSettings, runner: Runner = run_command,
-            floors: Callable[[Sequence[str]], dict[int, int | None]] = drive_floors) -> int:
+            floors: Callable[[Sequence[str]], dict[int, int | None]] = drive_floors,
+            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST) -> int:
     settings.output_folder.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(settings.output_folder / LOCK_FILE, wait=False) as lock:
-        if lock is file_lock.LockResult.BUSY:
-            print("a measure is already running")
-            return LOCK_BUSY_EXIT
+    active = settings.output_folder / disks_page.ACTIVE_FILE
+    coordination = settings.output_folder / disks_page.COORD_FILE
+    if isinstance(reservation, TimerMeasure):
+        with file_lock.exclusive(coordination):
+            lock = file_lock.take_exclusive(settings.output_folder / LOCK_FILE)
+            if lock is file_lock.LockResult.BUSY:
+                print("a measure is already running")
+                return LOCK_BUSY_EXIT
+            try:
+                generation = disks_page.published_generation(settings.output_folder) + 1
+                write_text_atomic(active, str(generation) + "\n", new_file_mode=0o644)
+            except BaseException:
+                lock.release()
+                raise
+            reservation = MeasureReservation(generation, lock)
+    data: DisksData = {"generation": reservation.generation, "measured_at": 0.0, "render_seconds": 0.0,
+                       "keep_bytes": settings.keep_bytes, "drives": []}
+    complete = False
+    try:
+        started = time.perf_counter()
         found = floors(settings.drives)
-        data: DisksData = {"measured_at": time.time(), "keep_bytes": settings.keep_bytes,
-                           "drives": [measure_drive(mount, settings, found, runner) for mount in settings.drives]}
-        write_text_atomic(settings.output_folder / DATA_FILE, json.dumps(data) + "\n", new_file_mode=0o644)
+        with ThreadPoolExecutor(max_workers=len(settings.drives)) as pool:
+            drives = [pool.submit(measure_drive, mount, settings, found, runner) for mount in settings.drives]
+            data["drives"] = [drive.result() for drive in drives]
+        data["render_seconds"] = time.perf_counter() - started
+        complete = True
+    finally:
+        with file_lock.exclusive(coordination):
+            try:
+                if complete:
+                    data["measured_at"] = time.time()
+                    write_text_atomic(settings.output_folder / DATA_FILE, json.dumps(data) + "\n", new_file_mode=0o644)
+            finally:
+                try:
+                    active.unlink(missing_ok=True)
+                finally:
+                    reservation.lock.release()
     print(f"measured {len(settings.drives)} drives on {socket.gethostname()}")
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    _ = argparse.ArgumentParser(description=__doc__).parse_args(argv)
-    return measure(read_settings())
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument("--generation", type=int, default=0)
+    _ = parser.add_argument("--lock-fd", type=int, default=-1)
+    args = parser.parse_args(argv, namespace=MeasureArguments())
+    if args.generation == 0 and args.lock_fd == -1:
+        return measure(read_settings())
+    if args.generation <= 0 or args.lock_fd < 0:
+        parser.error("--generation and --lock-fd must specify one reservation")
+    return measure(read_settings(), reservation=MeasureReservation(args.generation, file_lock.ExclusiveLock(args.lock_fd)))
+
+
+class MeasureArguments(argparse.Namespace):
+    generation: int = 0
+    lock_fd: int = -1
 
 
 if __name__ == "__main__":

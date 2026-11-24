@@ -9,13 +9,16 @@ import socket
 import subprocess
 import sys
 import tomllib
+from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 from unittest.mock import patch
 
 from scripts.lib import atomic_file, conf, git_exclude
+from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_exclude import ExcludeRefused
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, unit_config as config
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.agents import remote
@@ -26,6 +29,16 @@ from scripts.production.unit_config_format_test_support import (
 
 
 class UnitPortSelectionTests(StaffTestCase):
+    def test_default_port_refuses_a_reversed_range(self) -> None:
+        atomic_file.write_text_atomic(self.root / "Cargo.toml", '[package]\nname = "hana"\n')
+        settings = self.root / "production.conf"
+        _ = write_config_fixture(settings, "unit_port_first=15789\nunit_port_last=15720\n")
+        settings_read = conf.read(settings)
+        with patch.object(conf, "read", return_value=settings_read):
+            with self.assertRaises(config.ConfigRefused) as refused:
+                _ = config.default_port(self.root, config.NoAppPort())
+        self.assertEqual(str(refused.exception), "unit_port_first (15789) must be at most unit_port_last (15720)")
+
     def test_port_range_excludes_recorded_reserved_and_bound_ports(self) -> None:
         atomic_file.write_text_atomic(self.root / "Cargo.toml", '[package]\nname = "hana"\n')
         peer = self.root / "peer"
@@ -38,9 +51,9 @@ class UnitPortSelectionTests(StaffTestCase):
                 held.bind(("127.0.0.1", 0))
                 number = cast(tuple[str, int], held.getsockname())[1]
                 settings = self.root / "production.conf"
-                atomic_file.write_text_atomic(settings, f"# whole: 1..\nunit_port_first={number}\n# whole: 1..\nunit_port_last={number}\n"
-                    + f"# whole: 1..\nmac_run_port={number if cause == 'mac' else 1}\n"
-                    + f"# whole: 1..\nsmoke_port={number if cause == 'smoke' else 2}\n")
+                _ = write_config_fixture(settings, f"unit_port_first={number}\nunit_port_last={number}\n"
+                    + f"mac_run_port={number if cause == 'mac' else 1}\n"
+                    + f"smoke_port={number if cause == 'smoke' else 2}\n")
                 atomic_file.write_text_atomic(peer / ".unit.toml", 'plan = "plan.md"\nresponsibilities = []\n'
                     + (f"port = {number}\n" if cause == "recorded" else ""))
                 if cause not in ("bound", "full"):
@@ -210,7 +223,7 @@ class UnitPortRepairTests(UnitConfigFixture):
                             raise OSError("stopped at port publication")
                         real_replace(temporary, destination)
 
-                    with patch.object(os, "replace", side_effect=interrupt):
+                    with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=interrupt):
                         with self.assertRaisesRegex(OSError, "stopped at port publication"):
                             _ = config.repair_port(target, original.port, settled)
                     actual = config.read_parked(self.unit) if parked else config.read(self.worktree)
@@ -572,8 +585,31 @@ class UnitConfigTests(UnitConfigFixture):
         row = staff.snapshot().by_id(self.unit)
         assert row is not None
         _ = staff.set_worktree(row.id, staff.RemovedWorktree("natedev", removed), expected=row.worktree)
+        tools = self.root / "lease-taplo"
+        tools.mkdir()
+        log = self.root / "taplo-lease"
+        write_python_tool(tools / "taplo", """import fcntl, os, sys
+from pathlib import Path
+from scripts.lib import build_folders
+folder = Path.cwd()
+lock = folder.with_name(folder.name + ".lock").stat()
+inherited = []
+for entry in Path("/dev/fd").iterdir():
+    try:
+        if os.path.samestat(os.fstat(int(entry.name)), lock):
+            inherited.append(int(entry.name))
+    except OSError:
+        pass
+assert inherited, "The Taplo child has no folder lease"
+fcntl.flock(inherited[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+Path(""" + repr(str(log)) + """).write_text(build_folders.build_folder_state(folder))
+os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
+""")
         value = replace(self.config(), retired=self.retirement())
-        _ = config.write_parked(self.unit, value)
+        with patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
+                                     "TMPDIR": str(self.root)}):
+            _ = config.write_parked(self.unit, value)
+        self.assertEqual(log.read_text(), "held")
         result = check_format(binary, self.parked, self.worktree, defaults=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(config.read_parked(self.unit), value)
@@ -714,7 +750,7 @@ class UnitConfigTests(UnitConfigFixture):
                         _ = temporary.write_text(temporary.read_text().replace("8123", "8126"))
                     real_replace(temporary, path)
 
-                with patch.object(os, "replace", side_effect=corrupt_publication):
+                with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=corrupt_publication):
                     with self.assertRaises(config.ConfigRefused) as caught:
                         if destination == self.parked:
                             _ = config.park(self.unit, self.worktree, self.retirement())
@@ -774,7 +810,7 @@ class UnitConfigTests(UnitConfigFixture):
                         raise OSError("stopped at parked publication")
                     real_replace(temporary, destination)
 
-                with patch.object(os, "replace", side_effect=interrupt):
+                with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=interrupt):
                     with self.assertRaisesRegex(OSError, "stopped at parked publication"):
                         _ = config.park(self.unit, self.worktree, self.retirement())
                 self.assertEqual(self.source.read_bytes(), source)
@@ -803,7 +839,7 @@ class UnitConfigTests(UnitConfigFixture):
                         raise OSError("stopped at worktree publication")
                     real_replace(temporary, destination)
 
-                with patch.object(os, "replace", side_effect=interrupt):
+                with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=interrupt):
                     with self.assertRaisesRegex(OSError, "stopped at worktree publication"):
                         config.restore(self.unit, self.worktree)
                 self.assertEqual((self.parked.read_bytes(), self.parked.stat().st_mtime_ns), saved)
@@ -851,7 +887,7 @@ class UnitConfigTests(UnitConfigFixture):
         _ = config.write(self.worktree, self.config())
         before = self.file_versions()
         updated = replace(self.config(), port=config.AppPort(8125))
-        with patch.object(os, "replace", side_effect=OSError("stopped before replace")):
+        with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=OSError("stopped before replace")):
             with self.assertRaisesRegex(OSError, "stopped before replace"):
                 _ = config.write(self.worktree, updated)
         self.assertEqual(self.file_versions(), before)

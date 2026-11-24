@@ -4,7 +4,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Generator
 import os
+import errno
 import fcntl
+import io
 import json
 import select
 import signal
@@ -15,15 +17,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from typing import Never, cast, override
 from unittest import mock
-from contextlib import contextmanager
-from typing import ContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
 
-from scripts.lib import build_folders as folders, conf, copy_record, scratch, unit_runs, process_group
-from scripts.lint.memory_test_support import config_environment
+from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
+from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, config_environment, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 
 
 def _release_folder(path: Path) -> None:
@@ -31,24 +34,808 @@ def _release_folder(path: Path) -> None:
     release(path)
 
 
+class FolderFormTests(unittest.TestCase):
+    root: Path = Path()
+    config: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.config = self.root / "build_folders.conf"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(self.root),
+            "HOME": str(self.root),
+            copy_record.ROOT_ENV: str(self.root / "scratch"),
+            copy_record.COPIES_ENV: str(self.root / "legacy-workspaces"),
+            scratch.HOLDS_ENV: str(self.root / "holds.json"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        })))
+        _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
+        self.write_config()
+        _ = (self.root / "copies.conf").write_text("# range: 5e-324..\ngit_timeout_seconds=10\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "COPIES_CONFIG": str(self.root / "copies.conf"),
+        })))
+
+    def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
+        _ = self.config.write_text(
+            "roots.workspace=~/worktrees\nroots.build=~/build\n"
+            + f"roots.build.natedev=~/{machine_root}\nrepo_word.claude_commands={alias}\n"
+            + "# whole: 1..\nfolders.unused_days=2\n# range: 0..60\nlocks.probe_wait_seconds=0.25\n"
+            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n",
+            encoding="utf-8",
+        )
+
+    def set_origin(self, url: str) -> None:
+        _ = subprocess.run(
+            ["git", "-C", str(self.root), "config", "remote.origin.url", url],
+            check=True, capture_output=True, timeout=10,
+        )
+
+    def init_repository(self) -> None:
+        _ = subprocess.run(
+            ["git", "init", "-q", str(self.root)], check=True, capture_output=True, timeout=10,
+        )
+
+    def test_repo_word_reads_the_origin_and_current_alias(self) -> None:
+        self.init_repository()
+        for url, word in (
+            ("https://example.invalid/example/hana.git", "hana"),
+            ("ssh://git@example.invalid:2222/example/bevy_brp.git/", "bevy_brp"),
+            ("git@example.invalid:project.git", "project"),
+            ("git@[::1]:example/cargo-liner.git", "cargo-liner"),
+            ("file:///source/local.git", "local"),
+            ("/source/repo.with.dots.git", "repo.with.dots"),
+        ):
+            with self.subTest(url=url):
+                self.set_origin(url)
+                self.assertEqual(folders.repo_word(self.root), word)
+        self.set_origin("git@example.invalid:tools/claude_commands.git")
+        self.assertEqual(folders.repo_word(self.root), "claude")
+        self.write_config(alias="tools")
+        self.assertEqual(folders.repo_word(self.root), "tools")
+
+    def test_repo_word_refuses_missing_or_invalid_names(self) -> None:
+        self.init_repository()
+        with self.assertRaises(folders.InvalidFolderForm):
+            _ = folders.repo_word(self.root)
+        self.set_origin("https://example.invalid/")
+        with self.assertRaises(folders.InvalidFolderForm):
+            _ = folders.repo_word(self.root)
+        self.set_origin("https://example.invalid/claude_commands.git")
+        self.write_config(alias="../tools")
+        with self.assertRaises(folders.InvalidFolderForm):
+            _ = folders.repo_word(self.root)
+
+    def test_repo_word_uses_the_configured_git_timeout(self) -> None:
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout="git@example.invalid:team/widget.git\n")) as git:
+            self.assertEqual(folders.repo_word(self.root), "widget")
+        self.assertEqual(git.call_args.kwargs["timeout"], 10)
+
+    def test_held_copy_reports_kernel_identity_and_missing_or_partial_lease(self) -> None:
+        from scripts.lib import build_slots, process_start
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/claude_commands.git")
+        _ = subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "first"],
+                           check=True, capture_output=True, timeout=10)
+        with build_slots.take_copy(self.root, "HEAD", showrunner="tools", unit="proof",
+                                   work="test", purpose="test all") as copied:
+            self.assertEqual(copied.path, folders.copy_path("claude", "proof", 1))
+            lease, = folders.held_folder_leases()
+            self.assertIsInstance(lease, folders.KnownFolderLease)
+            assert isinstance(lease, folders.KnownFolderLease)
+            self.assertEqual(lease.pid, os.getpid())
+            started = process_start.process_start(lease.pid)
+            self.assertIsInstance(started, process_start.Started)
+            assert isinstance(started, process_start.Started)
+            self.assertEqual(lease.process_start, started.start)
+            self.assertEqual(lease.repository, "claude")
+            self.assertEqual(lease.unit, "proof")
+            self.assertLessEqual(lease.start_time, lease.last_use)
+            sidecar = folders.lease_path(copied.path)
+            saved = sidecar.read_text()
+            try:
+                sidecar.unlink()
+                self.assertEqual([type(row) for row in folders.held_folder_leases()], [folders.UnknownFolderLease])
+                _ = sidecar.write_text('{"pid": 1}\n')
+                self.assertEqual([type(row) for row in folders.held_folder_leases()], [folders.UnknownFolderLease])
+            finally:
+                _ = sidecar.write_text(saved)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+
+    def test_free_copy_with_a_damaged_lease_is_unknown(self) -> None:
+        from scripts.lib import build_slots
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = (self.root / "source.txt").write_text("source")
+        revision = commit_repository(self.root, "source", "source.txt")
+        with build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                   work="test", purpose="test hold") as copy:
+            lease = folders.lease_path(copy.path)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+        lease.unlink()
+        for fields in ("", "{invalid", '{"pid": 1}'):
+            with self.subTest(fields=fields):
+                if fields:
+                    _ = lease.write_text(fields)
+                with mock.patch.object(folders, "_settings", wraps=cast(Callable[[], conf.ConfigRead], getattr(folders, "_settings"))) as settings:
+                    state, = folders.held_folder_leases()
+                self.assertIsInstance(state, folders.UnknownFolderLease)
+                self.assertEqual(state.path, copy.path)
+                settings.assert_called_once()
+
+    def test_reuse_retains_a_copy_with_a_changed_git_back_pointer(self) -> None:
+        from scripts.lib import build_slots
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = (self.root / "source.txt").write_text("source")
+        revision = commit_repository(self.root, "source", "source.txt")
+
+        def take() -> AbstractContextManager[build_slots.LeasedCopy]:
+            return build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                         work="test", purpose="test reuse")
+
+        with take() as first:
+            git = git_files.at(first.path).git_dir
+        pointer = git / "gitdir"
+        _ = pointer.write_text(str(self.root / ".git") + "\n")
+        index_lock = git / "index.lock"
+        index_lock.touch()
+        with take() as second:
+            self.assertEqual(second.number, 2)
+        self.assertTrue(first.path.exists())
+        self.assertTrue(index_lock.exists())
+
+    def test_interrupted_preparation_keeps_the_copy_eligible_for_expiry(self) -> None:
+        from scripts.lib import build_slots
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = write_config_fixture(self.root / "scratch.conf", "repo_depth=3\n")
+        _ = (self.root / "source.txt").write_text("source")
+        revision = commit_repository(self.root, "source", "source.txt")
+
+        def take(unit: str) -> AbstractContextManager[build_slots.LeasedCopy]:
+            return build_slots.take_copy(self.root, revision, showrunner="tools", unit=unit,
+                                         work="test", purpose="test preparation")
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                unit = "existing" if existing else "new"
+                path = folders.copy_path("widget", unit, 1)
+                if existing:
+                    with take(unit) as first:
+                        self.assertEqual(first.path, path)
+                    module, name = build_slots, "_exclude_slot_target"
+                else:
+                    module, name = folders, "_copy_identity_fields"
+                before = folders.numbered_copy_record(path)
+                failure = mock.patch.object(module, name, side_effect=OSError("interrupted"))
+                with failure, self.assertRaisesRegex(OSError, "interrupted"), take(unit):
+                    self.fail("the interrupted copy was ready")
+                fields = folders.folder_lease_fields(path)
+                self.assertIs(fields["ready"], False)
+                source = folders.numbered_copy_record(path)
+                self.assertIsInstance(source, folders.NumberedCopySource)
+                if existing:
+                    self.assertEqual(before, source)
+                else:
+                    self.assertNotIn("git_directory", fields)
+                    self.assertFalse((path / folders.COPY_USE_STAMP).exists())
+                with folders.numbered_copy_use_lease(path) as unreadied:
+                    self.assertIsInstance(unreadied, folders.NumberedCopyUseRefused)
+                self.assertTrue(folders.expired_folder(path, cutoff=time.time() + 1))
+                self.assertTrue(path.exists())
+
+    def test_sweep_retains_a_nested_mount_or_unreadable_table(self) -> None:
+        from scripts.lint import sweep
+
+        path = folders.main_output_path("widget")
+        nested = path / "mount with spaces"
+        nested.mkdir(parents=True)
+        stamp = path / folders.COPY_USE_STAMP
+        stamp.touch()
+        os.utime(stamp, (0, 0))
+        _ = (self.root / "lint.conf").write_text("sweep_max_tree_depth=2\n")
+        lint = conf.read("lint")
+        for platform, reader in (("linux", "_linux_mount_points"), ("darwin", "_mac_mount_points")):
+            for points in ((Path("/"), nested), (), OSError("mount table unavailable")):
+                with (self.subTest(platform=platform, points=points),
+                      mock.patch("scripts.lib.build_folders.sys.platform", platform),
+                      mock.patch.object(folders, reader) as read):
+                    if isinstance(points, OSError):
+                        read.side_effect = points
+                    else:
+                        read.return_value = points
+                    self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=lint), 0)
+                    self.assertTrue(nested.is_dir())
+
+    def test_copy_with_an_unreadable_lock_is_unknown(self) -> None:
+        path = folders.copy_path("claude", "proof", 1)
+        path.mkdir(parents=True)
+        path.with_suffix(".lock").symlink_to(self.root / "absent")
+        lease, = folders.held_folder_leases()
+        self.assertIsInstance(lease, folders.UnknownFolderLease)
+        self.assertEqual(lease.path, path)
+
+    def test_copy_reuses_an_existing_number_before_a_gap_and_keeps_output(self) -> None:
+        from scripts.lib import build_slots
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+
+        def commit(text: str) -> str:
+            _ = (self.root / "version.txt").write_text(text)
+            command = ["git", "-C", str(self.root)]
+            _ = subprocess.run([*command, "add", "version.txt"], check=True, capture_output=True, timeout=10)
+            _ = subprocess.run([*command, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-qm", text], check=True, capture_output=True, timeout=10)
+            return subprocess.run([*command, "rev-parse", "HEAD"], check=True, capture_output=True,
+                                  text=True, timeout=10).stdout.strip()
+
+        first = commit("one")
+        second = commit("two")
+
+        def take(revision: str) -> AbstractContextManager[build_slots.LeasedCopy]:
+            return build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                         work="test", purpose="test all")
+
+        with take(first) as one, take(first) as two:
+            self.assertEqual((one.number, two.number), (1, 2))
+            _ = (two.cargo_dir / "artifact").write_text("keep")
+        self.assertTrue(folders.expired_folder(one.path, cutoff=time.time() + 10))
+        self.assertTrue(one.path.is_dir())
+        _ = subprocess.run(["git", "worktree", "remove", "--force", str(one.path)],
+                           cwd=self.root, check=True, capture_output=True)
+        folders.lease_path(one.path).unlink()
+        one.path.with_suffix(".lock").unlink()
+        with take(second) as reused:
+            self.assertEqual(reused.path, two.path)
+            self.assertEqual((reused.path / "version.txt").read_text(), "two")
+            self.assertEqual((reused.cargo_dir / "artifact").read_text(), "keep")
+            with take(second) as gap:
+                self.assertEqual(gap.number, 1)
+                self.assertEqual(gap.env["CARGO_TARGET_DIR"], str(gap.cargo_dir))
+                self.assertEqual(gap.env["CARGO_BUILD_BUILD_DIR"], str(gap.cargo_dir))
+
+    def test_natedev_uses_the_legacy_scratch_override(self) -> None:
+        with self.config.open("a", encoding="utf-8") as config:
+            _ = config.write("roots.scratch=~/scratch\nroots.scratch.natedev=~/legacy-scratch\n")
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop(copy_record.ROOT_ENV)
+            self.assertEqual(copy_record.root(), self.root / "legacy-scratch")
+
+    def test_report_is_the_default_folder_check(self) -> None:
+        config = self.root / "defaults/build_folders.conf"
+        config.parent.mkdir()
+        _ = write_config_fixture(config)
+        self.assertEqual(conf.read(config).text("folders.check"), "report")
+
+    def test_mark_folder_use_stamps_main_and_worktree_output(self) -> None:
+        for path in (folders.main_output_path("widget"), folders.output_path("widget", "unit", "tests")):
+            path.mkdir(parents=True)
+            clock = path / folders.COPY_USE_STAMP
+            now = time.time() - 1
+            with folders.folder_removal_lease(path, create=True):
+                folders.mark_folder_use(path)
+            self.assertGreater(clock.stat().st_mtime, now)
+
+    def test_numbered_copy_record_and_envrc_require_the_original_checkout(self) -> None:
+        from scripts.lib import build_slots
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = (self.root / ".envrc").write_text("export FIXTURE=one\n")
+        revision = commit_repository(self.root, "source", ".envrc")
+        with build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="test envrc") as copy:
+            record = folders.numbered_copy_record(copy.path)
+            assert isinstance(record, folders.NumberedCopySource)
+            self.assertEqual((record.source, record.commit), (self.root, revision))
+            with folders.numbered_copy_use_lease(copy.path) as reader:
+                assert isinstance(reader, folders.NumberedCopyUseLease)
+                self.assertEqual(reader.source, record)
+                self.assertTrue(reader.pass_fds)
+            self.assertFalse(build_slots.remove_copy(record))
+            envrc = copy.path / ".envrc"
+            self.assertEqual(folders.numbered_copy_envrc(envrc, trusted_source=lambda source: source == self.root),
+                             folders.NumberedCopyEnvrc.TRUSTED)
+            self.assertEqual(folders.numbered_copy_envrc(envrc, trusted_source=lambda _: False),
+                             folders.NumberedCopyEnvrc.NEEDS_APPROVAL)
+            _ = envrc.write_text("export FIXTURE=changed\n")
+            self.assertEqual(folders.numbered_copy_envrc(envrc, trusted_source=lambda _: True),
+                             folders.NumberedCopyEnvrc.NEEDS_APPROVAL)
+            envrc.unlink()
+            envrc.symlink_to(self.root / ".envrc")
+            self.assertEqual(folders.numbered_copy_envrc(envrc, trusted_source=lambda _: True),
+                             folders.NumberedCopyEnvrc.NEEDS_APPROVAL)
+        _ = copy.path.rename(copy.path.with_name("old"))
+        copy.path.mkdir()
+        self.assertIsInstance(folders.numbered_copy_record(copy.path), folders.UnreadableNumberedCopySource)
+        self.assertFalse(build_slots.remove_copy(record))
+
+    def test_copy_removal_keeps_borrowers_and_resumes_after_git_deletes_the_checkout(self) -> None:
+        from scripts.lib import build_slots
+        from scripts.lint import sweep
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = (self.root / "source.txt").write_text("checkout\n")
+        revision = commit_repository(self.root, "source", "source.txt")
+        with build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="test removal") as copy:
+            _ = (copy.cargo_dir / "warm").write_text("warm")
+        record = folders.numbered_copy_record(copy.path)
+        assert isinstance(record, folders.NumberedCopySource)
+        borrower = copy_record.copies_root() / "widget-legacy/borrower"
+        borrower.mkdir(parents=True)
+        _ = (borrower / copy_record.RECORD).write_text(json.dumps({
+            "task": "gate:borrower", "borrows_from": str(copy.path / ".git"),
+        }))
+        self.assertFalse(build_slots.remove_copy(record))
+        self.assertTrue((copy.cargo_dir / "warm").exists())
+        shutil.rmtree(borrower)
+
+        with folders.folder_removal_lease(copy.path):
+            folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(copy.path)
+        self.assertTrue(record.git_directory.is_dir())
+        pending, = folders.numbered_copy_records()
+        self.assertIsInstance(pending, folders.NumberedCopyRemovalPending)
+        with build_slots.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="test removal") as other:
+            self.assertEqual(other.number, 2)
+        _ = (self.root / "lint.conf").write_text("sweep_max_tree_depth=2\n")
+        lint = conf.read("lint")
+        self.assertEqual(sweep.sweep_unused_folders(True, now=time.time(), lint_settings=lint), 0)
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=lint), 0)
+        self.assertTrue(record.git_directory.exists())
+        self.assertTrue(folders.lease_path(copy.path).exists())
+        self.assertTrue(other.path.is_dir())
+
+    def test_unused_pass_keeps_live_copies_ci_and_other_top_entries(self) -> None:
+        from scripts.lint import sweep
+
+        lint = self.root / "lint.conf"
+        _ = lint.write_text("sweep_max_tree_depth=2\n")
+        now = 300000.0
+        main = folders.main_output_path("widget")
+        old = folders.output_path("widget", "gone", "old")
+        recent = folders.output_path("widget", "active", "recent")
+        busy = folders.copy_path("widget", "active", 1)
+        ci = folders.ci_path("widget", 1)
+        unexpected = folders.build_root() / "unexpected"
+        odd = folders.build_root() / "odd"
+        outside = self.root / "outside"
+        outside.mkdir()
+        for path in (main, old, recent, busy, ci, unexpected):
+            path.mkdir(parents=True)
+            stamp = path / folders.COPY_USE_STAMP
+            stamp.touch()
+            os.utime(stamp, (0, 0) if path != recent else (now, now))
+        odd.symlink_to(outside, target_is_directory=True)
+        with busy.with_suffix(".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            settings = conf.read(lint)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(sweep.sweep_unused_folders(False, now=now, lint_settings=settings), 0)
+            self.assertIn(f"kept for a manual removal list: {main}", output.getvalue())
+            self.assertIn(f"kept for a manual removal list: {old}", output.getvalue())
+            for path in (recent, busy, ci, unexpected, odd):
+                self.assertNotIn(f"kept for a manual removal list: {path}", output.getvalue())
+        self.assertTrue(main.is_dir())
+        self.assertTrue(old.is_dir())
+        for kept in (recent, busy, ci, unexpected, outside):
+            self.assertTrue(kept.is_dir())
+
+    def test_paths_use_the_current_roots(self) -> None:
+        self.assertEqual(folders.worktree_path("hana", "demo", "try-2"),
+                         self.root / "worktrees/hana/demo/try-2")
+        self.assertEqual(folders.unit_folder("hana", "demo"), self.root / "disk/hana/demo")
+        self.assertEqual(folders.output_path("hana", "demo", "try-2"), self.root / "disk/hana/demo/try-2")
+        self.assertEqual(folders.copy_path("hana", "demo", 1), self.root / "disk/hana/demo/1")
+        self.assertEqual(folders.main_output_path("hana"), self.root / "disk/hana/main")
+        self.assertEqual(folders.ci_path("hana", 2), self.root / "disk/hana/ci/2")
+        self.write_config(machine_root="new-disk")
+        self.assertEqual(folders.unit_folder("hana", "demo"), self.root / "new-disk/hana/demo")
+        self.assertIsInstance(folders.parse_form(self.root / "disk/hana/demo/try-2"), folders.OutsideFolderLayout)
+
+    def test_mac_uses_the_common_build_root(self) -> None:
+        with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
+            path = folders.output_path("hana", "demo", "mac")
+            self.assertEqual(path, self.root / "build/hana/demo/mac")
+            self.assertEqual(folders.parse_form(path), folders.WorktreeOutput("hana", "demo", "mac"))
+
+    def test_ci_folders_list_only_numbered_directories_in_number_order(self) -> None:
+        self.assertEqual(folders.ci_folders("hana"), [])
+        parent = self.root / "disk/hana/ci"
+        for name in ("10", "2", "0", "03", "-1", "３", "old"):
+            (parent / name).mkdir(parents=True)
+        (parent / "4").touch()
+        (parent / "5").symlink_to(parent / "2", target_is_directory=True)
+        (parent / "6.lock").touch()
+        self.assertEqual(folders.ci_folders("hana"), [(2, parent / "2"), (10, parent / "10")])
+
+    def test_paths_refuse_invalid_components_and_numbers(self) -> None:
+        for name in ("", ".", "..", "parent/child", "/absolute", "bad\x00name", "probe.lock", "probe.lease.json"):
+            with self.subTest(name=name):
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.main_output_path(name)
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.unit_folder("hana", name)
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.output_path("hana", "demo", name)
+        for unit in ("main", "ci"):
+            with self.subTest(unit=unit), self.assertRaises(folders.InvalidFolderForm):
+                _ = folders.worktree_path("hana", unit, "demo")
+        for name in ("3", "03", "0"):
+            with self.subTest(name=name), self.assertRaises(folders.InvalidFolderForm):
+                _ = folders.output_path("hana", "demo", name)
+        for number in (0, -1, True):
+            with self.subTest(number=number):
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.copy_path("hana", "demo", number)
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.ci_path("hana", number)
+
+    def test_removal_keeps_the_build_root_and_a_repository_owned_by_another_user(self) -> None:
+        root = folders.build_root()
+        repository = root / "hana"
+        repository.mkdir(parents=True)
+        self.assertFalse(folders.may_remove_build_path(root))
+        self.assertTrue(folders.may_remove_build_path(repository))
+        with mock.patch.object(os, "geteuid", return_value=repository.stat().st_uid + 1):
+            self.assertFalse(folders.may_remove_build_path(repository))
+            self.assertFalse(folders.remove_build_folder(repository, repository.rmdir))
+        self.assertTrue(repository.is_dir())
+
+    def test_parse_form_recognizes_only_complete_forms(self) -> None:
+        forms: dict[Path, folders.FolderForm] = {
+            folders.output_path("hana", "demo", "try-2"): folders.WorktreeOutput("hana", "demo", "try-2"),
+            folders.copy_path("hana", "demo", 2): folders.BuildCopy("hana", "demo", 2),
+            folders.main_output_path("hana"): folders.MainOutput("hana"),
+            folders.ci_path("hana", 3): folders.CiOutput("hana", 3),
+        }
+        for path, form in forms.items():
+            with self.subTest(path=path):
+                self.assertEqual(folders.parse_form(path), form)
+                self.assertIsInstance(folders.parse_form(path / "target"), folders.InvalidFolderComponents)
+        for relative in ("", "hana", "hana/demo", "hana/ci", "hana/ci/name", "hana/ci/0",
+                         "hana/demo/01", "hana-demo/2", "hana/demo/probe.lock", "hana/demo/probe.lease.json",
+                         "hana/demo/probe.lease.json.0123456789abcdef.tmp"):
+            with self.subTest(relative=relative):
+                self.assertIsInstance(folders.parse_form(self.root / "disk" / relative), folders.InvalidFolderComponents)
+        self.assertIsInstance(folders.parse_form(self.root / "outside/hana/demo/2"), folders.OutsideFolderLayout)
+
+    def test_parse_form_resolves_the_root_and_the_path(self) -> None:
+        physical = self.root / "physical"
+        target = physical / "hana/demo/work"
+        target.mkdir(parents=True)
+        (self.root / "disk").symlink_to(physical, target_is_directory=True)
+        source_link = self.root / "target"
+        source_link.symlink_to(target, target_is_directory=True)
+        self.assertEqual(folders.parse_form(source_link), folders.WorktreeOutput("hana", "demo", "work"))
+
+        escape = physical / "hana/demo/escape"
+        escape.symlink_to(self.root / "outside/hana/demo/work", target_is_directory=True)
+        self.assertIsInstance(folders.parse_form(escape), folders.OutsideFolderLayout)
+        loop = physical / "hana/demo/loop"
+        loop.symlink_to(loop, target_is_directory=True)
+        result = folders.parse_form(loop)
+        assert isinstance(result, folders.UnverifiedFolderPath), result
+        self.assertEqual(result.error.errno, errno.ELOOP)
+        for name in ("work.lock", "work.lease.json", "work.lease.json.0123456789abcdef.tmp"):
+            with self.subTest(name=name):
+                sidecar = physical / "hana/demo" / name
+                sidecar.symlink_to(target, target_is_directory=True)
+                self.assertIsInstance(folders.parse_form(sidecar), folders.InvalidFolderComponents)
+                with self.assertRaises(folders.InvalidFolderForm):
+                    _ = folders.output_path("hana", "demo", name)
+
+
 class BuildFolderTests(unittest.TestCase):
     root: Path = Path()
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        private = Path(tempfile.mkdtemp(prefix="build-folders-fixture-")).resolve()
+        self.addCleanup(shutil.rmtree, private)
+        self.root = private / "case"
+        self.root.mkdir()
+        config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=private)))
+        environment = fixture_git_environment(private)
+        _ = environment.pop("STAFF_CONFIG", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **environment,
             **config_environment(config), "TMPDIR": str(self.root), copy_record.ROOT_ENV: str(self.root / "scratch"),
             copy_record.COPIES_ENV: str(self.root / "copies"),
             scratch.HOLDS_ENV: str(self.root / "holds.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
-        })))
+        }, clear=True)))
+        _ = write_config_fixture(config / "build_folders.conf",
+            "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\npatterns.gate={purpose}-{suffix}\n"
+            + "patterns.standing={repository}/{owner}-gate{suffix}\n"
+            + "patterns.target={purpose}\n"
+            + "patterns.scratch={purpose}-{suffix}\npatterns.legacy-unique={purpose}{suffix}\n"
+            + "patterns.legacy-stable={purpose}\nnames.repository_key_length=8\n"
+            + "patterns.tool={purpose}{suffix}\npatterns.named={showrunner}-{unit}/{work}-{purpose}\n"
+            + "prefixes.verify-hold=verify-hold.{owner}.\nprefixes.admit-test=admit-test-\n")
+        _ = write_config_fixture(config / "scratch.conf", "suffix_length=6\n")
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
+
+    def editable_source(self) -> tuple[Path, str, Path]:
+        source = self.root / "source"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(source)], check=True, capture_output=True)
+        _ = (source / "source.txt").write_text("committed source\n")
+        tip = commit_repository(source, "source")
+        bare = self.root / "origin.git"
+        _ = subprocess.run(["git", "clone", "--bare", str(source), str(bare)], check=True, capture_output=True)
+        return source, tip, bare
+
+    def test_editable_worktrees_keep_new_and_existing_branches(self) -> None:
+        source, tip, bare = self.editable_source()
+        del bare
+        for cli in (False, True):
+            for new in (False, True):
+                with self.subTest(cli=cli, new=new):
+                    branch = f"review-{cli}-{new}"
+                    path = self.root / f"editable path {branch}"
+                    if not new:
+                        _ = subprocess.run(["git", "-C", str(source), "branch", branch, tip], check=True)
+                    if cli:
+                        flags = (["--new-branch", branch, "--start-point", tip] if new
+                                 else ["--existing-branch", branch])
+                        result = self.command("editable-repository", "--path", str(path), "--source", str(source), *flags)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.strip(), str(path))
+                    else:
+                        selection = folders.NewWorktreeBranch(branch, tip) if new else folders.ExistingWorktreeBranch(branch)
+                        self.assertEqual(folders.create_build_folder(folders.LinkedEditableRepository(path, source, selection)), path)
+                    self.assertEqual(subprocess.check_output(["git", "-C", str(path), "branch", "--show-current"], text=True).strip(), branch)
+                    self.assertEqual(subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip(), tip)
+                    self.assertEqual((path / "source.txt").read_text(), "committed source\n")
+                    self.assertEqual(folders.build_folder_state(path), "free")
+
+    def test_remote_editable_clones_keep_the_ref_and_depth(self) -> None:
+        source, tip, bare = self.editable_source()
+        _ = (source / "source.txt").write_text("later source\n")
+        _ = commit_repository(source, "later")
+        _ = subprocess.run(["git", "-C", str(source), "push", str(bare), "main"], check=True, capture_output=True)
+        for cli in (False, True):
+            with self.subTest(cli=cli):
+                path = self.root / f"clone {cli}"
+                if cli:
+                    result = self.command("editable-repository", "--path", str(path), "--url", bare.as_uri(),
+                                          "--ref", "main", "--depth", "1")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), str(path))
+                else:
+                    _ = folders.create_build_folder(folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1))
+                self.assertEqual((path / "source.txt").read_text(), "later source\n")
+                self.assertEqual(subprocess.check_output(["git", "-C", str(path), "rev-list", "--count", "HEAD"], text=True).strip(), "1")
+                self.assertNotEqual(subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip(), tip)
+                self.assertEqual(folders.build_folder_state(path), "free")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "fork is unavailable")
+    def test_editable_git_children_do_not_inherit_the_lease(self) -> None:
+        source, tip, bare = self.editable_source()
+        real_git = shutil.which("git")
+        assert real_git is not None
+        commands = self.root / "commands"
+        commands.mkdir()
+        fake_git = commands / "git"
+        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, signal, sys
+arguments = sys.argv[1:]
+if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
+    child = os.fork()
+    if child == 0:
+        sink = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(sink, descriptor)
+        os.close(sink)
+        signal.pause()
+        os._exit(0)
+    pathlib.Path(os.environ['EDITABLE_GIT_CHILD_PID']).write_text(str(child))
+os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arguments])
+""")
+        fake_git.chmod(0o755)
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                path = self.root / f"editable-child-{remote}"
+                pid_file = self.root / f"git-child-{remote}.pid"
+                request: folders.EditableRepositoryRequest = (
+                    folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1) if remote else
+                    folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("child-lease", tip)))
+                try:
+                    with mock.patch.dict(os.environ, {
+                        "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                        "EDITABLE_REAL_GIT": real_git, "EDITABLE_GIT_CHILD_PID": str(pid_file),
+                    }):
+                        self.assertEqual(folders.create_build_folder(request), path)
+                    self.assertTrue(pid_file.is_file())
+                    os.kill(int(pid_file.read_text()), 0)
+                    self.assertEqual((path / "source.txt").read_text(), "committed source\n")
+                    self.assertEqual(folders.build_folder_state(path), "free")
+                finally:
+                    if pid_file.exists():
+                        try:
+                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_new_worktree_request_keeps_a_branch_created_by_another_request(self) -> None:
+        source, tip, _ = self.editable_source()
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        for scenario in ("before", "during"):
+            with self.subTest(scenario=scenario):
+                branch = f"other-request-{scenario}"
+                path = self.root / branch
+                if scenario == "before":
+                    _ = run(["git", "-C", str(source), "branch", "--", branch, tip], check=True)
+                injected: list[str] = []
+
+                def create_other_branch(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    creates_branch = command[:4] == ["git", "-C", str(source), "branch"]
+                    adds_worktree = command[:5] == ["git", "-C", str(source), "worktree", "add"]
+                    if scenario == "during" and not injected and (creates_branch or adds_worktree):
+                        _ = run(["git", "-C", str(source), "branch", "--", branch, tip], check=True)
+                        injected.append(branch)
+                    return run(command, **options)
+
+                request = folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch(branch, tip))
+                with mock.patch.object(subprocess, "run", side_effect=create_other_branch):
+                    with self.assertRaisesRegex(OSError, branch):
+                        _ = folders.create_build_folder(request)
+                if scenario == "during":
+                    self.assertEqual(injected, [branch])
+                self.assertTrue(path.is_dir())
+                self.assertEqual(list(path.iterdir()), [])
+                self.assertEqual(folders.build_folder_state(path), "free")
+                self.assertEqual(subprocess.check_output(["git", "-C", str(source), "rev-parse", "--verify",
+                                                         f"refs/heads/{branch}"], text=True).strip(), tip)
+
+    def test_editable_creation_refuses_an_occupied_checkout_without_changes(self) -> None:
+        source, tip, bare = self.editable_source()
+        _ = (source / "source.txt").write_text("keep edits\n")
+        _ = (source / "untracked.txt").write_text("keep untracked work\n")
+        before = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"])
+        requests: tuple[folders.EditableRepositoryRequest, ...] = (
+            folders.LinkedEditableRepository(source, source, folders.NewWorktreeBranch("refused", tip)),
+            folders.RemoteEditableRepository(source, bare.as_uri(), "main", 1),
+        )
+        for request in requests:
+            with self.subTest(request=type(request).__name__):
+                with self.assertRaisesRegex(FileExistsError, "occupied"):
+                    _ = folders.create_build_folder(request)
+                self.assertEqual(subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"]), before)
+                self.assertEqual((source / "source.txt").read_text(), "keep edits\n")
+                self.assertEqual((source / "untracked.txt").read_text(), "keep untracked work\n")
+                self.assertEqual(folders.build_folder_state(source), "free")
+
+    def test_failed_editable_clone_can_retry_and_the_linked_checkout_is_retained(self) -> None:
+        source, tip, bare = self.editable_source()
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                path = self.root / f"failed {remote}"
+                failed: folders.EditableRepositoryRequest = (
+                    folders.RemoteEditableRepository(path, bare.as_uri(), "missing-ref", 1) if remote else
+                    folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("retry", "missing-ref")))
+                with self.assertRaisesRegex(OSError, str(path)) as caught:
+                    _ = folders.create_build_folder(failed)
+                self.assertIn("missing-ref", str(caught.exception))
+                self.assertEqual(path.exists(), not remote)
+                self.assertEqual(folders.build_folder_state(path), "free")
+                if not remote:
+                    self.assertEqual(list(path.iterdir()), [])
+                    path = self.root / "linked-retry"
+                retry: folders.EditableRepositoryRequest = (
+                    folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1) if remote else
+                    folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("retry", tip)))
+                _ = folders.create_build_folder(retry)
+                self.assertEqual((path / "source.txt").read_text(), "committed source\n")
+                self.assertEqual(folders.build_folder_state(path), "free")
+
+        template = self.root / "template"
+        hook = template / "hooks/post-checkout"
+        hook.parent.mkdir(parents=True)
+        _ = hook.write_text("#!/bin/sh\nprintf 'interrupted checkout work' > recovery.txt\nexit 1\n")
+        hook.chmod(0o755)
+        path = self.root / "interrupted-clone"
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.templateDir",
+                                          "GIT_CONFIG_VALUE_0": str(template)}):
+            with self.assertRaisesRegex(OSError, str(path)):
+                _ = folders.create_build_folder(folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1))
+        self.assertFalse(path.exists())
+        self.assertEqual(folders.build_folder_state(path), "free")
+        recovery = path.with_name(path.name + "-rescues.git")
+        self.assertFalse(recovery.exists())
+        self.assertFalse(recovery.with_name(recovery.name + ".lock").exists())
+        self.assertFalse(recovery.with_name(recovery.name + ".lease.json").exists())
+
+    def test_failed_worktree_creation_retains_the_path_and_branch(self) -> None:
+        source, tip, _ = self.editable_source()
+        _ = (source / "source.txt").write_text("later source\n")
+        later = commit_repository(source, "later")
+        hook = source / ".git/hooks/post-checkout"
+        for scenario in ("new", "existing", "occupied-branch", "moved"):
+            with self.subTest(scenario=scenario):
+                branch = f"retry-{scenario}"
+                path = self.root / branch
+                if scenario in ("existing", "occupied-branch"):
+                    _ = subprocess.run(["git", "-C", str(source), "branch", branch, tip], check=True)
+                move = f"git update-ref refs/heads/{branch} {later}\n" if scenario == "moved" else ""
+                _ = hook.write_text("#!/bin/sh\n" + move + "printf 'checkout failed' >&2\nexit 1\n")
+                hook.chmod(0o755)
+                selection = (folders.ExistingWorktreeBranch(branch) if scenario == "existing"
+                             else folders.NewWorktreeBranch(branch, tip))
+                request = folders.LinkedEditableRepository(path, source, selection)
+                with self.assertRaisesRegex(OSError, str(path)):
+                    _ = folders.create_build_folder(request)
+                self.assertTrue(path.is_dir())
+                self.assertEqual(folders.build_folder_state(path), "free")
+                trees = subprocess.check_output(["git", "-C", str(source), "worktree", "list", "--porcelain"], text=True)
+                self.assertEqual(str(path) in trees, scenario != "occupied-branch")
+                actual = subprocess.check_output(
+                    ["git", "-C", str(source), "rev-parse", "--verify", f"refs/heads/{branch}"], text=True)
+                self.assertEqual(actual.strip(), later if scenario == "moved" else tip)
+
+    def test_failed_clone_without_head_removes_its_folder_and_preserves_the_git_error(self) -> None:
+        _, _, bare = self.editable_source()
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                path = self.root / f"incomplete-clone-{timeout}"
+                failure = (subprocess.TimeoutExpired(["git", "clone"], 1, stderr=b"clone interrupted") if timeout else
+                           subprocess.CalledProcessError(1, ["git", "clone"], stderr="clone interrupted"))
+
+                def interrupt(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if command[:2] == ["git", "clone"]:
+                        _ = run(["git", "init", "-q", str(path)], check=True, capture_output=True, text=True)
+                        raise failure
+                    return run(command, **options)
+
+                request = folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1)
+                with mock.patch.object(subprocess, "run", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "clone interrupted") as caught:
+                        _ = folders.create_build_folder(request)
+                self.assertIs(caught.exception.__cause__, failure)
+                self.assertIn(str(path), str(caught.exception))
+                self.assertFalse(path.exists())
+                self.assertFalse(path.with_name(path.name + ".lock").exists())
+                self.assertFalse(path.with_name(path.name + ".lease.json").exists())
+                self.assertFalse(path.with_name(path.name + "-rescues.git").exists())
+                self.assertEqual(folders.create_build_folder(request), path)
+
+    def test_existing_worktree_branch_rejects_commits_tags_and_missing_names_before_allocation(self) -> None:
+        source, tip, _ = self.editable_source()
+        _ = subprocess.run(["git", "-C", str(source), "tag", "saved", tip], check=True)
+        for name in (tip, "saved", "missing"):
+            for cli in (False, True):
+                with self.subTest(name=name, cli=cli):
+                    path = self.root / f"refused-{name}-{cli}"
+                    if cli:
+                        result = self.command("editable-repository", "--path", str(path), "--source", str(source),
+                                              "--existing-branch", name)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(name, result.stderr)
+                    else:
+                        request = folders.LinkedEditableRepository(path, source, folders.ExistingWorktreeBranch(name))
+                        with self.assertRaisesRegex(ValueError, name):
+                            _ = folders.create_build_folder(request)
+                    self.assertFalse(path.exists())
+                    self.assertFalse(path.with_name(path.name + ".lock").exists())
+                    self.assertFalse(path.with_name(path.name + ".lease.json").exists())
 
     def test_configured_scratch_root_reads_a_changed_file_at_use(self) -> None:
         settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
@@ -83,7 +870,7 @@ class BuildFolderTests(unittest.TestCase):
         self.addCleanup(_release_folder, held)
         _ = (held / "output").write_text("held output")
         result = self.command("remove", str(held))
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((result.returncode, result.stderr), (1, f"build folders: {held}: the folder lock is held\n"))
         self.assertEqual((held / "output").read_text(), "held output")
         self.assertTrue(held.with_name(held.name + ".lease.json").is_file())
         self.assertTrue(held.with_name(held.name + ".lock").is_file())
@@ -101,6 +888,21 @@ class BuildFolderTests(unittest.TestCase):
         self.assertFalse(local.with_name(local.name + ".lock").exists())
         with self.assertRaises(StopIteration):
             _ = folders.build_folder_lock_fd(local)
+
+    def test_cli_call_releases_the_locks_it_took_and_keeps_the_callers(self) -> None:
+        kept = folders.create_build_folder(folders.UniqueBuildFolder("kept-cli-"))
+        self.addCleanup(_release_folder, kept)
+        locks = cast(dict[int, Path], getattr(folders, "_locks"))
+        before = dict(locks)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(folders.main(["unique", "--prefix", "main-cli-"]), 0)
+        created = Path(output.getvalue().strip())
+        self.assertTrue(created.is_dir())
+        self.assertEqual(locks, before)
+        self.assertEqual(folders.build_folder_state(created), "free")
+        self.assertEqual(folders.build_folder_state(kept), "held")
+        self.assertEqual(folders.main(["remove", str(created)]), 0)
+        self.assertFalse(created.exists())
 
     def test_mkdir_collision_preserves_the_other_creators_folder(self) -> None:
         spec = folders.BuildFolderSpec(kind="temporary", parent=self.root, suffix_length=1,
@@ -171,7 +973,7 @@ class BuildFolderTests(unittest.TestCase):
         collision = self.root / "collision"
         collision.mkdir()
         closed: list[int] = []
-        open_lock = cast(Callable[..., int], getattr(folders, "_open_lock"))
+        open_lock = build_folder_lock.open_lock
 
         def remember(path: Path, directory: int, *, create: bool) -> int:
             descriptor = open_lock(path, directory, create=create)
@@ -195,7 +997,7 @@ class BuildFolderTests(unittest.TestCase):
                 raise KeyboardInterrupt()
 
             try:
-                with mock.patch.object(folders, "_open_lock", side_effect=remember), \
+                with mock.patch.object(build_folder_lock, "open_lock", side_effect=remember), \
                         mock.patch.object(folders, "build_folder_path", side_effect=cancel_after_reuse):
                     with self.assertRaises(KeyboardInterrupt):
                         _ = folders.create_build_folder(folders.UniqueBuildFolder("collision-"))
@@ -213,7 +1015,7 @@ class BuildFolderTests(unittest.TestCase):
         collision.mkdir()
         collided: list[int] = []
         reused: list[int] = []
-        open_lock = cast(Callable[..., int], getattr(folders, "_open_lock"))
+        open_lock = build_folder_lock.open_lock
         close = os.close
 
         def remember(path: Path, directory: int, *, create: bool) -> int:
@@ -238,7 +1040,7 @@ class BuildFolderTests(unittest.TestCase):
                     raise KeyboardInterrupt()
 
             try:
-                with mock.patch.object(folders, "_open_lock", side_effect=remember), \
+                with mock.patch.object(build_folder_lock, "open_lock", side_effect=remember), \
                         mock.patch.object(folders, "build_folder_path", return_value=collision), \
                         mock.patch.object(os, "close", side_effect=cancel_close):
                     with self.assertRaises(KeyboardInterrupt):
@@ -407,7 +1209,7 @@ def interrupt():
             assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         os.kill(os.getpid(), signal.SIGINT)
 flock, mkdir, lease, fstat, remove = fcntl.flock, os.mkdir, getattr(f, '_write_lease'), os.fstat, shutil.rmtree
-unlink, remove_folder = os.unlink, getattr(f, '_remove_folder')
+unlink, remove_folder = os.unlink, f.remove_folder
 def lock_step(fd, mode):
     result = flock(fd, mode)
     if mode == fcntl.LOCK_EX | fcntl.LOCK_NB:
@@ -449,7 +1251,7 @@ patches = {'lock': mock.patch.object(fcntl, 'flock', side_effect=lock_step),
            'lease': mock.patch.object(f, '_write_lease', side_effect=lease_step),
            'fstat': mock.patch.object(os, 'fstat', side_effect=fstat_step),
            'publish': mock.patch.object(f, '_locks', PublishStep()),
-           'folder_removed': mock.patch.object(f, '_remove_folder', side_effect=folder_removed),
+           'folder_removed': mock.patch.object(f, 'remove_folder', side_effect=folder_removed),
            'lease_removed': mock.patch.object(os, 'unlink', side_effect=unlink_step),
            'lock_removed': mock.patch.object(os, 'unlink', side_effect=unlink_step),
            'removal': mock.patch.object(shutil, 'rmtree', side_effect=removal_step)}
@@ -670,7 +1472,7 @@ print('signals')
         parent.mkdir()
         moved = self.root / "moved"
         opens: list[Path] = []
-        original = cast(Callable[..., ContextManager[int]], getattr(folders, "_folder_parent"))
+        original = build_folder_lock.folder_parent
 
         @contextmanager
         def replace_parent(path: Path, root: Path, *, create: bool) -> Generator[int]:
@@ -682,7 +1484,7 @@ print('signals')
                     _ = (parent / "keep").write_text("replacement")
                 yield descriptor
 
-        with mock.patch("scripts.lib.build_folders._folder_parent", side_effect=replace_parent):
+        with mock.patch("scripts.lib.build_folder_lock.folder_parent", side_effect=replace_parent):
             with folders.temporary_build_folder(folders.UniqueBuildFolder("proof-", folders.ExplicitBuildParent(parent))) as path:
                 self.assertTrue((moved / path.name).is_dir())
                 self.assertFalse(path.exists())
@@ -726,6 +1528,164 @@ print('signals')
         self.assertFalse(path.exists())
         self.assertFalse(path.with_name(path.name + ".lock").exists())
         self.assertFalse(path.with_name(path.name + ".lease.json").exists())
+        with self.subTest(request="persistent unique"):
+            config = self.root / "persistent-config"
+            config.mkdir()
+            _ = (config / "build_folders.conf").write_text("""\
+# whole: 1..
+names.suffix_length=12
+names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
+patterns.legacy-unique={purpose}{suffix}
+# range: 0.001..60
+locks.probe_wait_seconds=0.25
+# range: 0.001..1
+locks.probe_retry_seconds=0.005
+""")
+            request = folders.UniqueBuildFolder("persistent-", folders.ExplicitBuildParent(self.root))
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
+                with folders.leased_build_folder(request) as persistent:
+                    self.assertTrue(persistent.name.startswith("persistent-"))
+                    self.assertEqual(len(persistent.name.removeprefix("persistent-")), 12)
+                    self.assertEqual(folders.build_folder_state(persistent), "held")
+                    _ = (persistent / "proof").write_text("saved")
+                self.assertEqual(folders.build_folder_state(persistent), "free")
+                self.assertEqual((persistent / "proof").read_text(), "saved")
+
+    def test_collector_scans_the_folder_path_after_the_parent_changes(self) -> None:
+        old_parent = self.root / "old-parent"
+        old_parent.mkdir()
+        (old_parent / "tree.lock").touch()
+        path = self.root / "new-parent" / "tree"
+        (path / "child").mkdir(parents=True)
+        directory = os.open(old_parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+
+        with ((path / "child.lock").open("wb") as child_lock,
+              mock.patch("scripts.lib.build_folder_lock.folder_parent", return_value=nullcontext(directory))):
+            fcntl.flock(child_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with folders.collector_lease(path, children=True) as free:
+                self.assertFalse(free)
+
+    def test_collector_keeps_the_reservation_when_the_folder_is_absent(self) -> None:
+        path = self.root / "tree"
+        path.with_suffix(".lock").touch()
+
+        with folders.folder_removal_lease(path, children=True) as lease:
+            self.assertIsInstance(lease, folders.HeldFolderRemovalLease)
+
+    def test_removal_calls_cleanup_without_creating_an_absent_parent(self) -> None:
+        path = self.root / "absent-parent" / "tree"
+        for result in (True, False, None):
+            with self.subTest(result=result):
+                cleanup = mock.Mock(return_value=result)
+
+                self.assertEqual(folders.remove_build_folder(path, cleanup), result is not False)
+
+                cleanup.assert_called_once_with()
+                self.assertFalse(path.parent.exists())
+        cleanup = mock.Mock(side_effect=FileNotFoundError("cleanup failed"))
+        with self.assertRaisesRegex(FileNotFoundError, "cleanup failed"):
+            _ = folders.remove_build_folder(path, cleanup)
+        cleanup.assert_called_once_with()
+        self.assertFalse(path.parent.exists())
+
+    def test_retry_after_removal_does_not_leave_a_lock(self) -> None:
+        path = self.root / "tree"
+        path.mkdir()
+        self.assertTrue(folders.remove_build_folder(path, lambda: shutil.rmtree(path)))
+        with self.assertRaises(FileNotFoundError):
+            _ = folders.remove_build_folder(path, lambda: shutil.rmtree(path))
+        self.assertFalse(path.with_suffix(".lock").exists())
+
+    def test_release_removed_folder_only_releases_a_free_pair_for_an_absent_path(self) -> None:
+        outcome = folders.FolderPairRelease
+        for name, expected in (("released", outcome.RELEASED), ("present", outcome.FOLDER_PRESENT),
+                               ("held", outcome.LOCK_HELD), ("link", outcome.FOLDER_PRESENT)):
+            with self.subTest(name=name):
+                path = self.root / name
+                lease = path.with_suffix(".lease.json")
+                lock = path.with_suffix(".lock")
+                target = self.root / "link-target"
+                temporary = self.root / f"{name}.lease.json.0123456789abcdef.tmp"
+                _ = lease.write_text("lease\n")
+                _ = lock.write_text("lock\n")
+                _ = temporary.write_text("temporary record\n")
+                if name == "present":
+                    path.mkdir()
+                if name == "link":
+                    _ = target.write_text("target\n")
+                    path.symlink_to(target)
+
+                with lock.open("r+") as descriptor:
+                    if name == "held":
+                        fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    with mock.patch("time.sleep", side_effect=AssertionError("waited on a held lock")):
+                        self.assertIs(folders.release_removed_folder(path), expected)
+
+                if name == "released":
+                    self.assertFalse(lease.exists())
+                    self.assertFalse(lock.exists())
+                else:
+                    self.assertEqual(lease.read_text(), "lease\n")
+                    self.assertEqual(lock.read_text(), "lock\n")
+                self.assertEqual(temporary.read_text(), "temporary record\n")
+                if name == "present":
+                    self.assertTrue(path.is_dir())
+                if name == "link":
+                    self.assertTrue(path.is_symlink())
+                    self.assertEqual(target.read_text(), "target\n")
+
+        path = self.root / "missing" / "tree"
+        self.assertIs(folders.release_removed_folder(path), outcome.PARENT_ABSENT)
+        self.assertFalse(path.parent.exists())
+        path = self.root / "no-pair"
+        before = set(self.root.iterdir())
+        self.assertIs(folders.release_removed_folder(path), outcome.PAIR_ABSENT)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_release_removed_folder_keeps_pairs_under_a_linked_parent(self) -> None:
+        parent = self.root / "parent"
+        nested = parent / "nested"
+        nested.mkdir(parents=True)
+        linked = self.root / "linked"
+        linked.symlink_to(parent, target_is_directory=True)
+        inside_link = parent / "linked"
+        inside_link.symlink_to(nested, target_is_directory=True)
+        lease = parent / "tree.lease.json"
+        lock = parent / "tree.lock"
+        _ = lease.write_text("lease\n")
+        _ = lock.write_text("lock\n")
+        for path in (linked / "tree", inside_link / ".." / "tree"):
+            with self.subTest(path=path):
+                self.assertIs(folders.release_removed_folder(path), folders.FolderPairRelease.PARENT_LINK)
+                self.assertEqual(lease.read_text(), "lease\n")
+                self.assertEqual(lock.read_text(), "lock\n")
+
+    def test_release_removed_folder_reports_partial_release_when_the_lock_stays(self) -> None:
+        path = self.root / "tree"
+        lease = path.with_suffix(".lease.json")
+        lock = path.with_suffix(".lock")
+        replacement = self.root / "replacement"
+        real_unlink = os.unlink
+        for action in ("replace-lock", "deny-unlink"):
+            with self.subTest(action=action):
+                _ = lease.write_text("lease\n")
+                _ = lock.write_text("original\n")
+                _ = replacement.write_text("replacement\n")
+
+                def unlink(name: str, *, dir_fd: int | None = None) -> None:
+                    if name == lock.name and action == "deny-unlink":
+                        raise PermissionError("cannot unlink the lock")
+                    real_unlink(name, dir_fd=dir_fd)
+                    if name == lease.name and action == "replace-lock":
+                        os.replace(replacement, lock)
+
+                with mock.patch.object(os, "unlink", side_effect=unlink):
+                    self.assertIs(folders.release_removed_folder(path), folders.FolderPairRelease.PARTIAL)
+
+                self.assertFalse(lease.exists())
+                contents = "replacement\n" if action == "replace-lock" else "original\n"
+                self.assertEqual(lock.read_text(), contents)
 
     def test_explicit_names_and_attribution_do_not_use_session_names(self) -> None:
         spec = folders.BuildFolderSpec(kind="temporary", parent=self.root, suffix_length=8,
@@ -889,6 +1849,7 @@ assert not loaded, loaded
         self.assertEqual(result.stderr, "")
 
     def test_tmpfs_parent_uses_only_inherited_tmpfs_paths(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "build_folders.conf", "roots.gate=/dev/shm\n")
         for value, expected in (("/dev/shm/outer/module", Path("/dev/shm/outer/module")),
                                 ("/dev/shm-other", Path("/dev/shm"))):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"TMPDIR": value}):
@@ -974,7 +1935,7 @@ assert not loaded, loaded
     @unittest.skipUnless(Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK),
                          "the memory filesystem is unavailable")
     def test_explicit_parent_allocates_under_a_private_dev_shm_parent(self) -> None:
-        with tempfile.TemporaryDirectory(dir=folders.tmpfs_temporary_parent()) as temporary:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as temporary:
             parent = Path(temporary)
             with folders.temporary_build_folder(folders.UniqueBuildFolder(
                     "merge-gate-", folders.ExplicitBuildParent(parent))) as name:
@@ -1189,8 +2150,8 @@ assert not loaded, loaded
     def test_registered_task_uses_scratch_naming_record_and_task_cleanup(self) -> None:
         settings = conf.read("scratch")
         with mock.patch.object(scratch, "target", wraps=scratch.target) as naming:
-            path = scratch.new("gate:folder-test", "checkout", False, scratch_settings=settings)
-        naming.assert_called_once_with("gate:folder-test", "checkout", False, scratch_settings=settings)
+            path = scratch.new("gate:folder-test", "checkout", scratch_settings=settings)
+        naming.assert_called_once_with("gate:folder-test", "checkout", scratch_settings=settings)
         self.assertEqual(path.parent, copy_record.root())
         self.assertTrue(path.name.startswith("gate-folder-test-checkout-"))
         record = scratch.task_of(path)
@@ -1198,8 +2159,8 @@ assert not loaded, loaded
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, "gate:folder-test")
         self.assertIsInstance(scratch.lifetime(path), scratch.Live)
-        self.assertEqual(scratch.end("gate:folder-test"), [path])
-        self.assertFalse(path.exists())
+        self.assertEqual([folder.path for folder in scratch.end("gate:folder-test")], [path])
+        self.assertTrue(path.is_dir())
 
     def test_cli_preserves_spaces_existing_permissions_and_the_one_path_output(self) -> None:
         parent = self.root / "shell parent"
@@ -1254,8 +2215,8 @@ assert not loaded, loaded
         self.assertIsInstance(record, copy_record.Registered)
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, "gate:shell-folder")
-        self.assertEqual(scratch.end("gate:shell-folder"), [path])
-        self.assertFalse(path.exists())
+        self.assertEqual([folder.path for folder in scratch.end("gate:shell-folder")], [path])
+        self.assertTrue(path.is_dir())
 
     def test_names_cannot_escape_the_explicit_parent(self) -> None:
         for name in ("..", "../escape", "/absolute", "bad\x00name"):
@@ -1270,7 +2231,7 @@ assert not loaded, loaded
         cases: list[tuple[folders.BuildFolderKind, str]] = [
             ("temporary", "hana-key/unit-proof-abcdef"), ("gate", "proof-abcdef"),
             ("standing", "hana-key/unit-gate"), ("editable", "hana-key-unit/proof"),
-            ("mirror", "hana-key/unit-s3"), ("target", "proof"), ("shell-cache", "hana-key"),
+            ("mirror", "hana-key/unit-s3"), ("target", "proof"),
         ]
         for kind, expected in cases:
             with self.subTest(kind=kind):
@@ -1293,24 +2254,31 @@ assert not loaded, loaded
         self.assertEqual(first.name, "unit-proof-aa")
         self.assertEqual(second.name, "unit-proof-bb")
 
-    def test_nonvisible_scratch_target_uses_the_shared_name_rule(self) -> None:
+    def test_scratch_target_uses_the_shared_name_rule(self) -> None:
         with (mock.patch.object(scratch, "validate_phase_task"),
               mock.patch.object(scratch, "build_folder_path", wraps=folders.build_folder_path) as naming):
-            path = scratch.target("gate:proof", "tree", False)
+            path = scratch.target("gate:proof", "tree")
         naming.assert_called_once()
         self.assertEqual(path.parent, copy_record.root())
         self.assertRegex(path.name, r"^gate-proof-tree-[a-z0-9]{6}$")
 
     def test_configuration_helper_supplies_missing_files_and_preserves_overrides(self) -> None:
-        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-        original = config.read_text()
+        copied = self.root / "copied-config"
+        _ = config_environment(copied)
+        config = copied / "build_folders.conf"
         config.unlink()
         environment = config_environment(config.parent)
-        self.assertEqual(environment, {"CONF_DIR": str(config.parent)})
+        self.assertEqual(environment, {"CONF_DIR": str(config.parent),
+                                       "BUILD_TARGETS_CONFIG": str(config.parent / "build_targets.conf")})
         sources = Path(__file__).resolve().parents[2] / "config"
+        admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
+        self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
         for source in sources.glob("*.conf"):
-            if source.name != "build_admission.conf":
+            if source.name != ADMISSION_CONFIG_FIXTURE.name:
                 self.assertEqual((config.parent / source.name).read_bytes(), source.read_bytes())
+        _ = write_config_fixture(config, "prefixes.admit-test=admit-test-\nroots.system=/tmp\n")
+        original = config.read_text()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         self.assertEqual(folders.FOLDER_PREFIXES["admit-test"], "admit-test-")
         with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.SystemTemporaryParent())) as path:
             self.assertEqual(path.parent, Path("/tmp"))
@@ -1338,8 +2306,16 @@ assert not loaded, loaded
     def test_private_config_without_folder_rules_uses_repository_without_git(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         original = config.read_text()
+        fallback = self.root / "fallback/build_folders.conf"
+        _ = write_config_fixture(fallback, "prefixes.verify-hold=verify-hold.{owner}.\n", template="build_folders")
         config.unlink()
-        with mock.patch("scripts.lib.conf.subprocess.run", side_effect=AssertionError("Git must not run")):
+        original_path = cast(Callable[[str], Path], getattr(conf, "_repository_path"))
+
+        def repository_path(stem: str) -> Path:
+            return fallback if stem == "build_folders" else original_path(stem)
+
+        with (mock.patch.object(conf, "_repository_path", side_effect=repository_path),
+              mock.patch("scripts.lib.conf.subprocess.run", side_effect=AssertionError("Git must not run"))):
             self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "verify-hold.{owner}.")
             path = folders.create_build_folder(folders.UniqueBuildFolder("private-"))
         self.assertTrue(path.is_dir())
@@ -1441,10 +2417,24 @@ os._exit(0)
         self.addCleanup(_release_folder, held)
         free = folders.create_build_folder(folders.UniqueBuildFolder("sweep-free-"))
         _release_folder(free)
+        # A free folder that holds a held lease below it is kept.
+        outer = folders.create_build_folder(folders.UniqueBuildFolder("sweep-outer-"))
+        inner = folders.create_build_folder(folders.UniqueBuildFolder(
+            "sweep-inner-", folders.ExplicitBuildParent(outer)))
+        self.addCleanup(_release_folder, inner)
+        _release_folder(outer)
+        # A free folder with an unreadable folder below it is kept, and the sweep goes on to the next folder.
+        unreadable = folders.create_build_folder(folders.UniqueBuildFolder("sweep-a-unreadable-"))
+        _release_folder(unreadable)
+        closed = unreadable / "closed"
+        closed.mkdir(mode=0)
+        self.addCleanup(closed.chmod, 0o700)
         with mock.patch("time.sleep", side_effect=AssertionError("waited on a held lock")):
             folders.sweep_temporary_build_folders(self.root, wait=False)
         self.assertTrue(held.is_dir())
         self.assertFalse(free.exists())
+        self.assertTrue(inner.is_dir())
+        self.assertTrue(closed.is_dir())
 
     def test_a_lock_removed_after_its_open_is_not_current(self) -> None:
         real_open = os.open
@@ -1576,7 +2566,7 @@ os._exit(0)
         self.assertEqual((held / "kept").read_text(), "x")
 
     def test_an_error_in_the_tool_run_is_not_taken_as_a_name_clash(self) -> None:
-        with self.assertRaises(FileExistsError), folders.tool_folder("merge-gate"):
+        with self.assertRaises(FileExistsError), folders.tool_folder("gate"):
             raise FileExistsError("from the tool")
         self.assertEqual(list(self.root.iterdir()), [])
 

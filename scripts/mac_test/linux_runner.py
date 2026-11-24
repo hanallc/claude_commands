@@ -8,29 +8,40 @@ except FileNotFoundError:
     pass
 
 import argparse
+from array import array
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
-import hashlib
 import json
 import math
 import os
 import re
+import selectors
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import tempfile
+import termios
+import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 import uuid
 
+from scripts.lib import process_stat
+from scripts.lib.dev_shell import (
+    ShellEnvironment as ShellEnvironment,
+    exports_are_valid as exports_are_valid,
+    prepare_shell as prepare_shell,
+    shell_inputs as shell_inputs,
+    shell_key as shell_key,
+)
+from scripts.mac_test import floor_claims
 from scripts.mac_test.abandoned_sessions import removal_script
 
 if TYPE_CHECKING:
     from scripts.copies import copies
-    from scripts.lib import build_folders
+    from scripts.lib import build_folders, build_slots
     from scripts.lib.boot_identity import boot_identity as boot_identity
     from scripts.lib.cargo_output import CargoOutputUnavailable, read_cargo_output_roots
 else:
@@ -62,92 +73,158 @@ def slot_boot(lease: SlotRun, current_boot: str, *, require_boot_identity: bool 
 
 
 @dataclass(frozen=True)
-class ShellEnvironment:
-    """Exports published after a successful shell evaluation."""
+class LeasedSlotExecution:
+    """Execute with the maker's held slot and its Cargo environment."""
 
-    key: str
-    exports: Path
-    inputs: Path
-
-
-def shell_inputs(root: Path) -> tuple[Path, ...]:
-    """List the shell inputs without source files or build output."""
-    paths = [root / 'flake.nix', root / 'flake.lock']
-    nix = root / 'nix'
-    if nix.is_symlink():
-        raise ValueError('unsafe shell input directory: nix')
-    if nix.exists():
-        children = tuple(nix.rglob('*'))
-        if any(path.is_symlink() for path in children):
-            raise ValueError('shell inputs must not contain symbolic links')
-        paths.extend(path for path in children if not path.is_dir())
-    for path in paths:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f'unsafe or missing shell input: {path}')
-        for parent in path.relative_to(root).parents:
-            if (root / parent).is_symlink():
-                raise ValueError(f'unsafe shell input directory: {parent}')
-    return tuple(sorted(paths, key=lambda path: path.relative_to(root).as_posix()))
+    slot: build_slots.Slot | build_slots.LeasedCopy
+    descriptors: tuple[int, ...]
 
 
-def shell_key(root: Path, selector: str) -> str:
-    digest = hashlib.sha256()
-    digest.update(selector.encode() + b'\0')
-    for path in shell_inputs(root):
-        name = path.relative_to(root).as_posix().encode()
-        content = path.read_bytes()
-        digest.update(len(name).to_bytes(8, 'big') + name)
-        digest.update(len(content).to_bytes(8, 'big') + content)
-    return digest.hexdigest()
+@dataclass(frozen=True)
+class LeasedCommandResult:
+    status: int
+    stdout: bytes
+    stderr: bytes
+    started_at: float
+    finished_at: float
+    execution_seconds: float
 
 
-def exports_are_valid(exports: Path) -> bool:
-    """Reevaluate exports when a referenced store path no longer exists."""
-    text = exports.read_text()
-    roots: list[str] = re.findall(r'/nix/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+', text)
-    return bool(text.strip()) and all(Path(root).exists() for root in roots)
+class LeasedCommandLost(RuntimeError):
+    """A started command cannot return its complete output."""
 
 
-def prepare_shell(root: Path, cache: Path, selector: str, timeout_s: float) -> ShellEnvironment:
-    """Publish immutable shell inputs and exports under a content key."""
-    key = shell_key(root, selector)
-    cache.mkdir(parents=True, exist_ok=True)
-    destination = cache / key
-    with (cache / f'{key}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        exports = destination / 'exports.sh'
-        if exports.is_file() and exports_are_valid(exports):
-            return ShellEnvironment(key, exports, destination / 'inputs')
-        if not destination.exists():
-            with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder(
-                    f".{key}.", build_folders.ExplicitBuildParent(cache))) as stage:
-                inputs = stage / 'inputs'
-                inputs.mkdir()
-                for path in shell_inputs(root):
-                    target = inputs / path.relative_to(root)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    _ = shutil.copyfile(path, target)
-                if shell_key(inputs, selector) != key:
-                    raise ValueError('shell inputs changed during the copy')
-                os.replace(stage, destination)
-        inputs = destination / 'inputs'
-        if shell_key(inputs, selector) != key:
-            raise ValueError('cached shell inputs do not match their key')
-        result = subprocess.run(
-            ['nix', 'print-dev-env', f'path:{inputs}#{selector}'],
-            capture_output=True, text=True, check=True, timeout=timeout_s,
-        )
-        if not result.stdout.strip():
-            raise ValueError('nix returned no shell exports')
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=destination, delete=False) as output:
-            temporary = Path(output.name)
-            try:
-                _ = output.write(result.stdout)
-                output.flush()
-                os.replace(temporary, exports)
-            finally:
-                temporary.unlink(missing_ok=True)
-    return ShellEnvironment(key, exports, destination / 'inputs')
+def execution_descriptors() -> tuple[int, ...]:
+    """Keep mirror locks and maker locks through every command child."""
+    return tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(),
+                               *build_folders.held_build_folder_descriptors())))
+
+
+def _pending_pipe_bytes(fd: int) -> int:
+    count = array('i', [0])
+    _ = cast(int, fcntl.ioctl(fd, termios.FIONREAD, count))
+    return count[0]
+
+
+def capture_leased_command(command: list[str], execution: LeasedSlotExecution,
+                           environment: Mapping[str, str], output_max_bytes: int, *, timeout_s: float,
+                           extra_descriptors: tuple[int, ...] = ()) -> LeasedCommandResult:
+    """Capture output through command exit, including bytes still pending at exit."""
+    if output_max_bytes <= 0 or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError('The command output bound and deadline must be positive')
+    started_at, started = time.time(), time.monotonic()
+    deadline = started + timeout_s
+    output = [bytearray(), bytearray()]
+    child = subprocess.Popen(command, cwd=execution.slot.path, env=dict(environment),
+            pass_fds=tuple(dict.fromkeys((*execution_descriptors(), *execution.descriptors, *extra_descriptors))),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    assert child.stdout is not None and child.stderr is not None
+    pipe_fds = (child.stdout.fileno(), child.stderr.fileno())
+    with ExitStack() as cleanup:
+        _ = cleanup.enter_context(child.stdout)
+        _ = cleanup.enter_context(child.stderr)
+        exit_fd = os.pidfd_open(child.pid)
+        _ = cleanup.callback(os.close, exit_fd)
+        streams = cleanup.enter_context(selectors.DefaultSelector())
+        _ = streams.register(exit_fd, selectors.EVENT_READ)
+        for index, fd in enumerate(pipe_fds):
+            os.set_blocking(fd, False)
+            _ = streams.register(fd, selectors.EVENT_READ, index)
+
+        while True:
+            remaining = deadline - time.monotonic()
+            events = streams.select(max(0, remaining))
+            if any(key.fd == exit_fd for key, _ in events):
+                break
+            if remaining <= 0:
+                # The systemd unit owns process cleanup.
+                raise LeasedCommandLost('The Hana command exceeded its execution deadline')
+            for key, _ in events:
+                try:
+                    content = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not content:
+                    _ = streams.unregister(key.fd)
+                    continue
+                if sum(map(len, output)) + len(content) > output_max_bytes:
+                    raise LeasedCommandLost('The command output exceeds its transport bound')
+                output[cast(int, key.data)].extend(content)
+
+        finished_at, finished = time.time(), time.monotonic()
+        # A descendant can write while the runner reads either pipe.
+        pending = tuple(_pending_pipe_bytes(fd) for fd in pipe_fds)
+        status = child.wait()
+        if sum(map(len, output)) + sum(pending) > output_max_bytes:
+            raise LeasedCommandLost('The command output exceeds its transport bound')
+        for fd, remaining, buffer in zip(pipe_fds, pending, output, strict=True):
+            while remaining > 0:
+                content = os.read(fd, min(remaining, 65536))
+                if not content:
+                    raise LeasedCommandLost('The command output ended before the pending bytes were read')
+                buffer.extend(content)
+                remaining -= len(content)
+    return LeasedCommandResult(status if status >= 0 else 128 - status, bytes(output[0]), bytes(output[1]),
+                               started_at, finished_at, finished - started)
+
+
+CARGO_START_ERROR = 'The guest could not start Cargo because the executable is missing from the prepared PATH'
+
+
+def run_slot(execution: LeasedSlotExecution, argv: tuple[str, ...], environment: Mapping[str, str], *,
+             shell: ShellEnvironment, compiler_version: str, free_floor_gib: float,
+             output_max_bytes: int, timeout_s: float, build_start_fd: int = -1) -> LeasedCommandResult:
+    """Check shell and compiler parity before running the exact judgment command."""
+    slot = execution.slot
+    descriptor = build_folders.build_folder_lock_fd(slot.path)
+    if descriptor not in execution.descriptors:
+        raise ValueError('The command lacks its maker slot descriptor')
+    if (argv[:2] not in (('cargo', 'check'), ('cargo', 'clippy'))
+            or any(word == '--fix' or word.startswith('--fix=') for word in argv)
+            or any('\0' in word for word in argv)):
+        raise ValueError('The guest accepts only Cargo judgment commands')
+    for index, word in enumerate(argv):
+        if word == '--target-dir':
+            if index + 1 >= len(argv):
+                raise ValueError('The Cargo target directory is missing')
+            target = (slot.path / argv[index + 1]).resolve()
+        elif word.startswith('--target-dir='):
+            target = (slot.path / word.partition('=')[2]).resolve()
+        else:
+            continue
+        if not target.is_relative_to(slot.path.resolve()) and target != slot.cargo_dir.resolve():
+            raise ValueError('The command output escapes its maker slot')
+    command_environment = {**os.environ, **environment, **slot.env,
+        'CARGO_TARGET_DIR': str(slot.path / 'target'), 'BUILD_FOLDER': str(slot.path),
+        'BUILD_FOLDER_LOCK_FD': str(descriptor)}
+    if min(shutil.disk_usage(slot.path).free, shutil.disk_usage(slot.cargo_dir).free) < free_floor_gib * 1024**3:
+        raise ValueError('The command lacks the required free disk space')
+    with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder(
+            '.leased-step-', build_folders.ExplicitBuildParent(slot.cargo_dir))) as stage:
+        started = stage / 'started'
+        report_start = f"printf '\\n' >&{build_start_fd} || exit 75\n" if build_start_fd >= 0 else ''
+        close_report = f' {build_start_fd}>&-' if build_start_fd >= 0 else ''
+        assignments = ' '.join(f'{name}={shlex.quote(value)}' for name, value in
+                               {**environment, **slot.env, 'CARGO_TARGET_DIR': str(slot.path / 'target')}.items())
+        script = (shell_environment_script(shell)
+            + '\nunset RUSTUP_TOOLCHAIN\n'
+            + toolchain_install_script('rustc ' + compiler_version, 'hana') + '\n'
+            + 'actual=$(rustc -V) || exit 75\n'
+            + f'[[ "$actual" == {shlex.quote("rustc " + compiler_version)} '
+            + f'|| "$actual" == {shlex.quote("rustc " + compiler_version + " ")}* ]] || exit 75\n'
+            + f'export {assignments}\n'
+            + 'cargo=$(type -P -- cargo) && [[ -x "$cargo" && ! -d "$cargo" ]] || '
+            + f'{{ printf "%s\\n" {shlex.quote(CARGO_START_ERROR)} >&2; exit 127; }}\n'
+            + f': > {shlex.quote(str(started))} || exit 75\n'
+            + report_start + f'exec -a cargo -- "$cargo" {shlex.join(argv[1:])}{close_report}')
+        result = capture_leased_command(['bash', '-e', '-c', script], execution,
+                                        command_environment, output_max_bytes, timeout_s=timeout_s,
+                                        extra_descriptors=(build_start_fd,) if build_start_fd >= 0 else ())
+        if not started.exists():
+            reason = (CARGO_START_ERROR if result.stderr.endswith((CARGO_START_ERROR + '\n').encode())
+                      else 'The guest shell or compiler parity check failed')
+            raise ValueError(reason)
+        return result
 
 
 def positive_setting(values: dict[str, str], key: str) -> float:
@@ -241,11 +318,6 @@ def read_slot_run(marker: Path) -> SlotRun | UnmarkedSlot:
     return lease
 
 
-def process_fields(pid: int, proc_root: Path = PROC_ROOT) -> list[str]:
-    """Read stat fields after the process name, which can contain spaces."""
-    return (proc_root / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
-
-
 @dataclass(frozen=True)
 class SlotProcessSelection:
     """Confirmed slot processes and evidence that prevents release."""
@@ -278,7 +350,7 @@ class ProcessIdentity:
 
 
 def process_identity(pid: int, proc_root: Path) -> ProcessIdentity:
-    fields = process_fields(pid, proc_root)
+    fields = process_stat.process_fields(pid, proc_root)
     status = (proc_root / str(pid) / 'status').read_text()
     uid = re.search(r'^Uid:\s+(\d+)\b', status, re.MULTILINE)
     if uid is None:
@@ -368,7 +440,7 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
         if denied and pid not in selected and not isinstance(lease, UnmarkedSlot):
             # Confirm that missing evidence does not belong to an exited process.
             try:
-                if process_fields(pid, proc_root)[0] in ('Z', 'X'):
+                if process_stat.process_fields(pid, proc_root)[0] in ('Z', 'X'):
                     continue
             except (FileNotFoundError, ProcessLookupError):
                 continue
@@ -421,7 +493,7 @@ def slot_run(mirror: Path, *, require_boot_identity: bool = False) -> Generator[
         raise SlotStartupRefused('an earlier run still has unresolved ownership') from error
     pid = os.getpid()
     token = uuid.uuid4().hex
-    lease: SlotRun = {'pid': pid, 'start_time': int(process_fields(pid)[19]),
+    lease: SlotRun = {'pid': pid, 'start_time': int(process_stat.process_fields(pid)[19]),
                       'process_group': os.getpgrp(), 'token': token, 'boot_id': boot_identity()}
     marker = mirror / '.linux-run.json'
     with marker.open('x') as output:
@@ -509,12 +581,13 @@ def probe_shell(mirror: Path, values: dict[str, str], repository: str) -> int:
         with slot_run(mirror):
             shell = prepare_shell(mirror, Path.home() / values['shell_cache'],
                                   policy_setting(values, 'devshell', repository),
-                                  positive_setting(values, 'shell_timeout_s'))
+                                  positive_setting(values, 'shell_timeout_s'),
+                                  pass_fds=execution_descriptors())
             command = (shell_environment_script(shell)
                        + f'cd -- {shlex.quote(str(mirror))} || exit 75\n'
                        + probe_script(str(mirror.relative_to(Path.home())), shell_environment=True))
             return subprocess.run(['bash', '-c', command], cwd=mirror, check=False,
-                                   pass_fds=copies.inherited_mirror_descriptors()).returncode
+                                   pass_fds=execution_descriptors()).returncode
     except SlotStartupRefused:
         print(STARTUP_REFUSAL_RECORD, flush=True)
         return 75
@@ -573,7 +646,8 @@ def trim_build_folder(target: Path, environment: dict[str, str]) -> int:
         'sys.exit(sweep.sweep_workspace(selected, config, False, recent_seconds / 60))',
     ))
     return subprocess.run([str(Path.home() / '.claude/scripts/lib/py'), '-c', code, str(target)],
-                          env={**os.environ, **environment}, check=False).returncode
+                          env={**os.environ, **environment}, check=False,
+                          pass_fds=execution_descriptors()).returncode
 
 
 def version_mismatch(target: str, actual: Mapping[str, str], expected: Mapping[str, str], pin_file: str) -> str:
@@ -644,7 +718,7 @@ def execute_slot(mirror: Path, values: dict[str, str], repository: str, verb: st
         raise ValueError(f'{kind}: target does not permit this command')
     selector = policy_setting(values, 'devshell', repository)
     shell = prepare_shell(mirror, Path.home() / values['shell_cache'], selector,
-                          positive_setting(values, 'shell_timeout_s'))
+                          positive_setting(values, 'shell_timeout_s'), pass_fds=execution_descriptors())
     build_budget = positive_setting(values, 'build_budget_gib')
     budget = float(policy_setting(values, 'target_budget_gib', repository))
     if not math.isfinite(budget) or not 0 < budget <= build_budget:
@@ -721,7 +795,7 @@ def execute_slot(mirror: Path, values: dict[str, str], repository: str, verb: st
                     + f': > {shlex.quote(str(started))} || exit 75\n'
                     + f'exec "$HOME/.claude/scripts/lint/lint" {shlex.join([verb, *words])}')
         completed = subprocess.run(['bash', '-c', command], cwd=mirror, check=False,
-                                   pass_fds=copies.inherited_mirror_descriptors())
+                                   pass_fds=execution_descriptors())
         status = completed.returncode if completed.returncode >= 0 else 128 - completed.returncode
         step_started = started.exists()
         toolchain = toolchain_environment.read_text()

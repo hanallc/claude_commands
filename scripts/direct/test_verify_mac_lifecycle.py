@@ -6,6 +6,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import final
+from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_client, admission_protocol as wire, placement
 from scripts.build_queue.admission_test_support import caller_admission
@@ -51,7 +52,7 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
         self.assertEqual((record["status"], record["mac"], record["mac_reason"], record["mac_s"]),
                          (42, "failed", "", 3.25))
 
-    def test_a_step_that_left_for_the_mac_ends_without_the_token_a_peer_now_holds(self) -> None:
+    def test_a_memory_waiter_holds_no_token_so_a_peer_takes_it_and_the_step_leaves_for_the_mac(self) -> None:
         _ = self.hold_memory()
         mac_free = self.runner_state / "mac-free"
         process = self.start_verify("test", "sample", "--no-cache", extra={
@@ -60,11 +61,11 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.addCleanup(self.stop_verify, process)
         self.wait_for_memory_wait(process)
-        # The memory waiter keeps the token until it leaves for the Mac.
+        # The memory waiter holds no token, so a peer of its unit takes it at once.
         lock = self.board / "locks" / "cargo.d"
-        self.assertEqual((lock / "holder_pid").read_text(), str(process.pid))
+        self.assertFalse(lock.exists(), "the memory waiter holds the token")
         peer = subprocess.Popen(["bash", "-c", 'read -r -t "$1" _; :', "peer", str(TEST_HANG_GUARD_SECS)],
-                                stdin=subprocess.PIPE)
+                                env=verify_test_environment(), stdin=subprocess.PIPE)
 
         def stop_peer() -> None:
             assert peer.stdin is not None
@@ -75,11 +76,13 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
         acquired = subprocess.Popen(["bash", str(VERIFY.with_name("board.sh")), "acquire", str(self.board),
                                    "peer", "cargo", "--pid", str(peer.pid),
                                    "--wait", str(TEST_HANG_GUARD_SECS)],
+                                  env=verify_test_environment(),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(acquired.wait, TEST_HANG_GUARD_SECS)
-        _ = mac_free.write_text("free\n")
         acquired_out, acquired_err = acquired.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(acquired.returncode, 0, acquired_out + acquired_err)
+        self.assertIsNone(process.poll())
+        _ = mac_free.write_text("free\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertEqual(self.local_runs(), [])
@@ -99,7 +102,7 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
             _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]), build_hold.HolderIdentity("hana", "hana"),
                                       "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
             cycle = build_hold.read_cycle()
-            assert cycle is not None
+            assert not isinstance(cycle, build_hold.NoCycle)
         cycle_path = self.root / "release" / cycle["id"] / "cycle.json"
 
         admission = caller_admission(self, self.root, self.environment)

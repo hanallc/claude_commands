@@ -1,7 +1,10 @@
 """Tests for each unit's staff name, phase and task."""
 from __future__ import annotations
+from scripts.lint.memory_test_support import copy_config_fixture
 
-from scripts.agents import remote
+from scripts.lint.memory_test_support import write_config_fixture
+
+from scripts.agents import detached_runs, remote, restart
 
 import contextlib
 import io
@@ -9,31 +12,32 @@ import json
 import os
 import re
 import sqlite3
-import shutil
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from dataclasses import replace
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 from typing import NamedTuple, cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 
-from scripts.production import census, land_queue, land_runs, live_units, unit_queue
+from scripts.production import census, display_cells, land_queue, land_runs, live_units, unit_queue
 from scripts.accounts import session_state
-from scripts.lib import unit_runs
+from scripts.lib import conf, unit_runs
 from scripts.lib.git_test_support import commit_repository, write_fixture_git_config
-from scripts.message import sessions
 from scripts.production import showrunners
 from scripts.production import unit_lookup
+from scripts.production import session_staff, unit_config
 from scripts.production import waits_on
+from scripts.astra import astra_work
+from scripts.herdr import herdr, worker_panes
 from scripts.herdr.herdr import HerdrPlace
-from scripts.production import unit_phases
+from scripts.production import unit_phases, worker_capacity
 from scripts.production.production_doc import read_production
 from scripts.production import style_units
 from scripts.style import style_ledger
@@ -41,18 +45,28 @@ from scripts.style.ledger_test_support import write_style_units
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_runtime_id, recorded_unit
 
+from scripts.direct import pass_record as pass_recorder
 from scripts.direct import phase_table
-from scripts.direct import plan_history
+from scripts.direct import plan_history, progress_history, recorder_state
+from scripts.direct.findings_test_support import invoke_findings
+from scripts.direct.recorder_fixture import invoke_recorder
 
 
-def unit(name: str, claude: unit_lookup.Claude | None) -> live_units.LiveUnit:
+def unit(name: str, claude: unit_lookup.Claude | None, *, activity: str = "") -> live_units.LiveUnit:
     member = next((row for row in staff.snapshot().rows if row.kind == "unit" and row.name == name),
                   session_state.UnrecordedStaff())
-    activity = (session_state.LiveActivity("idle") if isinstance(claude, unit_lookup.LiveClaude)
-                else session_state.NoLiveSession())
+    if isinstance(claude, unit_lookup.LiveClaude):
+        if isinstance(member, staff.StaffRow):
+            claude = claude._replace(session_id=member.current_session)
+        if activity:
+            claude = claude._replace(activity=activity)
+    observed_activity = (session_state.LiveActivity(claude.activity) if isinstance(claude, unit_lookup.LiveClaude)
+                         else session_state.NoLiveSession())
     observed = unit_lookup.LabeledSession(name, claude, HerdrPlace(f"label-of-{name}", "w1:p1")) if claude is not None else None
     machine = member.worktree.machine if isinstance(member, staff.StaffRow) and isinstance(member.worktree, staff.PresentWorktree) else ""
-    return live_units.LiveUnit(name, observed, status=session_state.classify(member, activity), member=member, machine=machine)
+    owner = session_staff.checked_unit_owner(observed)
+    return live_units.LiveUnit(name, observed, status=session_state.classify(member, observed_activity), member=member,
+                               machine=machine, owner=owner, lifecycle=session_state.staff_state(member))
 
 
 def live(name: str) -> unit_lookup.LiveClaude:
@@ -76,7 +90,7 @@ def typed_record(plan: Path, *statuses: str) -> phase_table.PhaseRecord:
     return phase_table.PhaseRecord(plan, now, current, rows, phase_table.UnknownFinish())
 
 
-LOCAL = census.Census((census.CensusMachine("natedev", True),), (), ())
+LOCAL = census.Census((census.CensusMachine("natedev", census.CensusMachineReachability.REACHED),), (), ())
 
 
 def session_of(member: staff.StaffRow, status: str | None) -> census.CensusSession:
@@ -94,14 +108,8 @@ def tiles(*, sessions: Sequence[census.CensusSession] = (),
     return LOCAL._replace(sessions=tuple(sessions), workers=tuple(workers))
 
 
-def census_for(units: Sequence[live_units.LiveUnit]) -> census.Census:
-    """List each recorded unit that is not exited, with the status word of its live classification."""
-    return tiles(sessions=[session_of(selected.member, selected.status) for selected in units
-                           if isinstance(selected.member, staff.StaffRow) and selected.status != "exited"])
-
-
-def table_of(units: list[live_units.LiveUnit], records: dict[str, object]) -> str:
-    return unit_phases.table(units, records, columns=1000, census_read=census_for(units))
+def table_of(units: list[live_units.LiveUnit], records: dict[str, object], repository: Path) -> str:
+    return unit_phases.table(units, records, columns=1000, census_read=LOCAL, repository=repository)
 
 
 class DetailRow(NamedTuple):
@@ -146,7 +154,7 @@ class UnitPhasesTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "runs"))
         config = self.root / "table-conf"
-        _ = cast(object, shutil.copytree(Path(__file__).resolve().parents[2] / "config", config))
+        _ = cast(object, copy_config_fixture(Path(__file__).resolve().parents[2] / 'config', config))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
         _ = self.enterContext(patch("socket.gethostname", return_value="natedev"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -157,10 +165,9 @@ class UnitPhasesTests(unittest.TestCase):
                                                     "UNIT_HISTORY_DIR": str(self.root / "history"),
                                                     "UNIT_QUEUE_STATE_DIR": str(self.root / "queue"),
                                                     "XDG_STATE_HOME": str(self.root / "state"),
-                                                    "MERGE_GATE_STATE_DIR": str(self.root / "merge-gate")}))
+                                                    "GATE_STATE_DIR": str(self.root / "merge-gate")}))
         _ = self.enterContext(patch.object(process_table, "snapshot", return_value={}))
         _ = self.enterContext(patch.object(census, "read", return_value=LOCAL))
-        _ = self.enterContext(patch.object(unit_phases, "REPOSITORY", self.root))
 
     def test_unit_count_cache_filters_sources_and_retries_failed_reads(self) -> None:
         from scripts.statusline import counts_row
@@ -193,7 +200,7 @@ class UnitPhasesTests(unittest.TestCase):
         with (patch.dict(os.environ, environment),
               patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(()))):
             cache = counts_row.write_unit(member.id)
-            self.assertEqual(cache.read_text().splitlines()[:2], ["For you: 1 efficiency", ""])
+            self.assertEqual(cache.read_text().splitlines()[:2], ["Review: 1 efficiency", ""])
             with patch.object(Path, "read_text", read), patch.object(time, "time", return_value=1000):
                 cache = counts_row.write_unit(member.id)
             line, due, *sources = cache.read_text().splitlines()
@@ -202,7 +209,7 @@ class UnitPhasesTests(unittest.TestCase):
             self.assertIn(str(doc), sources)
             self.assertIn(f"source=unit:{member.id}", sources)
             cache = counts_row.write_unit(member.id)
-            self.assertEqual(cache.read_text().splitlines()[:2], ["For you: 1 efficiency", ""])
+            self.assertEqual(cache.read_text().splitlines()[:2], ["Review: 1 efficiency", ""])
 
     def member(self, name: str) -> staff.StaffRow:
         owner = fixture_member("showrunner", name="sdlc")
@@ -223,11 +230,20 @@ class UnitPhasesTests(unittest.TestCase):
         header: dict[str, object] = {"event_type": "run_started", "run_id": name,
             "owner_staff_id": member.id, "owner_session": member.current_session,
             "working_dir": str(self.root), "plan_doc": plan, "run_started_at": started}
-        _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps(header))
         events = [header, *({"event_type": "phase_started", "phase_id": phase,
             "phase_title": title, "phase_instance_id": phase + "-instance",
             "phase_started_at": started + index + 1, "timestamp_epoch": started + index + 1}
             for index, (phase, title) in enumerate(phases)), *tail]
+        opened: dict[str, dict[str, object]] = {}
+        for event in events:
+            instance = event.get("phase_instance_id")
+            if not isinstance(instance, str):
+                continue
+            if event.get("event_type") == "phase_started":
+                opened[instance] = {"id": event.get("phase_id"), "instance_id": instance, "status": "active"}
+            elif event.get("event_type") == "phase_finished":
+                _ = opened.pop(instance, None)
+        _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({**header, "open_phases": list(opened.values())}))
         path = history / (name + ".jsonl")
         _ = path.write_text("".join(json.dumps(row) + "\n" for row in events))
         _ = staff.set_run(member.id, staff.OpenRun(folder))
@@ -243,12 +259,14 @@ class UnitPhasesTests(unittest.TestCase):
         return path
 
     def blocks(self, members: Sequence[staff.StaffRow], records: dict[str, object], *,
-               workers: Sequence[census.CensusWorker] = (), statuses: Sequence[str] = (), columns: int = 1000) -> str:
-        return unit_phases.table([unit(row.name, live(row.name)) for row in members], records,
+               workers: Sequence[census.CensusWorker] = (), statuses: Sequence[str] = (), columns: int = 1000,
+               census_failure: census.CensusFailed | None = None) -> str:
+        units = [unit(row.name, live(row.name), activity=statuses[index] if statuses else "")
+                 for index, row in enumerate(members)]
+        return unit_phases.table(units, records, repository=self.root,
             now=datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp(), zone=ZoneInfo("UTC"),
             columns=columns,
-            census_read=tiles(workers=workers, sessions=[session_of(row, statuses[index] if statuses else "idle")
-                                                       for index, row in enumerate(members)]))
+            census_read=census_failure or tiles(workers=workers))
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
@@ -267,15 +285,89 @@ class UnitPhasesTests(unittest.TestCase):
         for session in (None, live("another-session"), unit_lookup.ClaudeNotRunning(),
                         unit_lookup.ClaudeUnknown("no records")):
             with self.subTest(session=session):
-                rendered = table_of([unit(member.name, session)], {})
-                status = "idle" if isinstance(session, unit_lookup.LiveClaude) else "exited"
+                rendered = table_of([unit(member.name, session)], {}, self.root)
+                status = "unknown" if isinstance(session, unit_lookup.LiveClaude | unit_lookup.ClaudeUnknown) else "exited"
+                unknown_owner = isinstance(session, unit_lookup.ClaudeUnknown)
+                count = "idle 0 · unknown 1" if unknown_owner else "idle 1"
+                heading = "unknown" if unknown_owner else "idle"
+                detail = (["| Now | Not recorded | Director's current step not recorded |",
+                           "| Next | Not recorded | The director has not chosen the next task |"]
+                          if unknown_owner else ["| Now | Nothing to do | No plan or queued work |"])
                 self.assertEqual(rendered.splitlines(), [
-                    "working 0 · waiting to merge 0 · waiting on other work 0 · idle 1 · 1 units", "",
-                    "| Unit | Status |", "| --- | --- |", f"| namecheck | {status} |", "",
-                    "**namecheck** — idle", "",
-                    "| Item | Work | State |", "| --- | --- | --- |",
-                    "| Now | Not recorded | Director's current step not recorded |",
-                    "| Next | Not recorded | The director has not chosen the next task |"])
+                    f"working 0 · waiting to merge 0 · waiting on other work 0 · {count} · 1 units", "",
+                    "| Unit | Director |", "| --- | --- |", f"| namecheck | {status} |", "",
+                    f"**namecheck** — {heading}", "",
+                    "| Item | Work | State |", "| --- | --- | --- |", *detail])
+
+    def test_empty_units_are_idle_for_busy_and_idle_directors_without_a_next_row(self) -> None:
+        member = self.member("empty")
+        path = self.write_run(member, "empty", [])
+        cases: tuple[tuple[object, str], ...] = ((None, "No plan or queued work"),
+            ({"phases": []}, "No plan or queued work"),
+            (typed_record(self.root / "plan.md", "done"), "The plan is complete and the queue is empty"))
+        for status in ("busy", "idle"):
+            for record, expected in cases:
+                with self.subTest(status=status, record=record):
+                    with (patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
+                          patch.object(unit_queue, "read_items", wraps=unit_queue.read_items) as queues):
+                        rendered = self.blocks([member], {member.name: record}, statuses=[status])
+                    self.assertIn("**empty** — idle", rendered)
+                    self.assertEqual(detail_rows(rendered, member.name), [DetailRow("Now", "Nothing to do", expected)])
+                    self.assertEqual(rendered.splitlines()[0],
+                        "working 0 · waiting to merge 0 · waiting on other work 0 · idle 1 · 1 units")
+                    self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+                    self.assertEqual(queues.call_count, 1)
+
+    def test_finished_steps_of_closed_phases_do_not_supply_now(self) -> None:
+        member = self.member("closed")
+        at = datetime(2026, 11, 15, 17, 57, tzinfo=UTC).timestamp()
+        for kind in ("pass", "activity"):
+            for queued in (False, True):
+                with self.subTest(kind=kind, queued=queued):
+                    _ = self.write_run(member, "closed", [("closed", "Closed delivery")], [
+                        self.phase_event(kind + "_started", "closed", pass_kind="impl", pass_instance_id="writer",
+                                         activity_instance_id="check", activity_text="Checks the closed delivery"),
+                        self.phase_event(kind + "_finished", "closed", pass_kind="impl", pass_instance_id="writer",
+                                         activity_instance_id="check", activity_text="Checks the closed delivery", timestamp_epoch=at),
+                        self.phase_event("phase_finished", "closed", status="completed")])
+                    _ = self.queue(member, *([unit_queue.QueuedItem("Next delivery")] if queued else []))
+                    rendered = self.blocks([member], {}, statuses=["busy"])
+                    rows = detail_rows(rendered, member.name)
+                    if queued:
+                        self.assertIn(("Now", "Not recorded", "Director's current step not recorded"), rows)
+                        self.assertIn(("Next", "Next delivery", "Ready"), rows)
+                    else:
+                        self.assertEqual(rows, [DetailRow("Now", "Nothing to do", "No plan or queued work")])
+                    self.assertNotIn("finished at", rendered)
+
+    def test_top_table_names_the_director_and_keeps_its_status_values(self) -> None:
+        member = self.member("director")
+        _ = self.write_run(member, "director", [("work", "Check delivery")], [
+            self.phase_event("activity_started", "work", activity_text="checks delivery")])
+        for status, expected in (("", "unknown"), ("idle", "idle"), ("busy", "busy")):
+            with self.subTest(status=status):
+                rendered = self.blocks([member], {}, statuses=[status])
+                self.assertIn("| Unit | Director |", rendered)
+                self.assertIn(f"| director | {expected} |", rendered)
+                self.assertIn("**director** — working", rendered)
+                self.assertNotIn("| Status |", rendered)
+
+    def test_census_failure_preserves_checked_director_activity(self) -> None:
+        member = self.member("director")
+        for status in ("idle", "busy"):
+            with self.subTest(status=status):
+                rendered = self.blocks([member], {}, statuses=[status],
+                                       census_failure=census.CensusFailed("census unavailable"))
+                self.assertIn(f"| director | {status} |", rendered)
+
+    def test_narrow_director_column_keeps_the_recorded_status_word(self) -> None:
+        for title in ("Director", "Status"):
+            with self.subTest(title=title):
+                _, rows = display_cells.wrapped(
+                    ("Unit", title, "Progress", "Phase", "ETA Next", "ETA Plan"),
+                    [("admin-console", "unreadable", "🟩" * 20, "restart-record-replace", "23:55", "23:55")], 40)
+                self.assertTrue(rows)
+                self.assertEqual([row[1] for row in rows if row[1]], ["unreadable"])
 
     def test_blocks_keep_full_text_at_each_width(self) -> None:
         member = self.member("wide")
@@ -300,6 +392,7 @@ class UnitPhasesTests(unittest.TestCase):
                 self.assertEqual(rendered.count("| Unit |"), 1)
                 self.assertIn("**wide** — working\n\n| Item | Work | State |\n", blocks)
                 self.assertGreater(sum(line.startswith("| Now |") for line in blocks.splitlines()), 1)
+                self.assertTrue(any(line.startswith("| Now |  | ") for line in blocks.splitlines()))
                 for text in ("in work", "merged today", "fix rounds", "Non-Phase Work", "nothing open",
                              "Workers |", "…"):
                     self.assertNotIn(text, rendered)
@@ -308,32 +401,204 @@ class UnitPhasesTests(unittest.TestCase):
         members = [self.member(name) for name in ("zulu", "Beta", "alpha")]
         selected = [unit(row.name, live(row.name)) for row in members]
         selected[1] = selected[1]._replace(machine="mac")
-        rendered = unit_phases.table(selected, {}, census_read=census_for(selected))
+        rendered = unit_phases.table(selected, {}, repository=self.root, census_read=LOCAL)
         self.assertEqual([line for line in rendered.splitlines() if line.startswith("**")],
                          ["**alpha** (natedev) — idle", "**Beta** (mac) — idle", "**zulu** (natedev) — idle"])
         self.assertEqual(rendered.count("\n\n"), 7)
         self.assertEqual(rendered.count("| Item | Work | State |"), 3)
         self.assertEqual(rendered.count("| Now |"), 3)
-        self.assertEqual(rendered.count("| Next |"), 3)
+        self.assertEqual(rendered.count("| Now | Nothing to do | No plan or queued work |"), 3)
+        self.assertNotIn("| Next |", rendered)
         for field in ("Also", "Wait", "Merge"):
             self.assertNotIn(f"| {field} |", rendered)
-        self.assertEqual(unit_phases.table([], {}, census_read=LOCAL).strip(),
+        self.assertEqual(unit_phases.table([], {}, repository=self.root, census_read=LOCAL).strip(),
                          "working 0 · waiting to merge 0 · waiting on other work 0 · idle 0 · 0 units")
+
+    def test_old_recorder_state_refuses_each_entry_point_before_writing(self) -> None:
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        owner = fixture_member("showrunner", name="shape-owner", doc=staff.LiveDoc("natedev", doc))
+        member = fixture_member("unit", name="shape", parent=owner.id,
+                                worktree=staff.PresentWorktree("natedev", self.root))
+        worker = fixture_member("worker", name="shape-worker", parent=member.id,
+                                backend=staff.CodexBackend(self.root / "codex"))
+        history = self.write_run(member, "shape-run", [("visible", "Visible work")])
+        run = self.root / "runs" / history.stem
+        state = run / unit_runs.STATE_FILE
+        (run / ".progress_history.lock").touch()
+        converted = cast(dict[str, object], json.loads(state.read_bytes()))
+        converted["history_file"] = str(history)
+        passed = {"worker_id": worker.id, "instance_id": "visible-pass", "status": "active"}
+        converted["pass"] = {worker.name: passed}
+        old = {
+            **converted,
+            "phase_last_percent": None,
+            "phase": {"id": "legacy", "instance_id": "legacy-instance", "status": "active"},
+        }
+        refusal = (f"Recorder state {state} has the old shape from before the 11-19 conversion and cannot be read. "
+                   + "No converter remains.\n")
+        environment = {**os.environ, "HOME": str(self.root), "UNIT_NOW_EPOCH": "200",
+                       "PHASE_TABLE_VAULT": str(self.root / "absent-vault")}
+        session_args = ["--session-dir", str(run)]
+
+        def progress(*args: str) -> subprocess.CompletedProcess[str]:
+            return invoke_recorder([*args, *session_args], environment, self.root)
+
+        # The checkpoint lookup only reads events of the current schema.
+        events = [cast(dict[str, object], json.loads(line)) for line in history.read_text().splitlines()]
+        for event in events:
+            event.update(schema_version=progress_history.SCHEMA_VERSION, run_id=run.name, working_dir=str(self.root))
+        _ = history.write_text("".join(json.dumps(event) + "\n" for event in events))
+        _ = state.write_text(json.dumps(converted))
+        commit = self.repository()
+        checkpoint = progress("checkpoint", "--commit", commit, "--phase-id", "visible")
+        self.assertEqual(checkpoint.returncode, 0, checkpoint.stderr)
+        history_before = history.read_bytes()
+
+        def start_checkpoint_wait() -> subprocess.CompletedProcess[str]:
+            return invoke_recorder(["start-checkpoint-wait", "--commit", commit, "--working-dir", str(self.root),
+                                    "--phase-id", "visible", "--owner-session", "receiver"], environment, self.root)
+
+        seed = start_checkpoint_wait()
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        wait_id = seed.stdout.strip()
+        wait_log = self.root / "history/wait_attribution.jsonl"
+        wait_before = wait_log.read_bytes()
+        self.assertIn(b'"state":"CheckpointPhase"', wait_before)
+        wait_log.with_suffix(".lock").unlink()
+
+        def finish_external_wait() -> subprocess.CompletedProcess[str]:
+            return invoke_recorder(["finish-external-wait", "--wait-id", wait_id], environment, self.root)
+
+        def board() -> subprocess.CompletedProcess[str]:
+            output, errors = io.StringIO(), io.StringIO()
+            arguments = ["--production", owner.name]
+            listing = live_units.UnitListing([unit(member.name, live(member.name))], ())
+            with (patch.object(live_units, "read_units", return_value=listing),
+                  patch.object(unit_phases, "send_anomalies"),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+                code = unit_phases.main(arguments, columns=1000)
+            return subprocess.CompletedProcess(arguments, code, output.getvalue(), errors.getvalue())
+
+        def astra_brief() -> subprocess.CompletedProcess[str]:
+            output, errors = io.StringIO(), io.StringIO()
+            arguments = ["brief", "--run-directory", str(run), "--phase", "visible",
+                         "--member", worker.name, "--document", str(doc), "--round", "1",
+                         "--text-file", str(doc)]
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                code = astra_work.main(arguments)
+            return subprocess.CompletedProcess(arguments, code, output.getvalue(), errors.getvalue())
+
+        def herdr_pass() -> subprocess.CompletedProcess[str]:
+            try:
+                actual = worker_panes.worker_pass(worker, run, record=staff.snapshot())
+            except recorder_state.OldRecorderState as error:
+                return subprocess.CompletedProcess([], 1, "", f"{error}\n")
+            self.assertEqual(actual, passed)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        def capacity_stop() -> subprocess.CompletedProcess[str]:
+            output, errors = io.StringIO(), io.StringIO()
+            opened = worker_panes.OpenWorker(worker, "pane-1", "terminal-1", herdr.AgentStatus.WORKING)
+            closed = worker_panes.ClosedWorker(worker)
+            arguments = ["stop"]
+            with (patch.object(session_staff, "pane_parents", return_value=[member]),
+                  patch.object(worker_panes, "observe_parents", return_value={member.id: [opened]}),
+                  patch.object(worker_panes, "observe", side_effect=[[opened], [closed]]) as observed,
+                  patch.object(worker_panes, "parent_run_index", return_value={member.current_session: [str(run)]}),
+                  patch.object(worker_panes, "worker_lock", return_value=contextlib.nullcontext()),
+                  patch.object(herdr, "Herdr"), patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(restart, "stop_row", return_value=True) as stop_row,
+                  patch.object(detached_runs, "live_runs_for_staff", return_value=[]),
+                  patch.object(worker_panes, "forget_restart"),
+                  patch.object(worker_capacity, "_send", return_value=True) as send,
+                  patch.object(showrunners, "load_settings_from", return_value={"faults_to": "fixture-faults"}),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+                code = worker_capacity.main(arguments)
+            if code == 1:
+                stop_row.assert_not_called()
+                self.assertEqual(observed.call_count, 1)
+                self.assertEqual(send.call_args_list, [call(member.id, ANY), call("fixture-faults", ANY)])
+                self.assertIn(refusal.strip(), str(send.call_args_list))
+            else:
+                stop_row.assert_called_once_with(worker, ANY, deadline=ANY)
+                self.assertEqual(worker_panes.worker_pass(worker, run, record=staff.snapshot()).get("status"),
+                                 "canceled")
+            return subprocess.CompletedProcess(arguments, code, output.getvalue(), errors.getvalue())
+
+        commands: tuple[tuple[str, Callable[[], subprocess.CompletedProcess[str]]], ...] = (
+            ("progress", lambda: progress("progress", "--all")),
+            ("findings", lambda: invoke_findings(["status", *session_args], environment, self.root)),
+            ("units board", board),
+            ("start checkpoint wait", start_checkpoint_wait),
+            ("finish external wait", finish_external_wait),
+            ("finish-phase", lambda: progress("finish-phase", "--phase-id", "visible", "--status", "stopped")),
+            ("Herdr worker pass", herdr_pass),
+            ("Astra brief", astra_brief),
+            ("capacity stop", capacity_stop),
+        )
+        for name, command in commands:
+            with self.subTest(entry=name):
+                old_bytes = (json.dumps(old) + "\n").encode()
+                _ = state.write_bytes(old_bytes)
+                result = command()
+                if name == "capacity stop":
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(refusal.strip(), result.stderr)
+                else:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", refusal))
+                self.assertEqual(state.read_bytes(), old_bytes)
+                self.assertEqual(history.read_bytes(), history_before)
+                self.assertFalse((self.root / "history/wait_attribution.lock").exists())
+                self.assertEqual(wait_log.read_bytes(), wait_before)
+                self.assertFalse((run / "design").exists())
+        for name, command in commands:
+            with self.subTest(entry=name, shape="converted"):
+                _ = state.write_text(json.dumps(converted))
+                accepted = command()
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_recorder_writers_refuse_old_state_before_creating_a_lock(self) -> None:
+        member = self.member("shape")
+        writers: tuple[tuple[str, Callable[[Path], object]], ...] = (
+            ("set unit", lambda run: progress_history.set_unit(run, "sdlc", member.name)),
+            ("begin dispatch", lambda run: progress_history.begin_dispatch(run, slot="impl", phase="visible",
+                role="impl", worker_name="impl", worker_id=staff.StaffId("worker"), launcher_command=[],
+                prompt=self.root / "prompt.md", kind="impl", lens="")),
+            ("record turn wait", lambda run: progress_history.record_turn_wait(run, member.current_session,
+                                                                              "decision: choose the next phase")),
+        )
+        for name, write in writers:
+            with self.subTest(writer=name):
+                history = self.write_run(member, name.replace(" ", "-"), [("visible", "Visible work")])
+                run = self.root / "runs" / history.stem
+                state = run / unit_runs.STATE_FILE
+                old = cast(dict[str, object], json.loads(state.read_bytes()))
+                old.update(phase_last_percent=None, history_file=str(history))
+                old_bytes = json.dumps(old).encode()
+                _ = state.write_bytes(old_bytes)
+                history_before = history.read_bytes()
+                lock = run / ".progress_history.lock"
+                self.assertFalse(lock.exists())
+                with self.assertRaisesRegex(recorder_state.OldRecorderState, "has the old shape"):
+                    _ = write(run)
+                self.assertFalse(lock.exists())
+                self.assertEqual(state.read_bytes(), old_bytes)
+                self.assertEqual(history.read_bytes(), history_before)
 
     def test_phase_names_the_open_phase_or_where_the_plan_stands(self) -> None:
         member = self.member("plan")
-        cases: list[tuple[object, str, DetailRow, DetailRow, tuple[tuple[str, str], ...], unit_phases.PlanSource]] = [
+        cases: list[tuple[object, str, DetailRow, DetailRow | None, tuple[tuple[str, str], ...], unit_phases.PlanSource]] = [
             (typed_record(self.root / "plan.md", "done", "todo", "todo"), "unknown",
              DetailRow("Now", "Not recorded", "Director's current step not recorded"),
              DetailRow("Next", "Delivery 2 (2)", "Not started"), (), unit_phases.PlanSource.READABLE),
             (typed_record(self.root / "plan.md", "done"), "idle",
-             DetailRow("Now", "Not recorded", "Director's current step not recorded"),
-             DetailRow("Next", "Not recorded", "Nothing queued; the plan is complete"), (), unit_phases.PlanSource.READABLE),
+             DetailRow("Now", "Nothing to do", "The plan is complete and the queue is empty"),
+             None, (), unit_phases.PlanSource.READABLE),
             ({"current": None, "phases": []}, "idle",
-             DetailRow("Now", "Not recorded", "Director's current step not recorded"),
-             DetailRow("Next", "Not recorded", "The director has not chosen the next task"), (), unit_phases.PlanSource.EMPTY),
-            (None, "idle", DetailRow("Now", "Not recorded", "Director's current step not recorded"),
-             DetailRow("Next", "Not recorded", "The director has not chosen the next task"), (), unit_phases.PlanSource.ABSENT),
+             DetailRow("Now", "Nothing to do", "No plan or queued work"), None, (), unit_phases.PlanSource.EMPTY),
+            (None, "idle", DetailRow("Now", "Nothing to do", "No plan or queued work"),
+             None, (), unit_phases.PlanSource.ABSENT),
             ({"unavailable": "plan unreadable"}, "unknown",
              DetailRow("Now", "Not recorded", "Director's current step not recorded"),
              DetailRow("Next", "Not recorded", "The director has not chosen the next task"), (), unit_phases.PlanSource.UNAVAILABLE),
@@ -357,13 +622,93 @@ class UnitPhasesTests(unittest.TestCase):
                 self.assertIn(f"**plan** — {bucket}", rendered)
                 rows = detail_rows(rendered, "plan")
                 self.assertIn(now, rows)
-                self.assertIn(next_text, rows)
+                if next_text is None:
+                    self.assertEqual(rows, [now])
+                else:
+                    self.assertIn(next_text, rows)
                 self.assertEqual(len(seen), 1)
                 self.assertEqual(seen[0].plan_source, source)
                 if isinstance(record, phase_table.PhaseRecord) and len(record.phases) == 3:
                     self.assertIn(("Later", "Delivery 3 (3)", "Not started"), rows)
                 if source != unit_phases.PlanSource.READABLE:
                     self.assertNotIn("Nothing queued", rendered)
+
+    def test_configured_missing_plans_are_absent_only_in_existing_local_worktrees(self) -> None:
+        owner = fixture_member("showrunner", name="sdlc")
+        config = unit_config.UnitConfig(unit_config.PlanFile(Path("docs/plan.md")), unit_config.NoAppPort(), ())
+        cases: tuple[tuple[str, str, bool, OSError | UnicodeError], ...] = (
+            ("removed", "natedev", True, FileNotFoundError("plan removed")),
+            ("missing-tree", "natedev", False, FileNotFoundError("worktree missing")),
+            ("remote-tree", "mac", True, FileNotFoundError("remote plan unreadable here")),
+            ("permission", "natedev", True, PermissionError("plan denied")),
+            ("read-error", "natedev", True, OSError("plan read failed")),
+            ("encoding", "natedev", True, UnicodeError("plan encoding failed")),
+        )
+        for name, machine, exists, error in cases:
+            with self.subTest(name=name):
+                tree = self.root / name
+                if exists:
+                    tree.mkdir()
+                member = fixture_member("unit", name=name, parent=owner.id,
+                    worktree=staff.PresentWorktree(machine, tree))
+                with (patch.object(unit_lookup, "doc_units", return_value=[member]),
+                      patch.object(session_staff.RowResolver, "unit_config", return_value=config),
+                      patch.object(plan_history, "plan_phases", side_effect=error) as read):
+                    records = unit_phases.production_records(self.root / "production.md")
+                read.assert_called_once_with(tree / "docs/plan.md")
+                absent = name == "removed"
+                self.assertEqual(unit_phases.task_facts(records[name], ()).plan_source,
+                                 unit_phases.PlanSource.ABSENT if absent else unit_phases.PlanSource.UNAVAILABLE)
+                rendered = self.blocks([member], records, statuses=["busy"])
+                label = f" ({machine})" if machine != "natedev" else ""
+                self.assertIn(f"**{name}**{label} — {'idle' if absent else 'unknown'}", rendered)
+                if absent:
+                    self.assertEqual(detail_rows(rendered, name),
+                        [DetailRow("Now", "Nothing to do", "No plan or queued work")])
+                else:
+                    self.assertNotIn("Nothing to do", rendered)
+                    self.assertIn("unavailable", unit_phases.record_fields(records[name]))
+
+    def test_fallback_missing_plans_are_absent_only_in_existing_local_worktrees(self) -> None:
+        owner = fixture_member("showrunner", name="sdlc")
+        original_facts = unit_phases.task_facts
+        cases: tuple[tuple[str, str, bool, OSError | UnicodeError], ...] = (
+            ("removed", "natedev", True, FileNotFoundError("plan removed")),
+            ("missing-tree", "natedev", False, FileNotFoundError("worktree missing")),
+            ("remote-tree", "mac", True, FileNotFoundError("remote plan unreadable here")),
+            ("permission", "natedev", True, PermissionError("plan denied")),
+            ("read-error", "natedev", True, OSError("plan read failed")),
+            ("encoding", "natedev", True, UnicodeError("plan encoding failed")),
+        )
+        for name, machine, exists, error in cases:
+            with self.subTest(name=name):
+                tree = self.root / name
+                if exists:
+                    tree.mkdir()
+                member = fixture_member("unit", name=name, parent=owner.id,
+                    worktree=staff.PresentWorktree(machine, tree))
+                _ = self.write_run(member, name, (), plan="docs/plan.md")
+                sources: list[unit_phases.PlanSource] = []
+
+                def facts(record: object, events: Sequence[dict[str, object]]) -> unit_phases.UnitTaskFacts:
+                    found = original_facts(record, events)
+                    sources.append(found.plan_source)
+                    return found
+
+                with (patch.object(plan_history, "plan_phases", side_effect=error) as read,
+                      patch.object(unit_phases, "task_facts", side_effect=facts)):
+                    rendered = self.blocks([member], {name: {"unavailable": "configured plan unavailable"}},
+                                           statuses=["busy"])
+                read.assert_called_once_with(tree / "docs/plan.md")
+                absent = name == "removed"
+                self.assertEqual(sources, [unit_phases.PlanSource.ABSENT if absent else unit_phases.PlanSource.UNAVAILABLE])
+                label = f" ({machine})" if machine != "natedev" else ""
+                self.assertIn(f"**{name}**{label} — {'idle' if absent else 'unknown'}", rendered)
+                if absent:
+                    self.assertEqual(detail_rows(rendered, name),
+                        [DetailRow("Now", "Nothing to do", "No plan or queued work")])
+                else:
+                    self.assertNotIn("Nothing to do", rendered)
 
     def test_workers_join_the_open_pass_by_id_before_assignment(self) -> None:
         member = self.member("roles")
@@ -466,6 +811,10 @@ class UnitPhasesTests(unittest.TestCase):
             ("acctchooser: swatch and picker popup on the console Accounts page (Try, Save, Cancel); Save through tune.change",
              "Swatch and picker popup on the console Accounts page (acctchooser)"),
             ("Review delivery", "Review delivery"),
+            ("(note)", "(note)"),
+            ("  (only   note)  ", "(only note)"),
+            ("task (outer (inner) note); extra", "Task"),
+            ("queue: task (outer (inner) note); extra", "Task (queue)"),
         ]
         for text, work in cases:
             with self.subTest(text=text):
@@ -473,6 +822,7 @@ class UnitPhasesTests(unittest.TestCase):
                 item = unit_phases.queued_text(unit_queue.QueuedItem(text), None, land,
                                                now=0, zone=ZoneInfo("America/New_York"))
                 self.assertEqual(item, unit_phases.WorkItem(work, "Ready"))
+                self.assertTrue(item.work)
 
     def test_no_task_is_shown_once_its_step_or_phase_has_closed(self) -> None:
         member = self.member("closed")
@@ -528,7 +878,7 @@ class UnitPhasesTests(unittest.TestCase):
             {"phase": "8", "title": "Repair delivery", "status": "running"},
             {"phase": "10", "title": "Verify delivery", "status": "running"},
             {"phase": "12", "title": "Later delivery", "status": "todo"}]}
-        with patch.object(plan_history, "read_run_events", wraps=plan_history.read_run_events) as reads:
+        with patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads:
             rendered = self.blocks([member], {"parallel": record},
                 workers=[census_worker("tester", member.id), census_worker("repair", member.id)])
         self.assertEqual(reads.call_count, 1)
@@ -545,40 +895,255 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(rendered.splitlines()[0],
             "working 1 · waiting to merge 0 · waiting on other work 0 · idle 0 · 1 units")
 
-    def test_status_comes_from_the_census_session_or_the_scanned_machines(self) -> None:
+    def test_board_uses_only_open_instances_from_the_recorder(self) -> None:
+        member = self.member("parallel")
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "parallel", [("old", "Set aside"), ("one", "First"), ("two", "Second")],
+                           started=now - 123)
+        state_path = self.root / "runs/parallel" / unit_runs.STATE_FILE
+        state = cast(dict[str, object], json.loads(state_path.read_text()))
+        state["open_phases"] = cast(list[dict[str, object]], state["open_phases"])[1:]
+        _ = state_path.write_text(json.dumps(state))
+
+        rendered = self.blocks([member], {})
+        self.assertNotIn("old ·", rendered)
+        self.assertNotIn("Set aside (old)", rendered)
+        self.assertIn("one · 2m elapsed", rendered)
+        self.assertIn("two · 2m elapsed", rendered)
+
+    def test_status_requires_checked_presence_and_activity(self) -> None:
         owner = fixture_member("showrunner", name="status-owner")
         member = fixture_member("unit", name="listed", parent=owner.id,
             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         listed = unit("listed", live("listed"))
         mac = listed._replace(machine="mac")
         unrecorded = unit("unrecorded", live("unrecorded"))
+        absent = listed._replace(session=None, status="exited", owner=unit_lookup.ProvedAbsentUnit())
+        standalone = listed._replace(session=None, status="busy", owner=unit_lookup.ProvedLiveUnit(live("listed")))
         failed = census.CensusFailed("census exited 2: bad config")
         cases: list[tuple[census.Census | census.CensusFailed, live_units.LiveUnit, str]] = [
-            (tiles(sessions=[session_of(member, "busy")]), listed, "busy"),
-            (tiles(sessions=[session_of(member, "paused")]), mac, "paused"),
-            (tiles(sessions=[session_of(member, None)]), listed, "—"),
-            (tiles(sessions=[census.CensusSession("listed-id", "busy")]), listed, "exited"),
-            (tiles(sessions=[census.CensusSession("unrecorded-id", "idle")]), unrecorded, "idle"),
-            (LOCAL, unrecorded._replace(session=None), "exited"),
-            (LOCAL, listed, "exited"),
-            (LOCAL, listed._replace(machine=""), "exited"),
-            (LOCAL, mac, "—"),
-            (LOCAL._replace(machines=(census.CensusMachine("natedev", False),)), listed, "—"),
-            (failed, listed, "—")]
+            (tiles(sessions=[session_of(member, "busy")]), listed, "unknown"),
+            (tiles(sessions=[session_of(member, "paused")]), mac, "unknown"),
+            (tiles(sessions=[session_of(member, None)]), listed, "unknown"),
+            (tiles(sessions=[census.CensusSession("listed-id", "busy")]), listed, "unknown"),
+            (tiles(sessions=[census.CensusSession("unrecorded-id", "idle")]), unrecorded, "unknown"),
+            (tiles(sessions=[session_of(member, "busy")]), absent, "exited"),
+            (tiles(sessions=[session_of(member, "exited")]), listed, "unknown"),
+            (tiles(sessions=[session_of(member, "paused")]), standalone, "busy"),
+            (LOCAL, listed, "unknown"),
+            (LOCAL, listed._replace(machine=""), "unknown"),
+            (LOCAL, mac, "unknown"),
+            (LOCAL._replace(machines=(census.CensusMachine("natedev", census.CensusMachineReachability.NOT_REACHED),)),
+             listed, "unknown"),
+            (failed, listed, "unknown")]
         for read, selected, expected in cases:
             with self.subTest(read=read, machine=selected.machine):
-                view = unit_phases.census_view(read)
-                self.assertEqual(unit_phases.census_status(view, selected), expected)
+                self.assertEqual(unit_phases.director_status(selected), expected)
 
-    def test_notes_name_background_commands_and_a_sent_checkpoint(self) -> None:
+    def test_resource_waits_held_by_the_same_unit_count_as_working(self) -> None:
+        member = self.member("style")
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        for resource in ("memory", "slot"):
+            for worker_wait in (False, True):
+                for holder, bucket, label in (
+                        ({"state": "UnitHolder", "unit": "style"}, "working", "style"),
+                        ({"state": "SessionHolder", "session_id": member.current_session}, "working", "style"),
+                        ({"state": "UnitHolder", "unit": "builder"}, "waiting on other work", "builder"),
+                        ({}, "waiting on other work", "")):
+                    with self.subTest(resource=resource, worker=worker_wait, holder=holder):
+                        tail = [self.phase_event("pass_started", "work", pass_instance_id="test",
+                                                 pass_kind="test", worker_id="tester-id")] if worker_wait else []
+                        tail.append(self.phase_event("wait_started", "work", wait_id="resource", wait_kind=resource,
+                            wait_reason="memory admission" if resource == "memory" else "build queue",
+                            pass_instance_id="test" if worker_wait else "", wait_started_epoch=now - 120,
+                            holder={"state": "NamedHolder", "resource_kind": resource, "resource": "build", "holder": holder}))
+                        _ = self.write_run(member, "resource-wait", [("work", "Check delivery")], tail)
+                        read = tiles(workers=[census_worker("tester", member.id, status="idle")] if worker_wait else [],
+                            sessions=[census.CensusSession(member.current_session, "idle",
+                                () if worker_wait else (census.CensusShell("Build delivery", now - 120),))])
+                        rendered = unit_phases.table([unit("style", live("style"))], {}, repository=self.root, now=now,
+                                                     zone=ZoneInfo("UTC"), census_read=read)
+                        self.assertIn(f"**style** — {bucket}", rendered)
+                        self.assertIn("working 1" if bucket == "working" else "waiting on other work 1", rendered.splitlines()[0])
+                        state = (f"Needs build memory in use by {label}" if resource == "memory"
+                                 else f"Waits for a build slot used by {label}") if label else (
+                                     "Waits for memory admission; holder not recorded" if resource == "memory"
+                                     else "Waits for build queue; holder not recorded")
+                        self.assertIn(("Now", "Check delivery (work)", state + "; since 17:58"), detail_rows(rendered, "style"))
+
+    def test_partial_census_identity_does_not_join_shell_work(self) -> None:
+        machine = remote.local_machine()
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        units: list[live_units.LiveUnit] = []
+        rows: list[dict[str, object]] = []
+        for name, pid, command in (("verified", 321, "Verified command"), ("partial", 322, "Unverified command")):
+            member = self.member(name)
+            generation = session_staff.ProvedProcessGeneration(pid, "30352793")
+            claude = live(name)._replace(session_id=member.current_session, pid=pid, activity="idle")
+            units.append(unit(name, claude)._replace(owner=unit_lookup.ProvedLiveUnit(claude, generation)))
+            rows.append({"session": member.current_session, "machine": machine, "pid": pid,
+                         "process_start": generation.started, "shells": [{"name": command}]})
+        verified, partial = rows
+
+        for missing in ("machine", "pid", "process_start"):
+            with self.subTest(missing=missing):
+                read = census.parse(json.dumps({
+                    "schema": 2, "machines": [{"name": machine, "reachable": True}], "workers": [],
+                    "sessions": [verified, {key: value for key, value in partial.items() if key != missing}],
+                }))
+                output = unit_phases.table(units, {}, repository=self.root, now=now, zone=ZoneInfo("UTC"),
+                                           census_read=read)
+                self.assertIn("working 1", output.splitlines()[0])
+                self.assertIn("idle 0 · unknown 1", output.splitlines()[0])
+                self.assertIn(("Now", "Verified command", "Runs in the background"), detail_rows(output, "verified"))
+                self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"),
+                              detail_rows(output, "partial"))
+                self.assertNotIn("Unverified command", output)
+
+    def test_notes_name_verified_background_commands_and_a_sent_checkpoint(self) -> None:
         member = self.member("shells")
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
         read = tiles(sessions=[census.CensusSession(member.current_session, "busy", (
             census.CensusShell("Run the AWS gate", now - 720), census.CensusShell("Watch CI", None)))])
-        rendered = unit_phases.table([unit("shells", live("shells"))], {}, now=now, zone=ZoneInfo("UTC"), census_read=read)
-        self.assertIn("**shells** — working", rendered)
-        self.assertIn(("Now", "Run the AWS gate", "Runs; the director waits for its result"), detail_rows(rendered, "shells"))
-        self.assertIn(("Also", "Watch CI", "Runs; the director waits for its result"), detail_rows(rendered, "shells"))
+        rendered = unit_phases.table([unit("shells", live("shells"))], {}, repository=self.root, now=now, zone=ZoneInfo("UTC"), census_read=read)
+        self.assertIn("idle 0 · unknown 1", rendered.splitlines()[0])
+        self.assertIn("**shells** — unknown", rendered)
+        self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"), detail_rows(rendered, "shells"))
+        self.assertNotIn("Nothing to do", rendered)
+        self.assertNotIn("Run the AWS gate", rendered)
+        self.assertNotIn("Watch CI", rendered)
+
+        machine = remote.local_machine()
+        other_machine = "natedev" if machine == "mac" else "mac"
+        generation = session_staff.ProvedProcessGeneration(321, "30352793")
+        claude = live("shells")._replace(session_id=member.current_session, pid=generation.pid, activity="shell")
+        selected = unit("shells", claude)
+        codex = unit_lookup.LabeledSession("shells", unit_lookup.ClaudeUnknown("no Claude registry record"),
+            HerdrPlace("codex", "w1:p1"), process=session_staff.ProvedCodexPaneProcess(generation.pid, "codex"),
+            identity=unit_lookup.LiveSession(member.current_session), generation=generation)
+        verified = read.sessions[0]._replace(machine=machine, pid=generation.pid, process_start=generation.started)
+        pid_mismatch = verified._replace(pid=322)
+        start_mismatch = verified._replace(process_start="30352794")
+        machine_mismatch = verified._replace(machine=other_machine)
+        stale_shell = machine_mismatch._replace(shells=(census.CensusShell("Old command", None),))
+        pair_absent = verified._replace(pid=census.CensusProcessUnreported(), process_start=census.CensusProcessUnreported())
+        for owner in (unit_lookup.ProvedLiveUnit(claude, generation), unit_lookup.ProvedLiveUnit(codex)):
+            for case, sessions, matches in (
+                    ("match", (verified,), True),
+                    ("mixed", (stale_shell, verified), True),
+                    ("PID mismatch", (pid_mismatch,), False),
+                    ("start mismatch", (start_mismatch,), False),
+                    ("machine mismatch", (machine_mismatch,), False),
+                    ("pair absent", (pair_absent,), False),
+                    ("old census", read.sessions, False)):
+                with self.subTest(owner=type(owner.owner).__name__, case=case):
+                    output = unit_phases.table([selected._replace(owner=owner)], {}, repository=self.root,
+                        now=now, zone=ZoneInfo("UTC"), census_read=tiles(sessions=sessions))
+                    rows = detail_rows(output, "shells")
+                    if matches:
+                        self.assertIn("working 1", output.splitlines()[0])
+                        self.assertIn(("Now", "Run the AWS gate", "Runs in the background"), rows)
+                        self.assertIn(("Also", "Watch CI", "Runs in the background"), rows)
+                    else:
+                        self.assertIn("idle 0 · unknown 1", output.splitlines()[0])
+                        self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"), rows)
+                        self.assertNotIn("Run the AWS gate", output)
+                        self.assertNotIn("Watch CI", output)
+                    self.assertNotIn("Old command", output)
+                    self.assertNotIn("Nothing to do", output)
+
+        empty_match = verified._replace(shells=())
+        for case, sessions, idle in (
+                ("empty match", (empty_match,), True),
+                ("empty match beside stale work", (stale_shell, empty_match), True),
+                ("empty PID mismatch", (pid_mismatch._replace(shells=()),), False),
+                ("empty start mismatch", (start_mismatch._replace(shells=()),), False),
+                ("empty machine mismatch", (machine_mismatch._replace(shells=()),), False),
+                ("empty pair absent", (pair_absent._replace(shells=()),), False),
+                ("empty legacy row", (read.sessions[0]._replace(shells=()),), False)):
+            with self.subTest(case=case):
+                idle_owner = unit_lookup.ProvedLiveUnit(claude._replace(activity="idle"), generation)
+                output = unit_phases.table([selected._replace(owner=idle_owner)], {}, repository=self.root,
+                    now=now, zone=ZoneInfo("UTC"), census_read=tiles(sessions=sessions))
+                rows = detail_rows(output, "shells")
+                if idle:
+                    self.assertIn("idle 1", output.splitlines()[0])
+                    self.assertIn(("Now", "Nothing to do", "No plan or queued work"), rows)
+                else:
+                    self.assertIn("idle 0 · unknown 1", output.splitlines()[0])
+                    self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"), rows)
+                    self.assertNotIn("Nothing to do", output)
+                self.assertNotIn("Old command", output)
+
+        with self.subTest(case="empty match with checked shell activity"):
+            output = unit_phases.table([selected._replace(owner=unit_lookup.ProvedLiveUnit(claude, generation))], {},
+                repository=self.root, now=now, zone=ZoneInfo("UTC"), census_read=tiles(sessions=(empty_match,)))
+            self.assertIn("idle 0 · unknown 1", output.splitlines()[0])
+            self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"),
+                          detail_rows(output, "shells"))
+            self.assertNotIn("Nothing to do", output)
+
+        with self.subTest(case="blank shell name"):
+            blank_name = verified._replace(shells=(census.CensusShell(" \t ", None),))
+            output = unit_phases.table([selected._replace(owner=unit_lookup.ProvedLiveUnit(claude, generation))], {},
+                repository=self.root, now=now, zone=ZoneInfo("UTC"), census_read=tiles(sessions=(blank_name,)))
+            self.assertIn(("Now", "Unnamed background command", "Runs in the background"),
+                          detail_rows(output, "shells"))
+
+        # A malformed start prevents the board from using the census.
+        malformed = census.parse(json.dumps({
+            "schema": 2, "machines": [], "workers": [],
+            "sessions": [{"session": member.current_session, "machine": machine, "pid": generation.pid,
+                          "process_start": None, "shells": [{"name": "Run the AWS gate"}]}],
+        }))
+        self.assertIsInstance(malformed, census.CensusFailed)
+        output = unit_phases.table([selected._replace(owner=unit_lookup.ProvedLiveUnit(claude, generation))], {},
+            repository=self.root, now=now, zone=ZoneInfo("UTC"), census_read=malformed)
+        self.assertIn("idle 0 · unknown 1", output.splitlines()[0])
+        self.assertNotIn("Run the AWS gate", output)
+        self.assertNotIn("Nothing to do", output)
+
+        paused = replace(member, paused=staff.Paused("2026-11-15T17:00:00+00:00", "showrunner", "review the board"))
+        idle_owner = unit_lookup.ProvedLiveUnit(claude._replace(activity="idle"), generation)
+        paused_unit = selected._replace(member=paused, owner=idle_owner, lifecycle="paused")
+        for evidence, count in ((tiles(sessions=(empty_match,)), "idle 1"), (malformed, "idle 0 · unknown 1")):
+            with self.subTest(case="paused with live owner", census_failed=isinstance(evidence, census.CensusFailed)):
+                output = unit_phases.table([paused_unit], {}, repository=self.root, now=now, zone=ZoneInfo("UTC"),
+                    census_read=evidence)
+                self.assertIn(count, output.splitlines()[0])
+                self.assertNotIn("Nothing to do", output)
+
+        local_row = {"session": member.current_session, "machine": machine,
+                     "pid": generation.pid, "process_start": generation.started}
+        machine_cases: tuple[tuple[str, bool, list[dict[str, object]], str], ...] = (
+            ("local timeout", False, [], "idle 0 · unknown 1"),
+            ("remote timeout with no local commands", True, [{**local_row, "shells": []}], "idle 1"),
+            ("remote timeout with a local command", True,
+             [{**local_row, "shells": [{"name": "Run the AWS gate"}]}], "working 1"))
+        for case, local_reached, sessions, count in machine_cases:
+            evidence = census.parse(json.dumps({
+                "schema": 2, "workers": [], "sessions": sessions,
+                "machines": [{"name": machine, "reachable": local_reached,
+                              "error": None if local_reached else "timed out"},
+                             {"name": other_machine, "reachable": not local_reached,
+                              "error": "timed out" if local_reached else None}],
+            }))
+            assert isinstance(evidence, census.Census)
+            directors = [selected._replace(owner=idle_owner), paused_unit]
+            if not local_reached:
+                directors.append(selected._replace(owner=unit_lookup.ProvedAbsentUnit()))
+            for director in directors:
+                with self.subTest(case=case, lifecycle=director.lifecycle, owner=type(director.owner).__name__):
+                    output = unit_phases.table([director], {}, repository=self.root, now=now, zone=ZoneInfo("UTC"),
+                        census_read=evidence)
+                    self.assertIn(count, output.splitlines()[0])
+                    rows = detail_rows(output, "shells")
+                    if not local_reached:
+                        self.assertIn(("Now", "Not recorded", "Director shell work cannot be verified"), rows)
+                        self.assertNotIn("Nothing to do", output)
+                    if case == "remote timeout with a local command":
+                        self.assertIn(("Now", "Run the AWS gate", "Runs in the background"), rows)
+
         for resource, reason, holder, expected in (
                 ("memory", "memory admission", {"state": "NamedHolder", "resource_kind": "memory", "resource": "build",
                             "holder": {"state": "UnitHolder", "unit": "builder"}},
@@ -597,7 +1162,7 @@ class UnitPhasesTests(unittest.TestCase):
                                      wait_reason=reason, wait_started_epoch=now - 120, holder=holder)])
                 read = tiles(sessions=[census.CensusSession(member.current_session, "idle",
                     (census.CensusShell("Build delivery", now - 120),))])
-                rendered = unit_phases.table([unit("shells", live("shells"))], {}, now=now,
+                rendered = unit_phases.table([unit("shells", live("shells"))], {}, repository=self.root, now=now,
                                              zone=ZoneInfo("UTC"), census_read=read)
                 self.assertIn("**shells** — waiting on other work", rendered)
                 rows = detail_rows(rendered, "shells")
@@ -610,30 +1175,37 @@ class UnitPhasesTests(unittest.TestCase):
             {"event_type": "activity_started", "phase_instance_id": "images", "activity": "write the card"},
             {"event_type": "checkpoint", "phase_instance_id": "images", "checkpoint_commit": "c" * 40},
             {"event_type": "eta_stated", "phase_instance_id": "images", "eta_phase_id": "images"}]
-        failed: land_runs.LandResult = {"commit": "c" * 40, "production": "show", "unit": "shells", "phase": "images",
+        failed: land_runs.LandResult = {"commit": "c" * 40, "production": "sdlc", "unit": "shells", "phase": "images",
             "landed": False, "step": "red", "state": "failed", "detail": "test_cards red\nmore",
             "time": "2026-11-15T17:50:00+00:00"}
         landed: land_runs.LandResult = {**failed, "landed": True, "step": "", "state": "", "detail": ""}
+        legacy_record = {key: value for key, value in failed.items() if key != "production"}
+        legacy = cast(land_runs.LandResult, cast(object, legacy_record))
         second = {"d" * 40: land_queue.Place(1, "other first", "other first"),
                   "c" * 9: land_queue.Place(2, "show images", "shells images")}
         carrier = {"c" * 40: land_queue.Place(3, "show batch", "builder carrier")}
         views: list[tuple[land_queue.LandView, str]] = [
-            (land_queue.LandView({}, land_queue.NoLine(), {}, frozenset(), {}), "Merge position not recorded"),
+            (land_queue.LandView({}, land_queue.NoLine(), {}, frozenset(), {}),
+             "Checkpoint ccccccccc at time not recorded; not in sdlc's merge line"),
             (land_queue.LandView({"c" * 9: "shells images"}, {}, {}, frozenset(), {}), "sdlc merges it now"),
             (land_queue.LandView({"d" * 40: "other first"}, {}, {}, frozenset(), {}),
-             "Merge submission not in the merge line; reason not recorded"),
+             "Checkpoint ccccccccc at time not recorded; not in sdlc's merge line"),
             (land_queue.LandView({}, second, {}, frozenset(), {}), "2nd in sdlc's merge line"),
             (land_queue.LandView({}, second, {"c" * 40: failed}, frozenset(), {}),
              "2nd in sdlc's merge line"),
             (land_queue.LandView({}, second, {"c" * 40: landed}, frozenset(), {}), "2nd in sdlc's merge line"),
             (land_queue.LandView({}, {}, {"c" * 12: failed}, frozenset(), {}),
              "sdlc cannot merge it: test_cards red"),
-            (land_queue.LandView({}, {}, {"c" * 40: landed}, frozenset(), {}), "sdlc merged it"),
+            (land_queue.LandView({}, {}, {"c" * 12: legacy}, frozenset(), {}),
+             "sdlc cannot merge it: test_cards red"),
+            (land_queue.LandView({}, {}, {"c" * 12: {**failed, "production": "builds"}}, frozenset(), {}),
+             "builds cannot merge it: test_cards red"),
+            (land_queue.LandView({}, {}, {"c" * 40: landed}, frozenset(), {}), ""),
             (land_queue.LandView({"c" * 40: "shells images"}, second, {"c" * 40: failed}, frozenset(), {}), "sdlc merges it now"),
             (land_queue.LandView({}, {}, {}, frozenset(), carrier), "3rd in sdlc's merge line"),
             (land_queue.LandView({}, {}, {"c" * 40: failed}, frozenset(), carrier),
              "3rd in sdlc's merge line"),
-            (land_queue.LandView({}, {}, {"c" * 40: landed}, frozenset(), carrier), "sdlc merged it"),
+            (land_queue.LandView({}, {}, {"c" * 40: landed}, frozenset(), carrier), ""),
             (land_queue.LandView({}, second, {}, frozenset(), carrier), "2nd in sdlc's merge line"),
             (land_queue.LandView({}, {}, {}, frozenset({"c" * 40}), {}), "sdlc merges it now"),
         ]
@@ -641,16 +1213,572 @@ class UnitPhasesTests(unittest.TestCase):
             with self.subTest(merge=expected):
                 result = unit_phases.unit_lands("shells", view, open_sent={"images": unit_phases.phase_sent_work(events)},
                     now=now, zone=ZoneInfo("UTC"), on_main=lambda _commit: False, production="sdlc")
+                if not expected:
+                    self.assertEqual(result.entries, ())
+                    self.assertFalse(result.pending)
+                    _ = self.write_run(member, "landed-open", [("images", "Images")], [
+                        self.phase_event("checkpoint", "images", checkpoint_commit="c" * 40)])
+                    with patch.object(land_queue, "land_view", return_value=view):
+                        rendered = self.blocks([member], {})
+                    self.assertNotIn("Images (images)", [row.work for row in detail_rows(rendered, member.name)])
+                    self.assertNotIn("merged it", rendered)
+                    continue
                 matching = [entry for entry in result.entries
                             if entry.work == "Images" and expected.casefold() in entry.state_text.casefold()]
                 self.assertTrue(matching, result.entries)
                 for entry in matching:
                     self.assertEqual(entry.state_text, expected)
                     self.assertFalse(entry.state_text.endswith("."), entry)
+        legacy_view = land_queue.LandView({}, {}, {legacy["commit"]: legacy}, frozenset(), {})
+        without_parent = unit_phases.unit_lands("shells", legacy_view, open_sent={}, now=now, zone=ZoneInfo("UTC"),
+                                               on_main=lambda _: False)
+        self.assertEqual(without_parent.entries, (unit_phases.WorkItem(
+            "Images", "The production cannot merge it: test_cards red"),))
         for kind in ("phase_started", "pass_started", "activity_started"):
             with self.subTest(restarted=kind):
                 self.assertIsInstance(unit_phases.phase_sent_work([*events, {"event_type": kind}]), unit_phases.NoSentWork)
         self.assertIsInstance(unit_phases.phase_sent_work(events[:2]), unit_phases.NoSentWork)
+
+    def test_checkpoint_outside_the_merge_line_names_its_hash_and_recorded_time(self) -> None:
+        member = self.member("devtools")
+        _ = self.repository()
+        commit = "e34ccac01" + "2" * 31
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        at = datetime(2026, 11, 15, 17, 20, tzinfo=UTC).timestamp()
+        view = land_queue.LandView({}, {}, {}, frozenset(), {})
+        for zone, recorded, expected in (
+                ("UTC", at, "17:20"), ("America/New_York", at, "12:20"),
+                ("America/New_York", at - 14 * 3600, "2026-11-14 22:20")):
+            with self.subTest(zone=zone, recorded=recorded):
+                path = self.write_run(member, "checkpoint", [("acctload", "Load the account")], [
+                    self.phase_event("checkpoint", "acctload", checkpoint_commit="a" * 40, timestamp_epoch=at - 86400),
+                    self.phase_event("checkpoint", "acctload", checkpoint_commit=commit, timestamp_epoch=recorded)])
+                with (patch.object(land_queue, "land_view", return_value=view),
+                      patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads):
+                    rendered = unit_phases.table([unit(member.name, live(member.name))], {}, repository=self.root, now=now,
+                        zone=ZoneInfo(zone), columns=1000, census_read=tiles(sessions=[session_of(member, "idle")]))
+                self.assertIn(("Now", "Load the account (acctload)",
+                               f"Checkpoint e34ccac01 at {expected}; not in sdlc's merge line"),
+                              detail_rows(rendered, member.name))
+                self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+                self.assertNotIn("Merge submission", rendered)
+        sent = unit_phases.phase_sent_work([
+            {"event_type": "checkpoint", "checkpoint_commit": commit, "timestamp_epoch": at}])
+        self.assertEqual(sent, unit_phases.SentCommit(commit, at))
+        result = unit_phases.unit_lands("devtools", view, open_sent={"acctload": sent},
+                                       now=now, zone=ZoneInfo("UTC"), on_main=lambda _: False)
+        self.assertEqual(result.entries, (unit_phases.WorkItem("Acctload",
+                         "Checkpoint e34ccac01 at 17:20; not in the merge line"),))
+
+    def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
+        member = self.member("finished")
+        dependent = self.member("dependent")
+        _ = self.queue(dependent, unit_queue.QueuedItem("Review delivery", "finished/delivery"))
+        base = self.repository()
+        commit = commit_repository(self.root, "Finished delivery", allow_empty=True)
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        at = now - 600
+        empty = land_queue.LandView({}, {}, {}, frozenset(), {})
+        merged: land_runs.LandResult = {"commit": commit, "production": "sdlc", "unit": "finished", "phase": "delivery",
+            "landed": True, "step": "", "state": "", "detail": "", "time": "2026-11-15T17:55:00+00:00"}
+        cases = (
+            ("outside", empty, f"Checkpoint {commit[:9]} at 17:50; not in sdlc's merge line"),
+            ("unused", empty._replace(line=land_queue.NoLine()),
+             f"Checkpoint {commit[:9]} at 17:50; not in sdlc's merge line"),
+            ("in line", empty._replace(line={commit: land_queue.Place(2, "sdlc batch", "finished delivery")}),
+             "2nd in sdlc's merge line"),
+            ("running", empty._replace(running={commit: "finished delivery"}), "sdlc merges it now"),
+            ("merged", empty._replace(results={commit: merged}), ""),
+            ("on main", empty, ""))
+        for name, view, expected in cases:
+            for later_activity in (False, True):
+                with self.subTest(state=name, later_activity=later_activity):
+                    tail = [self.phase_event("checkpoint", "delivery", checkpoint_commit=base if name == "on main" else commit,
+                                              timestamp_epoch=at),
+                            self.phase_event("phase_finished", "delivery", status="completed", timestamp_epoch=at + 60)]
+                    if later_activity:
+                        tail.append(self.phase_event("activity_started", "delivery", activity_text="writes the phase report"))
+                    if name in ("merged", "on main"):
+                        tail.append({"event_type": "wait_started", "wait_scope": "unit", "target_work": "delivery",
+                            "wait_id": "hold", "wait_by": "sdlc", "wait_reason": "the user approves delivery",
+                            "wait_kind": "WaitingForUser", "wait_started_epoch": at + 120})
+                    path = self.write_run(member, "finished", [("delivery", "Completed delivery")], tail)
+                    with (patch.object(land_queue, "land_view", return_value=view),
+                          patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads):
+                        rendered = self.blocks([member, dependent], {})
+                    rows = detail_rows(rendered, member.name)
+                    if expected:
+                        self.assertIn(("Now", "Completed delivery (delivery)", expected), rows)
+                        self.assertIn("**finished** — waiting to merge", rendered)
+                    else:
+                        self.assertNotIn("Completed delivery (delivery)", [row.work for row in rows])
+                    queue_rows = detail_rows(rendered, dependent.name)
+                    self.assertEqual(any(row.state == "Ready" for row in queue_rows), not expected, queue_rows)
+                    self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+
+    def test_finished_checkpoint_copies_share_main_and_checkpoint_reads(self) -> None:
+        member = self.member("copies")
+        other = self.member("shared")
+        base = self.repository()
+        _ = self.git("switch", "-q", "-c", "checkpoints")
+        subject = "checkpoint(delivery): show each page title"
+        with patch.dict(os.environ, {"GIT_AUTHOR_DATE": "2026-11-15T17:54:35+00:00"}):
+            _ = (self.root / "delivery.txt").write_text("delivery\n")
+            checkpoint = commit_repository(self.root, subject, "delivery.txt")
+        with patch.dict(os.environ, {"GIT_AUTHOR_DATE": "2026-11-15T17:54:36+00:00"}):
+            different_time = commit_repository(self.root, subject, allow_empty=True)
+        with patch.dict(os.environ, {"GIT_AUTHOR_DATE": "2026-11-15T17:54:35+00:00"}):
+            different_subject = commit_repository(self.root, "checkpoint(delivery): another title", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        _ = (self.root / "main.txt").write_text("main progress\n")
+        _ = commit_repository(self.root, "Main progress", "main.txt")
+        with patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2026-11-15T17:55:22+00:00"}):
+            _ = self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "cherry-pick", checkpoint)
+        copied = self.git("rev-parse", "HEAD")
+        _ = self.git("update-ref", "refs/remotes/origin/main", copied)
+        self.assertNotEqual(checkpoint, copied)
+        self.assertFalse(waits_on.on_main(self.root, checkpoint))
+        phases = [("copied", checkpoint), ("repeated", checkpoint), ("different-time", different_time),
+                  ("different-subject", different_subject), ("unreadable", "f" * 40),
+                  ("subject", "a" * 40), ("result", "b" * 40), ("ancestry", base),
+                  ("open-subject", "a" * 40), ("open-result", "d" * 40)]
+        path = self.write_run(member, "copies", [(phase, phase.capitalize() + " delivery") for phase, _ in phases],
+            [event for phase, commit in phases for event in (
+                self.phase_event("checkpoint", phase, checkpoint_commit=commit, timestamp_epoch=100),
+                self.phase_event("phase_finished", phase, status="completed"))
+             if event["event_type"] == "checkpoint" or not phase.startswith("open-")])
+        other_path = self.write_run(other, "shared-copy", [("copied", "Shared delivery")], [
+            self.phase_event("checkpoint", "copied", checkpoint_commit=checkpoint),
+            self.phase_event("phase_finished", "copied", status="completed")])
+        landed: land_runs.LandResult = {"commit": "b" * 40, "production": "sdlc", "unit": member.name,
+            "phase": "result", "landed": True, "step": "", "state": "", "detail": "", "time": "1970-01-01T00:03:20+00:00"}
+        open_landed: land_runs.LandResult = {**landed, "commit": "d" * 40, "phase": "open-result", "time": "bad time"}
+        view = land_queue.LandView({}, {}, {row["commit"]: row for row in (landed, open_landed)}, frozenset(), {})
+        with (patch.object(land_queue, "land_view", return_value=view),
+              patch.object(waits_on, "landed_phases", return_value={
+                  (member.name, "subject"): waits_on.PhaseMerge("c" * 40, 200, "a" * 9),
+                  (member.name, "open-subject"): waits_on.PhaseMerge("c" * 40, 50, "A" * 9)}),
+              patch.object(waits_on, "main_commit_identities", wraps=waits_on.main_commit_identities) as main_reads,
+              patch.object(waits_on, "copied_on_main", wraps=waits_on.copied_on_main) as checks,
+              patch.object(waits_on, "git", wraps=waits_on.git) as git_reads,
+              patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as run_reads):
+            rendered = self.blocks([member, other], {})
+        work = [row.work for row in detail_rows(rendered, member.name)]
+        for phase in ("copied", "repeated", "subject", "result", "ancestry", "open-subject", "open-result"):
+            self.assertNotIn(phase.capitalize() + f" delivery ({phase})", work)
+        for phase in ("different-time", "different-subject", "unreadable"):
+            self.assertIn(phase.capitalize() + f" delivery ({phase})", work)
+        self.assertNotIn("Shared delivery (copied)", [row.work for row in detail_rows(rendered, other.name)])
+        main_reads.assert_called_once_with(self.root)
+        expected = [checkpoint, different_time, different_subject, "f" * 40]
+        self.assertCountEqual([call.args[1] for call in checks.call_args_list], expected)
+        self.assertCountEqual([call.args[-1] for call in git_reads.call_args_list if call.args[1] == "show"], expected)
+        self.assertFalse(any(call.args[-1] in ("a" * 40, "b" * 40, "d" * 40)
+                             for call in git_reads.call_args_list))
+        self.assertEqual(sum(call.args[1:] == ("log", "origin/main", "--no-merges", "--format=%at%x00%s")
+                             for call in git_reads.call_args_list), 1)
+        self.assertCountEqual([call.args[0] for call in run_reads.call_args_list], [path, other_path])
+
+    def test_main_reads_merge_evidence_from_the_production_checkout(self) -> None:
+        _ = self.repository()
+        repository = self.root / "cargo-liner"
+        repository.mkdir()
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(["git", "-C", str(repository), *arguments], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        _ = git("init", "-q", "-b", "main")
+        base = commit_repository(repository, "Cargo base", allow_empty=True)
+        _ = git("switch", "-q", "-c", "checkpoint")
+        _ = (repository / "delivery").write_text("delivery\n")
+        checkpoint = commit_repository(repository, "Cargo checkpoint", "delivery")
+        pending = commit_repository(repository, "Cargo pending", allow_empty=True)
+        carrier = commit_repository(repository, "Cargo carrier", allow_empty=True)
+        _ = git("switch", "-q", "main")
+        _ = commit_repository(repository, "Cargo main progress", allow_empty=True)
+        _ = git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "cherry-pick", checkpoint)
+        _ = git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertFalse(waits_on.on_main(repository, checkpoint))
+        self.assertTrue(waits_on.on_main(repository, base))
+        self.assertFalse(waits_on.on_main(self.root, base))
+        doc = self.root / "cargo-production.md"
+        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n"
+                           + f"- **Showrunner checkout:** {repository}\n- **Log:** LOG\n")
+        owner = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc("natedev", doc))
+        members: list[staff.StaffRow] = []
+        for name in ("handler", "port"):
+            tree = self.root / name
+            _ = git("worktree", "add", "--detach", str(tree))
+            members.append(fixture_member("unit", name=name, parent=owner.id,
+                                          worktree=staff.PresentWorktree(remote.local_machine(), tree)))
+        idle_tree = self.root / "idle"
+        _ = git("worktree", "add", "--detach", str(idle_tree))
+        idle = fixture_member("unit", name="idle", parent=owner.id,
+                              worktree=staff.PresentWorktree(remote.local_machine(), idle_tree))
+        with land_queue.edited() as items:
+            items.clear()
+        land_queue.add("cargo-liner pending", batch="", commits=[pending], first=False, before=None)
+        idle_units = [unit(member.name, live(member.name)) for member in (*members, idle)]
+        with (land_runs.landing([carrier], ["cargo-liner carrier"]),
+              patch.object(subprocess, "run", wraps=subprocess.run) as processes):
+            _ = unit_phases.table(idle_units, {}, repository=repository, census_read=tiles())
+        git_commands = [call.args[0] for call in processes.call_args_list if call.args[0][0] == "git"]
+        self.assertEqual(len(git_commands), 4, git_commands)
+
+        for member in members:
+            _ = self.write_run(member, member.name, [("merged", "Merged work"), ("copied", "Copied work"),
+                                                    ("open-merged", "Open merged work"), ("open-copied", "Open copied work"),
+                                                    ("pending", "Pending work")],
+                [event for phase, commit in (("merged", base), ("copied", checkpoint), ("open-merged", base),
+                                            ("open-copied", checkpoint), ("pending", pending))
+                 for event in (self.phase_event("checkpoint", phase, checkpoint_commit=commit),
+                               self.phase_event("phase_finished", phase, status="completed"))
+                 if event["event_type"] == "checkpoint" or not phase.startswith("open-")])
+            _ = self.queue(member, unit_queue.QueuedItem("follow: Review delivery", base))
+        foreign = self.root / "aws"
+        foreign.mkdir()
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(foreign)], check=True, capture_output=True)
+        foreign_commit = commit_repository(foreign, "AWS spend tool", allow_empty=True)
+        foreign_other = commit_repository(foreign, "AWS remote spend tool", allow_empty=True)
+        foreign_new = commit_repository(foreign, "AWS new spend tool", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(foreign), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                           check=True, capture_output=True)
+        foreign_doc = self.root / "aws-production.md"
+        _ = foreign_doc.write_text(f"# Production\n- **Merge branch:** main\n"
+                                   + f"- **Showrunner checkout:** {foreign}\n- **Log:** LOG\n")
+        foreign_owner = fixture_member("showrunner", name="aws-owner", doc=staff.LiveDoc("natedev", foreign_doc))
+        targets = [fixture_member("unit", name=name, parent=owner.id,
+                                  worktree=staff.PresentWorktree(machine, self.root / f"{name}-worktree"))
+                   for name, machine in (("aws", remote.local_machine()), ("aws-other", "fixture-remote"),
+                                         ("unknown", remote.local_machine()), ("unknown-remote", "fixture-remote"))]
+        for target, commit in zip(targets[:2], (foreign_commit, foreign_other)):
+            land_runs.record_result(commit=commit, production=foreign_owner.name, unit=target.name,
+                                    phase="spendtool", landed=False)
+        earlier_commit = commit_repository(foreign, "Earlier remote delivery", allow_empty=True)
+        land_runs.record_result(commit=earlier_commit, production=foreign_owner.name,
+                                unit="unknown-remote", phase="earlier", landed=True)
+        cross_repo_tree = self.root / "cross-repo"
+        _ = subprocess.run(["git", "-C", str(foreign), "worktree", "add", "--detach", str(cross_repo_tree)],
+                           check=True, capture_output=True)
+        targets.append(fixture_member("unit", name="cross-repo", parent=owner.id,
+                                      worktree=staff.PresentWorktree(remote.local_machine(), cross_repo_tree)))
+        for target, commit in zip(targets, (foreign_commit, foreign_other, foreign_new, foreign_new, foreign_new)):
+            _ = self.write_run(target, target.name, [("spendtool", "Spend tool")], [
+                self.phase_event("checkpoint", "spendtool", checkpoint_commit=commit)])
+        plan = self.root / "dependencies.md"
+        _ = plan.write_text("# Plan\n### Phase later — Later delivery · status: todo\n"
+                            + "Depends on: aws/spendtool, handler/open-copied\n")
+        records: dict[str, object] = {member.name: {"plan": str(plan), "phases": [
+            {"phase": "later", "title": "Later delivery", "status": "todo"}]} for member in members}
+        for member in members:
+            _ = self.queue(member, unit_queue.QueuedItem("follow: Review delivery", base),
+                unit_queue.QueuedItem("copy: Review copy", "handler/open-copied"),
+                unit_queue.QueuedItem("aws: Review AWS", "aws/spendtool"),
+                unit_queue.QueuedItem("other: Review other", "aws-other/spendtool"),
+                unit_queue.QueuedItem("cross: Review cross-repo delivery", "cross-repo/spendtool"),
+                unit_queue.QueuedItem("missing: Review missing checkout", "unknown/spendtool"),
+                unit_queue.QueuedItem("remote: Review remote checkout", "unknown-remote/spendtool"))
+        listing = live_units.UnitListing([unit(member.name, live(member.name)) for member in (*members, *targets)], ())
+        for running in (False, True):
+            with self.subTest(running=running):
+                with land_queue.edited() as items:
+                    items.clear()
+                if not running:
+                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier], first=False, before=None)
+                output = io.StringIO()
+                with (land_runs.landing([carrier] if running else [], ["handler carrier"] if running else []),
+                      patch.object(live_units, "read_units", return_value=listing),
+                      patch.object(unit_phases, "production_records", return_value=records),
+                      patch.object(unit_phases, "send_anomalies"),
+                      patch.object(land_queue, "land_view", wraps=land_queue.land_view) as lands,
+                      patch.object(waits_on, "landed_phases", wraps=waits_on.landed_phases) as merges,
+                      patch.object(waits_on, "main_commit_identities", wraps=waits_on.main_commit_identities) as identities,
+                      patch.object(waits_on, "copied_on_main", wraps=waits_on.copied_on_main) as copies,
+                      patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies,
+                      patch.object(unit_phases, "read_production", wraps=read_production) as sources,
+                      patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as run_reads,
+                      contextlib.redirect_stdout(output)):
+                    self.assertEqual(unit_phases.main(["--production", owner.name], columns=1000), 0)
+                for member in members:
+                    rows = detail_rows(output.getvalue(), member.name)
+                    work = [row.work for row in rows]
+                    self.assertNotIn("Merged work (merged)", work)
+                    self.assertNotIn("Copied work (copied)", work)
+                    self.assertNotIn("Open merged work (open-merged)", work)
+                    self.assertNotIn("Open copied work (open-copied)", work)
+                    expected = "cargo-liner merges it now" if running else "1st in cargo-liner's merge line"
+                    self.assertTrue(any(row.work == "Pending work (pending)" and row.state == expected for row in rows), rows)
+                    self.assertIn(("Next", "Review delivery (follow)", "Ready"), rows)
+                    for work in ("Review copy (copy)", "Review AWS (aws)", "Review other (other)",
+                                 "Review cross-repo delivery (cross)"):
+                        self.assertTrue(any(row.work == work and row.state == "Ready" for row in rows), rows)
+                    self.assertTrue(any(row.work == "Later delivery (later)" and row.state == "Not started"
+                                        for row in rows), rows)
+                    for work in ("Review missing checkout (missing)", "Review remote checkout (remote)"):
+                        self.assertTrue(any(row.work == work and row.state.endswith("merge evidence unavailable")
+                                            for row in rows), rows)
+                for target in targets:
+                    rows = detail_rows(output.getvalue(), target.name)
+                    if target.name.startswith("unknown"):
+                        self.assertTrue(any(row.work == "Spend tool (spendtool)"
+                                            and row.state.endswith("merge evidence unavailable") for row in rows), rows)
+                        heading = next(line for line in output.getvalue().splitlines() if line.startswith(f"**{target.name}**"))
+                        self.assertTrue(heading.endswith("— unknown"), heading)
+                    else:
+                        self.assertNotIn("Spend tool (spendtool)", [row.work for row in rows])
+                self.assertNotIn("not in cargo-liner's merge line", output.getvalue())
+                for reads in (lands, merges, identities):
+                    self.assertCountEqual([call.args[0] for call in reads.call_args_list], [repository, foreign])
+                self.assertEqual([call.args[0] for call in sources.call_args_list], [owner.name, foreign_owner.name])
+                self.assertEqual(len(run_reads.call_args_list), 7)
+                self.assertEqual(len({call.args[0] for call in run_reads.call_args_list}), 7)
+                self.assertEqual(sum(call.args[1] == checkpoint for call in copies.call_args_list), 1)
+                self.assertTrue(all(call.args[0] == repository for call in copies.call_args_list))
+                self.assertCountEqual([call.args[1] for call in dependencies.call_args_list],
+                                      ["open-copied", *["spendtool"] * 5])
+
+        retry = commit_repository(foreign, "Unmerged remote checkpoint", allow_empty=True)
+        retry_carrier = commit_repository(foreign, "Carry the remote checkpoint", allow_empty=True)
+        remote_member = targets[1]
+        land_runs.record_result(commit=retry, production=foreign_owner.name, unit=remote_member.name,
+                                phase="spendtool", landed=False, detail="Earlier failure")
+        _ = self.write_run(remote_member, remote_member.name, [("spendtool", "Spend tool")], [
+            self.phase_event("checkpoint", "spendtool", checkpoint_commit=retry)])
+        retry_units = [unit(member.name, live(member.name)) for member in (members[0], remote_member)]
+        for running, merge_state, dependency_state in (
+            (False, "1st in aws-owner's merge line", "merges with aws-owner retry; 1st in the merge line"),
+            (True, "aws-owner merges it now", "merging now"),
+        ):
+            with self.subTest(remote_retry_running=running):
+                with land_queue.edited() as items:
+                    items.clear()
+                if running:
+                    with land_runs.landing([retry_carrier], ["aws-owner retry"]):
+                        rendered = table_of(retry_units, {}, repository)
+                else:
+                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier], first=False, before=None)
+                    rendered = table_of(retry_units, {}, repository)
+                self.assertIn(("Now", "Spend tool (spendtool)", merge_state), detail_rows(rendered, remote_member.name))
+                self.assertTrue(any(row.work == "Review other (other)" and row.state.endswith(dependency_state)
+                                    for row in detail_rows(rendered, members[0].name)), rendered)
+
+        with self.subTest(remote_checkpoint="landed in an earlier run"):
+            _ = subprocess.run(["git", "-C", str(foreign), "update-ref", "refs/remotes/origin/main", retry_carrier],
+                               check=True, capture_output=True)
+            self.assertTrue(waits_on.on_main(foreign, retry))
+            before = table_of(retry_units, {}, repository)
+            _ = self.write_run(remote_member, "remote-next-run", [("later", "Later work")], started=200)
+            after = table_of(retry_units, {}, repository)
+            for rendered in (before, after):
+                states = [row.state for row in detail_rows(rendered, members[0].name)
+                          if row.work == "Review other (other)"]
+                self.assertEqual(states, ["Ready"])
+
+    def test_remote_dependency_keeps_merge_subject_evidence_after_the_next_run(self) -> None:
+        dependent = self.member("dependent")
+        _ = self.repository()
+        remote_member = fixture_member("unit", name="remote-delivery", parent=dependent.parent,
+                                       worktree=staff.PresentWorktree("fixture-remote", self.root / "remote"))
+        checkpoint = "a" * 40
+        _ = self.write_run(remote_member, "remote-delivery", [("delivery", "Delivery")], [
+            self.phase_event("checkpoint", "delivery", checkpoint_commit=checkpoint)])
+        _ = self.queue(dependent, unit_queue.QueuedItem("Review delivery", "remote-delivery/delivery"))
+        subjects = {(remote_member.name, "delivery"): waits_on.PhaseMerge("b" * 40, 200, checkpoint[:9])}
+        with patch.object(waits_on, "landed_phases", return_value=subjects):
+            for run in ("delivery", "later"):
+                with self.subTest(run=run):
+                    if run == "later":
+                        _ = self.write_run(remote_member, "remote-next-run", [("later", "Later work")], started=300)
+                    rendered = self.blocks([dependent, remote_member], {})
+                    self.assertIn(("Next", "Review delivery", "Ready"), detail_rows(rendered, dependent.name))
+                    self.assertNotIn("Delivery (delivery)", [row.work for row in detail_rows(rendered, remote_member.name)])
+
+    def test_finished_phases_stay_visible_when_merge_records_name_other_hashes(self) -> None:
+        member = self.member("finished")
+        _ = self.repository()
+        _ = self.git("switch", "-q", "-c", "checkpoint")
+        checkpoint = commit_repository(self.root, "Recorded checkpoint", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        for phase in ("subject", "failed", "misleading"):
+            _ = self.git("switch", "-q", "-c", phase)
+            published = commit_repository(self.root, "Published delivery", allow_empty=True)
+            _ = self.git("switch", "-q", "main")
+            title = f"Merge finished phase {phase} ({published[:9]}) into sdlc"
+            if phase == "misleading":
+                title = "Revert " + title
+            _ = self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "-q", "--no-ff",
+                         "-m", title, phase)
+        _ = self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertFalse(waits_on.on_main(self.root, checkpoint))
+        phases = [(phase, phase.capitalize() + " delivery") for phase in ("subject", "failed", "result", "waiting", "misleading")]
+        tail = [event for phase, _ in phases for event in (
+            self.phase_event("checkpoint", phase, checkpoint_commit=checkpoint, timestamp_epoch=1_794_761_400),
+            self.phase_event("phase_finished", phase, status="completed"))]
+        path = self.write_run(member, "merged-other-hashes", phases, tail)
+        other = self.member("outside")
+        other_path = self.write_run(other, "unmerged-other-unit", [("subject", "Other delivery")], [
+            self.phase_event("checkpoint", "subject", checkpoint_commit=checkpoint),
+            self.phase_event("phase_finished", "subject", status="completed")])
+        failed: land_runs.LandResult = {"commit": "a" * 40, "production": "sdlc", "unit": "finished", "phase": "failed",
+            "landed": False, "step": "tests", "state": "failed", "detail": "old merge failure", "time": "2026-11-15T17:50:00+00:00"}
+        landed: land_runs.LandResult = {**failed, "commit": "b" * 40, "phase": "result", "landed": True}
+        newer_failure: land_runs.LandResult = {**failed, "commit": "c" * 40, "phase": "result", "time": "2026-11-15T17:55:00+00:00"}
+        view = land_queue.LandView({}, {}, {row["commit"]: row for row in (failed, landed, newer_failure)}, frozenset(), {})
+        with (patch.object(land_queue, "land_view", return_value=view),
+              patch.object(waits_on, "landed_phases", wraps=waits_on.landed_phases) as subjects,
+              patch.object(waits_on, "landed_phase", wraps=waits_on.landed_phase) as individual,
+              patch.object(waits_on, "on_main", wraps=waits_on.on_main) as ancestry,
+              patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads):
+            rendered = self.blocks([member, other], {})
+        work = [row.work for row in detail_rows(rendered, member.name)]
+        for phase, title in phases:
+            self.assertIn(f"{title} ({phase})", work)
+        self.assertIn("Other delivery (subject)", [row.work for row in detail_rows(rendered, other.name)])
+        self.assertNotIn("old merge failure", rendered)
+        self.assertEqual(subjects.call_count, 1)
+        self.assertEqual(individual.call_count, 0)
+        self.assertEqual(ancestry.call_count, 1)
+        self.assertCountEqual([call.args[0] for call in reads.call_args_list], [path, other_path])
+
+    def test_earlier_merges_do_not_hide_a_later_finished_attempt(self) -> None:
+        member = self.member("finished")
+        dependent = self.member("dependent")
+        _ = self.repository()
+        _ = self.git("switch", "-q", "-c", "checkpoint")
+        checkpoint = commit_repository(self.root, "Later checkpoint", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        _ = self.git("switch", "-q", "-c", "published")
+        published = commit_repository(self.root, "Earlier delivery", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        merge_date = "2026-11-15T18:00:00+00:00"
+        merge_at = datetime.fromisoformat(merge_date).timestamp()
+        with patch.dict(os.environ, {"GIT_COMMITTER_DATE": merge_date}):
+            _ = self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "-q", "--no-ff",
+                         "-m", f"Merge finished phase subject ({published[:9]}) into sdlc", "published")
+        _ = self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        landed: land_runs.LandResult = {"commit": published, "production": "sdlc", "unit": member.name,
+            "phase": "result", "landed": True, "step": "push", "state": "done", "detail": "", "time": merge_date}
+        for evidence in ("subject", "result"):
+            _ = self.queue(dependent, unit_queue.QueuedItem("Review delivery", f"finished/{evidence}"))
+            for offset in (-1, 0, 1, unit_phases.CheckpointTimeUnrecorded()):
+                with self.subTest(evidence=evidence, checkpoint_offset=offset):
+                    checkpoint_time: dict[str, object] = ({} if isinstance(offset, unit_phases.CheckpointTimeUnrecorded)
+                                                          else {"timestamp_epoch": merge_at + offset})
+                    old_failure: land_runs.LandResult = {**landed, "commit": "f" * 40, "phase": evidence,
+                        "landed": False, "detail": "old failed attempt", "time": "2026-11-15T17:50:00+00:00"}
+                    results = {old_failure["commit"]: old_failure}
+                    if evidence == "result":
+                        results[landed["commit"]] = landed
+                    view = land_queue.LandView({}, {checkpoint: land_queue.Place(2, "sdlc pending", f"finished {evidence}")},
+                                               results, frozenset(), {})
+                    path = self.write_run(member, "latest-attempt", [(evidence, "Delivery")], [
+                        self.phase_event("checkpoint", evidence, checkpoint_commit=published, timestamp_epoch=merge_at - 600),
+                        self.phase_event("phase_finished", evidence, status="completed"),
+                        self.phase_event("phase_started", evidence, phase_instance_id="new-attempt", phase_title="Delivery"),
+                        self.phase_event("checkpoint", evidence, phase_instance_id="new-attempt",
+                                         checkpoint_commit=checkpoint, **checkpoint_time),
+                        self.phase_event("phase_finished", evidence, phase_instance_id="new-attempt", status="completed")])
+                    with (patch.object(land_queue, "land_view", return_value=view),
+                          patch.object(waits_on, "landed_phases", wraps=waits_on.landed_phases) as subjects,
+                          patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads):
+                        rendered = self.blocks([member, dependent], {})
+                    rows = detail_rows(rendered, member.name)
+                    current = ("Now", f"Delivery ({evidence})", "2nd in sdlc's merge line")
+                    self.assertIn(current, rows)
+                    self.assertIn(("Now", "Review delivery", f"After finished phase {evidence}; 2nd in the merge line"),
+                                  detail_rows(rendered, dependent.name))
+                    self.assertIn("**finished** — waiting to merge", rendered)
+                    self.assertNotIn("old failed attempt", rendered)
+                    self.assertEqual(subjects.call_count, 1)
+                    self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+            with self.subTest(evidence=evidence, attempt="next run"):
+                _ = self.write_run(member, "next-run", [("later", "Later work")], started=merge_at + 600)
+                results = {published: landed} if evidence == "result" else {}
+                view = land_queue.LandView({}, {}, results, frozenset(), {})
+                with patch.object(land_queue, "land_view", return_value=view):
+                    rendered = self.blocks([member, dependent], {})
+                    self.assertIn(("Now", "Review delivery", f"After finished phase {evidence}; not in the merge line"),
+                                  detail_rows(rendered, dependent.name))
+                    _ = self.write_run(member, "latest-attempt", [(evidence, "Delivery")], [
+                        self.phase_event("checkpoint", evidence, checkpoint_commit=published),
+                        self.phase_event("phase_finished", evidence, status="completed")])
+                    _ = staff.set_run(member.id, staff.OpenRun(self.root / "runs/next-run"))
+                    rendered = self.blocks([member, dependent], {})
+                self.assertIn(("Next", "Review delivery", "Ready"), detail_rows(rendered, dependent.name))
+
+        for fault in ("read after discovery", "unreadable at discovery", "malformed phase start"):
+            with self.subTest(evidence="result", fault=fault):
+                path = self.write_run(member, "unreadable-retry", [("result", "Retry delivery")], [
+                    self.phase_event("checkpoint", "result", checkpoint_commit=checkpoint)], started=merge_at + 1200)
+                starts = plan_history.run_starts()
+                if fault == "malformed phase start":
+                    header, _, checkpoint_row = path.read_text().splitlines()
+                    _ = path.write_text(header + '\n{"event_type":"phase_started"\n' + checkpoint_row + "\n")
+                else:
+                    path.unlink()
+                view = land_queue.LandView({}, {}, {published: landed}, frozenset(), {})
+                discovery = (patch.object(plan_history, "run_starts", return_value=starts)
+                             if fault == "read after discovery" else contextlib.nullcontext())
+                with discovery, patch.object(land_queue, "land_view", return_value=view):
+                    rendered = self.blocks([dependent], {})
+                self.assertIn(("Next", "Review delivery", "After finished phase result; merge evidence unavailable"),
+                              detail_rows(rendered, dependent.name))
+
+    def test_undated_checkpoints_require_the_merged_checkpoint_hash(self) -> None:
+        member = self.member("finished")
+        dependent = self.member("dependent")
+        _ = self.queue(dependent, unit_queue.QueuedItem("Review delivery", "finished/delivery"))
+        _ = self.repository()
+        checkpoint = "a" * 40
+        _ = self.write_run(member, "undated-checkpoint", [("delivery", "Delivery")], [
+            self.phase_event("checkpoint", "delivery", checkpoint_commit=checkpoint),
+            self.phase_event("phase_finished", "delivery", status="completed")])
+        for evidence in ("subject-prefix", "subject-full", "result-exact", "result-untimed", "result-prefix", "ancestry"):
+            with self.subTest(evidence=evidence):
+                subjects: dict[tuple[str, str], waits_on.PhaseMerge] = {}
+                results: dict[str, land_runs.LandResult] = {}
+                if evidence.startswith("subject"):
+                    subjects[(member.name, "delivery")] = waits_on.PhaseMerge(
+                        "b" * 40, 10, checkpoint[:9] if evidence == "subject-prefix" else checkpoint)
+                if evidence.startswith("result"):
+                    commit = checkpoint[:9] if evidence == "result-prefix" else checkpoint
+                    results[commit] = {"commit": commit, "production": "sdlc", "unit": member.name,
+                        "phase": "delivery", "landed": True, "step": "push", "state": "done", "detail": "",
+                        "time": "invalid" if evidence == "result-untimed" else "1970-01-01T00:00:10+00:00"}
+                view = land_queue.LandView({}, {}, results, frozenset(), {})
+                with (patch.object(land_queue, "land_view", return_value=view),
+                      patch.object(waits_on, "landed_phases", return_value=subjects),
+                      patch.object(waits_on, "on_main", return_value=evidence == "ancestry")):
+                    rendered = self.blocks([member, dependent], {})
+                rows = detail_rows(rendered, member.name)
+                if evidence == "result-prefix":
+                    self.assertIn("Delivery (delivery)", [row.work for row in rows])
+                    self.assertIn(("Now", "Review delivery", "After finished phase delivery; not in the merge line"),
+                                  detail_rows(rendered, dependent.name))
+                else:
+                    self.assertNotIn("Delivery (delivery)", [row.work for row in rows])
+                    self.assertIn(("Next", "Review delivery", "Ready"), detail_rows(rendered, dependent.name))
+
+    def test_invalid_result_times_from_another_unit_do_not_stop_the_board(self) -> None:
+        member = self.member("waiting")
+        _ = self.repository()
+        _ = self.write_run(member, "waiting-checkpoint", [("delivery", "Delivery")], [
+            self.phase_event("checkpoint", "delivery", checkpoint_commit="a" * 40),
+            self.phase_event("phase_finished", "delivery", status="completed")])
+        path = land_runs.results_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        invalid_times: tuple[object, ...] = (None, 42, [], {}, "", "invalid")
+        for recorded in invalid_times:
+            with self.subTest(recorded=recorded):
+                row: dict[str, object] = {"commit": "b" * 40, "production": "sdlc", "unit": "other", "phase": "delivery",
+                    "landed": True, "step": "push", "state": "done", "detail": "", "time": recorded}
+                _ = path.write_text(json.dumps(row) + "\n")
+                self.assertIn("b" * 40, land_runs.last_results())
+                rendered = self.blocks([member], {})
+                self.assertIn(("Now", "Delivery (delivery)",
+                    "Checkpoint aaaaaaaaa at time not recorded; not in sdlc's merge line"), detail_rows(rendered, member.name))
+                self.assertIn("**waiting** — waiting to merge", rendered)
 
     def test_eta_uses_the_latest_promise_and_local_calendar_time(self) -> None:
         member = self.member("eta")
@@ -676,7 +1804,7 @@ class UnitPhasesTests(unittest.TestCase):
                     tail.append(self.phase_event("wait_started", "work", pass_instance_id="writer", wait_id="memory",
                         wait_kind="memory", wait_reason="memory admission", wait_started_epoch=now - 120))
                 _ = self.write_run(member, "eta", [("work", "Write delivery")], tail)
-                rendered = unit_phases.table([unit("eta", live("eta"))], {}, now=now, zone=ZoneInfo(zone),
+                rendered = unit_phases.table([unit("eta", live("eta"))], {}, repository=self.root, now=now, zone=ZoneInfo(zone),
                     census_read=tiles(sessions=[session_of(member, "idle")], workers=workers))
                 task_lines = [row.state for row in detail_rows(rendered, "eta") if row.work == "Write delivery (work)"]
                 self.assertEqual(len(task_lines), 1)
@@ -702,7 +1830,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = self.write_run(other, "foreign", [("ad-hoc", "Foreign task")], started=400)
         _ = staff.set_run(member.id, staff.OpenRun(self.root / "runs/selected"))
         _ = self.queue(member, unit_queue.QueuedItem("Review delivery"), unit_queue.QueuedItem("Clean records"))
-        with patch.object(plan_history, "read_run_events", wraps=plan_history.read_run_events) as reads:
+        with patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads:
             rendered = self.blocks([member], {})
         self.assertIn(("Now", "Other work (ad-hoc)", "Director's current step not recorded"),
                       detail_rows(rendered, "selection"))
@@ -763,30 +1891,30 @@ class UnitPhasesTests(unittest.TestCase):
             unit_queue.QueuedItem("After branch", "pending-branch"))
         with (patch.object(io, "open", wraps=io.open) as opened,
               patch.object(unit_queue, "read_items", wraps=unit_queue.read_items) as queues,
-              patch.object(waits_on, "state", wraps=waits_on.state) as dependencies):
+              patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies):
             rendered = self.blocks([member], {})
         rows = detail_rows(rendered, "next")
-        self.assertIn(("Next", "Review next", "Waits for future to merge"), rows)
+        self.assertIn(("Next", "Review next", "After future; not started"), rows)
         self.assertIn(("Later 1", "Clean records", "Ready"), rows)
         self.assertIn(("Later 2", "Ready work", "Ready"), rows)
-        self.assertIn(("Later 3", "After submission", "Waits for dependency to merge: Submitted work"), rows)
-        self.assertIn(("Later 4", "After open work", "Waits for dependency to merge: Open work"), rows)
-        self.assertIn(("Later 5", "After unknown work", "Waits for missing-ref to merge"), rows)
-        self.assertIn(("Later 6", "After branch", "Waits for pending-branch to merge"), rows)
-        self.assertIn(("Later 7", "Later work (2)", "Waits for phase 1"), rows)
+        self.assertIn(("Later 3", "After submission", "After dependency phase sent; not in the merge line"), rows)
+        self.assertIn(("Later 4", "After open work", "After dependency phase open; started"), rows)
+        self.assertIn(("Later 5", "After unknown work", "After missing-ref; dependency not found locally"), rows)
+        self.assertIn(("Later 6", "After branch", "After branch pending-branch; not on main yet"), rows)
+        self.assertIn(("Later 7", "Later work (2)", "After phase 1; started"), rows)
         self.assertIn(("Later 8", "Last work (3)", "Waits for " + waiting.strip()), rows)
         self.assertNotIn("Then 3", rendered)
         self.assertEqual([row.work for row in rows if row.item.startswith("Later")][-2:],
                          ["Later work (2)", "Last work (3)"])
         self.assertEqual(queues.call_count, 1)
-        self.assertEqual(dependencies.call_count, 6)
+        self.assertEqual(dependencies.call_count, 4)
         self.assertEqual(sum(call.args[0] == plan for call in opened.call_args_list), 1)
 
         for submitted, blocked_first, bucket in (
                 (False, False, "unknown"), (False, True, "waiting on other work"),
                 (True, False, "waiting to merge"), (True, True, "waiting to merge")):
             with self.subTest(submitted=submitted, blocked_first=blocked_first):
-                tail = [self.phase_event("checkpoint", "1", checkpoint_commit=base)] if submitted else []
+                tail = [self.phase_event("checkpoint", "1", checkpoint_commit=sent)] if submitted else []
                 _ = self.write_run(member, "next", [("1", "Current work")], tail, plan=plan.name)
                 ready = unit_queue.QueuedItem("Clean records")
                 blocked = unit_queue.QueuedItem("Review next", "next/future")
@@ -796,7 +1924,7 @@ class UnitPhasesTests(unittest.TestCase):
                     unit_queue.QueuedItem("Review 1: preserve this text"),
                     unit_queue.QueuedItem("10: Preserve this different id"))
                 with (patch.object(unit_queue, "read_items", wraps=unit_queue.read_items) as queues,
-                      patch.object(waits_on, "state", wraps=waits_on.state) as dependencies):
+                      patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies):
                     rendered = self.blocks([member], {})
                 self.assertNotIn("Continue current work", rendered)
                 self.assertNotIn("started-only/future", rendered)
@@ -804,10 +1932,10 @@ class UnitPhasesTests(unittest.TestCase):
                 queued = [row for row in rows if row.work not in ("Later work (2)", "Last work (3)")
                           and row.item.split()[0] in ("Next", "Later")]
                 self.assertEqual(queued, [
-                    ("Next", "Review next", "Waits for future to merge"), ("Later 1", "Clean records", "Ready"),
+                    ("Next", "Review next", "After future; not started"), ("Later 1", "Clean records", "Ready"),
                     ("Later 2", "Preserve this text (Review 1)", "Ready"),
                     ("Later 3", "Preserve this different id (10)", "Ready")] if blocked_first else [
-                    ("Next", "Clean records", "Ready"), ("Later 1", "Review next", "Waits for future to merge"),
+                    ("Next", "Clean records", "Ready"), ("Later 1", "Review next", "After future; not started"),
                     ("Later 2", "Preserve this text (Review 1)", "Ready"),
                     ("Later 3", "Preserve this different id (10)", "Ready")])
                 self.assertIn("**next** — " + bucket, rendered)
@@ -815,7 +1943,7 @@ class UnitPhasesTests(unittest.TestCase):
                     self.assertIn("Current work (1)", [row.work for row in rows if row.item == "Now"])
                 self.assertIn("Later work (2)", [row.work for row in rows if row.item.startswith("Later")])
                 self.assertEqual(queues.call_count, 1)
-                self.assertEqual([call.args[0] for call in dependencies.call_args_list], ["next/future"])
+                self.assertEqual([call.args[1] for call in dependencies.call_args_list], ["future", "1"])
 
         _ = self.write_run(member, "next", [("1", "Current work"), ("2", "Later work"), ("3", "Last work")],
                            plan=plan.name)
@@ -833,26 +1961,65 @@ class UnitPhasesTests(unittest.TestCase):
         member_path = self.write_run(member, "next", [])
         _ = self.queue(member, unit_queue.QueuedItem("Merge delivery", "dependency/22"),
                        unit_queue.QueuedItem("Read delivery", "dependency/22"))
-        with (patch.object(plan_history, "read_run_events", wraps=plan_history.read_run_events) as reads,
-              patch.object(waits_on, "state", wraps=waits_on.state) as dependencies):
+        with (patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
+              patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies):
             rendered = self.blocks([dependency, member], {})
         self.assertIn("**next** — waiting on other work", rendered)
         approval = "Sdlc keeps it waiting until the user approves board-reasons; since 17:50"
-        self.assertIn(("Next", "Merge delivery", approval), detail_rows(rendered, "next"))
-        self.assertIn(("Later", "Read delivery", approval), detail_rows(rendered, "next"))
+        self.assertIn(("Now", "Merge delivery", approval), detail_rows(rendered, "next"))
+        self.assertIn(("Next", "Read delivery", approval), detail_rows(rendered, "next"))
         self.assertCountEqual([call.args[0] for call in reads.call_args_list], [dependency_path, member_path])
         self.assertEqual(dependencies.call_count, 1)
 
         handler = self.member("handler")
         _ = self.write_run(handler, "handler", [("23", "Check the handler")])
-        for reference, expected in (("next/41", "Waits for phase 41 to merge"),
-                                    ("next/acctcolor", "Waits for acctcolor to merge"),
-                                    ("handler/23", "Waits for handler to merge: Check the handler"),
-                                    ("handler/24", "Waits for handler phase 24 to merge")):
+        for reference, expected in (("next/41", "After phase 41; not started"),
+                                    ("next/acctcolor", "After acctcolor; not started"),
+                                    ("handler/23", "After handler phase 23; started"),
+                                    ("handler/24", "After handler phase 24; not started")):
             with self.subTest(reference=reference):
                 _ = self.queue(member, unit_queue.QueuedItem("Read delivery", reference))
                 rendered = self.blocks([member], {})
-                self.assertIn(("Next", "Read delivery", expected), detail_rows(rendered, "next"))
+                self.assertIn(("Now", "Read delivery", expected), detail_rows(rendered, "next"))
+
+    def test_queue_and_plan_dependencies_share_short_states_without_external_titles(self) -> None:
+        member = self.member("next")
+        handler = self.member("handler")
+        _ = self.repository()
+        plan = self.root / "plan.md"
+        _ = plan.write_text("# Plan\n")
+        member_path = self.write_run(member, "next", [("41", "Current work")], plan=plan.name)
+        handler_path = self.write_run(handler, "handler", [("23", "An external title that the dependency must omit")])
+        _ = self.queue(member, unit_queue.QueuedItem("Review the current work", "next/41"),
+                       unit_queue.QueuedItem("Check the colors", "next/acctcolor"),
+                       unit_queue.QueuedItem("Check the handler", "handler/23"))
+        record: dict[str, object] = {"plan": str(plan), "phases": [
+            {"phase": "41", "title": "Current work", "status": "running"},
+            {"phase": "acctcolor", "title": "Add colors", "status": "todo"},
+            {"phase": "42", "title": "Release the changes", "status": "todo"},
+            {"phase": "43", "title": "Publish the report", "status": "todo"}]}
+        details: list[plan_history.PlanPhase] = [
+            {"id": "41", "title": "Current work", "done": False},
+            {"id": "acctcolor", "title": "Add colors", "done": False},
+            {"id": "42", "title": "Release the changes", "done": False,
+             "depends_on": ("41", "next/acctcolor", "handler/23")},
+            {"id": "43", "title": "Publish the report", "done": False, "depends_on": ("handler/23",)}]
+        with (patch.object(plan_history, "plan_phases", return_value=details) as plans,
+              patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
+              patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies):
+            rendered = self.blocks([member], {"next": record})
+        rows = detail_rows(rendered, "next")
+        self.assertIn(("Next", "Review the current work", "After phase 41; started"), rows)
+        self.assertIn(("Later 1", "Check the colors", "After acctcolor; not started"), rows)
+        self.assertIn(("Later 2", "Check the handler", "After handler phase 23; started"), rows)
+        self.assertIn(("Later 4", "Release the changes (42)",
+                       "After phase 41; started; after acctcolor; not started; after handler phase 23; started"), rows)
+        self.assertIn(("Later 5", "Publish the report (43)", "After handler phase 23; started"), rows)
+        self.assertNotIn("An external title", rendered)
+        self.assertNotIn("Waits for", rendered)
+        self.assertCountEqual([call.args[0] for call in reads.call_args_list], [member_path, handler_path])
+        self.assertEqual([call.args[1] for call in dependencies.call_args_list], ["41", "acctcolor", "23"])
+        self.assertEqual(plans.call_count, 1)
 
     def test_plan_waits_control_the_unit_with_no_current_task(self) -> None:
         member = self.member("waiting")
@@ -862,9 +2029,9 @@ class UnitPhasesTests(unittest.TestCase):
                                        "Waits for twenty eligible phases"),
                                       ("**Waits for:** twenty eligible phases (from two units)",
                                        "Waits for twenty eligible phases (from two units)"),
-                                      ("**Depends on:** 1", "Waits for phase 1"),
-                                      ("**Depends on:** 41", "Waits for phase 41"),
-                                      ("**Depends on:** acctcolor", "Waits for acctcolor")):
+                                      ("**Depends on:** 1", "After phase 1; not started"),
+                                      ("**Depends on:** 41", "After phase 41; not started"),
+                                      ("**Depends on:** acctcolor", "After acctcolor; not started")):
             with self.subTest(metadata=metadata):
                 _ = plan.write_text("# Plan\n### Phase 1 — First work · status: todo\n"
                     + "### Phase 2 — Next work · status: todo\n" + metadata + "\n")
@@ -880,9 +2047,79 @@ class UnitPhasesTests(unittest.TestCase):
                     rendered = self.blocks([member], {"waiting": record})
                 self.assertIn("**waiting** — waiting on other work", rendered)
                 now, = [row for row in detail_rows(rendered, "waiting") if row[0] == "Now"]
-                self.assertEqual(now.work, "Not recorded")
+                self.assertEqual(now.work, "Next work (2)")
                 self.assertEqual(now.state, explanation)
-                self.assertIn(("Next", "Next work (2)", explanation), detail_rows(rendered, "waiting"))
+                self.assertIn(("Next", "Not recorded", "The director has not chosen the next task"),
+                              detail_rows(rendered, "waiting"))
+
+    def test_plan_dependencies_share_main_and_hold_checks_with_the_queue(self) -> None:
+        member = self.member("local")
+        base = self.repository()
+        sent = commit_repository(self.root, "Delivery", allow_empty=True)
+        plan = self.root / "plan.md"
+        _ = plan.write_text("# Plan\n")
+        since = datetime(2026, 11, 15, 17, 50, tzinfo=UTC).timestamp()
+        approval = "Sdlc keeps it waiting until the user approves delivery; since 17:50"
+        for reference in ("1", "local/1"):
+            for state in ("main", "held", "done"):
+                with self.subTest(reference=reference, state=state):
+                    tail = [self.phase_event("checkpoint", "1", checkpoint_commit=sent if state == "held" else base)]
+                    if state == "held":
+                        tail.append({"event_type": "wait_started", "wait_scope": "unit", "target_work": "1",
+                            "wait_id": "approval", "wait_by": "sdlc", "wait_reason": "the user approves delivery",
+                            "wait_kind": "WaitingForUser", "wait_started_epoch": since,
+                            "wait_attribution": {"state": "UnitTarget"}})
+                    if state == "done":
+                        tail.append(self.phase_event("phase_finished", "1", status="completed", timestamp_epoch=since))
+                    path = self.write_run(member, "local", [("1", "Delivery")], tail, plan=plan.name)
+                    _ = self.queue(member, unit_queue.QueuedItem("Review delivery", "" if state == "done" else "local/1"))
+                    record: dict[str, object] = {"plan": str(plan), "phases": [
+                        {"phase": "1", "title": "Delivery", "status": "done" if state == "done" else "running"},
+                        {"phase": "2", "title": "Publish delivery", "status": "todo"}]}
+                    details: list[plan_history.PlanPhase] = [
+                        {"id": "1", "title": "Delivery", "done": state == "done"},
+                        {"id": "2", "title": "Publish delivery", "done": False, "depends_on": (reference,)}]
+                    with (patch.object(plan_history, "plan_phases", return_value=details),
+                          patch.object(land_queue, "land_view", return_value=land_queue.LandView({}, {}, {}, frozenset(), {})),
+                          patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
+                          patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies):
+                        rendered = self.blocks([member], {"local": record})
+                    rows = detail_rows(rendered, "local")
+                    self.assertIn(("Next", "Review delivery", approval if state == "held" else "Ready"), rows)
+                    self.assertIn(("Later", "Publish delivery (2)", approval if state == "held" else "Not started"), rows)
+                    self.assertEqual([call.args[1] for call in dependencies.call_args_list],
+                                     [] if state == "done" else ["1"])
+                    self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+
+    def test_first_blocked_pending_task_supplies_now_without_a_repeated_wait(self) -> None:
+        member = self.member("waiting")
+        plan = self.root / "plan.md"
+        for source in ("plan", "queue"):
+            for remaining in (0, 1, 2):
+                with self.subTest(source=source, remaining=remaining):
+                    _ = plan.write_text("# Plan\n### Phase 1 — Wait for delivery · status: todo\n"
+                        + "**Waits for:** approval\n"
+                        + ("### Phase 2 — Next delivery · status: todo\n" if remaining else "")
+                        + ("### Phase 3 — Last delivery · status: todo\n" if remaining == 2 else ""))
+                    _ = self.write_run(member, "waiting", [], plan=plan.name if source == "plan" else "")
+                    queued = ([unit_queue.QueuedItem("blocked: Wait for delivery", "waiting/future")]
+                              + ([unit_queue.QueuedItem("Next delivery")] if remaining else [])
+                              + ([unit_queue.QueuedItem("Last delivery")] if remaining == 2 else []))
+                    _ = self.queue(member, *(queued if source == "queue" else []))
+                    rendered = self.blocks([member], {})
+                    rows = detail_rows(rendered, "waiting")
+                    wait = "Waits for approval" if source == "plan" else "After future; not started"
+                    work = "Wait for delivery (1)" if source == "plan" else "Wait for delivery (blocked)"
+                    self.assertEqual(rows[0], DetailRow("Now", work, wait))
+                    self.assertEqual(sum(row.state == wait for row in rows), 1)
+                    if remaining:
+                        self.assertIn(("Next", "Next delivery (2)" if source == "plan" else "Next delivery",
+                                       "Not started" if source == "plan" else "Ready"), rows)
+                    else:
+                        self.assertIn(("Next", "Not recorded", "The director has not chosen the next task"), rows)
+                    if remaining == 2:
+                        self.assertIn(("Later", "Last delivery (3)" if source == "plan" else "Last delivery",
+                                       "Not started" if source == "plan" else "Ready"), rows)
 
     def test_unit_waits_name_the_reason_at_each_target_and_set_the_bucket(self) -> None:
         member = self.member("reasons")
@@ -900,13 +2137,13 @@ class UnitPhasesTests(unittest.TestCase):
              "The user keeps it waiting until the user approves the release; since 17:50"),
             ("done", "delivery", "Now", "waiting to merge",
              "The user keeps it waiting until the user approves the release; since 17:50"),
-            ("queue", "acctcolor", "Next", "waiting on other work",
+            ("queue", "acctcolor", "Now", "waiting on other work",
              "The user keeps it waiting until the user approves the release; since 17:50"),
             ("queue later", "acctcolor", "Later", "unknown",
              "The user keeps it waiting until the user approves the release; since 17:50"),
             ("queue text", "acctcolor", "Now", "waiting on other work",
              "The user keeps it waiting until the user approves the release; since 17:50"),
-            ("plan", "30", "Next", "waiting on other work",
+            ("plan", "30", "Now", "waiting on other work",
              "The user keeps it waiting until the user approves the release; since 17:50"),
             ("free", "The release", "Now", "waiting on other work",
              "The user keeps it waiting until the user approves the release; since 17:50"),
@@ -937,7 +2174,7 @@ class UnitPhasesTests(unittest.TestCase):
                     queued_items.append(unit_queue.QueuedItem("Review acctcolor: Add account colors"))
                 _ = self.queue(member, *queued_items)
                 workers = [census_worker("writer", member.id)] if target_state == "working" else []
-                with (patch.object(plan_history, "read_run_events", wraps=plan_history.read_run_events) as reads,
+                with (patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
                       patch.object(unit_queue, "read_items", wraps=unit_queue.read_items) as queues):
                     rendered = self.blocks([member], {}, workers=workers)
                 self.assertIn(f"**reasons** — {bucket}", rendered)
@@ -949,10 +2186,9 @@ class UnitPhasesTests(unittest.TestCase):
                 self.assertEqual(queues.call_count, 1)
                 if target_state in ("queue", "plan"):
                     now_row, = [row for row in rows if row[0] == "Now"]
-                    self.assertEqual(now_row[1], "Not recorded")
+                    self.assertEqual(now_row[1], "Later delivery (30)" if target_state == "plan" else "Add account colors (acctcolor)")
                     self.assertFalse(now_row.state.startswith("Nothing runs"), now_row)
-                    wait_target = "it" if target_state == "plan" else target
-                    self.assertIn(f"the user keeps {wait_target} waiting until the user approves the release", now_row[2].casefold())
+                    self.assertIn("the user keeps it waiting until the user approves the release", now_row[2].casefold())
                     self.assertNotIn("has not started; reason not recorded", rendered)
                 if target_state in ("queue", "queue later"):
                     queue_row, = [row for row in rows if row.work == "Add account colors (acctcolor)"]
@@ -965,9 +2201,9 @@ class UnitPhasesTests(unittest.TestCase):
                     self.assertIn(("Next", "Add account colors (Review acctcolor)", "Ready"), rows)
                     self.assertIn(("Now", "acctcolor", expected), rows)
                 if target_state == "plan":
-                    plan_row, = [row for row in rows if row.item == "Next"]
+                    plan_row, = [row for row in rows if row.item == "Now"]
                     self.assertEqual(plan_row[1], "Later delivery (30)")
-                    self.assertIn(("Later", "Last delivery (31)", "Not started"), rows)
+                    self.assertIn(("Next", "Last delivery (31)", "Not started"), rows)
                 if target_state == "working":
                     self.assertIn(("Now", "Current delivery (work)", "Implementation worker runs it"), rows)
                 if target_state in ("free", "working"):
@@ -1044,13 +2280,14 @@ class UnitPhasesTests(unittest.TestCase):
                                         for row in rows))
                 elif name == "single":
                     self.assertIn(("Now", "First work (a)", "1st in sdlc's merge line"), rows)
-                    self.assertIn(("Also", "Second work (b)", "Merge submission not in the merge line; reason not recorded"), rows)
+                    self.assertIn(("Also", "Second work (b)", f"Checkpoint {second[:9]} at time not recorded; not in sdlc's merge line"), rows)
                 elif name == "absent":
-                    for work in ("First work (a)", "Second work (b)"):
-                        self.assertIn((work, "Merge submission not in the merge line; reason not recorded"),
+                    for work, commit in (("First work (a)", first), ("Second work (b)", second)):
+                        self.assertIn((work, f"Checkpoint {commit[:9]} at time not recorded; not in sdlc's merge line"),
                                       [(row.work, row.state) for row in rows if row.item in ("Now", "Also")])
                 elif name == "unused":
-                    self.assertIn(("Now", "First work (a)", "Merge position not recorded"), rows)
+                    self.assertIn(("Now", "First work (a)",
+                                   f"Checkpoint {first[:9]} at time not recorded; not in sdlc's merge line"), rows)
                 else:
                     self.assertEqual(sum("sdlc merges it now" == row.state for row in rows), 1)
                     self.assertTrue(any(row.work == "Second work (b)" and row.state == "Merges with a"
@@ -1094,7 +2331,7 @@ class UnitPhasesTests(unittest.TestCase):
                 if open_phase:
                     self.assertIn(("Now", "Current delivery (open)", "Director's current step not recorded"), rows)
 
-    def test_stopped_attempts_and_later_results_share_the_progress_history(self) -> None:
+    def test_stopped_attempts_disappear_after_later_completed_attempts_in_the_same_scope(self) -> None:
         member = self.member("admin-console")
         stopped = [
             ("unknown-reservation-repair", "Repair accepts a reservation the board no longer knows"),
@@ -1137,7 +2374,7 @@ class UnitPhasesTests(unittest.TestCase):
         }
         merge = land_queue.LandView({}, {}, {"c" * 40: failed}, frozenset(), {})
         with (patch.object(land_queue, "land_view", return_value=merge),
-              patch.object(plan_history, "read_run_events", wraps=plan_history.read_run_events) as reads,
+              patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads,
               patch.object(unit_queue, "read_items", wraps=unit_queue.read_items) as queues):
             rendered = self.blocks([member], {})
         rows = detail_rows(rendered, member.name)
@@ -1146,9 +2383,10 @@ class UnitPhasesTests(unittest.TestCase):
             DetailRow("Next", "Not recorded", "The director has not chosen the next task"),
             *(DetailRow("Stopped", f"{title} ({phase})", "Stopped; reason not recorded")
               for phase, title in stopped[:3]),
-            DetailRow("Done", stopped[3][1] + " (gate-time-limit)", "A later attempt finished on 14 Nov"),
-            DetailRow("Done", stopped[4][1] + " (image-pairs)", "The phases unit finished this work"),
         ])
+        self.assertNotIn("Done", [row.item for row in rows])
+        for phase, title in stopped[3:]:
+            self.assertNotIn(f"{title} ({phase})", [row.work for row in rows])
         self.assertIn("🟨", rendered.split("**admin-console**", 1)[0])
         self.assertIn("⬜", rendered.split("**admin-console**", 1)[0])
         self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
@@ -1158,15 +2396,13 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertNotIn(str(self.root / "failed.log"), rendered)
 
         tail[0]["reason"] = "The user stopped this attempt"
+        tail.extend((
+            {"event_type": "phase_started", "phase_id": "gate-time-limit", "phase_instance_id": "gate-new",
+             "phase_title": stopped[3][1], "phase_started_at": finished + 300},
+            {"event_type": "pass_started", "phase_id": "gate-time-limit", "phase_instance_id": "gate-new",
+             "pass_instance_id": "gate-writer", "pass_kind": "impl", "worker_id": "writer-id"},
+        ))
         _ = self.write_run(member, "admin-console", [*stopped, answer], tail, plan="missing-plan.md")
-        with path.open("a") as stream:
-            for event in (
-                {"event_type": "phase_started", "phase_id": "gate-time-limit", "phase_instance_id": "gate-new",
-                 "phase_title": stopped[3][1], "phase_started_at": finished + 300},
-                {"event_type": "pass_started", "phase_id": "gate-time-limit", "phase_instance_id": "gate-new",
-                 "pass_instance_id": "gate-writer", "pass_kind": "impl", "worker_id": "writer-id"},
-            ):
-                _ = stream.write(json.dumps(event) + "\n")
         with patch.object(land_queue, "land_view", return_value=merge):
             rendered = self.blocks([member], {}, workers=[census_worker("writer", member.id)])
         rows = detail_rows(rendered, member.name)
@@ -1176,8 +2412,80 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertTrue(any(row.item.startswith("Also") and row.work == answer[1] + " (answer-copy)"
                             and row.state == "sdlc cannot merge it: chart tests also fail on main" for row in rows))
         self.assertNotIn("Stopped", [row.item for row in rows if row.work == stopped[3][1] + " (gate-time-limit)"])
+        self.assertNotIn("Done", [row.item for row in rows])
+        self.assertNotIn(stopped[4][1] + " (image-pairs)", [row.work for row in rows])
+
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps({
+                "event_type": "phase_finished", "phase_id": "gate-time-limit", "phase_instance_id": "gate-new",
+                "status": "stopped", "reason": "The user stopped the later attempt",
+                "timestamp_epoch": finished + 360, "phase_elapsed_seconds": 60,
+            }) + "\n")
+        with patch.object(land_queue, "land_view", return_value=merge):
+            rendered = self.blocks([member], {})
+        rows = detail_rows(rendered, member.name)
+        self.assertEqual([row for row in rows if row.item == "Stopped"
+                          and row.work == stopped[3][1] + " (gate-time-limit)"], [
+            DetailRow("Stopped", stopped[3][1] + " (gate-time-limit)",
+                      "Stopped; The user stopped the later attempt"),
+        ])
+
+        with path.open("a") as stream:
+            for phase in (stopped[0][0], "gate-time-limit"):
+                _ = stream.write(json.dumps(self.phase_event(
+                    "phase_dropped", phase, reason="The user removed this task")) + "\n")
+        with patch.object(land_queue, "land_view", return_value=merge):
+            rendered = self.blocks([member], {})
+        self.assertEqual([row for row in detail_rows(rendered, member.name) if row.item == "Stopped"], [
+            *(DetailRow("Stopped", f"{title} ({phase})", "Stopped; reason not recorded")
+              for phase, title in stopped[1:3]),
+            DetailRow("Stopped", stopped[3][1] + " (gate-time-limit)",
+                      "Stopped; The user stopped the later attempt"),
+        ])
+
+        with path.open("a") as stream:
+            for event in (
+                self.phase_event("phase_finished", answer[0], status="stopped"),
+                self.phase_event("phase_dropped", answer[0], reason="The user removed this task"),
+                {"event_type": "wait_started", "wait_scope": "unit", "wait_id": "old-hold",
+                 "target_work": answer[0], "wait_by": "the user", "wait_reason": "old approval",
+                 "wait_kind": "WaitingForUser", "wait_started_epoch": finished + 400},
+            ):
+                _ = stream.write(json.dumps(event) + "\n")
+        dropped_views = (merge, land_queue.LandView({}, {}, {}, frozenset(), {}),
+                         land_queue.LandView({"c" * 40: member.name + " " + answer[0]}, {}, {}, frozenset(), {}))
+        for dropped_view in dropped_views:
+            with (self.subTest(land=dropped_view),
+                  patch.object(land_queue, "land_view", return_value=dropped_view),
+                  patch.object(plan_history, "read_run_history", wraps=plan_history.read_run_history) as reads):
+                rendered = self.blocks([member], {})
+            self.assertNotIn(answer[1] + " (answer-copy)", [row.work for row in detail_rows(rendered, member.name)])
+            self.assertNotIn("old approval", rendered)
+            self.assertNotIn("chart tests also fail", rendered)
+            self.assertIn("waiting to merge 0", rendered.splitlines()[0])
+            self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+
+        with path.open("a") as stream:
+            for event in (
+                {"event_type": "phase_started", "phase_id": answer[0], "phase_instance_id": "answer-later",
+                 "phase_title": answer[1], "phase_started_at": finished + 500},
+                {"event_type": "checkpoint", "phase_id": answer[0], "phase_instance_id": "answer-later",
+                 "checkpoint_commit": "d" * 40},
+                {"event_type": "phase_finished", "phase_id": answer[0], "phase_instance_id": "answer-later",
+                 "status": "completed", "timestamp_epoch": finished + 560, "phase_elapsed_seconds": 60},
+            ):
+                _ = stream.write(json.dumps(event) + "\n")
+        later_failed: land_runs.LandResult = {**failed, "commit": "d" * 40, "detail": "new failed merge",
+                                              "time": "2026-11-15T18:00:00+00:00"}
+        later_merge = merge._replace(results={"c" * 40: failed, "d" * 40: later_failed})
+        with patch.object(land_queue, "land_view", return_value=later_merge):
+            rendered = self.blocks([member], {})
+        self.assertIn(("Now", answer[1] + " (answer-copy)", "sdlc cannot merge it: new failed merge"),
+                      detail_rows(rendered, member.name))
+        self.assertIn("waiting to merge 1", rendered.splitlines()[0])
 
     def test_summary_counts_units_once_by_the_first_matching_rule(self) -> None:
+        _ = self.repository()
         working, merging, waiting, idle, unknown = [self.member(name) for name in
                                                    ("working", "merging", "waiting", "idle", "unknown")]
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
@@ -1194,7 +2502,7 @@ class UnitPhasesTests(unittest.TestCase):
             _ = self.queue(row, unit_queue.QueuedItem("Wait one", "unknown/future"),
                            unit_queue.QueuedItem("Wait two", "unknown/future"))
         members = [unknown, waiting, idle, merging, working]
-        with patch.object(waits_on, "state", wraps=waits_on.state) as dependencies:
+        with patch.object(unit_phases, "phase_dependency", wraps=unit_phases.phase_dependency) as dependencies:
             rendered = self.blocks(members, {}, workers=[census_worker("writer", working.id)])
         self.assertEqual(rendered.splitlines()[0],
             "working 1 · waiting to merge 1 · waiting on other work 1 · idle 1 · unknown 1 · 5 units")
@@ -1211,7 +2519,8 @@ class UnitPhasesTests(unittest.TestCase):
                 self.assertEqual(rendered.splitlines()[0],
                     "working 1 · waiting to merge 1 · waiting on other work "
                     + ("2 · idle 0 · unknown 1 · 5 units" if blocked_first else "1 · idle 0 · unknown 2 · 5 units"))
-                self.assertIn(("Now", "Not recorded", "Waits for unknown phase future to merge" if blocked_first
+                self.assertIn(("Now", "Blocked delivery" if blocked_first else "Not recorded",
+                              "After unknown phase future; not started" if blocked_first
                               else "Director's current step not recorded"),
                               detail_rows(rendered, "idle"))
 
@@ -1230,13 +2539,13 @@ class UnitPhasesTests(unittest.TestCase):
                         exited=staff.Exited("2026-11-15T17:00:00+00:00", by, why)
                                if hold == "exit" else staff.Active())
                     snapshot = staff.StaffSnapshot((held,))
-                    rendered = unit_phases.table([unit("holds", None)._replace(member=held)], {},
+                    rendered = unit_phases.table([unit("holds", None)._replace(member=held)], {}, repository=self.root,
                         now=datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp(), zone=ZoneInfo("UTC"),
                         snapshot=snapshot, census_read=LOCAL)
                     self.assertIn("**holds** — idle", rendered)
                     self.assertIn(("Now", "Not recorded", expected), detail_rows(rendered, "holds"))
         rendered = self.blocks([member], {}, statuses=["busy"])
-        self.assertIn(("Now", "Not recorded", "Director's current step not recorded"),
+        self.assertIn(("Now", "Nothing to do", "No plan or queued work"),
                       detail_rows(rendered, "holds"))
         from scripts.whoami import quota_state
         with patch.object(quota_state, "no_worker_mode", return_value=True):
@@ -1252,6 +2561,7 @@ class UnitPhasesTests(unittest.TestCase):
             rendered = self.blocks([member, other], {})
         self.assertIn("**unreadable** — unknown", rendered)
         self.assertIn(("Next", "Not recorded", "Queue unavailable; next task not recorded"), detail_rows(rendered, "unreadable"))
+        self.assertNotIn("Nothing to do", [row.work for row in detail_rows(rendered, "unreadable")])
         self.assertIn("**other** — idle", rendered)
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn(str(path), errors.getvalue())
@@ -1263,23 +2573,19 @@ class UnitPhasesTests(unittest.TestCase):
         doc = self.root / "status-production.md"
         _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
         owner = staff.set_doc(owner.id, staff.LiveDoc("natedev", doc))
-        from scripts.production import session_staff
-
         first_session = unit("first", live("first")).session
         assert first_session is not None
+        first_claude = first_session.claude
+        assert isinstance(first_claude, unit_lookup.LiveClaude)
         every = unit_lookup.LabeledProductions({owner.name: {"first": first_session}},
                                               {owner.name: ("first", "second")})
 
         def render() -> str:
-            with (patch.object(unit_lookup, "member_sources", return_value=session_staff.MemberSources(())),
-                  patch.object(sessions, "running_sessions", return_value=[sessions.SessionRecord(
-                      sessionId=first.current_session, pid=1, name="first", status="idle",
-                      messagingSocketPath="", updatedAt=1, tmux="", formerNames=[])])):
-                return table_of(live_units.units_in(owner.name, every), {})
+            return table_of(live_units.units_in(owner.name, every), {}, self.root)
 
         initial = render()
         self.assertIn("**first** — idle", initial)
-        self.assertIn(("Now", "Not recorded", "Director's current step not recorded"), detail_rows(initial, "first"))
+        self.assertIn(("Now", "Nothing to do", "No plan or queued work"), detail_rows(initial, "first"))
         _ = staff.pause(second.id, "review the change")
         paused = render()
         self.assertIn("**first** — idle", paused)
@@ -1301,22 +2607,21 @@ class UnitPhasesTests(unittest.TestCase):
                     _ = staff.pause(first.id, "review")
                 elif hold == "exit":
                     _ = staff.exit(first.id, "stop")
-                observed = sessions.SessionRecord(sessionId=first.current_session, pid=1, name="first",
-                    status=activity, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[])
+                observed = replace(first_session, claude=first_claude._replace(activity=activity))
+                report = replace(every, units={owner.name: {"first": observed}})
                 snapshot = staff.snapshot()
-                with (patch.object(sessions, "running_sessions", return_value=[observed]),
-                      patch.object(session_state, "running_detached_work", return_value=session_state.RunningDetachedWork(
+                with (patch.object(session_state, "running_detached_work", return_value=session_state.RunningDetachedWork(
                           frozenset({first.id}) if detached else frozenset())),
                       patch.object(staff, "snapshot", wraps=staff.snapshot) as staff_read,
                       patch.object(session_state, "classify", wraps=session_state.classify) as states):
-                    units = live_units.units_in(owner.name, every)
+                    units = live_units.units_in(owner.name, report)
                     self.assertEqual(units[0].status, expected)
                     staff_read.assert_called_once_with()
                     self.assertEqual(states.call_count, len(units))
         _ = staff.resume(first.id)
         self.assertEqual(staff.by_id(first.id), first)
         codex = unit_lookup.LabeledSession("first", unit_lookup.ClaudeUnknown("no Claude registry record"),
-            HerdrPlace("codex", "w1:p1"), process=unit_lookup.ObservedProcess(41, "codex"),
+            HerdrPlace("codex", "w1:p1"), process=session_staff.ProvedCodexPaneProcess(41, "codex"),
             identity=unit_lookup.LiveSession(first.current_session))
         for observed, machine, hold, expected in (
                 (codex, "natedev", "", "idle"),
@@ -1332,13 +2637,12 @@ class UnitPhasesTests(unittest.TestCase):
                 snapshot = staff.StaffSnapshot((owner, member, second))
                 marked: dict[str, unit_lookup.LabeledSession] = {"first": observed} if observed is not None else {}
                 listing = unit_lookup.LabeledProductions({owner.name: marked}, {owner.name: ("first", "second")})
-                with (patch.object(staff, "snapshot", return_value=snapshot) as staff_read,
-                      patch.object(sessions, "running_sessions", return_value=[])):
+                with patch.object(staff, "snapshot", return_value=snapshot) as staff_read:
                     units = live_units.units_in(owner.name, listing)
                     self.assertEqual(units[0].status, expected)
                     self.assertEqual(units[0].machine, machine)
-                    output = unit_phases.table(units, {}, snapshot=snapshot,
-                                               census_read=tiles(sessions=[session_of(member, expected)]))
+                    output = unit_phases.table(units, {}, repository=self.root, snapshot=snapshot,
+                                               census_read=LOCAL)
                     if machine == "mac":
                         self.assertIn("**first** (mac) — idle", output)
                         self.assertIn("**second** (—) — idle", output)
@@ -1353,7 +2657,46 @@ class UnitPhasesTests(unittest.TestCase):
     def test_failed_anomaly_send_keeps_the_table_and_exit_code_and_adds_one_line(self) -> None:
         self.assert_anomaly_delivery(send_code=1)
 
-    def assert_anomaly_delivery(self, *, send_code: int) -> None:
+    def test_skipped_anomaly_send_keeps_the_table_and_exit_code_without_an_extra_line(self) -> None:
+        self.assert_anomaly_delivery(send_code=0, send_output="SKIPPED: repeat window")
+
+    def test_anomaly_keys_follow_the_joined_text_and_use_the_configured_window(self) -> None:
+        config = self.root / "table-conf/production.conf"
+        _ = write_config_fixture(config, "units_anomaly_repeat_minutes=2.5\n")
+        messages = (("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
+                    ("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
+                    ("anomaly: census took longer than 11 s", "anomaly: café unreadable"))
+        sender = Mock(return_value=subprocess.CompletedProcess(["send.py"], 0, "SKIPPED: repeat window", ""))
+        output = io.StringIO()
+        with (patch.object(unit_phases, "subprocess", SimpleNamespace(run=sender)), contextlib.redirect_stdout(output)):
+            for message in messages:
+                unit_phases.send_anomalies(message)
+        self.assertEqual(sender.call_count, 3)
+        keys: list[str] = []
+        for call, message in zip(sender.call_args_list, messages, strict=True):
+            command = cast(list[str], call.args[0])
+            keys.append(command[command.index("--key") + 1])
+            self.assertEqual(command[command.index("--text") + 1], "\n".join(message))
+            self.assertEqual(command[command.index("--repeat-minutes") + 1], "2.5")
+        self.assertEqual(keys, ["unit-anomalies:b488aba285f2", "unit-anomalies:b488aba285f2",
+                               "unit-anomalies:7d046a634ca9"])
+        self.assertEqual(output.getvalue(), "")
+
+    def test_unknown_unit_status_precedes_the_census(self) -> None:
+        marked = live_units.LiveUnit("example", None, status="unknown", owner=unit_lookup.UnknownUnit("pane list denied"))
+        self.assertEqual(unit_phases.director_status(marked), "unknown")
+
+    def test_unreadable_anomaly_repeat_key_reports_one_line_without_a_send(self) -> None:
+        sender = Mock()
+        output = io.StringIO()
+        with (patch.object(conf.ConfigRead, "number", side_effect=conf.Unusable("repeat setting unavailable")) as number,
+              patch.object(unit_phases, "subprocess", SimpleNamespace(run=sender)), contextlib.redirect_stdout(output)):
+            unit_phases.send_anomalies(("anomaly: census unavailable",))
+        number.assert_called_once_with("units_anomaly_repeat_minutes")
+        sender.assert_not_called()
+        self.assertEqual(output.getvalue(), "anomaly: could not send unit anomalies: repeat setting unavailable\n")
+
+    def assert_anomaly_delivery(self, *, send_code: int, send_output: str = "") -> None:
         from scripts.production import session_staff
 
         doc = self.root / "production.md"
@@ -1362,8 +2705,8 @@ class UnitPhasesTests(unittest.TestCase):
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
         config.mkdir()
-        config_source = Path(__file__).resolve().parents[2] / "config/production.conf"
-        _ = (config / "production.conf").write_text(re.sub(r"(?m)^UNIT_ANOMALIES_TO=.*$", "UNIT_ANOMALIES_TO=fixture-director", config_source.read_text()))
+        _ = write_config_fixture(config / "production.conf",
+                                 "UNIT_ANOMALIES_TO=fixture-director\nunits_anomaly_repeat_minutes=60\n")
         def observed(*, record: staff.StaffSnapshot, running: object = None) -> tuple[session_staff.LabeledSession, ...]:
             self.assertEqual(record.by_id(member.id), member)
             self.assertIsNone(running)
@@ -1373,7 +2716,7 @@ class UnitPhasesTests(unittest.TestCase):
 
         output, errors = io.StringIO(), io.StringIO()
         sender = Mock(return_value=subprocess.CompletedProcess(
-            ["send.py"], send_code, "fixture delivery detail" if send_code else "",
+            ["send.py"], send_code, "fixture delivery detail" if send_code else send_output,
             "fixture send failed\nfixture failure detail" if send_code else ""))
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observed),
@@ -1387,11 +2730,10 @@ class UnitPhasesTests(unittest.TestCase):
         table_end = max(index for index, line in enumerate(lines) if line.startswith("| "))
         self.assertEqual(lines[:table_end + 1], [
             "working 0 · waiting to merge 0 · waiting on other work 0 · idle 1 · 1 units", "",
-            "| Unit | Status |", "| --- | --- |", "| member | exited |", "",
+            "| Unit | Director |", "| --- | --- |", "| member | exited |", "",
             "**member** — idle", "",
             "| Item | Work | State |", "| --- | --- | --- |",
-            "| Now | Not recorded | Director's current step not recorded |",
-            "| Next | Not recorded | The director has not chosen the next task |",
+            "| Now | Nothing to do | No plan or queued work |",
         ])
         anomalies = [line for line in lines if line.startswith("anomaly:")
                      and ("unread-codex" in line or "unread-claude" in line)]
@@ -1406,6 +2748,8 @@ class UnitPhasesTests(unittest.TestCase):
         assert call is not None
         command = cast(list[str], call.args[0])
         self.assertEqual(command[command.index("--to") + 1], "fixture-director")
+        self.assertRegex(command[command.index("--key") + 1], r"^unit-anomalies:[0-9a-f]{12}$")
+        self.assertEqual(command[command.index("--repeat-minutes") + 1], "60")
         message = command[command.index("--text") + 1]
         for line in anomalies:
             self.assertIn(line, message)
@@ -1438,7 +2782,7 @@ class UnitPhasesTests(unittest.TestCase):
         sender.assert_not_called()
         self.assertEqual(staff.by_id(member.id), member)
 
-    def test_census_failure_shows_no_status_or_workers_and_one_anomaly(self) -> None:
+    def test_census_failure_preserves_director_presence_and_reports_workers_unknown(self) -> None:
         doc = self.root / "production.md"
         _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
         owner = fixture_member("showrunner", name="failed-owner", doc=staff.LiveDoc("natedev", doc))
@@ -1458,7 +2802,7 @@ class UnitPhasesTests(unittest.TestCase):
         table_end = max(index for index, line in enumerate(lines) if line.startswith("| "))
         self.assertEqual(lines[:table_end + 1], [
             "working 0 · waiting to merge 0 · waiting on other work 0 · idle 0 · unknown 1 · 1 units", "",
-            "| Unit |", "| --- |", "| member |", "",
+            "| Unit | Director |", "| --- | --- |", "| member | exited |", "",
             "**member** — unknown", "",
             "| Item | Work | State |", "| --- | --- | --- |",
             "| Now | Not recorded | Workers unavailable; who runs cannot be determined |",
@@ -1489,13 +2833,14 @@ class UnitPhasesTests(unittest.TestCase):
             return {}
 
         def render(_units: list[live_units.LiveUnit], _records: dict[str, object], *, zone: ZoneInfo,
-                   census_read: census.Census | census.CensusFailed, columns: int | None) -> str:
+                   census_read: census.Census | census.CensusFailed, columns: int | None, repository: Path) -> str:
             self.assertIs(plan_history.run_started_event, headers)
             self.assertIs(plan_history.resolve_plan_path, paths)
             self.assertIs(plan_history.plan_runs, scans)
             self.assertIsInstance(zone, ZoneInfo)
             self.assertIs(census_read, LOCAL)
             self.assertIsNone(columns)
+            self.assertEqual(repository, self.root)
             calls.append("table")
             return "phase table"
 
@@ -1527,7 +2872,9 @@ class UnitPhasesTests(unittest.TestCase):
                 "# Plan\n### Phase 1 — First work · status: todo\n### Phase 2 — Later work · status: todo\n")
             folder = self.root / "runs" / name
             folder.mkdir(parents=True)
-            _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": member.id}))
+            _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({
+                "owner_staff_id": member.id, "open_phases": [{"id": "1", "instance_id": name, "status": "active"}],
+            }))
             _ = staff.set_run(member.id, staff.OpenRun(folder))
             path = history / f"{name}.jsonl"
             events: list[dict[str, object]] = [
@@ -1547,6 +2894,7 @@ class UnitPhasesTests(unittest.TestCase):
               patch.object(staff, "snapshot", wraps=staff.snapshot) as staff_reads,
               patch.object(census, "read", wraps=census.read) as census_reads,
               patch.object(io, "open", wraps=io.open) as opened,
+              patch.object(pass_recorder, "now_epoch", return_value=230),
               contextlib.redirect_stdout(output)):
             self.assertEqual(unit_phases.main(["--production", "show"]), 0)
         self.assertCountEqual([call.args[0] for call in headers.call_args_list], run_files)
@@ -1558,8 +2906,8 @@ class UnitPhasesTests(unittest.TestCase):
                 self.assertEqual(reads - 1, 1, "Read the run events once after the header read.")
         self.assertEqual(output.getvalue().splitlines(), [
             "working 0 · waiting to merge 0 · waiting on other work 0 · idle 0 · unknown 2 · 2 units", "",
-            "| Unit | Status | Progress | Phase | ETA Next |", "| --- | --- | --- | --- | --- |",
-            "| one | exited | 🟨⬜ | 1 | no ETA stated |", "| two | exited | 🟨⬜ | 1 | no ETA stated |", "",
+            "| Unit | Director | Progress | Phase | ETA Next |", "| --- | --- | --- | --- | --- |",
+            "| one | exited | 🟨⬜ | 1 · 2m elapsed | no ETA stated |", "| two | exited | 🟨⬜ | 1 · 2m elapsed | no ETA stated |", "",
             "Progress: 🟩 done · 🟨 open · ⬜ not started", "",
             "**one** — unknown", "",
             "| Item | Work | State |", "| --- | --- | --- |",
@@ -1581,7 +2929,6 @@ class UnitPhasesTests(unittest.TestCase):
         with (patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "caller"}),
               patch.object(showrunners, "own_name", return_value="show") as found,
               patch.object(live_units, "read_units", return_value=live_units.UnitListing([unit("a", live("a"))], ())),
-              patch.object(census, "read", return_value=census_for([unit("a", live("a"))])),
               patch.object(unit_phases, "production_records", return_value={}),
               contextlib.redirect_stdout(out)):
             self.assertEqual(unit_phases.main([]), 0)
@@ -1657,7 +3004,7 @@ class UnitPhasesTests(unittest.TestCase):
               contextlib.redirect_stdout(output)):
             self.assertEqual(unit_phases.main(["--production", "show"]), 0)
         phases.assert_called_once_with([product_unit], {}, zone=read_production("show").zone,
-                                                 census_read=LOCAL, columns=None)
+                                                 census_read=LOCAL, columns=None, repository=self.root)
         tickets.assert_called_once_with([style_unit], {}, doc=doc, ledger_paths={})
         self.assertEqual(doc.read_bytes(), before)
         self.assertEqual(output.getvalue(), "product table\n\nticket table\n")
@@ -1673,17 +3020,15 @@ class UnitPhasesTests(unittest.TestCase):
                 units = [unit("a", live("a"))]
                 output = io.StringIO()
                 with (patch.object(live_units, "read_units", return_value=live_units.UnitListing(units, ())),
-                      patch.object(census, "read", return_value=census_for(units)),
                       patch.object(unit_phases, "production_records", return_value={}),
                       patch.object(style_units, "table") as tickets, contextlib.redirect_stdout(output)):
                     self.assertEqual(unit_phases.main(["--production", "show"]), 0)
                 tickets.assert_not_called()
                 self.assertEqual(output.getvalue(),
                     "working 0 · waiting to merge 0 · waiting on other work 0 · idle 1 · 1 units\n\n"
-                    + "| Unit | Status |\n| --- | --- |\n| a | idle |\n\n"
+                    + "| Unit | Director |\n| --- | --- |\n| a | unknown |\n\n"
                     + "**a** — idle\n\n| Item | Work | State |\n| --- | --- | --- |\n"
-                    + "| Now | Not recorded | Director's current step not recorded |\n"
-                    + "| Next | Not recorded | The director has not chosen the next task |\n")
+                    + "| Now | Nothing to do | No plan or queued work |\n")
 
                 unordered = [unit("zulu", live("zulu"))._replace(machine="natedev"),
                              unit("Beta", live("Beta"))._replace(machine="mac"),

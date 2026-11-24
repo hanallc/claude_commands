@@ -10,8 +10,26 @@ Each action refuses an option it does not read.
 
 For `/change_review` with no action:
 
-The command prints the Hana console link with Changes selected.
-The console navigation switches between Changes and Builds.
+The command prints the Hana console link.
+Review combines questions, changes, investigations, proposals and efficiencies.
+The Show row offers Open, Validating, Done and All.
+Cards with actions have Your words, closing actions, Ask question and Later.
+Send feedback closes questions, investigations, proposals and efficiencies.
+Ask showrunner to check, Ask question and Send feedback transfer a change to its showrunner.
+The change moves from Open to Validating.
+Validating and All show **With <showrunner> since <time>** in the user zone.
+The row has no buttons.
+Only the Validating chip counts the change.
+The Validating chip is dim at zero.
+The server refuses a second request while the change is Validating.
+A showrunner answer, feedback action or fault returns the change to Open.
+A works result moves the change to Done without a notice.
+Ask question sends the words to the owner and returns the item after the owner answers.
+Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+Use the question ID from the request message.
+Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
+A change hand-off clears the saved Later time.
+The canonical question log retains the user's answer words without a time limit.
 
 1. Run the page script:
 
@@ -96,7 +114,8 @@ user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new 
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.
-The parser still accepts a line without an image.
+The commit hook requires a final ` | image <id>` field on each visible Change-Review line.
+Merge checks require that field for commits dated at or after 2026-11-16 00:00 EST, using the Git committer time.
 Use `add --image <png>` to attach an existing screenshot to a manual row.
 Use `edit --row <id> --image <png>` to attach or replace an image on an existing row.
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
@@ -133,8 +152,11 @@ The server deletes unclaimed images after `change_image_unclaimed_days`, which s
 All merge callers use `list_ready` after the final promotion step succeeds, including the Mac pull.
 It fetches `origin main` and scans merge commits from 2026-11-06.
 It adds each uncovered checkpoint line, including after an interrupted call.
-A row covers the same change when its merge contains that checkpoint.
-A row without a known merge also covers that change.
+A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
+An edited row covers a change from the same merge only when its Producer matches the checkpoint unit's fixed staff id.
+Within each producer, pair ready changes first, in commit order.
+Pair held changes next only when all uncovered held changes for that producer wait on one step.
+An empty Producer cell or an unknown checkpoint producer permits only text matching.
 A later fix can add a new row with the same words.
 A failed fetch prints one error line and adds nothing.
 The `append` and `drift` actions are removed.
@@ -191,11 +213,13 @@ The file contains an array of items:
 [
   {"op": "edit", "production": "hana", "row": "hana/C1", "change": "New text", "check": "Open the page", "see": "The result"},
   {"op": "edit", "production": "hana", "row": "hana/C2", "image": "/path/shot.png"},
-  {"op": "verdict", "production": "hana", "row": "hana/C3", "verdict": "works"}
+  {"op": "verdict", "production": "hana", "row": "hana/C3", "verdict": "works", "validation": "<validation id>"}
 ]
 ```
 
 Each item can set `list` to the path accepted by `--list`.
+For a showrunner check, copy `validation` from the validation message's ID.
+Omit `validation` for an ordinary user verdict.
 All lists must be in one folder.
 Each row can appear only once per list in a batch.
 A repeated row reports `batch item <j>: row <id> is already item <i>` before any list write.
@@ -237,11 +261,12 @@ Owned question cards show the title before the filed text, choices, and `Asked b
 They omit the separate Question label.
 Choices show as radio items; a choice fills the **Your answer** box.
 An **Owner unavailable** card shows `No showrunner owns this question.` without an answer form; the server refuses an answer.
-Answer records the answer and opens the next waiting question.
-Followup sends the text to the asker; the question returns with the reply after the asker runs `update_registration.py reply`.
-Skip moves the question to the end of the list without an answer.
-Answer and Followup need text in the box.
-Questions have no Ask showrunner to check or Ask a question controls.
+Answer records the words and finishes the question.
+Send feedback sends the words to the owner and finishes the question.
+Ask question moves it to Waiting until the owner uses the shared answer command.
+Later replaces Skip on the Review card.
+Older selected-row forms retain Followup and Skip for compatibility.
+Review does not open another card after a save.
 A stale question refuses an answer if another session already answered it.
 Saved question answers use the same delivery attempts, startup recovery, and failure alert as changes.
 The delivery record stores `saved: false` before the answer saves and `saved: true` after it saves.
@@ -276,6 +301,14 @@ These rows hide all showrunner actions, including Send feedback.
 The server refuses question and feedback requests without saving.
 Its count covers all page lists, including independent production roots.
 Menu options with waiting changes precede empty options in alphabetical order.
+Each showrunner view follows `/next change` for that production, with its pin and moved rows.
+All lists each root's `/next change --all-below` order in turn, with each root's pin and moved rows.
+The page reads `changes_first_root` from `config/review_links.conf` at each render.
+The named root goes first, and other roots follow by name.
+The default is `natedev`.
+A name outside the live roots leaves the root order unchanged.
+Rows outside these queues go last.
+The first card and Skip for now follow the selected view's order.
 Keyboard focus keeps its visible outline.
 Answers save in the background.
 Works and Does not work open the next waiting change at once, before the server answers.
@@ -335,17 +368,29 @@ such as `sdlc/C434` or `sdlc/C9`.
 
 ## A folder for the user to try
 
-When the user needs a folder to try a change in (a repro, a demo crate, a
-copy), make it after `add` prints the row's number, never by hand:
+When the user needs a folder to try a change in (a repro or a copy), make a worktree after `add` prints the row's number.
+The try folder needs a repository checkout. Never make the folder by hand.
+The team that made the row runs this from its own worktree:
 
 ```sh
-"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/scratch.py" new --task row:<showrunner>-C<n> --name <word> --visible
+"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/worktree/worktrees.py" make <repo> <team> try-C<n>
 ```
 
-It prints `~/rust/repro/<showrunner>-C<n>-<word>`, where cargo-port lists it.
-Name that path in the row's How to check cell (`edit`). `adopt <path>` with the
-same options moves a folder that already exists there. Without `--visible`
-the folder uses the configured scratch root. The row's verdict removes the folder and its owned Cargo outputs.
+`<team>` is the row's Producer (the unit, or the showrunner for its own change), and `<n>` is the row's local number.
+It prints `~/worktrees/<repo>/<team>/try-C<n>`. Its `target` link points to the build output `/build/<repo>/<team>/try-C<n>`.
+Name that path in the row's How to check cell (`edit`).
+
+The row's verdict or withdraw sends the try folder to `worktrees.py remove` and keeps its branch.
+That removal lists the checkout and its build output for manual removal.
+The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
+The hold in `docs/as-built/removal-by-hand.md` keeps script removal off.
+A verdict checks only the worktree records on the machine that runs it.
+A try folder on another machine stays, and its team removes it there.
+A try folder with uncommitted changes, or with commits that are on no remote, stays.
+The verdict or withdraw then prints one line with the path, the reason and the command the team runs after it saves the work.
+A Git, file or removal error prints `<path> not removed: <first line of the error>`.
+Any other error prints `try folder not checked: <first line of the error>`, and the row's verdict stays.
+A verdict from the review page keeps its retry record after a `try folder not checked:` line.
 Cargo stores final binaries in `target_directory` and intermediates in `build_directory`.
 Check both output filesystems with `df -h` before a large build.
 
@@ -361,13 +406,15 @@ The review page sends one failure alert per list, row, and error text.
 Then:
 
 ```sh
-… verdict [--production <name>] --row <id> --verdict "<the user's words>"
+… verdict [--production <name>] --row <id> --verdict "<the user's words>" [--validation <id>]
 ```
 
 Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
-It moves the row to `## Reviewed` with the verdict, today's date and its Merged cell, and prints
-`<showrunner>/C<n> landed` or `<showrunner>/C<n> returns to its unit (merged …)`. Either way it removes
-the row's scratch folders and prints `removed <path>` for each.
+For a showrunner check, include `--validation <id>` from the validation message.
+An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
+It prints `<showrunner>/C<n> landed` or `<showrunner>/C<n> returns to its unit (merged …)`.
+It ends the row's scratch task: each scratch folder of the row stays for a manual removal list.
+It sends the row's try folder to removal (see "A folder for the user to try").
 The Producer cell stays with the row in Reviewed.
 Send a returning row and the user's words to its Producer staff id.
 Read its current session from the staff record at send time.
@@ -375,33 +422,50 @@ An empty Producer cell belongs to the list's showrunner.
 The fix returns as a new row.
 
 Rerunning the same verdict prints `already has this verdict`, the first run's
-line and the scratch removal lines. A different verdict for a Reviewed row is
+line and the scratch and try folder lines. A different verdict for a Reviewed row is
 refused; it still ends the row's scratch folders.
+
+## withdraw
+
+Use this action when the user withdraws an open or reviewed change.
+
+```sh
+… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+```
+
+Pass the displayed ID, such as `hana/C386`.
+The row moves to Reviewed with the verdict `withdrawn`.
+The Review log keeps the user's words, the withdrawal time and any previous verdict.
+A repeat with the same words leaves the history unchanged.
+Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+Wait for any pending verdict message before you withdraw the row.
 
 ## Validate
 
-A message `Change review C<n>: the user asks you to validate this` asks the
-showrunner of the row's tab to check the change in place of the user:
+The validation message asks the row's showrunner to check the change for the user.
 
-1. Check the change with evidence: run it, read its output, or look at the screen.
-2. If it works, save the verdict
-   `works (validated by the showrunner: <evidence>; not seen live: <what>)`.
-3. If it does not work, save a verdict that names the fault. The row returns to
-   its unit, and the fix comes back as a new row for the user.
+1. Read the validation ID from the message.
+2. Check the change with evidence from a run, its output or the screen.
+3. Save `works (validated by the showrunner: <evidence>; not seen live: <what>)` if the check passes.
+4. Save a verdict that names the fault if the check fails.
 
-Use the `verdict` command above for both. The row stays out of the user's count until the verdict saves.
+Use the verdict command from the validation message for either result. It includes `--validation <id>`.
+A fault returns the row to Open with the evidence in its log.
+A successful check moves the row to Done without a notice.
+The command refuses a missing or old validation ID.
 
-## Question
+## Ask question
 
-1. Read the question and its `Question id` in the change review message.
-2. Check the change or ask its unit.
+1. Read the Review item key, question ID and user's words in the message.
+2. Check the item or ask its source unit.
 3. Save the answer with this command:
 
 ```sh
-"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" answer-question --production <showrunner name> --list <list> --row <showrunner>/C<n> --question <id> --text "<answer>"
+"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" answer-question --item <Review-key> --question <id> --text "<answer>"
 ```
 
-The row returns to the user's count with the question and answer below the change.
+Use the question ID from the request message for all five Review types.
+The item returns to Open with the answer in its log.
 The answer and cells can hold several lines; lines that start with `- ` or `1. ` show as lists.
 The user can give a verdict or ask another question.
 The same question ID and answer text change nothing and exit 0 on a rerun.
@@ -409,15 +473,18 @@ The command refuses an old or unknown ID, a different answer, or a row without a
 
 ## Feedback
 
+Send feedback transfers the change to the showrunner.
+Use the command in the feedback message to record the action.
+
 1. Read the feedback and its `Feedback id` in the change review message.
 2. Complete the directed action.
 3. Record what you did with the feedback id:
 
 ```sh
-"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" answer-question --production <showrunner name> --list <list> --row <showrunner>/C<n> --question <id> --text "<what you did>"
+"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" answer-question --item <Review-key> --question <id> --text "<what you did>"
 ```
 
-The note returns the row to the user's waiting count.
+The note returns the change to Open and its counts.
 A verdict closes the row under the existing verdict rules.
 
 ## Never a question

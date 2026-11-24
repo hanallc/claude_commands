@@ -1,7 +1,7 @@
 """Independent tools, state and process cleanup for verify token tests."""
 from __future__ import annotations
 
-from scripts.build_queue import admission_records
+from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -9,9 +9,9 @@ from dataclasses import replace
 
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
-from scripts.lint.memory_test_support import config_environment, write_pressure_reading, write_config_fixture
+from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, config_environment, write_pressure_reading,
+                                              write_config_fixture)
 
-from collections.abc import Callable
 
 import json
 import os
@@ -30,7 +30,8 @@ from typing import ClassVar, cast, override
 from scripts.lib.process_group import send_process_group
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production import staff
+from scripts.production.staff_test_support import build_fixture_sessions, fixture_runtime_id
 from scripts.direct.verify_mac_offload_test_support import RUSTC_STUB, stub_build_tool_path
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -94,7 +95,7 @@ class VerifyTokenWaitFixture(unittest.TestCase):
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         home = self.root / "home"
         home.mkdir()
-        (home / ".claude").symlink_to(VERIFY.parent.parent.parent, target_is_directory=True)
+        _ = copy_helpers(home, *VERIFY_HELPERS)
         stubs = self.root / "stubs"
         stubs.mkdir()
         cargo = stubs / "cargo"
@@ -160,6 +161,7 @@ exit 97
 case " $* " in
     *"rev-parse --show-toplevel"*) printf "%s\n" "$PACKAGE_ROOT" ;;
     *"rev-parse HEAD^{tree}"*) printf "fixed-tree\n" ;;
+    *"rev-list --max-parents=0"*) printf "fixture-root-commit\n" ;;
     *"status --porcelain"*|*" ls-tree "*) : ;;
     *) exit 1 ;;
 esac
@@ -201,11 +203,8 @@ esac
             + '    if [ "$available" = 0 ]; then exec python3 "$TEST_MEMORY_EVENT"; fi\n'
             + 'fi\nexit 0\n')
         self.environment = {
+            **verify_test_environment(),
             "UNIT_DETACHED_RUN": "1",
-            **{name: value for name, value in os.environ.items()
-               if name not in {"UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "CODEX_THREAD_ID",
-                               "CODEX_SESSION_ID", "UNIT_DETACHED_RUN", "BASH_ENV", "ENV"}
-               and not name.startswith(("PLAN_DELEGATE_", "BASH_FUNC_", "UNIT_DETACHED_"))},
             "PATH": stub_build_tool_path(stubs),
             "HOME": str(home),
             # These tests supply the complete build toolchain; nix discovery is
@@ -290,7 +289,7 @@ esac
         """
         found: list[int] = []
         result = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
-                                capture_output=True, text=True, check=True)
+                                env=verify_test_environment(), capture_output=True, text=True, check=True)
         for line in result.stdout.splitlines():
             parts = line.split()
             if len(parts) != 3 or parts[2].startswith("Z"):
@@ -374,52 +373,29 @@ esac
                 if (record := cast(Record, json.loads(line))).get("kind") == "call"]
 
     def verify(self, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+        script = (Path(environment["HOME"]) / ".claude/scripts/direct/verify.sh"
+                  if environment["HOME"] != self.environment["HOME"] else VERIFY)
+        return subprocess.run(["bash", str(script), "check", "sample"], cwd=self.root,
                               env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def wait_for_running(self, path: Path, process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
         wait_until(lambda: path.exists() or process.poll() is not None, path.parent, processes=(process,))
         self.assertTrue(path.exists(), "verify never reached its expected state")
 
-    def defer_memory_waiter_for_peer(self) -> Callable[[], None]:
-        """Keep the first waiter held while a peer uses the same host reading."""
-        admission = caller_admission(self, self.root, self.environment)
-        with admission.loop_turn():
-            waiting, = admission.server.waiters.values()
-            episode = waiting.request.episode
-            submitted = admission.server.placement_requests[episode]
-            deferred = replace(submitted.profile, peak=replace(submitted.profile.peak, bytes=60 * admission_records.GIB))
-            admission.server.placement_requests[episode] = replace(submitted, profile=deferred)
-            admission.free(48 * admission_records.GIB)
-        previous = admission.server.handle_request
-        paused = True
-
-        def handle(request: wire.Request,
-                   connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
-            if paused and isinstance(request, wire.PlacementRequest) and request.episode == episode:
-                request = replace(request, profile=deferred)
-            return previous(request, connection)
-
-        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=handle))
-
-        def resume() -> None:
-            nonlocal paused
-            if not paused:
-                return
-            with admission.loop_turn():
-                paused = False
-                admission.server.placement_requests[episode] = submitted
-                admission.free(48 * admission_records.GIB)
-
-        self.addCleanup(resume)
-        return resume
-
     def start_memory_waiter(self, environment: dict[str, str], errors: Path) -> subprocess.Popen[bytes]:
-        """Start a verify that takes the token and then waits on the held meminfo.
+        """Start a verify that waits on the held meminfo without the token.
 
         verify.sh tees its step output to stdout, so both streams go to `errors`.
         """
         admission = caller_admission(self, self.root, self.environment)
+        runner = staff.caller_identity()
+        if runner:
+            board = Path(environment["UNIT_RUN_DIR"])
+            # Bind the runner when Verify starts. Token history can assign it to a different worker.
+            if (board / "impl_worker_fixture-impl.json").is_file():
+                record_wait_workers(self.root, board, environment, {"fixture-impl": "thread-impl"},
+                                    runtime_ids={"fixture-impl": runner})
+            environment.update(build_fixture_sessions(""))
         with admission.loop_turn():
             if not admission.server.reservations and not admission.server.slots:
                 _ = admission.occupy_host()
@@ -462,7 +438,7 @@ esac
                               capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def hold_environment(self, board: Path, wait_status: int) -> dict[str, str]:
-        """Add a private hold after the first local prerequisite report."""
+        """Add a private hold at the first placement request."""
         admission = caller_admission(self, self.root, self.environment)
         holds = self.root / "build-hold"
         holds.mkdir(exist_ok=True)
@@ -474,7 +450,7 @@ esac
         if wait_status == 75:
             _ = (self.root / "build_targets.conf").write_text(
                 "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\n")
+                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\n" + UNREACHABLE_WAIT_FIXTURE)
             _ = write_config_fixture(self.root / "mac-settings",
                 f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
             from scripts.direct.verify_step_routes_test_support import RUNNER
@@ -485,7 +461,8 @@ esac
                 "VERIFY_MAC_RUNNER": str(runner), "TEST_MAC_EVENTS": str(self.root / "mac-events")})
 
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if released.exists():
+            # In the Mac case the natedev hold stays, so only the freed Mac can take the step.
+            if released.exists() and wait_status != 75:
                 hold.unlink(missing_ok=True)
             evidence = original_provider(key)
             if key.destination.provider == "mac":
@@ -498,7 +475,7 @@ esac
                    connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
             nonlocal held_episode
             if isinstance(request, (wire.PlacementRequest, wire.PrerequisiteReport)):
-                if not held_episode and isinstance(request.prerequisite, placement.TokenHeld):
+                if not held_episode:
                     held_episode = request.episode
                     _ = hold.write_text("private hold")
                     for reader in admission.server.host_readers.values():
@@ -559,7 +536,7 @@ exit "$status"
         return process
 
     def start_check(self, environment: dict[str, str]) -> subprocess.Popen[str]:
-        process = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root, env=environment,
+        process = subprocess.Popen(["bash", str(Path(environment["HOME"]) / ".claude/scripts/direct/verify.sh"), "check", "sample"], cwd=self.root, env=environment,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    start_new_session=True)
         self.started_groups.add(process.pid)
@@ -614,7 +591,8 @@ exit "$status"
                             + "with open(os.environ['TEST_DETACHED_RUNS_CALLS'], 'a', encoding='utf-8') as calls:\n"
                             + "    calls.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                             + "raise SystemExit(int(os.environ['TEST_DETACHED_RUNS_STATUS']))\n")
-        return {**self.environment, "UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": "thread-worker", "VERIFY_DETACHED_RUNS_SCRIPT": str(stub),
+        return {**self.environment, "UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": staff.caller_identity() or "thread-worker",
+                "VERIFY_DETACHED_RUNS_SCRIPT": str(stub),
                 "TEST_DETACHED_RUNS_CALLS": str(self.root / "detached-runs-calls"), "TEST_DETACHED_RUNS_STATUS": str(status)}
 
     def detached_runs_calls(self) -> list[list[str]]:

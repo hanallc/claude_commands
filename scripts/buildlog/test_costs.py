@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 import os
 import io
@@ -19,9 +20,11 @@ from scripts.buildlog import cli
 from scripts.buildlog import index
 from scripts.buildlog import moments
 from scripts.buildlog import record
+from scripts.buildlog import store
 from scripts.buildlog import test_moments as fixtures
 from scripts.buildlog.test_index import Record, call, ci_job, ci_run
 from scripts.buildlog.test_holds import hold_event
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
 class CostTests(unittest.TestCase):
@@ -75,6 +78,24 @@ class CostTests(unittest.TestCase):
         with closing(self.fixture.connection(fixtures.build("local", 10, target="natedev"))) as connection:
             reading = costs.read_costs(connection, fixtures.START, fixtures.END)
         self.assertNotIn("aws", reading.first_sources)
+
+    def test_cloud_gate_files_count_as_one_aws_machine(self) -> None:
+        started = (fixtures.START + timedelta(seconds=10)).isoformat()
+        for folder, status in (("box-one.fixture.internal", 1), ("box-two.fixture.internal", 0), ("aws", 1)):
+            path = self.fixture.fixture.root/folder/"2026-10.jsonl"
+            path.parent.mkdir(parents=True)
+            _ = path.write_text(json.dumps({
+                "kind": "gate_run", "v": record.RECORD_VERSION, "id": f"gate-{folder}", "host": folder,
+                "started_at": started, "ended_at": started, "wall_s": 600, "status": status,
+                "source": store.CLOUD_GATE_SOURCE, "suites": [], "modules": []}) + "\n")
+        with closing(self.fixture.connection(fixtures.build("local", 10, target="natedev"))) as connection:
+            reading = costs.read_costs(connection, fixtures.START, fixtures.END)
+        self.assertEqual(set(reading.first_sources) - {"natedev"}, {"aws"})
+        # Gate runs are the AWS place's only events, so they observe it and count its failed runs.
+        self.assertIn("aws", {observation.machine for observation in reading.observations})
+        result = costs.aggregate_costs(reading, fixtures.START, fixtures.END)
+        self.assertEqual([(row.machine, row.cause, row.seconds) for row in result.ranked if row.machine == "aws"],
+                         [("aws", "Failed runs", 1200)])
 
     def test_phase_score_uses_matched_wall_time_and_nearest_rank_p90(self) -> None:
         self.progress([("/r/hana", 60), ("/r/hana", 120), ("/r/tool-based-ui", 180), ("/r/other", 240)])
@@ -199,7 +220,8 @@ class CostTests(unittest.TestCase):
         _ = config.write_text("targets=natedev,mac,aws\nkind.natedev=local\nplatform.natedev=linux\n"
                               + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                               + "kind.aws=ssh\nplatform.aws=linux\nsettings.aws=aws.conf\n"
-                              + "sync.hosts.mac=replacement-mac\nsync.hosts.aws=cloud-host\nsync.hosts.natedev=local-host\n")
+                              + "sync.hosts.mac=replacement-mac\nsync.hosts.aws=cloud-host\nsync.hosts.natedev=local-host\n"
+                              + UNREACHABLE_WAIT_FIXTURE)
         _ = config.with_name("mac_test.conf").write_text("host=fixture\n")
         _ = config.with_name("aws.conf").write_text("host=fixture\n")
         with mock.patch.dict(os.environ, {"BUILD_TARGETS_CONFIG": str(config)}), closing(self.fixture.connection(

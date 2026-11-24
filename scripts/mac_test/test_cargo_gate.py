@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from typing import cast
 
+from scripts.lib.helper_tree_test_support import copy_helpers
+
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -39,15 +41,19 @@ if mode == "slow":
     time.sleep(10)
 if mode == "race":
     for answer in (root / ".local/state/mac-gate").glob("answer-*"):
-        if not answer.name.endswith(".timeout"):
+        if not answer.name.endswith((".timeout", ".errors")):
             answer.with_name(answer.name + ".timeout").write_text("timeout")
 if mode == "broken":
     print("not a tab record")
+elif mode in ("unreachable", "silent-failure"):
+    if mode == "unreachable":
+        print("memory admission check failed (no socket); step refused", file=sys.stderr)
+        print("admission service unavailable: no socket", file=sys.stderr)
+    raise SystemExit(2)
 else:
     state, target, reason, status = {
         "closed": ("closed", "mac", "placement episode/attempt closed", 1),
         "unknown": ("unknown", "mac", "placement not found", 1),
-        "unreachable": ("unknown", "mac", "service unavailable", 2),
         "linux": ("closed", "linux", "target is linux", 1),
     }.get(mode, ("current", "mac", "", 0))
     print("\\t".join((state, target, "fixture", "fixture", "claim", reason)))
@@ -81,7 +87,7 @@ class CargoGateTests(unittest.TestCase):
         ps.chmod(0o755)
         _ = write_config_fixture(root / "config/mac_gate.conf",
             "placement_check_command=" + shlex.join([sys.executable, str(check)])
-            + "\nplacement_check_timeout_seconds=1\nplacement_recheck_seconds=15\n")
+            + "\nplacement_check_timeout_seconds=1\nplacement_recheck_seconds=15\nrefusal_exit_code=125\n")
         ssh = fake / "ssh"
         _ = ssh.write_text(f"#!{sys.executable}\n" + "import json, os, sys\nfrom pathlib import Path\n"
             + "root = Path(os.environ['GATE_TEST_ROOT'])\n"
@@ -100,6 +106,28 @@ class CargoGateTests(unittest.TestCase):
         return subprocess.run([str(GATE / name), *arguments], env=environment, capture_output=True, text=True,
                               timeout=TEST_HANG_GUARD_SECS)
 
+    def test_copied_gate_links_find_the_copied_configuration_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root)
+            copied = copy_helpers(root, "scripts/mac_test")
+            gate_bin = copied / "mac_test/cargo_gate/bin"
+            _ = write_config_fixture(root / "config/mac_gate.conf", "refusal_exit_code=83\n")
+            environment.update(CLAUDECODE="1", GATE_TEST_BIN=str(gate_bin),
+                               PATH=os.pathsep.join((str(gate_bin), str(root / "fake"), str(root / "real"),
+                                                    "/usr/bin", "/bin")))
+            self.assertFalse((copied / "mac_test/test_cargo_gate.py").exists())
+            for name in ("cargo", "cargo-nextest", "rustc"):
+                with self.subTest(program=name):
+                    command = gate_bin / name
+                    self.assertTrue(command.is_symlink())
+                    self.assertEqual(os.readlink(command), "../gate.zsh")
+                    self.assertTrue(command.resolve().is_relative_to(root))
+                    result = subprocess.run([str(command)], env=environment, capture_output=True, text=True,
+                                            timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 83, result.stdout + result.stderr)
+                    self.assertIn("mac cargo gate refused: no placement", result.stderr)
+
     def test_terminal_and_placed_calls_keep_arguments_status_and_root_records(self) -> None:
         for placement, readable in ((False, True), (False, False), (True, True)):
             for name in ("cargo", "rustc", "cargo-nextest"):
@@ -109,8 +137,9 @@ class CargoGateTests(unittest.TestCase):
                     environment["REAL_STATUS"] = "23"
                     if placement:
                         _ = write_config_fixture(root / "config/mac_gate.conf",
-                            (Path(__file__).resolve().parents[2] / "config/mac_gate.conf").read_text()
-                            .replace("placement_check_timeout_seconds=10", "placement_check_timeout_seconds=1"))
+                            "placement_check_command=ssh -o BatchMode=yes -o ConnectTimeout=6 natedev "
+                            + "'~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/admission_client.py placement-status'\n"
+                            + "placement_check_timeout_seconds=1\n")
                         environment.update(SSH_CONNECTION="fake", MAC_PLACEMENT="episode/attempt")
                     if not readable:
                         (root / "config/mac_gate.conf").unlink()
@@ -137,13 +166,17 @@ class CargoGateTests(unittest.TestCase):
                     self.assertEqual(next((root / ".local/state/mac-gate/records").iterdir()).stat().st_mode & 0o777, 0o600)
 
     def test_agent_markers_and_failed_checks_refuse_without_starting_a_program(self) -> None:
-        cases = [(marker, "", "current", "no placement")
+        route = "; run it through mac_queue_run.py"
+        cases = [(marker, "", "current", "no placement" + route)
                  for marker in ("CLAUDECODE", "CODEX_HOME", "SSH_CONNECTION", "SSH_CLIENT")]
+        # A failed check names its own cause: a timeout only when the timer ended it.
         cases += [("SSH_CONNECTION", "episode/attempt", mode, reason) for mode, reason in (
-            ("closed", "placement episode/attempt closed"), ("linux", "target is linux"),
-            ("slow", "no answer in 1s"), ("broken", "no answer in 1s"),
-            ("unknown", "placement not found"), ("unreachable", "no answer in 1s"))]
-        cases += [("SSH_CONNECTION", value, "current", "no placement") for value in
+            ("closed", "placement episode/attempt closed" + route), ("linux", "target is linux" + route),
+            ("slow", "no answer in 1s"), ("broken", "invalid placement answer"),
+            ("unknown", "placement not found" + route),
+            ("unreachable", "placement check failed with status 2: admission service unavailable: no socket"),
+            ("silent-failure", "placement check failed with status 2"))]
+        cases += [("SSH_CONNECTION", value, "current", "no placement" + route) for value in
                   ("episode/a;touch injected", "e$(id)/a", "episode/a/b", "episode/a b")]
         for marker, placement, mode, reason in cases:
             with self.subTest(marker=marker, mode=mode), tempfile.TemporaryDirectory() as temporary:
@@ -151,7 +184,7 @@ class CargoGateTests(unittest.TestCase):
                 environment = {**self.fixture(root), marker: "1", "MAC_PLACEMENT": placement, "CHECK_MODE": mode}
                 result = self.run_gate(environment)
                 self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
-                self.assertEqual(result.stderr, f"mac cargo gate refused: {reason}; run it through mac_queue_run.py\n")
+                self.assertEqual(result.stderr, f"mac cargo gate refused: {reason}\n")
                 self.assertFalse((root / "runs").exists())
                 if reason == "no placement":
                     self.assertFalse((root / "checks").exists())

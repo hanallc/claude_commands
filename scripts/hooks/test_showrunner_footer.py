@@ -25,6 +25,7 @@ from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.statusline import counts_row
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 AT = "2026-10-04T11:00"
@@ -34,7 +35,7 @@ AT = "2026-10-04T11:00"
 def canonical_outstanding(root: Path, entries: list[dict[str, object]]) -> Generator[Path]:
     environment = {**source_environment(root / "sources"), "HOME": str(root / "home"),
                    "USER_ZONE": "America/Los_Angeles",
-                   "HERDR_BIN": "/nonexistent/herdr"}
+                   "HERDR_BIN": MISSING_HERDR_BIN}
     with (isolated_staff_file(root / "staff.json", environment),
           mock.patch.dict(os.environ, environment), production_paths(environment)):
         folder = root / "issues"
@@ -87,7 +88,7 @@ class QuestionLibraryTests(unittest.TestCase):
                     "---\nrecord_type: question\nstatus: open\n"
                     + f"production_id: {production.owner.id}\nasked_by: {source}\n"
                     + f"registration: {json.dumps(fields)}\n---\n")
-            for source, expected in (("", 6), (own.id, 2), (other.id, 1), (empty.id, 0)):
+            for source, expected in (("", 5), (own.id, 2), (other.id, 1), (empty.id, 0)):
                 with self.subTest(source=source):
                     self.assertEqual(showrunner_footer.open_questions([production], source=source), expected)
 
@@ -138,7 +139,7 @@ class QuestionLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             environment = {**source_environment(root / "sources"), "HOME": str(root),
-                           "HERDR_BIN": "/nonexistent/herdr", "SHOWRUNNER_STATE_DIR": str(root / "showrunner")}
+                           "HERDR_BIN": MISSING_HERDR_BIN, "SHOWRUNNER_STATE_DIR": str(root / "showrunner")}
             with (isolated_staff_file(root / "staff.json", environment),
                   mock.patch.dict(os.environ, environment), isolated_source_readers()):
                 owner = fixture_member("showrunner", name="old-display-name")
@@ -165,7 +166,7 @@ class QuestionLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             environment = {**source_environment(root / "sources"), "HOME": str(root),
-                           "HERDR_BIN": "/nonexistent/herdr", "USER_ZONE": "UTC"}
+                           "HERDR_BIN": MISSING_HERDR_BIN, "USER_ZONE": "UTC"}
             with (isolated_staff_file(root / "staff.json", environment),
                   mock.patch.dict(os.environ, environment), isolated_source_readers()):
                 owner = fixture_member("showrunner", name="display-owner")
@@ -184,7 +185,7 @@ class QuestionLibraryTests(unittest.TestCase):
                 paths: list[Path] = []
                 with contextlib.redirect_stderr(errors):
                     line, due = counts_row.row(instance, paths, identities=identities)
-                self.assertEqual(line, "For you: 1 efficiency")
+                self.assertEqual(line, "Review: 1 efficiency")
                 self.assertEqual(due, "")
                 self.assertIn(document, paths)
                 self.assertIn(ledger, paths)
@@ -193,7 +194,7 @@ class QuestionLibraryTests(unittest.TestCase):
     def test_switch_and_outstanding_paths_keep_the_fixed_staff_id(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            environment = {"HOME": str(root), "HERDR_BIN": "/nonexistent/herdr",
+            environment = {"HOME": str(root), "HERDR_BIN": MISSING_HERDR_BIN,
                            "SHOWRUNNER_STATE_DIR": str(root / "showrunner")}
             with (isolated_staff_file(root / "staff.json", environment),
                   mock.patch.dict(os.environ, environment)):
@@ -234,7 +235,7 @@ class QuestionLibraryTests(unittest.TestCase):
     def test_counts_and_deferred_time_share_one_question_staff_context(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            environment = {**source_environment(root / "sources"), "HOME": str(root), "HERDR_BIN": "/nonexistent/herdr"}
+            environment = {**source_environment(root / "sources"), "HOME": str(root), "HERDR_BIN": MISSING_HERDR_BIN}
             environment["USER_ZONE"] = "UTC"
             environment["NEXT_STATE_DIR"] = str(root / "next")
             with (isolated_staff_file(root / "staff.json", environment),
@@ -272,7 +273,7 @@ class QuestionLibraryTests(unittest.TestCase):
                 self.assertTrue(outstanding.call_args_list)
                 for call in outstanding.call_args_list:
                     self.assertIs(cast(object, call.kwargs["identities"]), identities)
-                self.assertEqual(line, "For you: 1 question")
+                self.assertEqual(line, "Review: 1 question")
                 self.assertEqual(due, str(int(datetime(2099, 1, 2, 8, tzinfo=UTC).timestamp())))
                 self.assertIn(doc, sources)
                 for record in folder.glob("*.md"):
@@ -317,7 +318,7 @@ class QuestionLibraryTests(unittest.TestCase):
                     return datetime.fromisoformat(AT).replace(tzinfo=zone)
 
             with mock.patch.object(showrunner_footer, "datetime", FooterClock):
-                self.assertEqual(showrunner_footer.open_questions([production]), 3)
+                self.assertEqual(showrunner_footer.open_questions([production]), 2)
             output = showrunner_footer.counts_line([production], 3)
             self.assertIsNotNone(output)
             assert output is not None

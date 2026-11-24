@@ -18,7 +18,7 @@ Staff records a worker's current role through `KnownWorkerRole` and `set_worker_
 The agents log keeps dated attribution for usage reports, not the current role.
 An addressed reviewer's lens comes from dispatch evidence.
 
-**Names that can change.** `config/names.toml` has `[jobs]` and `[audiences]`. Each stable key holds an ordered list of display names: the current name first, retired names after it. A rename is one edit. `scripts/lib/names.py` is the one loader: `load_names(path)` returns `Names` or a `NamesError`, and `runtime_names()` loads once per process. Record keys, addresses, session names and pane labels keep the key.
+**Names that can change.** `config/names.toml` has `[jobs]` and `[audiences]`. Each stable key holds an ordered list of display names: the current name first, retired names after it. A rename is one edit. `scripts/lib/names.py` is the one loader: `load_names(path)` returns `Names` or a `NamesError`, and `runtime_names()` loads again only when the `config/names.toml` file stamp changes. It reports a load error once per command. Record keys, addresses, session names and pane labels keep the key.
 
 **Shown names.** `ShownName` renders `production · unit · job` in roster output, broadcast lines and Codex thread titles. `send.py` resolves the shown sender once, on the sending machine. A herdr tab title is the session name, with no role word and no production.
 
@@ -52,7 +52,6 @@ An addressed reviewer's lens comes from dispatch evidence.
 - On natedev, `check` takes about 1.4 s wall and 7.5 s CPU at load 51, and 5.13 s wall at load 150. Wall time follows load, so record the load with each time.
 - A reword of a file with a kept context fails the repository test until that file's kept text in `role_terms.toml` is refreshed.
 - Stored record fields and addresses that hold a retired word are kept contracts. `role_terms.toml` lists each one, and a change to one adds a kept context in the same change.
-- `banned_words_lib.py --diff` waits on stdin unless run with `</dev/null`.
 - `Job` values equal their first display name, so key and display text look the same. Code uses the key.
 - The broadcast line is a contract with its readers: `zone.py` counts ` - sent\b`, and the Codex winddown tests parse it. Change them together.
 - A config edit does not retitle a live tab. Fixtures pass a config path or patch `runtime_names`, and never read the live config.

@@ -14,6 +14,8 @@ import signal
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lib.helper_tree_test_support import copy_helpers
+
 from scripts.direct import worker_state
 from scripts.lib import models_registry
 from scripts.direct import claude_worker
@@ -26,6 +28,7 @@ from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixtu
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.socket_test_support import ShortUnixSocket
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 BACKEND = '''import json, os, sys, socket
@@ -134,7 +137,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": os.environ.get("PATH", os.defpath),
-            "HERDR_BIN": "/nonexistent/herdr"}, clear=True)))
+            "HERDR_BIN": MISSING_HERDR_BIN}, clear=True)))
         super().setUp()
         _ = self.fixture
 
@@ -143,9 +146,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         _, unit, _ = self.tree()
         identity = fixture_runtime_id("background-Claude-native")
         home = Path.home()
-        shim = home / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True)
-        shim.symlink_to(CHECKOUT / "scripts/lib/py")
+        _ = copy_helpers(home)
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
         work = self.root / "project"
         work.mkdir()

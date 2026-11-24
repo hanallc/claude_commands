@@ -1,5 +1,6 @@
 """Render AWS costs, wait estimates, and peer exchange evidence."""
 from __future__ import annotations
+from scripts.lint.memory_test_support import write_config_fixture
 
 from contextlib import closing
 from datetime import UTC, date, datetime
@@ -22,7 +23,7 @@ from scripts.buildlog.test_index import use_test_log
 
 use_test_log()
 
-from scripts.aws_target import ledger, measurement
+from scripts.aws_target import ledger, measurement, run_cost
 from scripts.aws_target.ledger_test_support import numeric_settings
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
 
@@ -165,8 +166,7 @@ class AwsReportTests(MeasurementFixture):
         self.assertEqual([row[0] for row in token.waits], [60.0])
 
     def test_mixed_host_report_uses_the_required_lead_and_preserves_negative_run_savings(self) -> None:
-        shipped = Path(__file__).resolve().parents[2] / 'config/build_targets.conf'
-        _ = (self.root / 'build_targets.conf').write_bytes(shipped.read_bytes())
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'sync.hosts.aws=aws-build\n')
         self.comparison_rows()
         self.write_records(self.attempt(), self.call("fallback-call"), self.remote_step(target=""))
         output = self.render()
@@ -218,10 +218,10 @@ class AwsReportTests(MeasurementFixture):
         _ = (charges / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(reading)))
         events: list[dict[str, object]] = []
         for attempt, mode, at, box_s, gate_s in (
-            ('merge-bill', 'merge-gate', MIDNIGHT - 3600, 120, 60),
-            ('target-bill', 'targeted-test', MIDNIGHT - 3600, 60, 30),
-            ('merge-today', 'merge-gate', NOW, 90, 45),
-            ('target-today', 'targeted-test', NOW, 30, 15),
+            ('merge-bill', 'gate', MIDNIGHT - 3600, 120, 60),
+            ('target-bill', 'test-affected', MIDNIGHT - 3600, 60, 30),
+            ('merge-today', 'gate', NOW, 90, 45),
+            ('target-today', 'test-affected', NOW, 30, 15),
         ):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': 'm7a.8xlarge', 'mode': mode}
             events.extend(({**row, 'time': at - box_s, 'result': 'launched'},
@@ -232,8 +232,8 @@ class AwsReportTests(MeasurementFixture):
             output = self.render()
         section = output.split('### AWS\n', 1)[1].split('Mac copies:', 1)[0]
         self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.35 of the $20.00 daily limit. 2 gate runs.**\n\n'))
-        today = '| 2026-01-15 | $0.35 | $0.10 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
-        bill = '| 2026-01-14 | $1.10 | $0.30 | $0.20 | $0.40 | $0.20 | 2 | bill |'
+        today = '| 2026-01-15 | $0.35 | $0.10 | $0.00 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
+        bill = '| 2026-01-14 | $1.10 | $0.30 | $0.20 | $0.00 | $0.40 | $0.20 | 2 | bill |'
         self.assertIn(today, section)
         self.assertIn(bill, section)
         self.assertLess(section.index(today), section.index(bill))
@@ -250,7 +250,7 @@ class AwsReportTests(MeasurementFixture):
         with mock.patch.object(ledger, 'SPEND_GROUPS', ('renamed compute', *ledger.SPEND_GROUPS[1:])):
             renamed = ledger.DailySpend(DAY, 'AWS bill', (
                 ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('.30')),), 1)
-            self.assertIn('| 2026-01-15 | $0.30 | $0.30 | $0.00 | $0.00 | $0.00 | 1 | bill |',
+            self.assertIn('| 2026-01-15 | $0.30 | $0.30 | $0.00 | $0.00 | $0.00 | $0.00 | 1 | bill |',
                           aws_report.daily_spend_lines([renamed], Decimal(20), DAY))
         print('AWS layout fixture:\n### AWS\n' + section)
 
@@ -287,7 +287,7 @@ class AwsReportTests(MeasurementFixture):
                     table = output.split('| Source |\n', 1)[1].split('\n\n', 1)[0]
                     rows = [line for line in table.splitlines() if line.startswith('| 2026-')]
                     self.assertEqual(rows, [
-                        f'| {at} | $1.00 | $0.00 | $0.00 | $1.00 | $0.00 | 1 | '
+                        f'| {at} | $1.00 | $0.00 | $0.00 | $0.00 | $1.00 | $0.00 | 1 | '
                         + ('estimate' if at > '2026-01-13' else 'bill') + ' |'
                         for at in expected_days])
                     self.assertNotIn('2026-01-10', table)
@@ -300,8 +300,8 @@ class AwsReportTests(MeasurementFixture):
         numeric_settings(self.settings, {'gate_type_window_days': '2'})
         launches: list[dict[str, object]] = []
         for attempt, size, mode, at, box_s, gate_s in (
-            ('merge-m', 'm7a.8xlarge', 'merge-gate', MIDNIGHT - 3600, 100, 60),
-            ('target-m', 'm7a.8xlarge', 'targeted-test', MIDNIGHT - 3600, 200, 30),
+            ('merge-m', 'm7a.8xlarge', 'gate', MIDNIGHT - 3600, 100, 60),
+            ('target-m', 'm7a.8xlarge', 'test-affected', MIDNIGHT - 3600, 200, 30),
             ('merge-c', 'c7a.8xlarge', 'merge-gate', MIDNIGHT - 3600, 300, 180),
             ('target-c', 'c7a.8xlarge', 'targeted-test', MIDNIGHT - 3600, 100, 90),
             ('unbilled-m', 'm7a.8xlarge', 'merge-gate', NOW, 600, 120),
@@ -315,10 +315,13 @@ class AwsReportTests(MeasurementFixture):
                 {'time': at, 'attempt': attempt, 'instance_type': size, 'mode': mode, 'result': 'finished', 'gate_s': gate_s}))
         launches.extend((
             {'time': NOW, 'instance_type': 'legacy.8xlarge', 'result': 'finished', 'gate_s': 10},
-            {'time': NOW, 'attempt': 'orphan', 'instance_type': 'orphan.8xlarge', 'mode': 'merge-gate', 'result': 'finished', 'gate_s': 30},
+            {'time': NOW, 'attempt': 'orphan', 'instance_type': 'orphan.8xlarge', 'mode': 'gate', 'result': 'finished', 'gate_s': 30},
             {'time': NOW - 60, 'attempt': 'legacy-launch', 'instance_type': 'orphan.8xlarge', 'result': 'launched'},
             {'time': NOW, 'attempt': 'legacy-launch', 'instance_type': 'orphan.8xlarge', 'mode': 'targeted-test', 'result': 'finished', 'gate_s': 30},
-            {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'targeted-test', 'result': 'refused'}))
+            {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'test-affected', 'result': 'refused',
+             'error_code': 'InsufficientSpotCapacity', 'region': 'us-east-2'},
+            {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'targeted-test', 'result': 'refused',
+             'error_code': 'InsufficientSpotCapacity', 'region': 'us-east-2'}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in reversed(launches)))
         charges = self.state / 'charges'
         charges.mkdir(exist_ok=True)
@@ -347,15 +350,45 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn('Source: cloud-gate-launches.jsonl and charges/<day>.json; UTC 2026-01-14 through 2026-01-15 (2 days)', output)
         self.assertIn('billed days only; 4 rows omitted with no kind or matching launch.', output)
 
+        start = datetime.fromtimestamp(MIDNIGHT - 86400, UTC)
+        end = datetime.fromtimestamp(NOW + 1, UTC)
+        evidence = run_cost.run_evidence(launches, start, end, 'us-east-2')
+        box_seconds, _ = evidence.box_seconds('m7a.8xlarge', 'us-east-2', ('gate',))
+        self.assertEqual(box_seconds, [Decimal(100), Decimal(600)])
+        box_seconds, _ = evidence.box_seconds('m7a.8xlarge', 'us-east-2', ('merge-gate', 'gate'))
+        self.assertEqual(box_seconds, [Decimal(100), Decimal(600)])
+        self.assertEqual(evidence.refusals_per_launch('m7a.8xlarge', 'us-east-2', ('test-affected',))[1:], (0, 1))
+        self.assertEqual(evidence.refusals_per_launch('refused.8xlarge', 'us-east-2', ('test-affected',))[1:], (2, 0))
+
+    def test_billed_allocations_include_new_modes_and_skip_zero_box_time(self) -> None:
+        region = 'us-east-2'
+        unknown_only = ('c7a.4xlarge', region, DAY)
+        mixed_modes = ('m7a.8xlarge', region, DAY)
+        zero_box_time = ('m7a.8xlarge', 'us-west-2', DAY)
+        bills: dict[run_cost.DayKey, tuple[Decimal, Decimal]] = {
+            key: (Decimal('0.60'), Decimal(1)) for key in (unknown_only, mixed_modes, zero_box_time)
+        }
+        runs = [
+            run_cost.FinishedGateRun(*unknown_only[:2], 'gpu-size-trial', DAY, Decimal(60), Decimal(100)),
+            run_cost.FinishedGateRun(*mixed_modes[:2], 'merge-gate', DAY, Decimal(60), Decimal(100)),
+            run_cost.FinishedGateRun(*mixed_modes[:2], 'gpu-size-trial', DAY, Decimal(60), Decimal(200)),
+            run_cost.FinishedGateRun(*zero_box_time[:2], 'targeted-test', DAY, Decimal(0), Decimal(0)),
+        ]
+        self.assertEqual(run_cost.billed_allocations(bills, runs), {
+            (*unknown_only, 'gpu-size-trial'): Decimal('0.60'),
+            (*mixed_modes, 'merge-gate'): Decimal('0.20'),
+            (*mixed_modes, 'gpu-size-trial'): Decimal('0.40'),
+        })
+
     def test_gate_fallback_lines_show_one_short_reason_per_event_in_the_window(self) -> None:
         events: list[dict[str, object]] = [
-            {'time': NOW, 'attempt': 'fixture-attempt', 'mode': 'targeted-test', 'result': 'fallback',
+            {'time': NOW, 'attempt': 'fixture-attempt', 'mode': 'test-affected', 'result': 'fallback',
              'reason': 'The checkout changed after the test selection\nfixture traceback'},
-            {'time': NOW - 1, 'attempt': '', 'mode': 'merge-gate', 'result': 'fallback',
+            {'time': NOW - 1, 'attempt': '', 'mode': 'gate', 'result': 'fallback',
              'reason': 'image or stack is absent'},
-            {'time': MIDNIGHT - 86401, 'attempt': 'old', 'mode': 'merge-gate', 'result': 'fallback',
+            {'time': MIDNIGHT - 86401, 'attempt': 'old', 'mode': 'gate', 'result': 'fallback',
              'reason': 'fixture old reason'},
-            {'time': MIDNIGHT + 86400, 'attempt': 'future', 'mode': 'merge-gate', 'result': 'fallback',
+            {'time': MIDNIGHT + 86400, 'attempt': 'future', 'mode': 'gate', 'result': 'fallback',
              'reason': 'fixture future reason'},
         ]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
@@ -365,7 +398,7 @@ class AwsReportTests(MeasurementFixture):
         self.assertEqual(len(lines), 2)
         at = datetime.fromtimestamp(NOW, UTC).strftime('%Y-%m-%d %H:%M:%S UTC')
         self.assertEqual(lines[0], '- Cloud gate uses natedev: The checkout changed after the test selection '
-                         + f'({at}, targeted-test).')
+                         + f'({at}, test-affected).')
         self.assertIn('image or stack is absent', lines[1])
         for hidden in ('fixture traceback', 'fixture old reason', 'fixture future reason'):
             self.assertNotIn(hidden, output)
@@ -373,7 +406,7 @@ class AwsReportTests(MeasurementFixture):
     def test_gate_fallback_line_handles_missing_and_long_reasons(self) -> None:
         events: list[dict[str, object]] = [
             {'time': NOW, 'attempt': '', 'result': 'fallback'},
-            {'time': NOW - 1, 'attempt': '', 'mode': 'merge-gate', 'result': 'fallback',
+            {'time': NOW - 1, 'attempt': '', 'mode': 'gate', 'result': 'fallback',
              'reason': 'fixture ' * 100},
         ]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
@@ -387,8 +420,8 @@ class AwsReportTests(MeasurementFixture):
 
     def test_gate_type_comparison_shows_unbilled_and_empty_cells_for_one_type(self) -> None:
         launches = [
-            {'time': NOW - 120, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'targeted-test', 'result': 'launched'},
-            {'time': NOW, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'targeted-test', 'result': 'finished', 'gate_s': 60}]
+            {'time': NOW - 120, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'test-affected', 'result': 'launched'},
+            {'time': NOW, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'test-affected', 'result': 'finished', 'gate_s': 60}]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in launches))
         comparison = aws_report.gate_type_report(self.state, DAY, 14)
         lines = comparison.tables
@@ -408,7 +441,7 @@ class AwsReportTests(MeasurementFixture):
     def test_gate_type_comparison_with_malformed_evidence_preserves_the_report(self) -> None:
         self.write_records(self.local_step('comparison-evidence', 60, 10))
         launched = {'time': NOW - 60, 'attempt': 'missing-time', 'instance_type': 'm7a.8xlarge',
-                    'mode': 'merge-gate', 'result': 'launched'}
+                    'mode': 'gate', 'result': 'launched'}
         finished = {**launched, 'time': NOW, 'result': 'finished'}
         missing_time = json.dumps(launched) + '\n' + json.dumps(finished) + '\n'
         for filename, content, reason in (
@@ -445,8 +478,7 @@ class AwsReportTests(MeasurementFixture):
                 self.assertIn('$22.00 of the $20.00 daily limit', output)
 
     def test_daily_charge_reconciliation_changes_cost_once_and_shows_its_difference(self) -> None:
-        shipped = Path(__file__).resolve().parents[2] / 'config/build_targets.conf'
-        _ = (self.root / 'build_targets.conf').write_bytes(shipped.read_bytes())
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'sync.hosts.aws=aws-build\n')
         at = NOW + 86400
         result = measurement.read_charges(self.settings, self.state, at, self.charge_fetch(Decimal(3)))
         reading = narrow(self, result, measurement.ChargeRead)
@@ -476,7 +508,7 @@ class AwsReportTests(MeasurementFixture):
                     output = self.render()
                 read_at = datetime.fromtimestamp(at, UTC).strftime('%Y-%m-%d %H:%M UTC')
                 self.assertIn(f'- Bill read {read_at}. Ledger query fees for these days: $0.00.', output)
-                self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $2.29 | $0.60 | 3 | {label} |', output)
+                self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $0.00 | $2.29 | $0.60 | 3 | {label} |', output)
                 self.assertIn(f'**Latest day (UTC 2026-01-15, {label}): $3.00 of the $20.00 daily limit. 3 gate runs.**', output)
                 self.assertEqual(output.count('- Spot compute can include the older Spot builder.'), 1)
                 self.assertNotIn('| Spend group |', output)
@@ -485,7 +517,7 @@ class AwsReportTests(MeasurementFixture):
                 with mock.patch.object(time, 'time', return_value=float(at)):
                     current = self.render('2026-01-16')
                 self.assertIn('**Today (UTC 2026-01-16, estimate): $2.89 of the $20.00 daily limit. 1 gate runs.**', current)
-                self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $2.29 | $0.60 | 3 | {label} |', current)
+                self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $0.00 | $2.29 | $0.60 | 3 | {label} |', current)
         for amount in (Decimal('-0.0000036'), Decimal('0.0000036')):
             with self.subTest(amount=amount):
                 dust = ledger.ChargeRead(reading.day, at, reading.period_start, reading.period_end,
@@ -511,6 +543,16 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn("latest failure none", mac)
         self.assertNotIn("AWS report data synchronized at", output)
         self.assertNotIn("AWS report data never synchronized", output)
+
+    def test_natedev_day_report_names_no_peer_for_the_mac_linux_guest(self) -> None:
+        path = self.root / 'build_targets.conf'
+        _ = path.write_text(path.read_text().replace('targets=natedev,mac', 'targets=natedev,mac,mac-linux')
+            + 'kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n')
+        _ = (self.root / 'mac_linux.conf').write_text('ssh.hops=mac linux-guest\nguest.user=gate-runner\n')
+        self.exchange("mac", ok=True, at=NOW - 60)
+        output = self.render()
+        self.assertIn("current", self.peer_line(output, "mac"))
+        self.assertNotIn("mac-linux (", output)
 
     def test_mac_failure_does_not_mark_the_aws_exchange_as_failed(self) -> None:
         self.add_spare_peer()

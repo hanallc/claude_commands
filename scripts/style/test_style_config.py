@@ -18,6 +18,7 @@ from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, style_s
 from scripts.style.style_config import (
     ParentUnitRoute, StyleConfigError, StyleRepositoryConfig, StyleShowrunnerRoute, StyleUnitAssignment,
 )
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ class StyleConfigTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.doc = self.repo / "production.md"
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": "/nonexistent/herdr"}))
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN}))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.git("init", "-q", "--initial-branch=cargo-liner-style")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -179,6 +180,17 @@ class StyleConfigTests(unittest.TestCase):
                 for assignment in assignments:
                     self.assertEqual(len([row for row in staff.initial_snapshot().find(kind="unit", parent=parent.id)
                                           if row.name == assignment.unit]), 1)
+
+    def test_refill_reader_configuration(self) -> None:
+        config = self.root / "style_reader.conf"
+        for reader in style_config.ReaderSource:
+            with self.subTest(reader=reader), mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                _ = config.write_text(
+                    f"# one of: python, rust\nreader={reader.value}\n"
+                    + "# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
+                self.assertEqual(style_config.refill_reader(), reader)
+                self.assertEqual(style_config.reader_protocol(), 7)
+                self.assertEqual(style_config.reader_minimum_version(), "2.3.4")
 
 
 if __name__ == "__main__":
