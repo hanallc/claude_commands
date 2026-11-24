@@ -54,9 +54,19 @@ if TYPE_CHECKING:
 TARGET = eligibility.MAC_LINUX_TARGET
 GUEST_CLAIM_TARGET = eligibility.MAC_LINUX_CLAIM_TARGET
 ORIGIN_MAIN = 'refs/remotes/origin/main'
+RUNNER_PATH = 'scripts/build_targets/mac_linux.py'
+BOOTSTRAP_DIR = '.git/mac-linux'
 SSH_CONNECT_TIMEOUT_SECONDS = 8
-SSH = ('ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no',
-       '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}')
+CONNECT_ATTEMPTS = 3
+# Give the guest port forward time to accept a new connection.
+CONNECT_RETRY_SECONDS = 1
+INNER_CONNECT_READY = 'mac-linux inner SSH ready'
+INNER_CONNECT_MARKER = 'mac-linux inner SSH connect failed'
+INNER_CONNECT_STATUS = 254
+GUEST_ACCEPTED = 'mac-linux command accepted'
+INNER_CONNECT_ERROR = re.compile(
+    r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
+SSH_OPTIONS = ('-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no')
 # Allow time for setup, cleanup, and result transfer.
 TRANSFER_ALLOWANCE_SECONDS = 120
 GUEST_REF_TIMEOUT_SECONDS = 30
@@ -153,12 +163,42 @@ class GuestSettings:
     def transfer_timeout_seconds(self) -> int:
         return self.guest_timeout_seconds + TRANSFER_ALLOWANCE_SECONDS
 
-    def command(self, shell: str) -> tuple[str, ...]:
-        # Each hop waits the unreachable wait for a keepalive answer, as the Mac route does. A Mac under heavy
-        # load can be slow to answer a keepalive check.
+    def command(self, shell: str, *, diagnose_connect: bool = True, budget_inner_connect: bool = False,
+                connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS) -> tuple[str, ...]:
         mac, guest = self.ssh_hops
-        ssh = (*SSH, *eligibility.server_alive_options(self.unreachable_wait_seconds))
-        return (*ssh, mac, shlex.join((*ssh, '-l', self.guest_user, guest, shlex.join(('bash', '-c', shell)))))
+        options = (*SSH_OPTIONS, *eligibility.server_alive_options(self.unreachable_wait_seconds))
+        fixed_timeout = f'ConnectTimeout={connect_timeout}'
+        inner_timeout = '"ConnectTimeout=$guest_connect_timeout"' if budget_inner_connect else fixed_timeout
+        guest_command = shlex.join((*options, '-l', self.guest_user, guest, shlex.join(('bash', '-c', shell))))
+        guest_arguments = f'-o {inner_timeout} {guest_command}'
+        inner = f'ssh {guest_arguments}'
+        if diagnose_connect:
+            # Only the SSH client writes this log. The shell reserves one status for a verified connect failure.
+            inner = f'''log=$(mktemp "${{TMPDIR:-/tmp}}/mac-linux-ssh.XXXXXXXXXX") || exit 1
+trap 'rm -f -- "$log"' EXIT
+LC_ALL=C ssh -E "$log" {guest_arguments}
+guest_ssh_status=$?
+if [ "$guest_ssh_status" -eq 255 ] && LC_ALL=C awk '
+    {{ sub(/\\r$/, "") }}
+    NR == 1 && /^ssh: connect to host [^[:space:]]+ port [0-9]+: Connection (reset by peer|refused)$/ {{ found = 1 }}
+    END {{ exit !(NR == 1 && found) }}
+' "$log"; then
+    printf '%s\\n' {shlex.quote(INNER_CONNECT_MARKER)} >&2
+    guest_ssh_status={INNER_CONNECT_STATUS}
+elif [ "$guest_ssh_status" -eq {INNER_CONNECT_STATUS} ]; then
+    printf '%s\\n' 'The guest SSH command exited {INNER_CONNECT_STATUS}.' >&2
+    guest_ssh_status=255
+fi
+cat "$log" >&2
+exit "$guest_ssh_status"'''
+        if budget_inner_connect:
+            inner = f'''printf '%s\\n' {shlex.quote(INNER_CONNECT_READY)}
+IFS= read -r guest_connect_timeout || exit 1
+case "$guest_connect_timeout" in
+    ""|0*|*[!0-9]*) exit 1 ;;
+esac
+{inner}'''
+        return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
 def read_settings(registry: conf.ConfigRead) -> GuestSettings:
@@ -227,6 +267,7 @@ class GuestRunRequest(TypedDict):
     commit: str
     tree: str
     origin_main: str
+    runner_commit: str
     unit: str
 
 
@@ -281,6 +322,10 @@ class CheckoutSource:
     tree: str
     origin_main: str
     origin_url: str
+    runner_commit: str
+
+    def bundle_tips(self) -> dict[str, str]:
+        return {'candidate': self.commit, 'main': self.origin_main, 'runner': self.runner_commit}
 
 
 @dataclass(frozen=True)
@@ -296,11 +341,35 @@ def check_repository(repo: Path) -> None:
         raise GuestRepositoryRefused(repository)
 
 
+def runner_commit(repo: Path) -> str:
+    """Find the clean runner commit and make its objects available to the bundle."""
+    from scripts.production.gate import checked_git, git
+
+    runner_folder = Path(__file__).resolve().parent
+    try:
+        top, _, commit = checked_git(runner_folder, 'rev-parse', '--show-toplevel', 'HEAD').rpartition('\n')
+        root = Path(top)
+        entries = checked_git(root, 'ls-files', '-v', '-z', '--cached', '--others', '--exclude-standard', '--', 'scripts/')
+        tags = {entry[0] for entry in entries.split('\0') if entry}
+        if any(tag == 'S' or tag.islower() for tag in tags):
+            raise GuestTookNoRun(f'the guest runner scripts have assume-unchanged or skip-worktree flags in {root}')
+        if ('?' in tags
+                or checked_git(root, 'diff', '--cached', '--name-only', commit, '--', 'scripts/')
+                or checked_git(root, 'diff', '--name-only', '--', 'scripts/')):
+            raise GuestTookNoRun(f'the guest runner scripts have uncommitted changes in {root}')
+        if git(repo, 'cat-file', '-e', f'{commit}^{{commit}}').returncode:
+            _ = checked_git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', str(root), commit)
+    except (GateRefused, OSError, subprocess.SubprocessError) as error:
+        raise GuestTookNoRun(f'cannot prepare the guest runner commit: {error}') from error
+    return commit
+
+
 def checkout_source(repo: Path) -> CheckoutSource:
     from scripts.aws_target import cloud_gate
     from scripts.production.gate import checked_git
 
     check_repository(repo)
+    runner = runner_commit(repo)
     head = checked_git(repo, 'rev-parse', 'HEAD')
     origin_main = checked_git(repo, 'rev-parse', '--verify', f'{ORIGIN_MAIN}^{{commit}}')
     tree, dirty = cloud_gate.working_tree(repo)
@@ -309,7 +378,7 @@ def checkout_source(repo: Path) -> CheckoutSource:
     if origin.password or origin.query or ('://' in origin_url and origin.username):
         raise GuestUnavailable('the origin URL must contain no credential')
     commit = checked_git(repo, 'commit-tree', tree, '-p', head, '-m', 'Mac Linux gate snapshot') if dirty else head
-    return CheckoutSource(head, commit, tree, origin_main, origin_url)
+    return CheckoutSource(head, commit, tree, origin_main, origin_url, runner)
 
 
 def blob_id(data: bytes, object_id_length: int) -> str:
@@ -360,7 +429,7 @@ def candidate_source(repo: Path, selected: AllModules | TreeSelection) -> Candid
             raise GuestUnavailable('selected modules are absent from the checkout')
     coverage = ModuleCoverage.COMPLETE if modules == paths else ModuleCoverage.SUBSET
     return CandidateSource(source.head, source.commit, source.tree, source.origin_main, source.origin_url,
-                           modules, coverage)
+                           source.runner_commit, modules, coverage)
 
 
 def runner_bootstrap(request: GuestRequest | GuestCommandRequest) -> bytes:
@@ -370,7 +439,6 @@ def runner_bootstrap(request: GuestRequest | GuestCommandRequest) -> bytes:
     with BytesIO() as bootstrap:
         with tarfile.open(fileobj=bootstrap, mode='w') as archive:
             archive.addfile(record, BytesIO(manifest))
-            archive.add(Path(__file__).resolve(), arcname='runner.py')
         return bootstrap.getvalue()
 
 
@@ -411,6 +479,46 @@ def guest_ssh_environment() -> dict[str, str]:
     return environment
 
 
+def inner_connect_failure[Output: (bytes, str)](
+    reply: subprocess.CompletedProcess[Output], *, bundle_stream: bool = False,
+) -> str:
+    if reply.returncode != INNER_CONNECT_STATUS or reply.stdout:
+        return ''
+    stderr = reply.stderr.decode(errors='replace') if isinstance(reply.stderr, bytes) else reply.stderr
+    if bundle_stream:
+        # Git can write this line when SSH closes the local bundle pipe.
+        stderr = ''.join(line for line in stderr.splitlines(keepends=True) if line != 'error: pack-objects died\n')
+    marker = INNER_CONNECT_MARKER + '\n'
+    diagnostic = stderr.removeprefix(marker)
+    return diagnostic.strip() if stderr != diagnostic and INNER_CONNECT_ERROR.fullmatch(diagnostic) else ''
+
+
+def retry_guest_connect[Output: (bytes, str)](
+    run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *, bundle_stream: bool = False,
+) -> subprocess.CompletedProcess[Output]:
+    """Retry only when the inner SSH client could not connect."""
+    diagnostic = ''
+    attempts = 0
+    while (remaining := deadline - monotonic()) > 0:
+        reply = run(remaining)
+        attempts += 1
+        diagnostic = inner_connect_failure(reply, bundle_stream=bundle_stream)
+        if not diagnostic:
+            return reply
+        if attempts == CONNECT_ATTEMPTS or deadline - monotonic() <= CONNECT_RETRY_SECONDS:
+            break
+        sleep(CONNECT_RETRY_SECONDS)
+    if not attempts:
+        raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
+    suffix = 'attempt' if attempts == 1 else 'attempts'
+    raise GuestConnectAttemptsFailed(f'{diagnostic} after {attempts} connect {suffix}')
+
+
+def run_guest_ssh(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
+                          timeout=timeout, check=False, env=guest_ssh_environment())
+
+
 def read_guest_main(settings: GuestSettings) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
@@ -420,9 +528,9 @@ fi
 if [ -f "$checkout/.git/HEAD" ]; then
     git -C "$checkout" rev-parse --verify --quiet refs/heads/main || test "$?" -eq 1
 fi'''
-    reply = subprocess.run(settings.command(shell), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           errors='replace', timeout=GUEST_REF_TIMEOUT_SECONDS, check=False,
-                           env=guest_ssh_environment())
+    command = settings.command(shell)
+    reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
+                                monotonic() + settings.unreachable_wait_seconds)
     if reply.returncode:
         raise GuestUnavailable(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
     commit = reply.stdout.strip()
@@ -467,6 +575,10 @@ class ArmedGuestAttempt:
 
 class GuestTookNoRun(GuestUnavailable):
     """The guest did not arm a run, or the run stopped before a test started, so natedev can take the gate."""
+
+
+class GuestConnectAttemptsFailed(GuestTookNoRun):
+    """The inner SSH connection failed before the guest received a command."""
 
 
 @dataclass(frozen=True)
@@ -523,20 +635,27 @@ def stop_ssh_process(process: subprocess.Popen[bytes]) -> None:
 
 
 def arm_guest(settings: GuestSettings, attempt: str) -> ArmedGuestAttempt:
-    arm = shlex.join(('python3', '-I', '-S', '-c', ARM_ATTEMPT, ARM_RECORD_PREFIX, attempt,
-                      str(SSH_CONNECT_TIMEOUT_SECONDS)))
+    # Allow the arm reply, the full connect window, and guest lock setup.
+    window = min(GUEST_REF_TIMEOUT_SECONDS, settings.unreachable_wait_seconds)
+    window += settings.unreachable_wait_seconds + SSH_CONNECT_TIMEOUT_SECONDS
+    arm = shlex.join(('python3', '-I', '-S', '-c', ARM_ATTEMPT, ARM_RECORD_PREFIX, attempt, str(window)))
     command = settings.command(guest_shell(settings) + GUEST_CHECKOUT_SETUP + f'\nexec {arm}')
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True, env=guest_ssh_environment()) as process:
-        try:
-            output, errors = process.communicate(timeout=GUEST_REF_TIMEOUT_SECONDS)
-        except BaseException:
-            stop_ssh_process(process)
-            raise
-    if process.returncode:
-        diagnostic = errors.decode(errors='replace').strip() or 'no diagnostic'
-        raise GuestUnavailable(f'guest arm exited {process.returncode}: {diagnostic}')
-    reply = re.fullmatch(rb'armed ([0-9a-f]{32}) ([0-9a-f-]{36}) ([0-9]{1,20}) (/[^\n\0]*)\n', output)
+
+    def send(remaining: float) -> subprocess.CompletedProcess[bytes]:
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True, env=guest_ssh_environment()) as process:
+            try:
+                output, errors = process.communicate(timeout=min(GUEST_REF_TIMEOUT_SECONDS, remaining))
+            except BaseException:
+                stop_ssh_process(process)
+                raise
+        return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+    response = retry_guest_connect(send, monotonic() + settings.unreachable_wait_seconds)
+    if response.returncode:
+        diagnostic = response.stderr.decode(errors='replace').strip() or 'no diagnostic'
+        raise GuestUnavailable(f'guest arm exited {response.returncode}: {diagnostic}')
+    reply = re.fullmatch(rb'armed ([0-9a-f]{32}) ([0-9a-f-]{36}) ([0-9]{1,20}) (/[^\n\0]*)\n', response.stdout)
     if reply is None:
         raise GuestUnavailable('the guest did not acknowledge the armed deadline')
     return ArmedGuestAttempt(attempt, reply[1].decode('ascii'), reply[2].decode('ascii'), int(reply[3]),
@@ -695,7 +814,7 @@ unset CLAUDE_CONFIG_DIR CODEX_HOME CONF_DIR PYTHONPATH PYTHONHOME
 if [ ! -f .git/HEAD ]; then
     git init -q --initial-branch=main --object-format={object_format}
 fi
-bootstrap="$PWD/.git/mac-linux"
+bootstrap="$PWD/{BOOTSTRAP_DIR}"
 rm -rf -- "$bootstrap"
 mkdir -p -- "$bootstrap/tmp"
 trap 'rm -rf -- "$bootstrap"' EXIT
@@ -729,8 +848,9 @@ git symbolic-ref HEAD refs/heads/main
 git symbolic-ref refs/remotes/origin/HEAD {ORIGIN_MAIN}
 printf 'update refs/heads/main %s\\nupdate {ORIGIN_MAIN} %s\\n' "$origin_main" "$origin_main" | git update-ref --stdin
 git reset --hard -q "$origin_main"
+git archive {shlex.quote(source.runner_commit)} scripts config | tar -xf - -C "$bootstrap"
 umask 022
-./scripts/lib/py "$bootstrap/runner.py" "$bootstrap/request.json"'''
+"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json"'''
     lock = guest_attempt_command('lock', armed, RUN_LOCK_FD)
     start = guest_attempt_command('start', armed, RUN_LOCK_FD)
     locked_run = f'''set -euo pipefail
@@ -747,7 +867,7 @@ def cleanup_shell(settings: GuestSettings, armed: ArmedGuestAttempt) -> str:
 lock="/proc/$$/fd/8"
 prove_end() {{
     flock -x -n 8 || return 1
-    if ! {cancel}; then
+    if ! {cancel} || ! rm -rf -- {BOOTSTRAP_DIR}; then
         exit {GUEST_END_PENDING_STATUS}
     fi
     printf 'ended\\n'
@@ -775,12 +895,17 @@ exit {GUEST_END_PENDING_STATUS}'''
 
 @dataclass(frozen=True)
 class GuestEndProven:
-    """The guest wrote the cancel record under the run lock."""
+    """The guest wrote the cancel record and removed the bootstrap under the run lock."""
 
 
 @dataclass(frozen=True)
 class GuestEndPending:
     detail: str
+
+
+@dataclass(frozen=True)
+class GuestEndConnectPending(GuestEndPending):
+    """The inner SSH client could not connect for this proof request."""
 
 
 def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
@@ -790,14 +915,15 @@ def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
         return GuestEndPending(f'The guest account changed from {armed.guest_user} to {settings.guest_user}.')
     try:
         command = settings.command(cleanup_shell(settings, armed))
-        remaining = proof_deadline - monotonic()
-        if remaining <= 0:
+        now = monotonic()
+        if now >= proof_deadline:
             return GuestEndPending('The proof deadline expired before cleanup SSH.')
-        reply = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
-                               timeout=min(GUEST_CLEANUP_TIMEOUT_SECONDS, remaining), check=False,
-                               env=guest_ssh_environment())
+        reply = run_guest_ssh(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds,
+                                           proof_deadline - now))
     except (OSError, subprocess.TimeoutExpired) as error:
         return GuestEndPending(str(error) or type(error).__name__)
+    if diagnostic := inner_connect_failure(reply):
+        return GuestEndConnectPending(diagnostic)
     if reply.returncode == 0 and reply.stdout.strip() == 'ended':
         return GuestEndProven()
     reason = reply.stderr.strip() or f'cleanup SSH exited {reply.returncode}'
@@ -826,6 +952,7 @@ class GuestEndWait:
     retry: bool = False
     proven: bool = False
     first_failure: str = ''
+    connect_attempts: int = 0
 
     def run(self) -> None:
         while not self.proven:
@@ -836,11 +963,18 @@ class GuestEndWait:
             if remaining <= 0:
                 return
             if self.retry:
-                sleep(min(SSH_CONNECT_TIMEOUT_SECONDS, remaining))
+                short_retry = 0 < self.connect_attempts < CONNECT_ATTEMPTS
+                pause = CONNECT_RETRY_SECONDS if short_retry else SSH_CONNECT_TIMEOUT_SECONDS
+                sleep(min(pause, remaining))
                 if monotonic() >= self.deadline:
                     return
+                if not short_retry:
+                    self.connect_attempts = 0
             self.retry = True
+            self.connect_attempts += 1
             proof = prove_guest_end(self.settings, self.armed, proof_deadline=self.deadline)
+            if not isinstance(proof, GuestEndConnectPending):
+                self.connect_attempts = 0
             if monotonic() >= self.deadline:
                 return
             if isinstance(proof, GuestEndProven):
@@ -850,9 +984,12 @@ class GuestEndWait:
 
     def unreachable(self) -> GuestEndUnproven:
         guest = self.settings.ssh_hops[-1]
-        return GuestEndUnproven(f'guest unreachable: {guest} did not confirm the run ended '
-                                + f'within {self.settings.unreachable_wait_seconds} seconds ({target_config.UNREACHABLE_WAIT_KEY})',
-                                self.armed)
+        error = GuestEndUnproven(f'guest unreachable: {guest} did not confirm the run ended '
+                                 + f'within {self.settings.unreachable_wait_seconds} seconds ({target_config.UNREACHABLE_WAIT_KEY})',
+                                 self.armed)
+        if self.first_failure:
+            error.add_note(f'First cleanup failure: {self.first_failure}')
+        return error
 
     def cleanup_detail(self) -> str:
         return 'Guest cleanup: ended' + (f' after {self.first_failure}' if self.first_failure else '')
@@ -877,7 +1014,7 @@ class BundleReason(StrEnum):
 
 @dataclass(frozen=True)
 class FullBundle:
-    """Send the complete Git history for the candidate and origin/main."""
+    """Send the complete Git history for the candidate, origin/main, and runner."""
 
     reason: BundleReason
 
@@ -915,17 +1052,18 @@ def bundle_refs(repo: Path, source: CheckoutSource, attempt: str) -> Generator[s
     from scripts.production.gate import checked_git
 
     prefix = f'refs/mac-linux/{attempt}'
+    tips = source.bundle_tips()
     active_error: BaseException | None = None
     try:
-        _ = checked_git(repo, 'update-ref', f'{prefix}/candidate', source.commit)
-        _ = checked_git(repo, 'update-ref', f'{prefix}/main', source.origin_main)
+        for name, commit in tips.items():
+            _ = checked_git(repo, 'update-ref', f'{prefix}/{name}', commit)
         yield prefix
     except BaseException as error:
         active_error = error
         raise
     finally:
         failure = active_error
-        for tip in ('candidate', 'main'):
+        for tip in tips:
             ref = f'{prefix}/{tip}'
             try:
                 _ = checked_git(repo, 'update-ref', '-d', ref)
@@ -946,12 +1084,13 @@ def bundle_refs(repo: Path, source: CheckoutSource, attempt: str) -> Generator[s
 def empty_delta_header(repo: Path, source: CheckoutSource, basis: DeltaBundle, prefix: str) -> str:
     from scripts.production.gate import checked_git
 
-    if checked_git(repo, 'rev-list', '--max-count=1', source.commit, source.origin_main, f'^{basis.base}'):
+    tips = source.bundle_tips()
+    if checked_git(repo, 'rev-list', '--max-count=1', *tips.values(), f'^{basis.base}'):
         return ''
     object_format = 'sha256' if len(source.commit) == 64 else 'sha1'
-    # Git refuses to create a bundle when both tips are already in the prerequisite.
-    return (f'# v3 git bundle\n@object-format={object_format}\n-{basis.base} guest main\n'
-            + f'{source.commit} {prefix}/candidate\n{source.origin_main} {prefix}/main\n\n')
+    # Git refuses to create a bundle when the prerequisite already has all the tips.
+    refs = ''.join(f'{commit} {prefix}/{name}\n' for name, commit in tips.items())
+    return f'# v3 git bundle\n@object-format={object_format}\n-{basis.base} guest main\n{refs}\n'
 
 
 # Without a count argument, the SSH output is the stream output. With one, send the SSH result to
@@ -969,7 +1108,7 @@ bundle() {
     if [ -n "$header" ]; then
         printf '%s' "$header" && git pack-objects --stdout </dev/null
     else
-        local refs=("$prefix/candidate" "$prefix/main")
+        local refs=("--glob=$prefix/*")
         if [ -n "$base" ]; then
             refs+=("^$base")
         fi
@@ -978,6 +1117,10 @@ bundle() {
 }
 send() {
     if [ -n "$count" ]; then
+        IFS= read -r guest_connect_timeout || exit 1
+        printf '%s\\n' "$guest_connect_timeout" || exit 1
+        # Keep this sender as one process until the guest accepts the command.
+        IFS= read -r upload || exit 1
         { cat && bundle; } | tee >(wc -c >&4) || exit
     else
         { cat && bundle; } || exit
@@ -1141,15 +1284,26 @@ def start_guest_report(armed: ArmedGuestAttempt, dispatch: GuestGateDispatch, tr
     _ = reports.callback(collect)
 
 
+def ssh_connect_timeout(remaining: float) -> int:
+    # OpenSSH uses whole seconds. Use one second for the outer hop when the local deadline is shorter.
+    return max(1, min(SSH_CONNECT_TIMEOUT_SECONDS, int(remaining)))
+
+
 def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, timeout: int,
                              armed: ArmedGuestAttempt, dispatch: GuestGateDispatch,
-                             reports: ExitStack) -> tuple[bytes, bytes]:
+                             reports: ExitStack, *, connect_deadline: float = math.inf) -> tuple[bytes, bytes]:
     """Transfer the bootstrap and read the reply, progress records, and diagnostics."""
     from scripts.aws_target import cloud_gate
     from scripts.build_queue import progress_profile
 
     assert stream.stdin is not None and stream.stdout is not None and stream.stderr is not None
-    deadline = monotonic() + timeout
+    stream_input = stream.stdin
+    payload = bootstrap
+    connected = connect_deadline == math.inf
+    budget_sent = connected
+    deadline = monotonic() + timeout if connected else connect_deadline
+    mac_ready_line = bytearray(INNER_CONNECT_READY.encode())
+    accepted_line = f'{GUEST_ACCEPTED} {armed.attempt}'.encode()
     start_line = run_start_line(armed.attempt).encode()
     progress_prefix = GUEST_PROGRESS.encode()
     sidecar = os.environ.get('BUILDLOG_PLACEMENT_SIDECAR', '')
@@ -1159,9 +1313,18 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     last_counter: progress_profile.ProgressCounter | progress_profile.NoCounter = progress_profile.NoCounter()
     started = False
 
-    def observe_start(line: bytes) -> None:
-        nonlocal started
-        if started or line.rstrip(b'\r') != start_line:
+    def observe_guest(line: bytes) -> None:
+        nonlocal connected, deadline, payload, started
+        line = line.rstrip(b'\r')
+        if not connected and budget_sent and line == accepted_line:
+            now = monotonic()
+            if now < deadline:
+                connected = True
+                deadline = now + timeout
+                payload = b'\n' + bootstrap
+                if not stream_input.closed:
+                    _ = ready.register(input_fd, EVENT_WRITE)
+        if not connected or started or line != start_line:
             return
         started = True
         start_guest_report(armed, dispatch, deadline, reports)
@@ -1171,7 +1334,10 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
         *lines, tail = data.split(b'\n')
         for line in lines:
             reply_line.extend(line)
-            if not reply_line.startswith(progress_prefix):
+            if not budget_sent and reply_line == mac_ready_line:
+                if input_fd not in ready.get_map():
+                    _ = ready.register(input_fd, EVENT_WRITE)
+            elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
                 stdout.append(10)
             elif sidecar:
@@ -1186,14 +1352,15 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
             reply_line.clear()
         reply_line.extend(tail)
 
-    input_fd, output_fd, error_fd = stream.stdin.fileno(), stream.stdout.fileno(), stream.stderr.fileno()
+    input_fd, output_fd, error_fd = stream_input.fileno(), stream.stdout.fileno(), stream.stderr.fileno()
     sent = parsed = 0
     try:
         with DefaultSelector() as ready:
-            if bootstrap:
-                _ = ready.register(input_fd, EVENT_WRITE)
-            else:
-                stream.stdin.close()
+            if connected:
+                if bootstrap:
+                    _ = ready.register(input_fd, EVENT_WRITE)
+                else:
+                    stream_input.close()
             _ = ready.register(output_fd, EVENT_READ)
             _ = ready.register(error_fd, EVENT_READ)
             while ready.get_map():
@@ -1202,44 +1369,63 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                     raise subprocess.TimeoutExpired(stream.args, timeout)
                 for key, _events in ready.select(left):
                     if key.fd == input_fd:
-                        try:
-                            sent += os.write(input_fd, bootstrap[sent:sent + PIPE_BUF])
-                        except BrokenPipeError:
-                            sent = len(bootstrap)
-                        if sent == len(bootstrap):
+                        if not budget_sent:
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                raise subprocess.TimeoutExpired(stream.args, timeout)
+                            if remaining < 1:
+                                raise GuestTookNoRun('Less than one second remains for the guest SSH connection.')
+                            try:
+                                _ = os.write(input_fd, f'{ssh_connect_timeout(remaining)}\n'.encode())
+                            except BrokenPipeError:
+                                stream_input.close()
+                            budget_sent = True
                             _ = ready.unregister(input_fd)
-                            stream.stdin.close()
+                            continue
+                        try:
+                            sent += os.write(input_fd, payload[sent:sent + PIPE_BUF])
+                        except BrokenPipeError:
+                            sent = len(payload)
+                        if sent == len(payload):
+                            _ = ready.unregister(input_fd)
+                            stream_input.close()
                         continue
                     data = os.read(key.fd, 65536)
                     if not data:
                         _ = ready.unregister(key.fd)
                         if key.fd == error_fd and parsed < len(stderr):
-                            observe_start(bytes(stderr[parsed:]))
+                            observe_guest(bytes(stderr[parsed:]))
                     elif key.fd == output_fd:
                         read_reply(data)
                     else:
                         offset = len(stderr)
                         stderr.extend(data)
-                        while not started and (line_end := stderr.find(b'\n', offset)) >= 0:
-                            observe_start(bytes(stderr[parsed:line_end]))
+                        while not (connected and started) and (line_end := stderr.find(b'\n', offset)) >= 0:
+                            observe_guest(bytes(stderr[parsed:line_end]))
                             parsed = offset = line_end + 1
         _ = stream.wait(timeout=max(0, deadline - monotonic()))
     except subprocess.TimeoutExpired as error:
         error.stdout = bytes(stdout + reply_line)
         error.stderr = bytes(stderr)
+        if not connected:
+            detail = stream_diagnostic(bytes(stderr))
+            raise GuestTookNoRun(f'The guest SSH connect deadline expired before command acceptance: {detail}') from error
         raise
     return bytes(stdout + reply_line), bytes(stderr)
 
 
 def stream_guest_bundle(repo: Path, command: list[str], bootstrap: bytes, timeout: int,
-                        link: int, armed: ArmedGuestAttempt, dispatch: GuestGateDispatch
-                        ) -> subprocess.CompletedProcess[bytes]:
+                        link: int, armed: ArmedGuestAttempt, dispatch: GuestGateDispatch, *,
+                        connect_deadline: float = math.inf) -> subprocess.CompletedProcess[bytes]:
+    if monotonic() >= connect_deadline:
+        raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
     with (ExitStack() as reports,
           subprocess.Popen(command, cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, start_new_session=True, pass_fds=(link,),
                            env=guest_ssh_environment()) as stream):
         try:
-            output, errors = communicate_guest_bundle(stream, bootstrap, timeout, armed, dispatch, reports)
+            output, errors = communicate_guest_bundle(stream, bootstrap, timeout, armed, dispatch, reports,
+                                                       connect_deadline=connect_deadline)
         except BaseException as error:
             stop_ssh_process(stream)
             if isinstance(error, subprocess.TimeoutExpired):
@@ -1255,10 +1441,11 @@ def bundle_send(repo: Path, source: CheckoutSource, bundle: FullBundle | DeltaBu
     return BundleSend('', '', BundleForm.FIRST, bundle.reason)
 
 
-def stream_arguments(settings: GuestSettings, source: CheckoutSource, bootstrap_bytes: int, armed: ArmedGuestAttempt,
-                     prefix: str, send: BundleSend, *, count: bool, link: int) -> list[str]:
-    """The local command that sends the bootstrap and the bundle to the armed guest run, then holds the link."""
-    command = settings.command(run_shell(settings, source, bootstrap_bytes, armed))
+def stream_arguments(settings: GuestSettings, shell: str, prefix: str, send: BundleSend, *,
+                     count: bool, link: int, connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS) -> list[str]:
+    """Send the bootstrap and bundle, then hold the link."""
+    command = settings.command(shell, diagnose_connect=count, budget_inner_connect=count,
+                               connect_timeout=connect_timeout)
     return ['bash', '-o', 'pipefail', '-c', STREAM_SOURCE, TARGET, prefix, send.base, send.header,
             'count' if count else '', str(link), *command]
 
@@ -1285,11 +1472,22 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
                             armed = arm_guest(settings, request['attempt'])
                         except (GuestUnavailable, OSError, subprocess.SubprocessError) as error:
                             raise GuestTookNoRun(f'the guest did not arm the run: {error}') from error
+                        armed_for_stream = armed
                         with guest_link() as link:
-                            arguments = stream_arguments(settings, source, len(bootstrap), armed, prefix, send,
-                                                         count=True, link=link)
-                            stream = stream_guest_bundle(repo, arguments, bootstrap,
-                                                         settings.transfer_timeout_seconds, link, armed, dispatch)
+                            acceptance = shlex.quote(f'{GUEST_ACCEPTED} {armed.attempt}')
+                            shell = f"printf '%s\\n' {acceptance} >&2\n"
+                            shell += run_shell(settings, source, len(bootstrap), armed)
+                            connect_deadline = monotonic() + settings.unreachable_wait_seconds
+
+                            def send_stream(remaining: float) -> subprocess.CompletedProcess[bytes]:
+                                arguments = stream_arguments(
+                                    settings, shell, prefix, send, count=True, link=link,
+                                    connect_timeout=ssh_connect_timeout(remaining))
+                                return stream_guest_bundle(
+                                    repo, arguments, bootstrap, settings.transfer_timeout_seconds, link,
+                                    armed_for_stream, dispatch, connect_deadline=connect_deadline)
+
+                            stream = retry_guest_connect(send_stream, connect_deadline, bundle_stream=True)
                     if end is None:
                         end = GuestEndWait(settings, armed)
                     end.run()
@@ -1403,7 +1601,7 @@ class GuestCommand:
 
     def start(self, repo: Path, argv: Sequence[str], *, work: str, unit: str, bootstrap: Path,
               checked: Mapping[Path, bytes]) -> subprocess.Popen[bytes]:
-        """Start one run; the bootstrap file holds the request and the runner while the stream reads them.
+        """Start one run; the bootstrap file holds the request while the stream reads it.
 
         checked holds the bytes of each file of the checkout that the run must find in the commit. A
         failure before the guest starts the argv raises GuestUnavailable with the guest output, and closes
@@ -1419,7 +1617,8 @@ class GuestCommand:
             raise GuestUnavailable(f'the commit for the guest does not hold the checked text of {", ".join(mismatches)}: '
                                    + 'the file changed after the check, or git does not keep it')
         request = GuestCommandRequest(attempt=uuid4().hex, commit=source.commit, tree=source.tree,
-                                      origin_main=source.origin_main, unit=unit, work=work, argv=list(argv),
+                                      origin_main=source.origin_main, runner_commit=source.runner_commit, unit=unit,
+                                      work=work, argv=list(argv),
                                       checked=sorted(files))
         data = runner_bootstrap(request)
         _ = bootstrap.write_bytes(data)
@@ -1428,8 +1627,8 @@ class GuestCommand:
         send = bundle_send(repo, source, bundle, prefix)
         self.armed = arm_guest(self.settings, request['attempt'])
         link = self.refs.enter_context(guest_link())
-        arguments = stream_arguments(self.settings, source, len(data), self.armed, prefix, send, count=False,
-                                     link=link)
+        shell = run_shell(self.settings, source, len(data), self.armed)
+        arguments = stream_arguments(self.settings, shell, prefix, send, count=False, link=link)
         with bootstrap.open('rb') as stdin:
             self.process = subprocess.Popen(arguments, cwd=repo, stdin=stdin, stdout=subprocess.PIPE,
                                             stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(link,),
@@ -1605,7 +1804,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         source = candidate_source(repo, selected)
         relative_type_dirs = [(repo / name).resolve().relative_to(repo).as_posix() for name in type_dirs]
         request = GuestRequest(attempt=uuid4().hex, commit=source.commit, tree=source.tree,
-                               origin_main=source.origin_main, mode=mode.wire, full=full,
+                               origin_main=source.origin_main, runner_commit=source.runner_commit, mode=mode.wire, full=full,
                                selection=list(selected.paths) if isinstance(selected, TreeSelection) else 'all',
                                type_dirs=relative_type_dirs,
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=settings.run_time_limit_seconds,
@@ -1970,7 +2169,6 @@ def run_guest(request_path: Path) -> int:
                 environment['GATE_STATE_DIR'] = str(runtime / 'gate-state')
             reply = os.dup(1)
             try:
-                # The -c entry selects the numbered copy as the Python checkout.
                 return run_sandboxed_gate(tmp, gate_entry_command(request['jobs'], Path(__file__).resolve(),
                                                                   request_path, reply),
                                           copy.path, environment, reply)
@@ -1997,12 +2195,8 @@ def session_command(tmp: Path, command: Sequence[str]) -> list[str]:
 
 
 def gate_entry_command(jobs: int, runner: Path, request_path: Path, reply: int) -> list[str]:
-    """Run the runner in the numbered copy with the argv [runner, request, --run-copy, reply descriptor].
-
-    Python gives a -c entry the argv ['-c', *arguments], so the entry removes '-c' before it runs the runner.
-    """
-    return ['./scripts/lib/py', '-X', f'cpu_count={jobs}',
-            '-c', 'import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")',
+    """Start the archived runner with the numbered copy as the working directory."""
+    return [str(runner.parents[1] / 'lib/py'), '-X', f'cpu_count={jobs}',
             str(runner), str(request_path), RUN_COPY, str(reply)]
 
 
@@ -2052,7 +2246,7 @@ def run_copy(request_path: Path, reply: int) -> None:
             def send_progress(line: str) -> None:
                 print(GUEST_PROGRESS + json.dumps(line), file=output, flush=True)
 
-            # Older gate code in a candidate checkout has no progress callback.
+            # Older gate code can omit the progress callback.
             machine = (gate.WholeMachine(module_progress=send_progress)
                        if hasattr(gate.WholeMachine, 'module_progress') else gate.WholeMachine())
             run = gate.run_suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
