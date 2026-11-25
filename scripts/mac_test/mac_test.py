@@ -2719,26 +2719,12 @@ def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held
     return 0
 
 
-def free_now(
-    paths: StatePaths, settings: Path | eligibility.DefaultMacSettings, repo_root: Path, copy: bool = False,
-    *, session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
-    configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
-    mac_kind: MacClaimKind = MacClaimKind.MIRROR,
-    mac_repository: claim_state.MacMirrorIdentity | WholeMacScope | claim_state.ResolveMacRepository
-    = claim_state.RESOLVE_MAC_REPOSITORY,
-    mac_scope: ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
-    recover_mac_backoff: bool = False,
-) -> FreeNowAnswer:
-    """Whether a claim for repo_root's repository made now could start a Mac run.
-
-    Read local records without taking the claim lock or contacting the Mac.
-    Mirror runs can replace a test copy and take over a kept claim for cleanup.
-    Guest runs skip the mirror checks.
-    """
+def _check_free_now_target(
+    paths: StatePaths, settings: Path | eligibility.DefaultMacSettings,
+    configuration: conf.ConfigRead | conf.UseConfiguredValue, *, guest: bool, recover_mac_backoff: bool,
+) -> Literal["enabled", "off", "backoff"]:
     from scripts.mac_test import eligibility
-    from scripts.buildlog import repository
 
-    guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
     target_settings = configuration
     if paths.target == eligibility.MAC_LINUX_TARGET:
         if not eligibility.mac_linux_enabled(conf.read("build_targets")):
@@ -2755,7 +2741,14 @@ def free_now(
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
-    session = claim_state.submitting_session(session)
+    return "enabled"
+
+
+def _free_now_scope(
+    paths: StatePaths, repo_root: Path,
+    mac_repository: claim_state.MacMirrorIdentity | WholeMacScope | claim_state.ResolveMacRepository,
+    mac_scope: ClaimScope | claim_state.ResolveMacRepository,
+) -> ClaimScope:
     if paths.platform == "linux":
         scope = target_claim_scope(paths, str(repo_root))
     else:
@@ -2765,43 +2758,110 @@ def free_now(
             mac_scope = (RepositoryScope(mac_repository.mirror_name, mac_repository.key)
                          if isinstance(mac_repository, claim_state.MacMirrorIdentity) else WHOLE_MAC)
         scope = mac_scope
-    if guest and not isinstance(scope, RepositoryScope):
-        return "state"
+    return scope
+
+
+def read_free_now_claims(
+    paths: StatePaths, session: SubmittingSession,
+) -> tuple[HeldClaim, ...] | Literal["blocked", "state"]:
+    """Read the claims after checking the block for this session."""
     try:
         block = blocking_claim_block(paths, session)
         if not isinstance(block, NoMacBlock):
             return "blocked"
-        claims = read_claims(paths)
+        return read_claims(paths)
     except (OSError, StateReadError):
         return "state"
-    repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
-                       else scope.name if isinstance(scope, RepositoryScope) else None)
-    if repository_name is not None and isinstance(
-            eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
-        return "busy"
+
+
+class NoFreeNowMirrorName(Enum):
+    OMIT = "omit"
+
+
+def _free_now_mirror_name(
+    paths: StatePaths, repo_root: Path, scope: ClaimScope, *, guest: bool,
+) -> str | NoFreeNowMirrorName:
+    from scripts.buildlog import repository
+
+    if guest:
+        return NoFreeNowMirrorName.OMIT
+    if paths.platform == "linux":
+        name = repository.repo_name(str(repo_root))
+        return name if name is not None else NoFreeNowMirrorName.OMIT
+    return scope.name if isinstance(scope, RepositoryScope) else NoFreeNowMirrorName.OMIT
+
+
+def _free_now_claims_hold_work(
+    paths: StatePaths, scope: ClaimScope, claims: tuple[HeldClaim, ...],
+    mirror_name: str | NoFreeNowMirrorName, *, mac_kind: MacClaimKind, guest: bool, copy: bool,
+) -> bool:
     if paths.platform == "macos" and isinstance(scope, RepositoryScope):
         active = tuple(claim for claim in claims if run_is_live(claim.record)
                        and (guest or not ((cleanup_claim_matches(paths, claim, scope)
                                           and recoverable_kept_claim(claim.record))
                                          or (not copy and claim_scope_matches(paths, claim, scope)
                                              and copy_gives_way(claim.record)))))
-        held = bool(mac_claim_holders(scope, active, kind=mac_kind, mirror_name=repository_name or ""))
-    elif paths.platform == "linux":
-        held = any(scopes_overlap(claim.scope, scope) and run_holds_work(claim.record)
+        name = mirror_name if isinstance(mirror_name, str) else ""
+        return bool(mac_claim_holders(scope, active, kind=mac_kind, mirror_name=name))
+    if paths.platform == "linux":
+        return any(scopes_overlap(claim.scope, scope) and run_holds_work(claim.record)
                    and (copy or not copy_gives_way(claim.record)) for claim in claims)
-    else:
-        held = any(run_is_live(claim.record)
-                   and not (cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record))
-                   for claim in claims)
-    if held:
+    return any(run_is_live(claim.record)
+               and not (cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record))
+               for claim in claims)
+
+
+def check_free_now_run(
+    paths: StatePaths, repo_root: Path, scope: ClaimScope, claims: tuple[HeldClaim, ...],
+    *, mac_kind: MacClaimKind, guest: bool, copy: bool,
+) -> FreeNowAnswer:
+    """Check the mirror timer, active claims, and probe marks in order."""
+    from scripts.mac_test import eligibility
+
+    mirror_name = _free_now_mirror_name(paths, repo_root, scope, guest=guest)
+    if isinstance(mirror_name, str) and isinstance(
+            eligibility.read_mirror_busy(time.time(), mirror_name, paths.target), eligibility.ActiveBackoff):
+        return "busy"
+    if _free_now_claims_hold_work(paths, scope, claims, mirror_name, mac_kind=mac_kind, guest=guest, copy=copy):
         return "busy"
     if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe):
         return "bad"
     if guest:
         return "free"
-    if repository_name is not None and eligibility.linux_version_decline_path(paths.target, repository_name).exists():
+    if isinstance(mirror_name, str) and eligibility.linux_version_decline_path(paths.target, mirror_name).exists():
         return "bad"
     return "free"
+
+
+def free_now(
+    paths: StatePaths, settings: Path | eligibility.DefaultMacSettings, repo_root: Path, copy: bool = False,
+    *, session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+    configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+    mac_kind: MacClaimKind = MacClaimKind.MIRROR,
+    mac_repository: claim_state.MacMirrorIdentity | WholeMacScope | claim_state.ResolveMacRepository
+    = claim_state.RESOLVE_MAC_REPOSITORY,
+    mac_scope: ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
+    recover_mac_backoff: bool = False,
+) -> FreeNowAnswer:
+    """Whether a claim for repo_root's repository made now could start a Mac run.
+
+    Read local records without taking the claim lock or contacting the Mac.
+    Mirror runs can replace a test copy and take over a kept claim for cleanup.
+    Guest runs skip the mirror checks.
+    """
+    guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
+    target = _check_free_now_target(paths, settings, configuration, guest=guest,
+                                   recover_mac_backoff=recover_mac_backoff)
+    if target != "enabled":
+        return target
+    session = claim_state.submitting_session(session)
+    scope = _free_now_scope(paths, repo_root, mac_repository, mac_scope)
+    if guest and not isinstance(scope, RepositoryScope):
+        return "state"
+    claims = read_free_now_claims(paths, session)
+    if isinstance(claims, str):
+        return claims
+    return check_free_now_run(paths, repo_root, scope, claims, mac_kind=mac_kind, guest=guest, copy=copy)
 
 
 def command_free_now(args: CliArguments, paths: StatePaths) -> int:
