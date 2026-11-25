@@ -79,7 +79,6 @@ if TYPE_CHECKING:
     from scripts.build_targets import build_targets
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import mac_test, offload
-    from scripts.mac_test.claim_state import ClaimScope
 
 
 
@@ -1573,7 +1572,6 @@ class ScalerSpendingReading:
 class PlacementPass:
     readings: dict[placement.TargetReadingKey, TargetObservation | MissingTargetReading] = field(default_factory=dict)
     matches: dict[str, PlacementMatch] = field(default_factory=dict)
-    guest_scopes: dict[Path, ClaimScope] = field(default_factory=dict)
     local: LocalPlacementReading | NoLocalPlacementReading = NoLocalPlacementReading()
     guest_backoff: MacLinuxReadyForProbe | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
     scaler_spending: ScalerSpendingReading | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
@@ -4555,7 +4553,7 @@ class AdmissionServer:
                 from scripts.build_targets.gate_targets import ScalerNotRegistered, configured_scaler_gate
 
                 try:
-                    candidate = configured_scaler_gate(registry, key.target)
+                    candidate = configured_scaler_gate(registry, key.target, read_settings=configuration.read)
                 except ScalerNotRegistered as error:
                     return TargetObservation(plan, started, placement.FixedExclusion(str(error)))
                 if candidate.eligibility == placement.FixedExclusion("off"):
@@ -4655,8 +4653,10 @@ class AdmissionServer:
             if isinstance(value, ScalerPlacementReading):
                 from scripts.build_targets.gate_targets import ScalerNotRegistered, configured_scaler_gate
 
+                configuration = _provider_configuration()
                 try:
-                    candidate = configured_scaler_gate(_provider_configuration().read("build_targets"), key.target)
+                    candidate = configured_scaler_gate(configuration.read("build_targets"), key.target,
+                                                       read_settings=configuration.read)
                 except ScalerNotRegistered as error:
                     return CheckedTarget(observed, placement.FixedExclusion(str(error)))
                 if (destination, key.settings) != (candidate.destination, candidate.settings):
@@ -4734,10 +4734,8 @@ class AdmissionServer:
                            request: wire.PlacementRequest) -> placement.HostEligibility:
         from scripts.build_targets import build_targets
 
-        current_pass = _PASS_PLACEMENT.get(None)
         return build_targets.check_placement_run(reading, destination, request.constraints, episode=request.episode,
-            step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy),
-            guest_scopes=current_pass.guest_scopes if current_pass is not None else None)
+            step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy))
 
     def _refresh_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                         observed_at: float) -> None:
@@ -5416,7 +5414,9 @@ class AdmissionServer:
             book = aws_ledger.CostLedger(directory)
             evidence = book.read_snapshot()
             booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
-            values = conf.read_or_repository("cloud_gate")
+            values = (conf.read_or_repository("cloud_gate")
+                      if "CONF_DIR" in os.environ and not conf.path("cloud_gate").exists()
+                      else _provider_configuration().read("cloud_gate"))
             now = int(self.clock.now())
             offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
             for key in self.current_assignments.values():
@@ -5709,7 +5709,7 @@ class AdmissionServer:
         if not isinstance(reading, TargetObservation) or not isinstance(reading.value, build_targets.TargetReady):
             return RemotePlaceUnavailable("the target has no open place reading")
         repository = build_targets.PlacementRepository(Path(request.constraints.repository), destination.scope)
-        capacity = build_targets.placement_place(reading.value, repository, guest_scopes=_PASS_PLACEMENT.get().guest_scopes)
+        capacity = build_targets.placement_place(reading.value, repository)
         if capacity is None:
             return RemotePlaceUnavailable("repository place was not read")
         return capacity.pool

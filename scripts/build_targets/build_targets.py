@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
@@ -534,6 +534,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     from scripts.lib.build_steps import gate_job_for_command
 
     host = target.name
+    scope: claim_state.ClaimScope = claim_state.RepositoryScope("claude")
     policy: placement.AllowedHost | placement.FixedExclusion
     job = gate_job_for_command(command)
     if isinstance(rule, NatedevOnly):
@@ -545,6 +546,9 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
         try:
             if build_folders.repo_word(repo_root) == "claude":
                 host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
+                identity = claim_state.mac_repository_identity(str(repo_root))
+                if isinstance(identity, claim_state.MacMirrorIdentity):
+                    scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)
                 policy = placement.AllowedHost()
             else:
                 policy = placement.FixedExclusion("repo")
@@ -552,7 +556,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             policy = placement.FixedExclusion("repo")
         except (conf.Unusable, mac_linux.GuestUnavailable):
             policy = placement.FixedExclusion("mac_linux_settings_unreadable")
-    destination = placement.PlacementDestination("ssh", target.name, host, claim_state.RepositoryScope("claude"), 1)
+    destination = placement.PlacementDestination("ssh", target.name, host, scope, 1)
     return placement.PlacementCandidate(destination, policy, settings)
 
 
@@ -902,6 +906,8 @@ class SshTargetReading:
     disk: DiskNotApplicable | offload.MacDiskReady | offload.MacDiskShort
     setup: Mapping[eligibility.LegacyMirrorName, offload.MacMirrorSetup]
     battery: offload.HostBattery
+    repository_keys: Mapping[PlacementRepository, SshRepositoryKey] = field(
+        default_factory=dict[PlacementRepository, SshRepositoryKey])
 
 
 @dataclass(frozen=True)
@@ -975,25 +981,26 @@ def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: 
         return TargetUnavailable(now, f"state unreadable: {error}")
 
 
+def _legacy_guest_scope(scope: claim_state.ClaimScope) -> bool:
+    return isinstance(scope, claim_state.RepositoryScope) and not scope.key
+
+
+def _mac_repository_key(scope: claim_state.ClaimScope) -> SshRepositoryKey:
+    return SshRepositoryKey(scope, scope.name if isinstance(scope, claim_state.RepositoryScope) else "")
+
+
 def ssh_repository_facts(paths: claim_state.StatePaths, kind: mac_test.MacClaimKind,
-                         entry: PlacementRepository, *,
-                         guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
-                         ) -> tuple[SshRepositoryKey, eligibility.RepositoryIdentity]:
+                         entry: PlacementRepository) -> tuple[SshRepositoryKey, eligibility.RepositoryIdentity]:
     from scripts.mac_test import eligibility, mac_test
 
     scope = entry.scope
-    if kind is mac_test.MacClaimKind.GUEST:
-        if guest_scopes is None:
-            scope = claim_state.target_claim_scope(paths, str(entry.root))
-        else:
-            if entry.root not in guest_scopes:
-                guest_scopes[entry.root] = claim_state.target_claim_scope(paths, str(entry.root))
-            scope = guest_scopes[entry.root]
+    if kind is mac_test.MacClaimKind.GUEST and _legacy_guest_scope(scope):
+        scope = claim_state.target_claim_scope(paths, str(entry.root))
     if paths.platform == "macos":
-        identity = (eligibility.KnownRepository(scope.name, scope.key)
-                    if isinstance(scope, claim_state.RepositoryScope) else eligibility.UNKNOWN_REPOSITORY)
-    else:
-        identity = eligibility.repository_identity(entry.root)
+        mac_identity = (eligibility.KnownRepository(scope.name, scope.key)
+                        if isinstance(scope, claim_state.RepositoryScope) else eligibility.UNKNOWN_REPOSITORY)
+        return _mac_repository_key(scope), mac_identity
+    identity = eligibility.repository_identity(entry.root)
     return SshRepositoryKey(scope, identity.name if isinstance(identity, eligibility.KnownRepository) else ""), identity
 
 
@@ -1030,9 +1037,10 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
     readings: dict[SshRepositoryKey, SshRepositoryReading] = {}
     pools: dict[claim_state.ClaimScope, RepositoryPlaces] = {}
     setup_mirrors: set[eligibility.LegacyMirrorName] = set()
-    guest_scopes: dict[Path, claim_state.ClaimScope] = {}
+    repository_keys: dict[PlacementRepository, SshRepositoryKey] = {}
     for entry in repositories:
-        key, identity = ssh_repository_facts(paths, kind, entry, guest_scopes=guest_scopes)
+        key, identity = ssh_repository_facts(paths, kind, entry)
+        repository_keys[entry] = key
         if key in readings:
             continue
         scope = key.scope
@@ -1137,7 +1145,7 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
             execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
                 host, record.get("instance_generation", ""), process.pid, process.start_time))
         executions.append((reference, execution))
-    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery)
+    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery, repository_keys)
     return TargetReady(now, host, {}, provider, tuple(adopted), tuple(cleanup), tuple(executions),
                        holder=holder, provider_diagnostic=diagnostic)
 
@@ -1159,23 +1167,34 @@ def placement_run_generation(reading: TargetReady, command: tuple[str, ...]) -> 
     return reading.generation
 
 
-def placement_place(reading: TargetReady, entry: PlacementRepository, *,
-                    guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None) -> RepositoryPlaces | None:
+def _placement_repository_key(provider: SshTargetReading, entry: PlacementRepository) -> SshRepositoryKey | None:
+    from scripts.buildlog import repository
+    from scripts.mac_test import mac_test
+
+    observed = provider.repository_keys.get(entry)
+    if observed is not None:
+        return observed
+    if provider.snapshot.paths.platform == "macos":
+        if provider.kind is mac_test.MacClaimKind.GUEST and _legacy_guest_scope(entry.scope):
+            return None
+        return _mac_repository_key(entry.scope)
+    return SshRepositoryKey(entry.scope, repository.repo_name(str(entry.root)) or "")
+
+
+def placement_place(reading: TargetReady, entry: PlacementRepository) -> RepositoryPlaces | None:
     provider = reading.provider
     if not isinstance(provider, SshTargetReading):
         return next(iter(reading.places.values()), None)
     if provider.repositories:
-        key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry, guest_scopes=guest_scopes)
-        facts = provider.repositories.get(key)
+        key = _placement_repository_key(provider, entry)
+        facts = provider.repositories.get(key) if key is not None else None
         return facts.place if facts is not None else None
     return reading.places.get(entry)
 
 
 def check_placement_run(reading: TargetReading, destination: placement.PlacementDestination,
                         constraints: placement.PlacementConstraints, *, episode: str, step: str,
-                        copy: bool = False,
-                        guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
-                        ) -> placement.HostEligibility:
+                        copy: bool = False) -> placement.HostEligibility:
     """Apply one run to the machine reading without a provider probe."""
     from scripts.aws_target import hana_placement
     from scripts.build_queue import placement
@@ -1195,8 +1214,8 @@ def check_placement_run(reading: TargetReading, destination: placement.Placement
         return hana_placement.check_placement_run(reading.provider, destination, constraints, episode=episode, step=step)
 
     provider = reading.provider
-    key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry, guest_scopes=guest_scopes)
-    facts = provider.repositories.get(key)
+    key = _placement_repository_key(provider, entry)
+    facts = provider.repositories.get(key) if key is not None else None
     if provider.target.name != destination.target or facts is None:
         return placement.EvidenceNeeded("repository place was not read")
     bypass = False

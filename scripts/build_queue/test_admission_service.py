@@ -3932,16 +3932,20 @@ class CloudAdmissionTests(unittest.TestCase):
                 read_snapshot = ledger.CostLedger.read_snapshot
                 bill_paths = ledger.CostLedger.bill_paths
                 launches = ledger.CostLedger.launches
+                open_path = Path.open
                 with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
                       mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True,
                                         side_effect=read_snapshot) as spending,
                       mock.patch.object(ledger, "read_settings", wraps=config.read_settings) as settings,
                       mock.patch.object(ledger.CostLedger, "bill_paths", autospec=True, side_effect=bill_paths) as bills,
-                      mock.patch.object(ledger.CostLedger, "launches", autospec=True, side_effect=launches) as history):
+                      mock.patch.object(ledger.CostLedger, "launches", autospec=True, side_effect=launches) as history,
+                      mock.patch.object(Path, "open", autospec=True, side_effect=open_path) as opened):
                     _ = fixture.run_pass()
             backoff.assert_called_once()
             spending.assert_called_once()
             self.assertEqual((settings.call_count, bills.call_count, history.call_count), (1, 1, 1))
+            self.assertEqual(sum(cast(Path, call.args[0]) == fixture.root / "cloud_gate.conf"
+                                 for call in opened.call_args_list), 1)
             self.assertIn(first.episode, fixture.server.current_assignments)
             self.assertNotIn(second.episode, fixture.server.current_assignments)
             candidate, = fixture.server.wait_candidates(second.episode)

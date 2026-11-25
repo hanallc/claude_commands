@@ -1,4 +1,5 @@
 """Select the default build targets for an unassigned gate."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,25 +33,30 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
             and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation))
 
 
-def scaler_enabled(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> bool:
+def scaler_enabled(registry: conf.ConfigRead, target: target_config.ScalerTarget, *,
+                   read_settings: Callable[[Path], conf.ConfigRead] | None = None) -> bool:
     """Check both scaler switches before reading provider evidence."""
+    read = conf.read if read_settings is None else read_settings
     return (registry.value(f"enabled.{target.name}", conf.on_off, default=True, recover_invalid=False)
-            and conf.read(target.settings).value("enabled", conf.on_off, default=False, recover_invalid=False))
+            and read(target.settings).value("enabled", conf.on_off, default=False, recover_invalid=False))
 
 
-def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> placement.PlacementCandidate:
+def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget, *,
+                     read_settings: Callable[[Path], conf.ConfigRead] | None = None) -> placement.PlacementCandidate:
     destination = placement.PlacementDestination("scaler", target.name, target.name, WHOLE_MAC)
     return placement.PlacementCandidate(destination,
-        placement.AllowedHost() if scaler_enabled(registry, target) else placement.FixedExclusion("off"),
+        placement.AllowedHost() if scaler_enabled(registry, target, read_settings=read_settings)
+        else placement.FixedExclusion("off"),
         placement.ExplicitProviderSettings(target.settings))
 
 
-def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.PlacementCandidate:
+def configured_scaler_gate(registry: conf.ConfigRead, name: str, *,
+                           read_settings: Callable[[Path], conf.ConfigRead] | None = None) -> placement.PlacementCandidate:
     """Read the named scaler in the current registry."""
     for target in target_config.read_registered_targets(selected=name,
             purpose=target_config.RegistryRead.PLACEMENT, configuration=registry):
         if isinstance(target, target_config.ScalerTarget):
-            return scaler_candidate(registry, target)
+            return scaler_candidate(registry, target, read_settings=read_settings)
     raise ScalerNotRegistered(f"The scaler {name} is absent from the target registry")
 
 

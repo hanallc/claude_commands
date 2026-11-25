@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 import io
@@ -5202,12 +5202,9 @@ class OpenPlacesTests(unittest.TestCase):
 
         def check_run(reading: build_targets.TargetReading, destination: placement.PlacementDestination,
                       constraints: placement.PlacementConstraints, *, episode: str, step: str,
-                      copy: bool = False,
-                      guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
-                      ) -> placement.HostEligibility:
+                      copy: bool = False) -> placement.HostEligibility:
             if self.apply_mirror_filter:
-                return run_filter(reading, destination, constraints, episode=episode, step=step, copy=copy,
-                                  guest_scopes=guest_scopes)
+                return run_filter(reading, destination, constraints, episode=episode, step=step, copy=copy)
             return ALLOWED_HOST
 
         _ = self.enterContext(mock.patch.object(build_targets, "check_placement_run", side_effect=check_run))
@@ -5375,10 +5372,47 @@ class OpenPlacesTests(unittest.TestCase):
             worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(requests[0], guest.destination)]
             assert isinstance(worker, ManualTargetWorker)
             _ = worker.probe_next()
+            self.assertCountEqual(origin.call_args_list, [mock.call(str(first_root)), mock.call(str(second_root))])
             origin.reset_mock()
             _ = self.fixture.run_pass()
-        self.assertCountEqual(origin.call_args_list, [mock.call(str(first_root)), mock.call(str(second_root))])
+        origin.assert_not_called()
         self.assertEqual(assignment_for(self.fixture, requests[0]).destination, guest.destination)
+        self.assertEqual(set(self.fixture.server.current_assignments), {requests[0].episode})
+
+    def test_thirty_guest_checkouts_need_no_git_in_the_next_pass(self) -> None:
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        target = target_config.SshTarget("mac-linux", "linux", self.fixture.root / "mac_linux.conf")
+        requests: list[wire.PlacementRequest] = []
+        for index in range(30):
+            checkout = self.fixture.root / f"guest-checkout-{index}"
+            _ = subprocess.run(["git", "init", "-q", str(checkout)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "https://fixture.invalid/claude"],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            guest = build_targets.fixed_mac_linux_candidate(target, build_targets.CONFIGURED_PROVIDER_SETTINGS,
+                checkout, "run", (), build_targets.AnyTarget())
+            self.assertIsInstance(guest.eligibility, placement.AllowedHost)
+            request = self.request(guest, age=30 - index)
+            requests.append(replace(request, constraints=replace(request.constraints, repository=str(checkout))))
+            _ = self.queue(requests[-1])
+        worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(
+            requests[0], requests[0].constraints.candidates[0].destination)]
+        assert isinstance(worker, ManualTargetWorker)
+        with mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()):
+            with mock.patch.object(mac_test, "claim_capacity", return_value="busy"):
+                _ = worker.probe_next()
+                _ = self.fixture.run_pass()
+            self.assertEqual(len(self.fixture.server.placement_requests), 30)
+            self.assertFalse(self.fixture.server.current_assignments)
+            with mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands:
+                _ = worker.probe_next()
+                _ = self.fixture.run_pass()
+        git_commands = [call for call in commands.call_args_list if cast(Sequence[str], call.args[0])[0] == "git"]
+        self.assertEqual(len(git_commands), 0)
+        self.assertEqual([request.constraints.candidates[0].destination.scope for request in requests],
+                         [RepositoryScope(f"guest-checkout-{index}", "https://fixture.invalid/claude")
+                          for index in range(30)])
         self.assertEqual(set(self.fixture.server.current_assignments), {requests[0].episode})
 
     def test_a_pin_to_an_off_target_waits_without_holding_another_target(self) -> None:
