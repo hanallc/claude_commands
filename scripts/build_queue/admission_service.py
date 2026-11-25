@@ -1310,7 +1310,7 @@ class ScalerPlacementReading:
 
 @dataclass(frozen=True)
 class LinuxProbeRecovery:
-    repository: Path
+    repository: build_targets.PlacementRepository
     package: str
     kind: build_targets.StepKind
 
@@ -4531,12 +4531,12 @@ class AdmissionServer:
                     except (OSError, ValueError) as error:
                         snapshots[key] = MissingTargetReading(str(error))
                         continue
-                root = Path(request.constraints.repository)
-                plans.setdefault(key, set()).add(PlacementRepository(root, destination.scope))
+                repository = PlacementRepository(Path(request.constraints.repository), destination.scope)
+                plans.setdefault(key, set()).add(repository)
                 if (key not in recoveries and key.provider == "ssh" and key.target != "mac-linux"
                         and isinstance(candidate.eligibility, placement.AllowedHost)
                         and not isinstance(selection, placement.PinnedHost)
-                        and (recovery := self._probe_recovery_request(request, root)) is not None):
+                        and (recovery := self._probe_recovery_request(request, repository)) is not None):
                     recoveries[key] = recovery
         grouped: dict[TargetReadingWorker, list[TargetReadingPlan]] = {}
         for key, repositories in plans.items():
@@ -4601,12 +4601,12 @@ class AdmissionServer:
             try:
                 transport = (configuration.transport(target)
                              if isinstance(target, target_config.SshTarget) and key.target != "mac-linux" else None)
-                if (plan.recovery is not None and isinstance(target, target_config.SshTarget)
-                        and target.platform == "linux" and isinstance(transport, SshCommandTransport)):
-                    self._recover_linux_probe(target, plan.recovery)
                 reading = build_targets.read_placement_target(target, key.host, settings, plan.repositories,
                     registry=registry, request_disk_recovery=self._request_mac_disk_recovery,
                     recover_mac_backoff=recover, claim_snapshots=plan.claim_snapshots, transport=transport)
+                if (plan.recovery is not None and isinstance(target, target_config.SshTarget)
+                        and target.platform == "linux" and isinstance(transport, SshCommandTransport)):
+                    self._recover_linux_probe(target, plan.recovery, reading)
             finally:
                 if recover:
                     with self.mac_recovery_lock:
@@ -4767,8 +4767,9 @@ class AdmissionServer:
                            request: wire.PlacementRequest) -> placement.HostEligibility:
         from scripts.build_targets import build_targets
 
-        return build_targets.check_placement_run(reading, destination, request.constraints, episode=request.episode,
-            step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy))
+        with conf.report_key_changes():
+            return build_targets.check_placement_run(reading, destination, request.constraints, episode=request.episode,
+                step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy))
 
     def _refresh_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                         observed_at: float) -> None:
@@ -4789,7 +4790,8 @@ class AdmissionServer:
             return True
 
     @staticmethod
-    def _probe_recovery_request(request: wire.PlacementRequest, root: Path) -> LinuxProbeRecovery | None:
+    def _probe_recovery_request(request: wire.PlacementRequest,
+                                repository: build_targets.PlacementRepository) -> LinuxProbeRecovery | None:
         from scripts.mac_test import eligibility
 
         kind = request.constraints.command_kind
@@ -4797,21 +4799,28 @@ class AdmissionServer:
             kind = cast(placement.CommandKind, eligibility.recorded_step_kind(request.profile.step))
         if kind not in ("check", "lint", "doc", "test", "build", "example", "final"):
             return None
-        return LinuxProbeRecovery(root, request.constraints.package, kind)
+        return LinuxProbeRecovery(repository, request.constraints.package, kind)
 
-    def _recover_linux_probe(self, target: target_config.SshTarget, recovery: LinuxProbeRecovery) -> None:
+    def _recover_linux_probe(self, target: target_config.SshTarget, recovery: LinuxProbeRecovery,
+                             reading: build_targets.TargetReading) -> None:
         from scripts.build_targets import build_targets
         from scripts.mac_test import eligibility
 
         if not isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
-            return
+            if not isinstance(reading, build_targets.TargetReady) or not isinstance(reading.provider, build_targets.SshTargetReading):
+                return
+            provider = reading.provider
+            key = provider.repository_keys.get(recovery.repository)
+            facts = provider.repositories.get(key) if key is not None else None
+            if facts is None or not facts.claims.version_declined:
+                return
         with self.mac_recovery_lock:
             now = self.clock.monotonic()
             if self.closed or now < self.probe_recovery_retry_at.get(target.name, 0):
                 return
             self.probe_recovery_retry_at[target.name] = now + self._waiting_pass_interval()
         try:
-            build_targets.start_probe_recovery(target, recovery.repository, recovery.package, recovery.kind)
+            build_targets.start_probe_recovery(target, recovery.repository.root, recovery.package, recovery.kind)
         except (OSError, ValueError) as error:
             print(f"memory admission: Cannot start recovery for {target.name}: {error}", file=sys.stderr)
 

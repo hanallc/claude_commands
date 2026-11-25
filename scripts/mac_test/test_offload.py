@@ -1252,20 +1252,21 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertIn("build_target_directory=/remote/cargo output\n", self.result_path.read_text())
 
     def test_configuration_declines_before_claiming(self) -> None:
+        options = tuple(self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ()))
         self.config["offload"] = "off"
         self.sync_config()
-        self.assert_declined(self.command(assigned_adapter=True), "off")
+        self.assert_declined(self.command(runner_options=options), "off")
         self.assertEqual(self.events(), [])
 
         self.config["offload"] = "on"
         _ = self.config.pop("linux_only.hana")
         self.sync_config()
-        self.assert_declined(self.command(assigned_adapter=True), "repo")
+        self.assert_declined(self.command(runner_options=options), "repo")
         self.assertEqual(self.events(), [])
 
         self.config["linux_only.hana"] = "hana,platform_only"
         self.sync_config()
-        self.assert_declined(self.command(assigned_adapter=True), "linux_only")
+        self.assert_declined(self.command(runner_options=options), "linux_only")
         self.assertEqual(self.events(), [])
 
     def test_directory_outside_git_declines_as_unknown_repository(self) -> None:
@@ -1684,7 +1685,8 @@ class OffloadCommandTests(OffloadCommandFixture):
                     "rsync: destination denied", f"copies: /mirror/hana: busy; held by session reader ({check})",
                 ).replace("code 23", "code 12"))
                 before = len(self.events_for("rsync"))
-                result = self.command(runner_options=("--target", "mac"))
+                with self.command_assignment(runner_options=("--target", "mac")) as options:
+                    result = self.command(runner_options=options)
                 self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
                 self.assert_wire("declined", "busy")
                 self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")

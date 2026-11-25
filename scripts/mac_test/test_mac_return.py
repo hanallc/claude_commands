@@ -65,7 +65,8 @@ class MacReturnTests(OffloadCommandFixture):
         self.reboot_fixture_mac()
 
         self.assertEqual(self.remote_claim(), kept)
-        takeover = self.command("--no-fail-fast")
+        with self.command_assignment() as options:
+            takeover = self.command("--no-fail-fast", runner_options=options)
 
         self.assertEqual(takeover.returncode, 75, takeover.stdout + takeover.stderr)
         self.assert_wire("declined", "busy")

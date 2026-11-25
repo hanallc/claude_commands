@@ -486,10 +486,10 @@ class PlacementStatusTests(unittest.TestCase):
 
     def test_placement_poll_sees_a_provider_settings_edit_after_the_timer_pass(self) -> None:
         from scripts.build_queue.test_placement import (
-            PlacementFixture, mac_linux_candidate, mac_linux_fixture, placement_request,
+            ManualTargetWorker, PlacementFixture, mac_linux_candidate, mac_linux_fixture, placement_request,
         )
 
-        with PlacementFixture() as fixture:
+        with PlacementFixture() as fixture, mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker):
             backoff = mac_linux_fixture(fixture)
             _ = backoff.write_text(str(fixture.clock.now() + 10))
             request = placement_request(fixture)

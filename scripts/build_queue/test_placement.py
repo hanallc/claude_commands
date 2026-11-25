@@ -4662,7 +4662,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 check_healthy()
 
     def test_client_and_service_recover_the_same_linux_policy(self) -> None:
-        with PlacementFixture() as fixture, conf.report_key_changes(), redirect_stderr(io.StringIO()) as warnings:
+        with PlacementFixture() as fixture, redirect_stderr(io.StringIO()) as warnings:
             settings, request, _destination = self.target_settings_fixture(fixture)
             self.commit_settings(settings)
             _ = settings.write_text(settings.read_text().replace("kinds=check", "kinds=broken"))
@@ -4841,6 +4841,32 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 assert isinstance(evidence, service.CheckedTarget), evidence
                 assert isinstance(evidence.eligibility, placement.TemporaryExclusion), evidence
                 self.assertIn("account settings are unreadable", evidence.eligibility.reason)
+
+    def test_linux_version_decline_starts_recovery_without_a_failed_probe(self) -> None:
+        from scripts.mac_test import eligibility
+
+        with PlacementFixture() as fixture:
+            settings, request, destination = self.target_settings_fixture(fixture)
+            repository = eligibility.KnownRepository("hana")
+            decline = eligibility.linux_version_decline_path(destination.target, repository.name)
+            decline.parent.mkdir(parents=True, exist_ok=True)
+            _ = decline.write_text(str(time.time()))
+            self.assertEqual(eligibility.read_failed_probe(destination.target), eligibility.NoFailedProbe())
+            fixture.server.target_probe = fixture.server.read_provider_target
+            with (mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker),
+                  mock.patch.object(eligibility, "repository_identity", return_value=repository),
+                  mock.patch.object(offload.ProcessController, "capture",
+                                    return_value=offload.CommandOutput(0, "", "")),
+                  mock.patch.object(build_targets, "start_probe_recovery") as start):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                worker = fixture.target_worker(destination.target)
+                assert isinstance(worker, ManualTargetWorker)
+                _ = worker.probe_next()
+                start.assert_called_once_with(target_config.SshTarget(destination.target, "linux", settings),
+                                              Path(request.constraints.repository), request.constraints.package, "check")
+                _ = fixture.run_pass()
+                self.assertEqual(assignment_for(fixture, request).destination, destination)
+                self.assertTrue(decline.exists())
 
     def test_admission_starts_probe_recovery_and_execution_keeps_the_host_override(self) -> None:
         from scripts.build_targets import build_targets

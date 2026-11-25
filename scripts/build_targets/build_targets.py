@@ -1237,8 +1237,7 @@ def check_placement_run(reading: TargetReading, destination: placement.Placement
         return placement.TemporaryExclusion("disk")
     if answer != "free":
         return placement.TemporaryExclusion(answer)
-    if facts.claims.version_declined and provider.target.platform == "linux" and provider.kind is not mac_test.MacClaimKind.GUEST:
-        return placement.TemporaryExclusion("version")
+    # The Linux runner checks tool versions before it starts the build.
     return placement.AllowedHost()
 
 

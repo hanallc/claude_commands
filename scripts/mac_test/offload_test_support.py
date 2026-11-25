@@ -5,7 +5,8 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -484,6 +485,21 @@ class OffloadCommandFixture(unittest.TestCase):
         assignment_file = self.root / f"assignment-{local.episode}.json"
         _ = assignment_file.write_text(wire.encode_reply(reply))
         return ["--assignment-file", str(assignment_file)]
+
+    @contextmanager
+    def command_assignment(self, *, runner_options: tuple[str, ...] = ()) -> Generator[tuple[str, ...]]:
+        """End the fixture coordinator's request when the command exits."""
+        options = self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options)
+        saved = wire.parse_reply(Path(options[1]).read_bytes().strip())
+        assert isinstance(saved, wire.Assignment), saved
+        try:
+            yield (*runner_options, *options)
+        finally:
+            admission = caller_admission(self, self.root, self.environment)
+            assignment = saved.assignment
+            cancel = wire.CancelPlacement(uuid.uuid4().hex, assignment.episode, assignment.owner, "the fixture command ended")
+            with admission.loop_turn():
+                self.assertEqual(admission.server.handle_request(cancel), [wire.Ok()])
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
