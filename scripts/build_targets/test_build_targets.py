@@ -995,17 +995,46 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
 
     def test_bad_mac_queries_disk_recovery_before_any_probe(self) -> None:
         """macOS target eligibility row 10."""
+        from scripts.build_queue import admission_service
+        from scripts.build_queue.admission_test_support import AdmissionFixture
+
         target = target_config.SshTarget("mac", "macos", self.settings)
         disk = offload.MacDiskShort(50, 60)
         calls = mock.Mock()
-        query = mock.Mock(return_value=build_targets.MacDiskRecoveryActive(disk))
-        with (mock.patch.object(eligibility, "read_config", wraps=eligibility.read_config) as settings,
-              mock.patch.object(offload, "probe_mac") as probe):
-            calls.attach_mock(settings, "settings")
-            calls.attach_mock(query, "query")
-            result = build_targets.mac_target_eligibility(
-                target, self.root, "portable", "test", targets.ANY_ELIGIBLE_TARGET,
-                answer="bad", request_disk_recovery=query)
+        with (mock.patch.object(admission_service, "loaded_git_revision", return_value="fixture"),
+              AdmissionFixture(root=self.root) as fixture):
+            server = fixture.server
+            config = eligibility.read_config(self.settings)
+            server.mac_disk_recoveries[config.host] = disk
+            recovery_lock = server.mac_recovery_lock
+            lock_recovery = mock.Mock()
+            calls.attach_mock(lock_recovery, "lock_recovery")
+            read_recovery = server.mac_disk_recoveries.get
+            recover = cast(build_targets.RequestMacDiskRecovery, getattr(server, "_request_mac_disk_recovery"))
+
+            @contextmanager
+            def observe_lock() -> Generator[None]:
+                with recovery_lock:
+                    lock_recovery()
+                    yield
+
+            def observe_read(host: str) -> offload.MacDiskShort | None:
+                self.assertTrue(recovery_lock.locked())
+                return read_recovery(host)
+
+            query = mock.Mock(side_effect=recover)
+            read_map = mock.Mock(side_effect=observe_read)
+            calls.attach_mock(read_map, "read_recovery")
+            recoveries = mock.Mock(wraps=server.mac_disk_recoveries, get=read_map)
+            with (mock.patch.object(server, "mac_recovery_lock", observe_lock()),
+                  mock.patch.object(server, "mac_disk_recoveries", recoveries),
+                  mock.patch.object(eligibility, "read_config", wraps=eligibility.read_config) as settings,
+                  mock.patch.object(offload, "probe_mac") as probe):
+                calls.attach_mock(settings, "settings")
+                calls.attach_mock(query, "query")
+                result = build_targets.mac_target_eligibility(
+                    target, self.root, "portable", "test", targets.ANY_ELIGIBLE_TARGET,
+                    answer="bad", request_disk_recovery=query)
         self.assertEqual(result, build_targets.MacDiskRecoveryPending(target, "disk", disk))
         self.assertEqual([call[0] for call in calls.mock_calls], step_names("macOS target eligibility", 6, 10))
         self.assertEqual(query.call_args.args[1], build_targets.MacDiskRecoveryQuery())

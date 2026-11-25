@@ -19,6 +19,7 @@ STEP_ONE_ORDER: dict[str, tuple[OrderStep, ...]] = {
         OrderStep(6, "directory"),
         OrderStep(7, "open_target_lock"),
         OrderStep(8, "lock_target"),
+        OrderStep(9, "block"),
         OrderStep(10, "inspect"),
         OrderStep(12, "replacement"),
         OrderStep(14, "lock"),
@@ -94,6 +95,7 @@ STEP_ONE_ORDER: dict[str, tuple[OrderStep, ...]] = {
     "GPU read_gpu_evidence": (
         OrderStep(2, "exclude"),
         OrderStep(3, "exclude"),
+        OrderStep(4, "paths"),
         OrderStep(5, "lock"),
     ),
     "GPU run_gpu_assignment": (
@@ -207,6 +209,7 @@ STEP_ONE_ORDER: dict[str, tuple[OrderStep, ...]] = {
         OrderStep(6, "read_timeout"),
         OrderStep(7, "ssh"),
         OrderStep(8, "flush_result"),
+        OrderStep(9, "read_result"),
         OrderStep(9, "read_disk"),
     ),
     "Interrupted Mac claim replacement sweep": (
@@ -223,6 +226,8 @@ STEP_ONE_ORDER: dict[str, tuple[OrderStep, ...]] = {
         OrderStep(4, "session"),
         OrderStep(6, "settings"),
         OrderStep(10, "query"),
+        OrderStep(10, "lock_recovery"),
+        OrderStep(10, "read_recovery"),
         OrderStep(12, "probe"),
         OrderStep(14, "backoff"),
         OrderStep(16, "write_backoff"),
@@ -293,8 +298,8 @@ STEP_ONE_ORDER: dict[str, tuple[OrderStep, ...]] = {
         OrderStep(5, "mirror_lock"),
         OrderStep(6, "scan"),
         OrderStep(8, "write_session"),
-        OrderStep(8, "publish"),
         OrderStep(9, "register"),
+        OrderStep(8, "publish"),
         OrderStep(9, "yield"),
         OrderStep(9, "clear"),
     ),

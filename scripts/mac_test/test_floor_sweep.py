@@ -18,7 +18,7 @@ from unittest import mock
 
 from scripts.mac_test import eligibility, offload
 from scripts.lib import conf
-from scripts.lib.step_one_order import step_names
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -68,7 +68,7 @@ class FloorSweepTests(unittest.TestCase):
         return offload.ensure_mac_disk_floor(self.controller, eligibility.read_config(self.settings), self.repository, self.before)
 
     @contextmanager
-    def watch_sweep_file(self, path: Path, events: list[str]) -> Generator[None]:
+    def watch_sweep_file(self, path: Path, events: list[str], *, record_read: bool = False) -> Generator[None]:
         flock = fcntl.flock
         with ExitStack() as patches:
             def lock_file(stream: TextIO, operation: int) -> None:
@@ -93,6 +93,21 @@ class FloorSweepTests(unittest.TestCase):
                         events.append("flush_result")
 
                 _ = patches.enter_context(mock.patch.object(stream, "flush", side_effect=flush_marker))
+                if record_read:
+                    read = stream.read
+                    seek = stream.seek
+
+                    def seek_offset(offset: int, whence: int = os.SEEK_SET) -> int:
+                        # The stream can flush its buffer during seek.
+                        with mock.patch.object(stream, "flush", flush):
+                            return seek(offset, whence)
+
+                    def read_result() -> str:
+                        events.append("read_result")
+                        return read()
+
+                    _ = patches.enter_context(mock.patch.object(stream, "seek", side_effect=seek_offset))
+                    _ = patches.enter_context(mock.patch.object(stream, "read", side_effect=read_result))
 
             with mock.patch.object(fcntl, "flock", side_effect=lock_file):
                 yield
@@ -157,7 +172,8 @@ class FloorSweepTests(unittest.TestCase):
               mock.patch.object(offload, "probe_mac", side_effect=recheck)):
             self.assertEqual(self.sweep(), offload.MacDiskReady(105))
         command.assert_called_once()
-        self.assertEqual(events, step_names("Mac disk sweep", 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(events, [step.name for step in STEP_ONE_ORDER["Mac disk sweep"]
+                                  if step.name != "read_result"])
 
     def test_sweep_replaces_the_marker_before_the_final_disk_read(self) -> None:
         """Mac disk sweep row 8."""
@@ -172,7 +188,7 @@ class FloorSweepTests(unittest.TestCase):
             events.append("read_disk")
             return offload.ProbeSnapshot(105, "fake-mac")
 
-        with (self.watch_sweep_file(path, events),
+        with (self.watch_sweep_file(path, events, record_read=True),
               mock.patch.object(self.controller, "capture",
                                return_value=offload.CommandOutput(1, "", "permission denied")),
               mock.patch.object(offload, "probe_mac", side_effect=recheck) as probe):

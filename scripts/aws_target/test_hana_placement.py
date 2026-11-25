@@ -191,11 +191,18 @@ class HanaPlacementTests(CostFixture):
                 self.fail('The target lock is free')
             return inspect()
 
+        read_block = mac_test.blocking_claim_block
+
+        def read_block_under_lock(state: claim_state.StatePaths, session: claim_state.SubmittingSession) -> mac_test.MacBlockState:
+            events.append("block")
+            return read_block(state, session)
+
         with (mock.patch.object(claim_state, 'locked', side_effect=observe_lock),
+              mock.patch.object(mac_test, 'blocking_claim_block', side_effect=read_block_under_lock),
               mock.patch.object(self.controller, 'inspect', side_effect=inspect_under_lock) as lifecycle):
             self.assertEqual(self.eligibility(), placement.AllowedHost())
         lifecycle.assert_called_once()
-        self.assertEqual(events, step_names("Hana read_evidence", 8, 10))
+        self.assertEqual(events, step_names("Hana read_evidence", 8, 9, 10))
         with claim_state.locked(paths.lock, wait=False):
             self.assertTrue(paths.lock.is_file())
 
@@ -965,9 +972,20 @@ with hana_command_lock(directory) as access:
     def test_assignment_switch_refusal_precedes_holder_validation(self) -> None:
         """Hana validate_assignment row 4."""
         text_setting(self.workload, 'enabled', 'off')
-        with mock.patch.object(process_start, 'process_start', wraps=process_start.process_start) as holder:
+        calls = mock.Mock()
+        with (mock.patch.object(target_config, 'configured_ssh_target',
+                               wraps=target_config.configured_ssh_target) as target,
+              mock.patch.object(target_config, 'read_execution_transport',
+                               wraps=target_config.read_execution_transport) as transport,
+              mock.patch.object(adapter, 'read_settings', wraps=adapter.read_settings) as workload,
+              mock.patch.object(store, 'host_name', wraps=store.host_name) as host,
+              mock.patch.object(process_start, 'process_start', wraps=process_start.process_start) as holder):
+            for name, spy in (('target', target), ('transport', transport), ('workload', workload), ('host', host)):
+                calls.attach_mock(spy, name)
             result = hana.validate_assignment(self.assignment, self.holder)
         self.assertEqual(result, hana.HanaClaimRefused('Hana is disabled'))
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("Hana validate_assignment", 1, 3))
+        host.assert_not_called()
         holder.assert_not_called()
 
     def test_assignment_scope_refusal_precedes_holder_validation(self) -> None:
@@ -1778,7 +1796,7 @@ with hana_command_lock(directory) as access:
 
     def test_recovery_saves_settled_phase_once_and_returns_terminal_result(self) -> None:
         """Hana recover_assigned_execution row 10."""
-        from scripts.aws_target import hana_execution, hana_protocol
+        from scripts.aws_target import controller_lock, hana_execution, hana_protocol
         from scripts.aws_target.test_hana_execution import HanaExecutionTests
 
         template = HanaExecutionTests().request
@@ -1796,7 +1814,21 @@ with hana_command_lock(directory) as access:
         _ = journal.write_text(json.dumps(record))
         before = self.controller.path.read_bytes()
         trace = mock.Mock()
+        lock_attempt = mock.Mock()
+        unlock_attempt = mock.Mock()
+        trace.attach_mock(lock_attempt, 'lock_attempt')
+        trace.attach_mock(unlock_attempt, 'unlock_attempt')
+
+        @contextmanager
+        def observe_lock(directory: Path, execution: str) -> Generator[None]:
+            self.assertEqual((directory, execution), (self.state, request.key.claim_id))
+            with controller_lock.control_lock(journal.with_suffix('.lock')):
+                lock_attempt()
+                yield
+            unlock_attempt()
+
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
+              mock.patch.object(hana_execution, '_journal_lock', side_effect=observe_lock),
               mock.patch.object(hana_execution, '_read_journal',
                                 wraps=getattr(hana_execution, '_read_journal')) as read,
               mock.patch.object(hana_execution, '_save_journal',
@@ -1805,14 +1837,14 @@ with hana_command_lock(directory) as access:
             trace.attach_mock(save, 'save')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
             self.assertEqual([call[0] for call in trace.mock_calls],
-                             step_names("Hana recover_assigned_execution", 7, 9, 10))
+                             step_names("Hana recover_assigned_execution", 7, 8, 9, 10))
             trace.reset_mock()
             replay = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         expected = hana_execution.HanaSettled(placement.PrelaunchRefused('fixture closure'),
                                              execution_identity.ExecutionNotStarted())
         self.assertEqual((result, replay), (expected, expected))
         save.assert_not_called()
-        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 7, 9))
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 7, 8, 9))
         self.assertEqual(journal.read_text(), json.dumps({**record, 'phase': 'settled'}, sort_keys=True) + '\n')
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -2029,13 +2061,15 @@ class HanaGpuPlacementTests(CostFixture):
         calls = mock.Mock()
         reason = 'This target requires --target hana-gpu'
         with (mock.patch.object(placement, 'FixedExclusion', wraps=placement.FixedExclusion) as fixed,
+              mock.patch.object(claim_state, 'state_paths', wraps=claim_state.state_paths) as resolve_paths,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
               mock.patch.object(mac_test, 'blocking_claim_block', wraps=mac_test.blocking_claim_block) as block):
             calls.attach_mock(fixed, 'exclude')
+            calls.attach_mock(resolve_paths, 'paths')
             calls.attach_mock(lock, 'lock')
             result = adapter.read_gpu_evidence(transport, key, request)
         self.assertEqual(result.eligibility, placement.FixedExclusion(reason))
-        self.assertEqual([call[0] for call in calls.mock_calls], step_names("GPU read_gpu_evidence", 3, 5))
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("GPU read_gpu_evidence", 3, 4, 5))
         fixed.assert_called_once_with(reason)
         lock.assert_called_once_with(paths.lock)
         block.assert_not_called()

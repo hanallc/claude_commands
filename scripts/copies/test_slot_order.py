@@ -167,6 +167,8 @@ class MirrorLeaseOrderTests(unittest.TestCase):
         """Mirror lease helpers row 8."""
         mark = copies.mark_mirror
         trace = mock.Mock()
+        register = mock.Mock(wraps=copies.COMMAND_LOCKS.set)
+        locks = mock.Mock(wraps=copies.COMMAND_LOCKS, set=register)
 
         def publish(tree: Path, owner: str, repo: str, session: str, **extra: object) -> None:
             self.assertTrue(tree.is_dir())
@@ -177,13 +179,15 @@ class MirrorLeaseOrderTests(unittest.TestCase):
         with (mock.patch.object(copies, "scan_mirror_processes",
                                 return_value=copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())) as scan,
               mock.patch.object(copies, "write_text_atomic", wraps=write_text_atomic) as write,
+              mock.patch.object(copies, "COMMAND_LOCKS", locks),
               mock.patch.object(copies, "mark_mirror", side_effect=publish) as setup):
-            for name, spy in (("scan", scan), ("write_session", write), ("publish", setup)):
+            for name, spy in (("scan", scan), ("write_session", write), ("register", register), ("publish", setup)):
                 trace.attach_mock(spy, name)
             copies.probe_remote_folder(str(self.tree))
         setup.assert_called_once_with(self.tree, "probe", "probe", "probe")
         self.assertTrue((self.tree / floor_claims.MIRROR_MARK).is_file())
-        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Mirror lease helpers", 6, 8))
+        self.assertEqual([call[0] for call in trace.mock_calls], [step.name for step in STEP_ONE_ORDER["Mirror lease helpers"]
+                          if step.name in ("scan", "write_session", "register", "publish")])
 
     def test_mirror_lease_clears_context_and_closes_descriptors_on_exit(self) -> None:
         """Mirror lease helpers row 9."""

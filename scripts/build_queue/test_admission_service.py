@@ -1963,9 +1963,11 @@ class LocalHoldPlacementTests(unittest.TestCase):
             events = mock.Mock()
             with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
                   mock.patch.object(eligibility, "repository_identity", return_value=eligibility.UNKNOWN_REPOSITORY) as identity,
+                  mock.patch.object(eligibility, "probe_settings", wraps=eligibility.probe_settings) as settings,
                   mock.patch.object(subprocess, "run") as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
-                for name, spy in (("backoff", backoff), ("identity", identity), ("ssh", ssh), ("write", write)):
+                for name, spy in (("backoff", backoff), ("identity", identity), ("settings", settings),
+                                  ("ssh", ssh), ("write", write)):
                     events.attach_mock(spy, name)
                 result = observe(request, destination, claim_path, record, "linux", configuration)
             self.assertEqual(result, execution_identity.ExecutionEvidenceUnavailable(
@@ -2485,16 +2487,28 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
                 return offload.ProbeSnapshot(80, "fixture-mac")
 
+            server = fixture.admission.server
+            request = server.host_requests[fixture.key]
+            paths = claim_state.state_paths("mac")
+            paths.claims.mkdir(parents=True, exist_ok=True)
+            mac_test.write_json(paths.claims / "held.json", {
+                "claim_id": "held", "episode": "other", "attempt": "attempt", "submitting_session": "",
+                "pid": request.owner.pid, "proc_start": request.owner.start_time,
+                "what": "fixture", "worktree": request.constraints.repository,
+                "since": "2026-11-01T12:00:00+00:00",
+            })
             trace = mock.Mock()
             with (mock.patch.object(offload, "probe_mac", side_effect=add_block) as probe,
-                  mock.patch.object(mac_test, "free_now", wraps=mac_test.free_now) as capacity):
+                  mock.patch.object(mac_test, "free_now", wraps=mac_test.free_now) as capacity,
+                  mock.patch.object(mac_test, "claim_blocks_scope", wraps=mac_test.claim_blocks_scope) as match):
                 trace.attach_mock(probe, "probe")
                 trace.attach_mock(capacity, "capacity")
-                seen = fixture.admission.server.read_provider_evidence(fixture.key)
+                trace.attach_mock(match, "match")
+                seen = server.read_provider_evidence(fixture.key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.TemporaryExclusion("blocked"))
             self.assertEqual([call[0] for call in trace.mock_calls], [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
-                              if step.row in (7, 10) and step.name in ('capacity', 'probe')])
+                              if step.row in (7, 10, 11) and step.name in ('capacity', 'probe', 'match')])
 
     def test_linux_scope_is_resolved_again_before_selecting_a_holder(self) -> None:
         """Admission provider dispatch row 11."""
