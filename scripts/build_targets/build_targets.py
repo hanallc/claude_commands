@@ -908,6 +908,8 @@ class SshTargetReading:
     battery: offload.HostBattery
     repository_keys: Mapping[PlacementRepository, SshRepositoryKey] = field(
         default_factory=dict[PlacementRepository, SshRepositoryKey])
+    guest_keys_by_git_dir: Mapping[str, SshRepositoryKey | None] = field(
+        default_factory=dict[str, SshRepositoryKey | None], kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1011,7 +1013,7 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
                         recover_mac_backoff: bool,
                         ) -> TargetReady | TargetUnavailable:
     from scripts.build_targets import mac_linux
-    from scripts.buildlog import store
+    from scripts.buildlog import repository, store
     from scripts.build_queue import placement
     from scripts.mac_test import eligibility, mac_test, offload
 
@@ -1038,12 +1040,17 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
     pools: dict[claim_state.ClaimScope, RepositoryPlaces] = {}
     setup_mirrors: set[eligibility.LegacyMirrorName] = set()
     repository_keys: dict[PlacementRepository, SshRepositoryKey] = {}
+    guest_keys_by_git_dir: dict[str, SshRepositoryKey | None] = {}
     for entry in repositories:
         key, identity = ssh_repository_facts(paths, kind, entry)
         repository_keys[entry] = key
+        scope = key.scope
+        if guest and isinstance(scope, claim_state.RepositoryScope) and scope.key:
+            common = repository.git_common_dir(str(entry.root))
+            if common is not None and guest_keys_by_git_dir.setdefault(common, key) != key:
+                guest_keys_by_git_dir[common] = None
         if key in readings:
             continue
-        scope = key.scope
         claims = mac_test.read_repository_claims(paths, scope, key.mirror_name, target=name, now=now, strict=True)
         if platform == "macos" and not guest and isinstance(identity, eligibility.KnownRepository):
             setup_mirrors.add(identity.legacy_mirror_name)
@@ -1145,7 +1152,8 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
             execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
                 host, record.get("instance_generation", ""), process.pid, process.start_time))
         executions.append((reference, execution))
-    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery, repository_keys)
+    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery, repository_keys,
+                                guest_keys_by_git_dir=guest_keys_by_git_dir)
     return TargetReady(now, host, {}, provider, tuple(adopted), tuple(cleanup), tuple(executions),
                        holder=holder, provider_diagnostic=diagnostic)
 
@@ -1176,7 +1184,9 @@ def _placement_repository_key(provider: SshTargetReading, entry: PlacementReposi
         return observed
     if provider.snapshot.paths.platform == "macos":
         if provider.kind is mac_test.MacClaimKind.GUEST and _legacy_guest_scope(entry.scope):
-            return None
+            # Linked worktrees share the Git directory that identifies the saved repository key.
+            common = repository.git_common_dir(str(entry.root))
+            return provider.guest_keys_by_git_dir.get(common) if common is not None else None
         return _mac_repository_key(entry.scope)
     return SshRepositoryKey(entry.scope, repository.repo_name(str(entry.root)) or "")
 

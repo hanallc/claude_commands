@@ -3913,7 +3913,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
         with (PlacementFixture() as fixture,
               mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker)):
-            fixture.configure(cloud_gate_slots=2)
+            fixture.configure(cloud_gate_slots=2, min_pass_gap_seconds=0.25)
             first = aws_gate_request(fixture)
             second = aws_gate_request(fixture)
             _ = mac_linux_fixture(fixture)
@@ -3924,8 +3924,10 @@ class CloudAdmissionTests(unittest.TestCase):
                 request = placement_request(fixture)
                 request = replace(request, constraints=replace(request.constraints, candidates=(guest,)))
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
-            for request in (first, second):
-                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+            peers = [fixture.connect(request) for request in (first, second)]
+            self.assertEqual([peer.replies() for peer in peers], [[], []])
+            self.assertEqual([item.request.episode for item in fixture.server.parked_placements],
+                             [first.episode, second.episode])
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
                                               "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
                 _ = read_aws_gate_evidence(fixture, first)
@@ -3940,7 +3942,14 @@ class CloudAdmissionTests(unittest.TestCase):
                       mock.patch.object(ledger.CostLedger, "bill_paths", autospec=True, side_effect=bill_paths) as bills,
                       mock.patch.object(ledger.CostLedger, "launches", autospec=True, side_effect=launches) as history,
                       mock.patch.object(Path, "open", autospec=True, side_effect=open_path) as opened):
-                    _ = fixture.run_pass()
+                    fixture.clock.advance(0.25)
+                    assigned, = peers[0].replies()
+                    waiting, = peers[1].replies()
+            assert isinstance(assigned, wire.Assignment), assigned
+            self.assertIsInstance(waiting, wire.PlacementWait)
+            assert isinstance(first.local, wire.LocalAdmissionContext)
+            binding = ledger.GateDispatchBinding.read(ledger.gate_dispatch_binding_path(Path(first.local.sidecar)))
+            self.assertEqual(binding.claim, placement.assigned_claim_reference(assigned.assignment))
             backoff.assert_called_once()
             spending.assert_called_once()
             self.assertEqual((settings.call_count, bills.call_count, history.call_count), (1, 1, 1))

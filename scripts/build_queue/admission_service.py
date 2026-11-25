@@ -5469,7 +5469,9 @@ class AdmissionServer:
                                 registry: Path) -> None:
         from scripts.build_targets.gate_targets import configured_scaler_gate
 
-        candidate = configured_scaler_gate(conf.read(registry), destination.target)
+        configuration = _provider_configuration()
+        candidate = configured_scaler_gate(configuration.read(registry), destination.target,
+                                           read_settings=configuration.read)
         if not isinstance(candidate.eligibility, placement.AllowedHost):
             raise ValueError(f"The AWS scaler is {candidate.eligibility.reason}")
         if (candidate.destination, candidate.settings) != (destination, self._placement_settings(request, destination)):

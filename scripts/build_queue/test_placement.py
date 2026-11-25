@@ -5348,6 +5348,43 @@ class OpenPlacesTests(unittest.TestCase):
         self.assertEqual(assignment_for(self.fixture, older).destination, native.destination)
         self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
 
+    def test_an_older_keyless_guest_checkout_uses_the_existing_repository_reading(self) -> None:
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        root = self.fixture.root / "claude"
+        checkout = self.fixture.root / "older-checkout"
+        _ = subprocess.run(["git", "init", "-q", str(root)],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        for args in (
+            ("remote", "add", "origin", "https://fixture.invalid/claude"),
+            ("-c", "user.name=Fixture", "-c", "user.email=fixture@fixture.invalid",
+             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture"),
+            ("worktree", "add", "--detach", str(checkout)),
+        ):
+            _ = subprocess.run(["git", "-C", str(root), *args],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        target = target_config.SshTarget("mac-linux", "linux", self.fixture.root / "mac_linux.conf")
+        guest = build_targets.fixed_mac_linux_candidate(target, build_targets.CONFIGURED_PROVIDER_SETTINGS,
+            root, "run", (), build_targets.AnyTarget())
+        self.assertEqual(guest.destination.scope, RepositoryScope("claude", "https://fixture.invalid/claude"))
+        younger = self.request(guest, age=30)
+        younger = replace(younger, constraints=replace(younger.constraints, repository=str(root)))
+        _ = self.queue(younger)
+        worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(younger, guest.destination)]
+        assert isinstance(worker, ManualTargetWorker)
+        with mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()):
+            _ = worker.probe_next()
+        keyless = mac_linux_candidate()
+        older = self.request(keyless, age=60)
+        older = replace(older, constraints=replace(older.constraints, repository=str(checkout)))
+        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands:
+            reply, = self.fixture.server.handle_request(older)
+        git_commands = [call for call in commands.call_args_list if cast(Sequence[str], call.args[0])[0] == "git"]
+        self.assertEqual(git_commands, [])
+        assert isinstance(reply, wire.Assignment), reply
+        self.assertEqual(reply.assignment.destination, keyless.destination)
+        self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
+
     def test_guest_waiters_resolve_each_checkout_once_per_pass(self) -> None:
         self.apply_mirror_filter = True
         self.fixture.server.target_probe = self.fixture.server.read_provider_target
