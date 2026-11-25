@@ -1312,7 +1312,83 @@ class ScalerPlacementReading:
 @dataclass(frozen=True)
 class GuestScopeRequest:
     episode: str
-    repository: build_targets.PlacementRepository
+    root: Path
+
+
+@dataclass(frozen=True)
+class GuestScopeUnavailable:
+    """Git did not resolve the repository on this attempt."""
+
+
+class GuestScopeWorker:
+    """Resolve guest repositories independently of provider readings."""
+
+    def __init__(self, wake: int, interval: float) -> None:
+        self.wake = wake
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.requested = threading.Event()
+        self.stopped = threading.Event()
+        self.requests: frozenset[GuestScopeRequest] = frozenset()
+        self.results: dict[GuestScopeRequest, RepositoryScope | GuestScopeUnavailable] = {}
+        self.thread = threading.Thread(target=self._read, name="placement-guest-scopes", daemon=True)
+        self.thread.start()
+
+    def update(self, requests: frozenset[GuestScopeRequest]) -> dict[GuestScopeRequest, RepositoryScope | GuestScopeUnavailable]:
+        with self.lock:
+            if self.requests != requests:
+                self.requests = requests
+                self.results = {request: result for request, result in self.results.items() if request in requests}
+                self.requested.set()
+            return self.results.copy()
+
+    def _read(self) -> None:
+        delay: float | None = None
+        while not self.stopped.is_set():
+            _ = self.requested.wait(delay)
+            self.requested.clear()
+            delay = self.interval if self.probe_once() else None
+
+    @staticmethod
+    def _resolve(root: Path) -> RepositoryScope | GuestScopeUnavailable:
+        from scripts.mac_test.claim_state import mac_repository_identity
+
+        try:
+            identity = mac_repository_identity(str(root))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return GuestScopeUnavailable()
+        if isinstance(identity, MacMirrorIdentity):
+            return RepositoryScope(identity.mirror_name, identity.key)
+        return GuestScopeUnavailable()
+
+    def probe_once(self) -> bool:
+        with self.lock:
+            pending = tuple(request for request in self.requests
+                            if not isinstance(self.results.get(request), RepositoryScope))
+        if not pending or self.stopped.is_set():
+            return False
+        scopes: dict[Path, RepositoryScope | GuestScopeUnavailable] = {}
+        for root in sorted({request.root for request in pending}):
+            if self.stopped.is_set():
+                return False
+            scopes[root] = self._resolve(root)
+        with self.lock:
+            if self.stopped.is_set():
+                return False
+            changed = False
+            for request in pending:
+                result = scopes[request.root]
+                if request in self.requests and self.results.get(request) != result:
+                    self.results[request] = result
+                    changed = True
+            if changed:
+                os.eventfd_write(self.wake, 1)
+        return True
+
+    def close(self) -> None:
+        with self.lock:
+            self.stopped.set()
+        self.requested.set()
 
 
 @dataclass(frozen=True)
@@ -1320,7 +1396,6 @@ class TargetReadingPlan:
     key: placement.TargetReadingKey
     repositories: tuple[build_targets.PlacementRepository, ...]
     claim_snapshots: dict[Path, mac_test.ClaimSnapshot] = field(default_factory=dict, compare=False, repr=False)
-    unresolved_guests: tuple[GuestScopeRequest, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1343,7 +1418,6 @@ class TargetObservation:
     plan: TargetReadingPlan
     observed_at: float
     value: build_targets.TargetReading | ScalerPlacementReading | MissingTargetReading | placement.FixedExclusion
-    guest_scopes: dict[GuestScopeRequest, RepositoryScope] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1482,45 +1556,20 @@ class TargetReadingWorker:
             elif not self.probe_once():
                 return
 
-    @staticmethod
-    def _resolve_guest_scopes(plan: TargetReadingPlan, previous: TargetObservation | None
-                              ) -> dict[GuestScopeRequest, RepositoryScope]:
-        from scripts.mac_test.claim_state import mac_repository_identity
-
-        scopes: dict[GuestScopeRequest, RepositoryScope] = {}
-        for request in plan.unresolved_guests:
-            saved = previous.guest_scopes.get(request) if previous is not None else None
-            if saved is not None:
-                scopes[request] = saved
-                continue
-            identity = mac_repository_identity(str(request.repository.root))
-            if isinstance(identity, MacMirrorIdentity):
-                scopes[request] = RepositoryScope(identity.mirror_name, identity.key)
-        return scopes
-
     def probe_once(self) -> bool:
         """Publish only a reading for the current plan and the current attempts."""
         with self.lock:
             plans = self.plans
-            previous = self.observations
             generation = self.refresh_generation
             dispatches = tuple(self.dispatch_probes.items())
         claims: dict[Path, mac_test.ClaimSnapshot] = {}
         readings: dict[placement.TargetReadingKey, TargetObservation] = {}
         for plan in plans:
-            scopes: dict[GuestScopeRequest, RepositoryScope] = {}
             try:
-                probe_plan = replace(plan, claim_snapshots=claims)
-                if plan.unresolved_guests:
-                    scopes = self._resolve_guest_scopes(plan, previous.get(plan.key))
-                    unresolved = {request.repository for request in plan.unresolved_guests}
-                    repositories = {entry for entry in plan.repositories if entry not in unresolved}
-                    repositories.update(replace(request.repository, scope=scope) for request, scope in scopes.items())
-                    probe_plan = replace(probe_plan, repositories=tuple(sorted(repositories, key=repr)))
-                reading = self.probe(probe_plan)
+                reading = self.probe(replace(plan, claim_snapshots=claims))
             except Exception as error:
                 reading = TargetObservation(plan, self.clock.now(), MissingTargetReading(str(error)))
-            readings[plan.key] = replace(reading, plan=plan, guest_scopes=scopes)
+            readings[plan.key] = replace(reading, plan=plan)
         reports: list[tuple[str, DispatchEvidenceProbe, DispatchEvidence]] = []
         for attempt, probe in dispatches:
             try:
@@ -2150,6 +2199,7 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.guest_repository_scopes: dict[str, ClaimScope] = {}
+        self.guest_scope_worker: GuestScopeWorker | None = None
         self.placement_request_digests: dict[str, bytes] = {}
         self.input_event_count: int = 0
         self.pending_coordinators: dict[placement.SubmittingOwner, PendingCoordinatorEvidence] = {}
@@ -4566,29 +4616,35 @@ class AdmissionServer:
                     except (OSError, ValueError) as error:
                         snapshots[key] = MissingTargetReading(str(error))
                         continue
-                scope = self._reading_destination(request, destination).scope
-                entry = PlacementRepository(Path(request.constraints.repository), scope)
-                plans.setdefault(key, set()).add(entry)
-                if (_keyless_guest(destination) and request.episode not in self.guest_repository_scopes
-                        and isinstance(candidate.eligibility, placement.AllowedHost)):
-                    pending_scopes.setdefault(key, set()).add(GuestScopeRequest(request.episode, entry))
+                root = Path(request.constraints.repository)
+                repositories = plans.setdefault(key, set())
+                if _keyless_guest(destination) and request.episode not in self.guest_repository_scopes:
+                    if isinstance(candidate.eligibility, placement.AllowedHost):
+                        pending_scopes.setdefault(key, set()).add(GuestScopeRequest(request.episode, root))
+                else:
+                    scope = self._reading_destination(request, destination).scope
+                    repositories.add(PlacementRepository(root, scope))
+        pending = frozenset(request for requests in pending_scopes.values() for request in requests)
+        if pending and self.guest_scope_worker is None:
+            self.guest_scope_worker = GuestScopeWorker(self.reading_events, self._waiting_pass_interval())
+        results = self.guest_scope_worker.update(pending) if self.guest_scope_worker is not None else {}
+        placement_pass.unread_guest_scopes.update(request.episode for request in pending - results.keys())
+        for request, result in results.items():
+            if isinstance(result, RepositoryScope):
+                self.guest_repository_scopes[request.episode] = result
         grouped: dict[TargetReadingWorker, list[TargetReadingPlan]] = {}
         for key, repositories in plans.items():
-            plan = TargetReadingPlan(key, tuple(sorted(repositories, key=repr)),
-                unresolved_guests=tuple(sorted(pending_scopes.get(key, ()), key=repr)))
+            for request in pending_scopes.get(key, ()):
+                if isinstance(scope := results.get(request), RepositoryScope):
+                    repositories.add(PlacementRepository(request.root, scope))
+            plan = TargetReadingPlan(key, tuple(sorted(repositories, key=repr)))
             worker = self._target_worker(key)
             grouped.setdefault(worker, []).append(plan)
         for worker, target_plans in grouped.items():
             target_plans.sort(key=lambda plan: (plan.key.target, plan.key.host, repr(plan.key.settings)))
             worker.update(tuple(target_plans))
             for plan in target_plans:
-                observation = worker.latest(plan.key)
-                snapshots[plan.key] = observation
-                for pending in plan.unresolved_guests:
-                    if not isinstance(observation, TargetObservation) or pending not in observation.plan.unresolved_guests:
-                        placement_pass.unread_guest_scopes.add(pending.episode)
-                    elif (scope := observation.guest_scopes.get(pending)) is not None:
-                        self.guest_repository_scopes[pending.episode] = scope
+                snapshots[plan.key] = worker.latest(plan.key)
         with self.mac_recovery_lock:
             retained = set(self.dispatch_workers.values())
             for group, worker in tuple(self.reading_groups.items()):
@@ -5810,6 +5866,8 @@ class AdmissionServer:
                         policy: records.AdmissionPolicy,
                         remote_start_hold_seconds: int) -> records.QueueInputs:
         """Keep pending remote starts in the local order until their holds end."""
+        from scripts.build_targets.mac_linux import GUEST_CLAIM_TARGET
+
         if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
             return inputs
         owners = {records.waiter_owner(self._placement_row(request)): request
@@ -5843,6 +5901,7 @@ class AdmissionServer:
         guest_taken = any(is_mac_linux_guest(self.assignments[key].assignment.destination)
                           for key in self.current_assignments.values())
         unread_guest_scopes = _PASS_PLACEMENT.get().unread_guest_scopes
+        guest_pool = target_config.ssh_target_state_directory(GUEST_CLAIM_TARGET) if unread_guest_scopes else None
         earlier_guest_needs_scope = False
         for _, row in ordered:
             owner = records.waiter_owner(row)
@@ -5852,6 +5911,7 @@ class AdmissionServer:
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
+            needs_guest_scope = False
             for candidate in self._placement_match(request).candidates:
                 destination = candidate.destination
                 if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
@@ -5864,7 +5924,7 @@ class AdmissionServer:
                     # Keep the older request's rank while its first scope lookup runs.
                     if (_keyless_guest(destination) and request.episode in unread_guest_scopes
                             and isinstance(candidate.eligibility, placement.EvidenceNeeded)):
-                        earlier_guest_needs_scope = True
+                        needs_guest_scope = True
                     continue
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     if candidate.destination in held_copy_destinations:
@@ -5889,17 +5949,16 @@ class AdmissionServer:
                         self._exclude_pass_destination(request, destination, spending)
                         continue
                 else:
-                    if is_mac_linux_guest(destination):
-                        if guest_taken:
-                            self._exclude_pass_destination(request, destination, placement.TemporaryExclusion("busy"))
-                            continue
-                        if earlier_guest_needs_scope:
-                            self._exclude_pass_destination(request, destination,
-                                placement.EvidenceNeeded("an earlier guest request needs its repository scope"))
-                            continue
+                    if guest_taken and is_mac_linux_guest(destination):
+                        self._exclude_pass_destination(request, destination, placement.TemporaryExclusion("busy"))
+                        continue
                     place = self._remote_place(request, destination)
                     if isinstance(place, RemotePlaceUnavailable):
                         self._exclude_pass_destination(request, destination, placement.EvidenceNeeded(place.reason))
+                        continue
+                    if earlier_guest_needs_scope and (is_mac_linux_guest(destination) or place.directory == guest_pool):
+                        self._exclude_pass_destination(request, destination,
+                            placement.EvidenceNeeded("an earlier guest request needs its repository scope"))
                         continue
                     # The provider checks claims. Count assignments that it cannot see yet.
                     if any(place.overlaps(other) for other in taken):
@@ -5930,6 +5989,8 @@ class AdmissionServer:
                         self._release_unclaimed_remote_slots(request)
                     removed.add(owner)
                 break
+            else:
+                earlier_guest_needs_scope |= needs_guest_scope
         local_order = (inputs.waiter_orders.keys() | pending_remote_starts) - removed
         named = {owner: candidates for owner, request in owners.items()
                  if self._placement_waiting(request) and (candidates := self._placement_candidate_reading(request))}
@@ -7735,6 +7796,8 @@ class AdmissionServer:
         self.stopped = True
         for worker in self.reading_groups.values():
             worker.close()
+        if self.guest_scope_worker is not None:
+            self.guest_scope_worker.close()
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         os.close(self.reading_events)
