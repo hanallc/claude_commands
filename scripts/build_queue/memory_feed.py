@@ -710,23 +710,29 @@ def ci_target_notes(machine: str) -> TargetNotes:
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": ""}
 
 
+def _guest_repository_unknown(candidate: placement.CandidateEligibility) -> bool:
+    return (candidate.destination.target == MAC_LINUX_TARGET
+            and candidate.eligibility == placement.FixedExclusion("repository unknown"))
+
+
 def gate_placement_notes(step: admission_records.WaitingStep | admission_records.RunningStep) -> TargetNotes | None:
-    """Use the placement candidates for a route that can place the step in the Mac Linux guest."""
-    # Older queue readings have no placement candidates.
+    """Read the candidate targets and the guest exclusion reason."""
     recorded: object = getattr(step, "placement_candidates", ())
     if not isinstance(recorded, tuple):
         return None
-    # The service never places a step on a fixed exclusion, so the page does not name it.
     candidates = tuple(row for row in cast(tuple[object, ...], recorded)
-                       if isinstance(row, placement.CandidateEligibility)
-                       and not isinstance(row.eligibility, placement.FixedExclusion))
-    guest = tuple(candidate.eligibility for candidate in candidates if candidate.destination.target == MAC_LINUX_TARGET)
+                       if isinstance(row, placement.CandidateEligibility))
+    guest = tuple(candidate.eligibility for candidate in candidates
+                  if candidate.destination.target == MAC_LINUX_TARGET
+                  and (not isinstance(candidate.eligibility, placement.FixedExclusion)
+                       or _guest_repository_unknown(candidate)))
     if not guest:
         return None
     reason = ""
     if not any(isinstance(state, placement.AllowedHost) for state in guest):
         reason = next((state.reason for state in guest if not isinstance(state, placement.AllowedHost)), "")
-    named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates)))
+    named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates
+        if not isinstance(candidate.eligibility, placement.FixedExclusion))))
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": "",
             "because": f"{MAC_LINUX_TARGET}: {reason}" if reason else ""}
 
@@ -3660,10 +3666,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
         target_text = " or ".join(targets)
-        pinned_off = next((state.reason for candidate in waiter.placement_candidates
-                           if candidate.eligibility == (state := placement.pinned_target_off(candidate.destination.target))), "")
-        if pinned_off:
-            reason = pinned_off
+        pinned_wait = next((state.reason for candidate in waiter.placement_candidates
+                            if candidate.eligibility == (state := placement.pinned_target_off(candidate.destination.target))), "")
+        unknown_guest = any(_guest_repository_unknown(candidate) for candidate in waiter.placement_candidates)
+        if unknown_guest and waiter.route == target_config.PinnedTarget(MAC_LINUX_TARGET):
+            pinned_wait = f"waits: pinned to {MAC_LINUX_TARGET}, repository unknown"
+        if pinned_wait:
+            reason = pinned_wait
         elif isinstance(cause, admission_records.NatedevHeld):
             reason = reason_phrase(waiter.reason, waiting)
         elif targets:
@@ -3700,9 +3709,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiting_position += 1
         if isinstance(named, NoNamedStep):
             continue
-        notes: TargetNotes = (NO_TARGET_NOTES if pinned_off else
+        notes: TargetNotes = (NO_TARGET_NOTES if pinned_wait else
             {"runs_on": target_text, "targets": list(targets), "mac_text": ""} if targets else
             ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
+        if unknown_guest:
+            notes = {**notes, "because": f"{MAC_LINUX_TARGET}: repository unknown"}
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         **move_fields(move, members, zone),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
@@ -3710,11 +3721,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
-                        "fits": not pinned_off and not targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "fits": not pinned_wait and not targets and not isinstance(cause, admission_records.NatedevHeld)
                                 and need <= captured.signed_room, "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if pinned_off or targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "why": "target" if pinned_wait or targets and not isinstance(cause, admission_records.NatedevHeld)
                                 else wait_why(waiter.reason),
                         **local_call_notes(waiter),
                         **notes,

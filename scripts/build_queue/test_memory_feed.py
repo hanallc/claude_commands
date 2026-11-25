@@ -838,12 +838,13 @@ process.stdout.write($("leftover-rows").innerHTML);
     def gate_wait_page(self, guest: placement.HostEligibility) -> memory_feed.MemoryPage:
         return self.placement_wait_page("/fixture/claude_commands", gate_candidates(guest))
 
-    def placement_wait_page(self, folder: str,
-                            candidates: tuple[placement.CandidateEligibility, ...]) -> memory_feed.MemoryPage:
+    def placement_wait_page(self, folder: str, candidates: tuple[placement.CandidateEligibility, ...], *,
+                            route: target_config.StepRoute = admission_records.DIRECT_CARGO,
+                            targets: tuple[str, ...] = ()) -> memory_feed.MemoryPage:
         base = captured_reading()
         waiter = GatePlacementWaiter(8100, "gate-session", "fixture gate", "gate", folder,
             base.explanation.now - 30, admission_records.GIB, admission_records.NeedsMemory(),
-            job=StepJob("gate"), placement_candidates=candidates)
+            job=StepJob("gate"), route=route, placement_candidates=candidates, placement_targets=targets)
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(base, view=replace(base.view, waiting=(waiter,))))):
             return memory_feed.reading()
 
@@ -882,6 +883,30 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(row["reason"], "waits: pinned to mac-linux, which is off")
         self.assertEqual(row.get("why"), "target")
         self.assertEqual(row.get("targets"), [])
+
+    def test_guest_repository_unknown_appears_in_the_wait_row_tooltip(self) -> None:
+        candidates = gate_candidates(placement.FixedExclusion("repository unknown"))
+        for targets in ((), ("hana-aws",)):
+            with self.subTest(targets=targets):
+                page = self.placement_wait_page("/fixture/claude_commands", candidates, targets=targets)
+                row, = page["waiters"]
+                self.assertEqual(row.get("because"), "mac-linux: repository unknown")
+                self.assertEqual(row.get("targets"), list(targets or ("natedev", "hana-aws")))
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                tips, _ = self.render_assignment_table(payload)
+                self.assertIn("mac-linux: repository unknown", "\n".join(tips["waiters"][0]))
+
+    def test_pinned_guest_repository_unknown_is_a_target_wait(self) -> None:
+        guest = tuple(candidate for candidate in gate_candidates(placement.FixedExclusion("repository unknown"))
+                      if candidate.destination.target == "mac-linux")
+        row, = self.placement_wait_page("/fixture/claude_commands", guest,
+                                        route=target_config.PinnedTarget("mac-linux"))["waiters"]
+        self.assertIn("repository unknown", row["reason"])
+        self.assertEqual(row.get("because"), "mac-linux: repository unknown")
+        self.assertEqual(row.get("why"), "target")
+        self.assertEqual(row.get("targets"), [])
+        assert "fits" in row
+        self.assertFalse(row["fits"])
 
     def test_gate_wait_row_shows_the_recorded_mac_linux_exclusion(self) -> None:
         for guest in (placement.TemporaryExclusion("backoff until 15:30 EST"),

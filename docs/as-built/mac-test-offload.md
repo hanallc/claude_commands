@@ -31,6 +31,9 @@ It uses one placement reading for the target, host, and effective settings.
 The reading includes the disk floor, battery, reachability, mirror setup, and claim records.
 Battery power permits tests.
 The queue checks each run's package, repository, pin, and session against the reading.
+The client resolves the guest repository key when it builds the request.
+If the key is unavailable, the guest candidate has the fixed exclusion `repository unknown`.
+The service does not run Git to resolve a guest repository.
 The mirror timer uses the repository name for each target, including mac-linux.
 Native Mac and mac-linux share the repository claim limit.
 An assignment on either target reduces that limit for both during the pass.

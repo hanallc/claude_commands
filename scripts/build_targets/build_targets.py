@@ -549,7 +549,9 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
                 identity = claim_state.mac_repository_identity(str(repo_root))
                 if isinstance(identity, claim_state.MacMirrorIdentity):
                     scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)
-                policy = placement.AllowedHost()
+                    policy = placement.AllowedHost()
+                else:
+                    policy = placement.FixedExclusion("repository unknown")
             else:
                 policy = placement.FixedExclusion("repo")
         except build_folders.InvalidFolderForm:

@@ -207,6 +207,11 @@ Saved disk exclusions remain diagnostic evidence.
 `SourceKeyKnown` carries an available source key.
 `SourceKeyUnavailable` preserves the existing copy path when neither source key is available.
 An unavailable key permits placement and sends no source key with the copy.
+The client sends the service a repository scope with a key for the Mac Linux guest.
+The service excludes a guest candidate with no key, including candidates in saved requests.
+The exclusion reason is `repository unknown`.
+Other targets can take the run.
+A run pinned to the guest waits with this reason and leaves other runs free to start.
 `PlacementWait` carries the original queue time, position and candidate eligibility.
 `wait_for_placement` polls after each configured waiting interval, which is one second by default.
 The timer controls polling even when the queue, view, hold, or release files change.
