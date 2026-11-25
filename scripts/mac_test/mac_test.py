@@ -2849,6 +2849,11 @@ def free_now(
     Mirror runs can replace a test copy and take over a kept claim for cleanup.
     Guest runs skip the mirror checks.
     """
+    from scripts.mac_test import eligibility
+    from scripts.buildlog import repository
+
+    # Load these dependencies before the switch and backoff checks.
+    _ = (eligibility, repository)
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
     target = _check_free_now_target(paths, settings, configuration, guest=guest,
                                    recover_mac_backoff=recover_mac_backoff)

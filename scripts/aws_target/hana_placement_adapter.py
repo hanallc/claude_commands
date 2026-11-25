@@ -1,7 +1,6 @@
 """Implement Hana placement behind the guest-safe boundary types."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
@@ -19,6 +18,7 @@ from scripts.aws_target.hana_placement import (
 from scripts.build_queue import execution_identity
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal, ReadOnly, TypedDict
     from scripts.aws_target import hana_box as box
     from scripts.aws_target.hana_execution import HanaSettlement
     from scripts.aws_target.hana_placement import HanaEvidenceRequest
@@ -26,6 +26,24 @@ if TYPE_CHECKING:
     from scripts.build_targets.target_config import SshTarget
     from scripts.lib import conf
     from scripts.mac_test import claim_state
+
+    class HanaTargetClaims(TypedDict):
+        outcome: ReadOnly[Literal['claims']]
+        controller: ReadOnly[box.HanaController]
+        lifecycle: ReadOnly[box.HanaLifecycleEvidence]
+        claims: ReadOnly[tuple[claim_state.HeldClaim, ...]]
+        run_block: ReadOnly[claim_state.MacBlockState]
+
+    class HanaTargetReadFailure(TypedDict):
+        outcome: ReadOnly[Literal['unavailable']]
+        observed_at: ReadOnly[float]
+        reason: ReadOnly[str]
+
+    class HanaGpuTargetClaims(TypedDict):
+        paths: ReadOnly[claim_state.StatePaths]
+        adopted: ReadOnly[tuple[placement.AdoptedProviderClaim, ...]]
+        cleanup: ReadOnly[tuple[placement.RetainedCleanupClaim, ...]]
+
 
 def read_execution_transport(target: SshTarget) -> ExecutionTransport:
     """Select the configured transport before reading SSH settings."""
@@ -400,20 +418,6 @@ def check_hana_request(
     return policy
 
 
-@dataclass(frozen=True)
-class HanaTargetClaims:
-    controller: box.HanaController
-    lifecycle: box.HanaLifecycleEvidence
-    claims: tuple[claim_state.HeldClaim, ...]
-    run_block: claim_state.MacBlockState
-
-
-@dataclass(frozen=True)
-class HanaTargetReadFailure:
-    observed_at: float
-    reason: str
-
-
 def read_hana_target(
     target: str, transport: HanaControlTransport, session: claim_state.SubmittingSession, now: float,
 ) -> HanaTargetClaims | placement.TemporaryExclusion | HanaTargetReadFailure:
@@ -441,7 +445,7 @@ def read_hana_target(
         if isinstance(snapshot, HanaUnprovisioned):
             return placement.TemporaryExclusion('unprovisioned')
         if isinstance(snapshot, HanaLifecycleUnavailable):
-            return HanaTargetReadFailure(snapshot.observed_at, snapshot.reason)
+            return {'outcome': 'unavailable', 'observed_at': snapshot.observed_at, 'reason': snapshot.reason}
         held: list[claim_state.HeldClaim] = []
         for claim in claim_state.read_claims(paths):
             record = claim.record
@@ -472,13 +476,15 @@ def read_hana_target(
                         if attached:
                             refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()
                             if not isinstance(refreshed, box.HanaLifecycleEvidence):
-                                return HanaTargetReadFailure(now, 'The Hana lifecycle evidence is unavailable')
+                                return {'outcome': 'unavailable', 'observed_at': now,
+                                        'reason': 'The Hana lifecycle evidence is unavailable'}
                             snapshot = refreshed
                         continue
             held.append(claim)
         if resources_held:
             return placement.TemporaryExclusion('blocked' if blocked else 'busy')
-    return HanaTargetClaims(controller, snapshot, tuple(held), run_block)
+    return {'outcome': 'claims', 'controller': controller, 'lifecycle': snapshot,
+            'claims': tuple(held), 'run_block': run_block}
 
 
 def check_hana_target_claims(
@@ -494,7 +500,7 @@ def check_hana_target_claims(
     from scripts.mac_test import mac_test
 
     target_name = key.destination.target
-    controller, snapshot, held = reading.controller, reading.lifecycle, reading.claims
+    controller, snapshot, held = reading['controller'], reading['lifecycle'], reading['claims']
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     executions: list[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence]] = []
@@ -526,7 +532,7 @@ def check_hana_target_claims(
     eligibility: placement.HostEligibility = placement.AllowedHost()
     if not controller.image_is_current(snapshot.deployment, workload=workload):
         eligibility = placement.FixedExclusion(placement.HANA_IMAGE_STALE)
-    elif not isinstance(reading.run_block, mac_test.NoMacBlock):
+    elif not isinstance(reading['run_block'], mac_test.NoMacBlock):
         eligibility = placement.TemporaryExclusion('blocked')
     elif (held or snapshot.claims) and not own_claim:
         eligibility = placement.TemporaryExclusion('busy')
@@ -550,19 +556,27 @@ def check_hana_target_claims(
 def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, *,
                   transport: HanaControlTransport, workload: conf.ConfigRead) -> placement.HostEvidence:
     """Check the run, read the target, and project the result for the run."""
+    from functools import partial
     import time
+    from scripts.aws_target import hana_box, hana_spend, ledger
+    from scripts.aws_target import hana_execution
     from scripts.build_queue import placement
+    from scripts.mac_test import claim_state, mac_test
+    from scripts.build_hold import owning_session
+    from scripts.buildlog import store
 
+    # Load these dependencies before the clock and early refusals.
+    _ = (partial, hana_box, hana_spend, ledger, hana_execution, claim_state, mac_test, owning_session, store)
     now = time.time()
     target = key.destination.target
     policy = check_hana_request(request, workload)
     if isinstance(policy, placement.FixedExclusion):
         return placement.FreshHostEvidence(key, now, '', policy)
     reading = read_hana_target(target, transport, key.session, now)
-    if isinstance(reading, HanaTargetReadFailure):
-        return placement.HostEvidenceUnavailable(key, reading.observed_at, reading.reason)
     if isinstance(reading, placement.TemporaryExclusion):
         return placement.FreshHostEvidence(key, now, '', reading)
+    if reading['outcome'] == 'unavailable':
+        return placement.HostEvidenceUnavailable(key, reading['observed_at'], reading['reason'])
     return check_hana_target_claims(key, request, transport, workload, reading)
 
 
@@ -651,13 +665,6 @@ def check_gpu_request(
     return policy
 
 
-@dataclass(frozen=True)
-class HanaGpuTargetClaims:
-    paths: claim_state.StatePaths
-    adopted: tuple[placement.AdoptedProviderClaim, ...]
-    cleanup: tuple[placement.RetainedCleanupClaim, ...]
-
-
 def read_gpu_target(target: str) -> HanaGpuTargetClaims:
     """Read claims and retain any claim with pending cleanup."""
     from scripts.aws_target import gpu_size_trial
@@ -689,7 +696,7 @@ def read_gpu_target(target: str) -> HanaGpuTargetClaims:
                     placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']),
                     OwningSession(sid) if sid else NoOwningSession(), record['remote_host'],
                     record.get('instance_generation', '')))
-    return HanaGpuTargetClaims(paths, tuple(adopted), tuple(cleanup))
+    return {'paths': paths, 'adopted': tuple(adopted), 'cleanup': tuple(cleanup)}
 
 
 def check_gpu_target_claims(
@@ -703,18 +710,28 @@ def check_gpu_target_claims(
 
     eligibility: placement.HostEligibility = policy
     if isinstance(policy, placement.AllowedHost):
-        block = mac_test.blocking_claim_block(reading.paths, request.constraints.session)
+        block = mac_test.blocking_claim_block(reading['paths'], request.constraints.session)
         if not isinstance(block, mac_test.NoMacBlock):
             eligibility = placement.TemporaryExclusion('blocked')
-        elif reading.cleanup or any(claim.reference.episode != request.episode for claim in reading.adopted):
+        elif reading['cleanup'] or any(claim.reference.episode != request.episode for claim in reading['adopted']):
             eligibility = placement.TemporaryExclusion('busy')
-    return placement.FreshHostEvidence(key, time.time(), generation, eligibility, reading.adopted, reading.cleanup)
+    return placement.FreshHostEvidence(key, time.time(), generation, eligibility, reading['adopted'], reading['cleanup'])
 
 
 def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvidenceKey,
                       request: HanaEvidenceRequest, *, configuration: conf.ConfigRead | None = None
                       ) -> placement.FreshHostEvidence:
     """Publish adopted claims and retain claims that still need cleanup."""
+    import time
+    from scripts.aws_target import gpu_size_trial
+    from scripts.build_hold import owning_session
+    from scripts.build_queue import placement
+    from scripts.buildlog import store
+    from scripts.lib import process_start
+    from scripts.mac_test import claim_state, eligibility, mac_test
+
+    # Load these dependencies before the repository and selection checks.
+    _ = (time, gpu_size_trial, owning_session, placement, store, process_start, claim_state, eligibility, mac_test)
     policy = check_gpu_request(transport, key, request, configuration)
     generation = gpu_command_generation(key.command)
     reading = read_gpu_target(key.destination.target)
