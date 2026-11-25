@@ -2027,9 +2027,11 @@ function doneText(row) {
     : progress.total > 0 && recorded(progress.done) ? 100 * progress.done / progress.total : null;
   return recorded(percent) ? formatPercent(percent, progress.done === progress.total) : "—";
 }
-function ownerFields(row) {
-  const showrunner = ownerText(row.showrunner);
-  const fields = [staffField('Showrunner', [showrunner], 'showrunner')];
+function ownerFields(row, baseUnit = '') {
+  const override = row.tooltip_owner_override;
+  const showrunner = override?.showrunner || ownerText(row.showrunner);
+  const unit = override?.unit ?? row.tooltip_unit ?? (baseUnit && baseUnit !== '—' ? baseUnit : row.title?.unit);
+  const fields = [staffField('Showrunner', [showrunner || (unit && unit !== '—' ? 'unknown' : '')], 'showrunner')];
   if (row.runner === 'worker') fields.push(staffField('Worker', [ownerText(row.worker)], 'worker'));
   if (row.caller) fields.push(field('Caller', row.caller));
   return fields.filter(row => row.value);
@@ -2043,6 +2045,11 @@ function olderStepTitle(row) {
 }
 function stepTitle(row, value) {
   const {unit, step} = row.title ?? olderStepTitle(row);
+  const override = row.tooltip_owner_override;
+  if (override) {
+    const shownStep = unit ? step : row.row_step || step;
+    return staffTitle(override.unit, value, override.step_is_unit ? '' : ' · ' + shownStep);
+  }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
 function detailRows(label, value, parts) {
@@ -2120,7 +2127,7 @@ function stepTooltip(key, data) {
   if (macRow(row) && row.gate_label && !row.gate_label.startsWith('placement ')) {
     detailFields.push(field('Mac build', row.gate_label));
   }
-  if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
+  if (unavailable) return [...rows, ...ownerFields(row, row.unit), ...detailFields, ...stepFields, ...unavailableLocation,
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
@@ -2132,7 +2139,7 @@ function stepTooltip(key, data) {
       const parts = [...(part.who_parts || [{kind:'text',text:part.who}]), ...(suffix ? [{kind:'text',text:' · '+suffix}] : [])];
       return {...field(partsText(parts), group.parts[index][1].text), labelParts:parts};
     }))];
-  rows.push(...ownerFields(row), ...detailFields, ...stepFields);
+  rows.push(...ownerFields(row, row.unit), ...detailFields, ...stepFields);
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
