@@ -783,6 +783,15 @@ class CompleteDayAmount:
 
 
 @dataclass(frozen=True)
+class GateBookingInputs:
+    settings: SpendingSettings
+    bills: tuple[ChargeRead, ...]
+    complete_days: tuple[CompleteDayAmount, ...]
+    launches: tuple[dict[str, object], ...]
+    gate_configuration: conf.ConfigRead
+
+
+@dataclass(frozen=True)
 class ChargedInterval:
     start: int
     end: int
@@ -1706,6 +1715,12 @@ def _bill_is_complete(history: _ChargeReadHistory, settings: SpendingSettings, n
     return False
 
 
+def _complete_day_amounts(histories: Iterable[tuple[str, _ChargeReadHistory]], settings: SpendingSettings,
+                          now: int) -> tuple[CompleteDayAmount, ...]:
+    return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
+                 for history in _bill_day_reads(histories, now) if _bill_is_complete(history, settings, now))
+
+
 def charge_record(reading: ChargeRead) -> dict[str, object]:
     return {'day': reading.day, 'at': reading.at, 'period_start': reading.period_start,
             'period_end': reading.period_end, 'actual_usd': str(reading.actual_usd),
@@ -2525,9 +2540,30 @@ class CostLedger:
 
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
-        return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
-                     for history in _bill_day_reads(self._strict_charge_reads(), now)
-                     if _bill_is_complete(history, settings, now))
+        return _complete_day_amounts(self._strict_charge_reads(), settings, now)
+
+    def read_gate_booking_inputs(self, settings_path: Path, gate_configuration: conf.ConfigRead,
+                                 now: int) -> GateBookingInputs:
+        """Read the account inputs once for all gate previews in a pass."""
+        settings = read_settings(settings_path)
+        bills: list[ChargeRead] = []
+        histories: list[tuple[str, _ChargeReadHistory]] = []
+        for path in self.bill_paths():
+            document = path.read_text()
+            try:
+                record = _strict_charge_record(document)
+            except _DuplicateChargeField:
+                bills.append(_decode_charge(cast(object, json.loads(document))))
+                continue
+            bill = _decode_charge(record)
+            bills.append(bill)
+            try:
+                history = _decode_charge_history(record, bill)
+            except (ValueError, ArithmeticError):
+                continue
+            histories.append((path.name, history))
+        return GateBookingInputs(settings, tuple(bills), _complete_day_amounts(histories, settings, now),
+                                 self.launches(), gate_configuration)
 
     def read_charge_watch(self, settings: SpendingSettings, now: int) -> tuple[WatchedChargeDay, ...]:
         """Read the settlement status of every recorded account bill day."""
@@ -2546,8 +2582,9 @@ class CostLedger:
         path = self.launch_history_path
         return tuple(mapping(cast(object, json.loads(line))) for line in path.read_text().splitlines()) if path.exists() else ()
 
-    def _price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int) -> None:
-        launch_rows = self.launches()
+    def _price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int, *,
+                     booking_inputs: GateBookingInputs | None = None) -> None:
+        launch_rows = self.launches() if booking_inputs is None else booking_inputs.launches
         launches = {str(row.get('attempt', '')): row for row in reversed(launch_rows) if row.get('result') == 'launched'}
         gate_counts: dict[str, int] = {}
         for row in launches.values():
@@ -2557,8 +2594,10 @@ class CostLedger:
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
-        configuration = conf.read_or_repository('cloud_gate') if needs_root or any(
-            not row.region for row in state.gate_reservations) else None
+        configuration = None
+        if needs_root or any(not row.region for row in state.gate_reservations):
+            configuration = (conf.read_or_repository('cloud_gate') if booking_inputs is None
+                             else booking_inputs.gate_configuration)
         configured_regions = configuration.words('regions') if configuration is not None else ()
         root_gib = configuration.whole('root_gib') if configuration is not None and needs_root else 0
         priced: list[GateReservation] = []
@@ -2696,12 +2735,17 @@ class CostLedger:
         """Project the booking against local account evidence without changing the ledger."""
         return self._book_gate(snapshot, read_settings(settings_path), request)
 
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation) -> str:
+    def preview_gate_booking(self, snapshot: LedgerEvidence, inputs: GateBookingInputs, request: GateReservation) -> str:
+        """Debit an accepted booking using the pass inputs."""
+        return self._book_gate(snapshot, inputs.settings, request, booking_inputs=inputs)
+
+    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation, *,
+                   booking_inputs: GateBookingInputs | None = None) -> str:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
-        state.gate_reservations.append(request)
-        reason = self.reservation_cap(state, settings, request.at, costs)
-        if reason:
-            _ = state.gate_reservations.pop()
+        proposed = replace(state, gate_reservations=[*state.gate_reservations, request])
+        reason = self.reservation_cap(proposed, settings, request.at, costs, booking_inputs=booking_inputs)
+        state.gate_reservations = proposed.gate_reservations[:-1] if reason else proposed.gate_reservations
+        state.reconciliations = proposed.reconciliations
         return reason
 
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
@@ -2758,11 +2802,13 @@ class CostLedger:
         """Project spending for placement with one read of the pricing inputs."""
         return self._decide(state, settings_path, 'start', now, placement_preview=True)
 
-    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate) -> str:
+    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
+                        booking_inputs: GateBookingInputs | None = None) -> str:
         """Refresh prices and apply the account bill cap to the proposed reservations."""
-        readings = self.read_bills()
-        self._price_gates(state, readings, now)
-        complete_days = self.read_complete_day_amounts(settings, now)
+        readings = self.read_bills() if booking_inputs is None else booking_inputs.bills
+        self._price_gates(state, readings, now, booking_inputs=booking_inputs)
+        complete_days = (self.read_complete_day_amounts(settings, now) if booking_inputs is None
+                         else booking_inputs.complete_days)
         return self._reservation_cap(state, settings, now, costs, readings, complete_days)
 
     def _reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int,

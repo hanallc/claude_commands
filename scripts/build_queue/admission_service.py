@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from scripts.build_targets import build_targets
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import mac_test, offload
+    from scripts.mac_test.claim_state import ClaimScope
 
 
 
@@ -1565,13 +1566,14 @@ class ScalerSpendingReading:
     ledger: aws_ledger.CostLedger
     evidence: aws_ledger.LedgerEvidence
     offered: aws_ledger.GateReservation
-    account_settings: Path
+    inputs: aws_ledger.GateBookingInputs
 
 
 @dataclass
 class PlacementPass:
     readings: dict[placement.TargetReadingKey, TargetObservation | MissingTargetReading] = field(default_factory=dict)
     matches: dict[str, PlacementMatch] = field(default_factory=dict)
+    guest_scopes: dict[Path, ClaimScope] = field(default_factory=dict)
     local: LocalPlacementReading | NoLocalPlacementReading = NoLocalPlacementReading()
     guest_backoff: MacLinuxReadyForProbe | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
     scaler_spending: ScalerSpendingReading | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
@@ -4732,8 +4734,10 @@ class AdmissionServer:
                            request: wire.PlacementRequest) -> placement.HostEligibility:
         from scripts.build_targets import build_targets
 
+        current_pass = _PASS_PLACEMENT.get(None)
         return build_targets.check_placement_run(reading, destination, request.constraints, episode=request.episode,
-            step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy))
+            step=request.profile.step, copy=isinstance(request.purpose, placement.SpeculativeCopy),
+            guest_scopes=current_pass.guest_scopes if current_pass is not None else None)
 
     def _refresh_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                         observed_at: float) -> None:
@@ -5431,7 +5435,8 @@ class AdmissionServer:
                     if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                         continue
                 evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-            return ScalerSpendingReading(book, evidence, offered, account_settings_path())
+            inputs = book.read_gate_booking_inputs(account_settings_path(), values, now)
+            return ScalerSpendingReading(book, evidence, offered, inputs)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
 
@@ -5444,7 +5449,7 @@ class AdmissionServer:
         if isinstance(reading, placement.TemporaryExclusion):
             return reading
         try:
-            reason = reading.ledger.gate_booking_refusal(reading.evidence, reading.account_settings,
+            reason = reading.ledger.preview_gate_booking(reading.evidence, reading.inputs,
                 replace(reading.offered, attempt=episode))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
@@ -5704,7 +5709,7 @@ class AdmissionServer:
         if not isinstance(reading, TargetObservation) or not isinstance(reading.value, build_targets.TargetReady):
             return RemotePlaceUnavailable("the target has no open place reading")
         repository = build_targets.PlacementRepository(Path(request.constraints.repository), destination.scope)
-        capacity = build_targets.placement_place(reading.value, repository)
+        capacity = build_targets.placement_place(reading.value, repository, guest_scopes=_PASS_PLACEMENT.get().guest_scopes)
         if capacity is None:
             return RemotePlaceUnavailable("repository place was not read")
         return capacity.pool

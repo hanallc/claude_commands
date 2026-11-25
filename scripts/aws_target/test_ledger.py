@@ -842,6 +842,21 @@ class LedgerTests(CostFixture):
         self.assertEqual(ledger.gate_rate((reading,), 'm7a.8xlarge', Decimal('.8'), self.start, '2026-01-15', 'eu-north-1'),
                          ledger.BoxRate(Decimal('.8'), 'spot_max_usd_per_hour'))
 
+    def test_failed_launch_history_read_leaves_no_proposed_gate(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.replace('daily_limit_usd', '10')
+        state = self.book.read_snapshot()
+        request = ledger.GateReservation('first', self.start, self.start + 60, Decimal(0), Decimal(6),
+                                         region='us-east-2')
+        with mock.patch.object(self.book, 'launches', side_effect=[OSError('history read failed'), (), ()]):
+            with self.assertRaisesRegex(OSError, 'history read failed'):
+                _ = self.book.gate_booking_refusal(state, self.settings, request)
+            accepted = self.book.gate_booking_refusal(state, self.settings, replace(request, attempt='second'))
+            refused = self.book.gate_booking_refusal(state, self.settings, replace(request, attempt='third'))
+        self.assertEqual((accepted, refused), ('', 'daily_limit'))
+        self.assertEqual([row.attempt for row in state.gate_reservations], ['second'])
+
     def test_gate_cap_uses_bills_and_reprices_existing_boxes(self) -> None:
         _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\n')
         now = self.start + 120
@@ -1319,8 +1334,15 @@ class LedgerTests(CostFixture):
         with mock.patch.object(self.book, 'read_complete_day_amounts', return_value=()):
             self.assertEqual(self.book.reserve_gate(self.settings, proposed), ledger.GateCapReached('monthly_limit'))
         self.replace('monthly_limit_usd', '5')
+        gate_configuration = conf.read_or_repository('cloud_gate')
+        preview = self.book.read_snapshot()
+        inputs = self.book.read_gate_booking_inputs(self.settings, gate_configuration, now)
+        self.assertEqual(self.book.preview_gate_booking(preview, inputs, proposed), 'monthly_limit')
+        self.assertEqual([row.attempt for row in preview.gate_reservations], ['open'])
         self.assertEqual(self.book.reserve_gate(self.settings, proposed), ledger.GateCapReached('monthly_limit'))
         self.replace('monthly_limit_usd', '6')
+        inputs = self.book.read_gate_booking_inputs(self.settings, gate_configuration, now)
+        self.assertEqual(self.book.preview_gate_booking(preview, inputs, proposed), '')
         self.assertIsInstance(self.book.reserve_gate(self.settings, proposed), ledger.GateReserved)
 
     def test_bill_settles_after_configured_equal_reads_and_a_change_restores_the_estimate(self) -> None:

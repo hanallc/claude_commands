@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 import io
@@ -5202,9 +5202,12 @@ class OpenPlacesTests(unittest.TestCase):
 
         def check_run(reading: build_targets.TargetReading, destination: placement.PlacementDestination,
                       constraints: placement.PlacementConstraints, *, episode: str, step: str,
-                      copy: bool = False) -> placement.HostEligibility:
+                      copy: bool = False,
+                      guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
+                      ) -> placement.HostEligibility:
             if self.apply_mirror_filter:
-                return run_filter(reading, destination, constraints, episode=episode, step=step, copy=copy)
+                return run_filter(reading, destination, constraints, episode=episode, step=step, copy=copy,
+                                  guest_scopes=guest_scopes)
             return ALLOWED_HOST
 
         _ = self.enterContext(mock.patch.object(build_targets, "check_placement_run", side_effect=check_run))
@@ -5347,6 +5350,36 @@ class OpenPlacesTests(unittest.TestCase):
         older = replace(older, constraints=replace(older.constraints, repository=str(checkout)))
         self.assertEqual(assignment_for(self.fixture, older).destination, native.destination)
         self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
+
+    def test_guest_waiters_resolve_each_checkout_once_per_pass(self) -> None:
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        guest = mac_linux_candidate()
+        first_root = self.fixture.root
+        second_root = first_root / "other-checkout"
+        second_root.mkdir()
+        first = self.request(guest, age=60)
+        second = self.request(guest, age=45)
+        third = self.request(guest, age=30)
+        fourth = self.request(guest, age=15)
+        requests = (first, second,
+                    replace(third, constraints=replace(third.constraints, repository=str(second_root))),
+                    replace(fourth, constraints=replace(fourth.constraints, repository=str(second_root))))
+        for request in requests:
+            _ = self.queue(request)
+        mirrors = {str(root): claim_state.ResolvedMacMirror(
+            f"https://fixture.invalid/{name}", name, f"{name}.json", name, str(root))
+            for root, name in ((first_root, "first"), (second_root, "second"))}
+        with (mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__) as origin,
+              mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain())):
+            worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(requests[0], guest.destination)]
+            assert isinstance(worker, ManualTargetWorker)
+            _ = worker.probe_next()
+            origin.reset_mock()
+            _ = self.fixture.run_pass()
+        self.assertCountEqual(origin.call_args_list, [mock.call(str(first_root)), mock.call(str(second_root))])
+        self.assertEqual(assignment_for(self.fixture, requests[0]).destination, guest.destination)
+        self.assertEqual(set(self.fixture.server.current_assignments), {requests[0].episode})
 
     def test_a_pin_to_an_off_target_waits_without_holding_another_target(self) -> None:
         _ = mac_linux_fixture(self.fixture, enabled="off")

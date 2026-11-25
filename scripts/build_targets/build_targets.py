@@ -976,10 +976,19 @@ def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: 
 
 
 def ssh_repository_facts(paths: claim_state.StatePaths, kind: mac_test.MacClaimKind,
-                         entry: PlacementRepository) -> tuple[SshRepositoryKey, eligibility.RepositoryIdentity]:
+                         entry: PlacementRepository, *,
+                         guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
+                         ) -> tuple[SshRepositoryKey, eligibility.RepositoryIdentity]:
     from scripts.mac_test import eligibility, mac_test
 
-    scope = claim_state.target_claim_scope(paths, str(entry.root)) if kind is mac_test.MacClaimKind.GUEST else entry.scope
+    scope = entry.scope
+    if kind is mac_test.MacClaimKind.GUEST:
+        if guest_scopes is None:
+            scope = claim_state.target_claim_scope(paths, str(entry.root))
+        else:
+            if entry.root not in guest_scopes:
+                guest_scopes[entry.root] = claim_state.target_claim_scope(paths, str(entry.root))
+            scope = guest_scopes[entry.root]
     if paths.platform == "macos":
         identity = (eligibility.KnownRepository(scope.name, scope.key)
                     if isinstance(scope, claim_state.RepositoryScope) else eligibility.UNKNOWN_REPOSITORY)
@@ -1021,8 +1030,9 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
     readings: dict[SshRepositoryKey, SshRepositoryReading] = {}
     pools: dict[claim_state.ClaimScope, RepositoryPlaces] = {}
     setup_mirrors: set[eligibility.LegacyMirrorName] = set()
+    guest_scopes: dict[Path, claim_state.ClaimScope] = {}
     for entry in repositories:
-        key, identity = ssh_repository_facts(paths, kind, entry)
+        key, identity = ssh_repository_facts(paths, kind, entry, guest_scopes=guest_scopes)
         if key in readings:
             continue
         scope = key.scope
@@ -1149,12 +1159,13 @@ def placement_run_generation(reading: TargetReady, command: tuple[str, ...]) -> 
     return reading.generation
 
 
-def placement_place(reading: TargetReady, entry: PlacementRepository) -> RepositoryPlaces | None:
+def placement_place(reading: TargetReady, entry: PlacementRepository, *,
+                    guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None) -> RepositoryPlaces | None:
     provider = reading.provider
     if not isinstance(provider, SshTargetReading):
         return next(iter(reading.places.values()), None)
     if provider.repositories:
-        key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry)
+        key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry, guest_scopes=guest_scopes)
         facts = provider.repositories.get(key)
         return facts.place if facts is not None else None
     return reading.places.get(entry)
@@ -1162,7 +1173,9 @@ def placement_place(reading: TargetReady, entry: PlacementRepository) -> Reposit
 
 def check_placement_run(reading: TargetReading, destination: placement.PlacementDestination,
                         constraints: placement.PlacementConstraints, *, episode: str, step: str,
-                        copy: bool = False) -> placement.HostEligibility:
+                        copy: bool = False,
+                        guest_scopes: MutableMapping[Path, claim_state.ClaimScope] | None = None
+                        ) -> placement.HostEligibility:
     """Apply one run to the machine reading without a provider probe."""
     from scripts.aws_target import hana_placement
     from scripts.build_queue import placement
@@ -1182,7 +1195,7 @@ def check_placement_run(reading: TargetReading, destination: placement.Placement
         return hana_placement.check_placement_run(reading.provider, destination, constraints, episode=episode, step=step)
 
     provider = reading.provider
-    key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry)
+    key, _ = ssh_repository_facts(provider.snapshot.paths, provider.kind, entry, guest_scopes=guest_scopes)
     facts = provider.repositories.get(key)
     if provider.target.name != destination.target or facts is None:
         return placement.EvidenceNeeded("repository place was not read")

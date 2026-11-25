@@ -3903,7 +3903,7 @@ class PlacementRestartTests(unittest.TestCase):
 
 class CloudAdmissionTests(unittest.TestCase):
     def test_one_pass_reads_guest_backoff_and_scaler_spending_once(self) -> None:
-        from scripts.aws_target import ledger
+        from scripts.aws_target import config, ledger
         from scripts.aws_target.ledger_test_support import override_fixture_settings
         from scripts.build_queue.test_placement import (
             ManualTargetWorker, PlacementFixture, aws_gate_request, mac_linux_candidate, mac_linux_fixture,
@@ -3930,12 +3930,18 @@ class CloudAdmissionTests(unittest.TestCase):
                                               "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
                 _ = read_aws_gate_evidence(fixture, first)
                 read_snapshot = ledger.CostLedger.read_snapshot
+                bill_paths = ledger.CostLedger.bill_paths
+                launches = ledger.CostLedger.launches
                 with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
                       mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True,
-                                        side_effect=read_snapshot) as spending):
+                                        side_effect=read_snapshot) as spending,
+                      mock.patch.object(ledger, "read_settings", wraps=config.read_settings) as settings,
+                      mock.patch.object(ledger.CostLedger, "bill_paths", autospec=True, side_effect=bill_paths) as bills,
+                      mock.patch.object(ledger.CostLedger, "launches", autospec=True, side_effect=launches) as history):
                     _ = fixture.run_pass()
             backoff.assert_called_once()
             spending.assert_called_once()
+            self.assertEqual((settings.call_count, bills.call_count, history.call_count), (1, 1, 1))
             self.assertIn(first.episode, fixture.server.current_assignments)
             self.assertNotIn(second.episode, fixture.server.current_assignments)
             candidate, = fixture.server.wait_candidates(second.episode)
