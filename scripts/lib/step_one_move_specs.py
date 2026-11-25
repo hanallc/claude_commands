@@ -65,9 +65,28 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        claims = read_claims(paths)\n'
             ),
             (
-                '        claims = read_claims(paths)\n'
+                '        files = claim_state.claim_files(paths)\n'
                 '        if not isinstance(block, NoMacBlock):\n'
                 '            return "blocked"\n'
+                '        claims = read_claims(paths, files=files)\n'
+            ),
+        ),
+        extra_edits=(
+            ('scripts/mac_test/claim_state.py',
+                Replacement(
+                    (
+                        'def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:\n'
+                        '    """Read saved claim scopes from oldest to newest."""\n'
+                        '    held: list[HeldClaim] = []\n'
+                        '    for path in claim_files(paths):\n'
+                    ),
+                    (
+                        'def read_claims(paths: StatePaths, *, files: tuple[Path, ...] | None = None) -> tuple[HeldClaim, ...]:\n'
+                        '    """Read saved claim scopes from oldest to newest."""\n'
+                        '    held: list[HeldClaim] = []\n'
+                        '    for path in claim_files(paths) if files is None else files:\n'
+                    ),
+                ),
             ),
         ),
     ),
@@ -105,12 +124,16 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        return "free"\n'
                 '    if repository_name is not None and eligibility.linux_version_decline_path(paths.target, repository_name).exists():\n'
                 '        return "bad"\n'
+                '    return "free"\n'
             ),
             (
-                '    if repository_name is not None and eligibility.linux_version_decline_path(paths.target, repository_name).exists():\n'
-                '        return "bad"\n'
+                '    declined = (repository_name is not None\n'
+                '                and eligibility.linux_version_decline_path(paths.target, repository_name).exists())\n'
                 '    if guest:\n'
                 '        return "free"\n'
+                '    if declined:\n'
+                '        return "bad"\n'
+                '    return "free"\n'
             ),
         ),
     ),
@@ -147,12 +170,14 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/aws_target/hana_placement_adapter.py',
         Replacement(
             (
+                '    step = classify_step(request.profile, request.constraints)\n'
                 '    if isinstance(step, HanaStepRefused):\n'
                 "        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('command'))\n"
                 '    controller = controller_for(transport, read_only=True)\n'
             ),
             (
                 '    controller = controller_for(transport, read_only=True)\n'
+                '    step = classify_step(request.profile, request.constraints)\n'
                 '    if isinstance(step, HanaStepRefused):\n'
                 "        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('command'))\n"
             ),
@@ -216,7 +241,42 @@ ROWS: tuple[MoveSpec, ...] = (
         'Hana read_evidence', 23,
         'scripts.aws_target.test_hana_placement.HanaPlacementTests.test_attached_claim_reads_unpublished_evidence_before_attempt_lock',
         'scripts/aws_target/hana_placement_adapter.py',
-        CannotMove('The settlement helper must qualify the exact dispatch before it locks the attempt.'),
+        Replacement(
+            (
+                '                elif not attached or isinstance(read_claim_execution(controller.directory, reference),\n'
+                '                                                execution_identity.ExecutionNotStarted):\n'
+                '                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n'
+                "                        reason='The Hana start owner exited')\n"
+            ),
+            (
+                '                else:\n'
+                '                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n'
+                "                        reason='The Hana start owner exited', check_attached_dispatch=attached)\n"
+            ),
+        ),
+        extra_edits=(
+            ('scripts/aws_target/hana_execution.py',
+                Replacement(
+                    (
+                        '                             cancelled: bool = False) -> HanaSettlement:\n'
+                        '    """Close an unpublished claim or resume release of a confirmed admission refusal."""\n'
+                        '    execution = reference.claim_id\n'
+                        '    try:\n'
+                        '        with _journal_lock(directory, execution):\n'
+                    ),
+                    (
+                        '                             cancelled: bool = False, check_attached_dispatch: bool = False) -> HanaSettlement:\n'
+                        '    """Close an unpublished claim or resume release of a confirmed admission refusal."""\n'
+                        '    execution = reference.claim_id\n'
+                        '    try:\n'
+                        '        with _journal_lock(directory, execution):\n'
+                        '            if check_attached_dispatch and not isinstance(read_claim_execution(directory, reference),\n'
+                        '                                                          execution_identity.ExecutionNotStarted):\n'
+                        "                return HanaSettlementPending('The Hana attempt already has a command dispatch')\n"
+                    ),
+                ),
+            ),
+        ),
     ),
     MoveSpec(
         'Hana read_evidence', 29,
@@ -293,14 +353,199 @@ ROWS: tuple[MoveSpec, ...] = (
     MoveSpec(
         'Hana read_evidence', 31,
         'scripts.aws_target.test_hana_placement.HanaPlacementTests.test_attached_release_saves_idle_state_before_refresh',
-        'scripts/aws_target/hana_box.py',
-        CannotMove('The target claim deletion uses the success result of the lifecycle save.'),
+        'scripts/aws_target/hana_placement_adapter.py',
+        Replacement(
+            (
+                '        released = controller.release(execution)\n'
+                '        if isinstance(released, HanaClaimReleaseRefused):\n'
+                '            return released\n'
+            ),
+            (
+                '        def unlink_matching() -> None:\n'
+                '            for claim in matching:\n'
+                '                claim.path.unlink(missing_ok=True)\n'
+                '\n'
+                '        return controller.release(execution, before_save=unlink_matching)\n'
+            ),
+        ),
+        extra_edits=(
+            ('scripts/aws_target/hana_box.py',
+                Replacement(
+                    (
+                        '    def release(self, execution: str) -> HanaClaimRelease:\n'
+                        '        """Keep unresolved starts owned until lifecycle recovery settles them."""\n'
+                        '        with control_lock(self.directory):\n'
+                        '            from importlib import import_module\n'
+                        '\n'
+                        "            module = import_module('scripts.aws_target.hana_execution')\n"
+                        '            execution_guard_path = cast(Callable[[Path, str], Path], module.execution_guard_path)\n'
+                        '            execution_command_settled = cast(Callable[[Path, str], bool], module.execution_command_settled)\n'
+                        '\n'
+                        '            guarded = execution_guard_path(self.directory, execution).exists()\n'
+                        '            if guarded and not execution_command_settled(self.directory, execution):\n'
+                        "                return HanaClaimReleaseRefused('The Hana command settlement is unconfirmed')\n"
+                        '            row = self._read()\n'
+                        '            if isinstance(row, NoDeployment):\n'
+                        "                return HanaClaimReleaseRefused('No Hana deployment is available for release')\n"
+                        '            if row.claims and row.claims[0].execution != execution:\n'
+                        "                return HanaClaimReleaseRefused('The Hana lifecycle claim belongs to another execution')\n"
+                        '            if not guarded and not row.claims:\n'
+                        "                return HanaClaimReleaseRefused('The Hana lifecycle claim is missing')\n"
+                        '            blocked = lifecycle_release_block(row.state, row.operation)\n'
+                        '            if isinstance(blocked, HanaClaimReleaseRefused):\n'
+                        '                return blocked\n'
+                    ),
+                    (
+                        '    def release(self, execution: str, *, before_save: Callable[[], None] = lambda: None) -> HanaClaimRelease:\n'
+                        '        """Keep unresolved starts owned until lifecycle recovery settles them."""\n'
+                        '        with control_lock(self.directory):\n'
+                        '            from importlib import import_module\n'
+                        '\n'
+                        "            module = import_module('scripts.aws_target.hana_execution')\n"
+                        '            execution_guard_path = cast(Callable[[Path, str], Path], module.execution_guard_path)\n'
+                        '            execution_command_settled = cast(Callable[[Path, str], bool], module.execution_command_settled)\n'
+                        '\n'
+                        '            guarded = execution_guard_path(self.directory, execution).exists()\n'
+                        '            if guarded and not execution_command_settled(self.directory, execution):\n'
+                        "                return HanaClaimReleaseRefused('The Hana command settlement is unconfirmed')\n"
+                        '            row = self._read()\n'
+                        '            if isinstance(row, NoDeployment):\n'
+                        "                return HanaClaimReleaseRefused('No Hana deployment is available for release')\n"
+                        '            if row.claims and row.claims[0].execution != execution:\n'
+                        "                return HanaClaimReleaseRefused('The Hana lifecycle claim belongs to another execution')\n"
+                        '            if not guarded and not row.claims:\n'
+                        "                return HanaClaimReleaseRefused('The Hana lifecycle claim is missing')\n"
+                        '            blocked = lifecycle_release_block(row.state, row.operation)\n'
+                        '            if isinstance(blocked, HanaClaimReleaseRefused):\n'
+                        '                return blocked\n'
+                        '            before_save()\n'
+                    ),
+                ),
+            ),
+        ),
     ),
     MoveSpec(
         'Hana read_evidence', 36,
         'scripts.aws_target.test_hana_placement.HanaPlacementTests.test_failed_refresh_after_attached_release_skips_spending',
         'scripts/aws_target/hana_placement_adapter.py',
-        CannotMove('The resource hold exit follows the claim scan. The refresh can return earlier on the current claim.'),
+        Replacement(
+            (
+                '    with claim_state.locked(paths.lock):\n'
+                '        blocked = not isinstance(mac_test.blocking_claim_block(paths, key.session), mac_test.NoMacBlock)\n'
+                '        snapshot = controller.inspect()\n'
+                '        resources_held = False\n'
+                '        if isinstance(snapshot, box.HanaResourcesHeld):\n'
+                '            snapshot = controller.inspect_for_settlement()\n'
+                '            if not isinstance(snapshot, box.HanaLifecycleEvidence):\n'
+                "                return placement.FreshHostEvidence(key, now, '',\n"
+                "                    placement.TemporaryExclusion('blocked' if blocked else 'busy'))\n"
+                '            resources_held = True\n'
+                '        if isinstance(snapshot, HanaUnprovisioned):\n'
+                "            return placement.FreshHostEvidence(key, now, '', placement.TemporaryExclusion('unprovisioned'))\n"
+                '        if isinstance(snapshot, HanaLifecycleUnavailable):\n'
+                '            return placement.HostEvidenceUnavailable(key, snapshot.observed_at, snapshot.reason)\n'
+                '        held: list[claim_state.HeldClaim] = []\n'
+                '        for claim in claim_state.read_claims(paths):\n'
+                '            record = claim.record\n'
+                "            execution = record['claim_id']\n"
+                "            if ('remote_host' not in record or record['remote_host'] != transport.host\n"
+                "                    or execution != execution_identity.assigned_claim_id(record['episode'], record['attempt'])\n"
+                '                    or snapshot.state in (box.Lifecycle.STARTING, box.Lifecycle.STOPPING)\n'
+                '                    or isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == execution):\n'
+                '                held.append(claim)\n'
+                '                continue\n'
+                "            if _holder_ended(record['pid'], record['proc_start']):\n"
+                "                reference = placement.ProviderClaimReference('ssh', target_name, claim.scope,\n"
+                "                    execution, record['episode'], record['attempt'])\n"
+                "                if not dispatch_claim_boot_matches(controller.directory, reference, record.get('instance_generation', '')):\n"
+                '                    held.append(claim)\n'
+                '                    continue\n'
+                '                attached = any(row.execution == execution for row in snapshot.claims)\n'
+                '                release = partial(_release_claims, controller, execution, (claim,), detached_only=not attached)\n'
+                '                if claim_admission_refused(controller.directory, reference):\n'
+                '                    if not attached and isinstance(release(), HanaClaimReleased):\n'
+                '                        continue\n'
+                '                # The lifecycle controller owns a start until a journal proves that dispatch did not occur.\n'
+                '                elif not attached or isinstance(read_claim_execution(controller.directory, reference),\n'
+                '                                                execution_identity.ExecutionNotStarted):\n'
+                '                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n'
+                "                        reason='The Hana start owner exited')\n"
+                '                    if isinstance(closed, HanaSettled):\n'
+                '                        if attached:\n'
+                '                            refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()\n'
+                '                            if not isinstance(refreshed, box.HanaLifecycleEvidence):\n'
+                "                                return placement.HostEvidenceUnavailable(key, now, 'The Hana lifecycle evidence is unavailable')\n"
+                '                            snapshot = refreshed\n'
+                '                        continue\n'
+                '            held.append(claim)\n'
+                '        if resources_held:\n'
+                "            return placement.FreshHostEvidence(key, now, '',\n"
+                "                placement.TemporaryExclusion('blocked' if blocked else 'busy'))\n"
+            ),
+            (
+                '    refresh_after_scan = False\n'
+                '    with claim_state.locked(paths.lock):\n'
+                '        blocked = not isinstance(mac_test.blocking_claim_block(paths, key.session), mac_test.NoMacBlock)\n'
+                '        snapshot = controller.inspect()\n'
+                '        resources_held = False\n'
+                '        if isinstance(snapshot, box.HanaResourcesHeld):\n'
+                '            snapshot = controller.inspect_for_settlement()\n'
+                '            if not isinstance(snapshot, box.HanaLifecycleEvidence):\n'
+                "                return placement.FreshHostEvidence(key, now, '',\n"
+                "                    placement.TemporaryExclusion('blocked' if blocked else 'busy'))\n"
+                '            resources_held = True\n'
+                '        if isinstance(snapshot, HanaUnprovisioned):\n'
+                "            return placement.FreshHostEvidence(key, now, '', placement.TemporaryExclusion('unprovisioned'))\n"
+                '        if isinstance(snapshot, HanaLifecycleUnavailable):\n'
+                '            return placement.HostEvidenceUnavailable(key, snapshot.observed_at, snapshot.reason)\n'
+                '        held: list[claim_state.HeldClaim] = []\n'
+                '        claims = claim_state.read_claims(paths)\n'
+                '        for index, claim in enumerate(claims):\n'
+                '            record = claim.record\n'
+                "            execution = record['claim_id']\n"
+                "            if ('remote_host' not in record or record['remote_host'] != transport.host\n"
+                "                    or execution != execution_identity.assigned_claim_id(record['episode'], record['attempt'])\n"
+                '                    or snapshot.state in (box.Lifecycle.STARTING, box.Lifecycle.STOPPING)\n'
+                '                    or isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == execution):\n'
+                '                held.append(claim)\n'
+                '                continue\n'
+                "            if _holder_ended(record['pid'], record['proc_start']):\n"
+                "                reference = placement.ProviderClaimReference('ssh', target_name, claim.scope,\n"
+                "                    execution, record['episode'], record['attempt'])\n"
+                "                if not dispatch_claim_boot_matches(controller.directory, reference, record.get('instance_generation', '')):\n"
+                '                    held.append(claim)\n'
+                '                    continue\n'
+                '                attached = any(row.execution == execution for row in snapshot.claims)\n'
+                '                release = partial(_release_claims, controller, execution, (claim,), detached_only=not attached)\n'
+                '                if claim_admission_refused(controller.directory, reference):\n'
+                '                    if not attached and isinstance(release(), HanaClaimReleased):\n'
+                '                        continue\n'
+                '                # The lifecycle controller owns a start until a journal proves that dispatch did not occur.\n'
+                '                elif not attached or isinstance(read_claim_execution(controller.directory, reference),\n'
+                '                                                execution_identity.ExecutionNotStarted):\n'
+                '                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n'
+                "                        reason='The Hana start owner exited')\n"
+                '                    if isinstance(closed, HanaSettled):\n'
+                '                        if attached and index + 1 == len(claims):\n'
+                '                            refresh_after_scan = True\n'
+                '                        elif attached:\n'
+                '                            refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()\n'
+                '                            if not isinstance(refreshed, box.HanaLifecycleEvidence):\n'
+                "                                return placement.HostEvidenceUnavailable(key, now, 'The Hana lifecycle evidence is unavailable')\n"
+                '                            snapshot = refreshed\n'
+                '                        continue\n'
+                '            held.append(claim)\n'
+                "        hold = (placement.FreshHostEvidence(key, now, '',\n"
+                "            placement.TemporaryExclusion('blocked' if blocked else 'busy')) if resources_held else None)\n"
+                '        if refresh_after_scan:\n'
+                '            refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()\n'
+                '            if not isinstance(refreshed, box.HanaLifecycleEvidence):\n'
+                "                return placement.HostEvidenceUnavailable(key, now, 'The Hana lifecycle evidence is unavailable')\n"
+                '            snapshot = refreshed\n'
+                '        if hold is not None:\n'
+                '            return hold\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Hana read_evidence', 38,
@@ -308,6 +553,11 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/aws_target/hana_placement_adapter.py',
         Replacement(
             (
+                "        own_claim = own_claim or record['episode'] == request.episode\n"
+                "        diagnostic = placement.BusyProviderDiagnostic(target_name, record['what'], record['since'])\n"
+                "        session = OwningSession(record['submitting_session']) if record['submitting_session'] else NoOwningSession()\n"
+                '        if isinstance(session, OwningSession):\n'
+                '            holder = placement.ResourceHolderSession(session.session_id)\n'
                 "        current = any(claim.execution == record['claim_id'] for claim in snapshot.claims)\n"
                 "        if (not current or record.get('cleanup_pending') or not generation\n"
                 "                or record.get('instance_generation') != generation or 'remote_host' not in record):\n"
@@ -320,6 +570,11 @@ ROWS: tuple[MoveSpec, ...] = (
             ),
             (
                 '        executions.append((reference, read_claim_execution(controller.directory, reference)))\n'
+                "        own_claim = own_claim or record['episode'] == request.episode\n"
+                "        diagnostic = placement.BusyProviderDiagnostic(target_name, record['what'], record['since'])\n"
+                "        session = OwningSession(record['submitting_session']) if record['submitting_session'] else NoOwningSession()\n"
+                '        if isinstance(session, OwningSession):\n'
+                '            holder = placement.ResourceHolderSession(session.session_id)\n'
                 "        current = any(claim.execution == record['claim_id'] for claim in snapshot.claims)\n"
                 "        if (not current or record.get('cleanup_pending') or not generation\n"
                 "                or record.get('instance_generation') != generation or 'remote_host' not in record):\n"
@@ -337,11 +592,45 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/aws_target/hana_placement_adapter.py',
         Replacement(
             (
+                '    for held_claim in held:\n'
+                '        record = held_claim.record\n'
+                "        reference = placement.ProviderClaimReference('ssh', target_name, held_claim.scope,\n"
+                "            record['claim_id'], record['episode'], record['attempt'])\n"
+                "        own_claim = own_claim or record['episode'] == request.episode\n"
+                "        diagnostic = placement.BusyProviderDiagnostic(target_name, record['what'], record['since'])\n"
+                "        session = OwningSession(record['submitting_session']) if record['submitting_session'] else NoOwningSession()\n"
+                '        if isinstance(session, OwningSession):\n'
+                '            holder = placement.ResourceHolderSession(session.session_id)\n'
+                "        current = any(claim.execution == record['claim_id'] for claim in snapshot.claims)\n"
+                "        if (not current or record.get('cleanup_pending') or not generation\n"
+                "                or record.get('instance_generation') != generation or 'remote_host' not in record):\n"
+                "            cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana startup or execution settlement remains pending'))\n"
+                '        else:\n'
+                '            adopted.append(placement.AdoptedProviderClaim(reference,\n'
+                "                placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']), session,\n"
+                '                transport.host, generation))\n'
                 '        executions.append((reference, read_claim_execution(controller.directory, reference)))\n'
                 "    if any(not any(row.record['claim_id'] == claim.execution for row in held) for claim in snapshot.claims):\n"
                 "        return placement.HostEvidenceUnavailable(key, snapshot.observed_at, 'A lifecycle claim has no readable target claim')\n"
             ),
             (
+                '    for held_claim in held:\n'
+                '        record = held_claim.record\n'
+                "        reference = placement.ProviderClaimReference('ssh', target_name, held_claim.scope,\n"
+                "            record['claim_id'], record['episode'], record['attempt'])\n"
+                "        own_claim = own_claim or record['episode'] == request.episode\n"
+                "        diagnostic = placement.BusyProviderDiagnostic(target_name, record['what'], record['since'])\n"
+                "        session = OwningSession(record['submitting_session']) if record['submitting_session'] else NoOwningSession()\n"
+                '        if isinstance(session, OwningSession):\n'
+                '            holder = placement.ResourceHolderSession(session.session_id)\n'
+                "        current = any(claim.execution == record['claim_id'] for claim in snapshot.claims)\n"
+                "        if (not current or record.get('cleanup_pending') or not generation\n"
+                "                or record.get('instance_generation') != generation or 'remote_host' not in record):\n"
+                "            cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana startup or execution settlement remains pending'))\n"
+                '        else:\n'
+                '            adopted.append(placement.AdoptedProviderClaim(reference,\n'
+                "                placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']), session,\n"
+                '                transport.host, generation))\n'
                 "    if any(not any(row.record['claim_id'] == claim.execution for row in held) for claim in snapshot.claims):\n"
                 "        return placement.HostEvidenceUnavailable(key, snapshot.observed_at, 'A lifecycle claim has no readable target claim')\n"
                 '    for held_claim in held:\n'
@@ -364,9 +653,14 @@ ROWS: tuple[MoveSpec, ...] = (
                 '    if not controller.image_is_current(snapshot.deployment, workload=workload):\n'
             ),
             (
-                '    image_is_current = controller.image_is_current(snapshot.deployment, workload=workload)\n'
+                '    try:\n'
+                '        image_is_current = controller.image_is_current(snapshot.deployment, workload=workload)\n'
+                '    except (OSError, ValueError) as error:\n'
+                '        image_is_current = error\n'
                 "    if any(not any(row.record['claim_id'] == claim.execution for row in held) for claim in snapshot.claims):\n"
                 "        return placement.HostEvidenceUnavailable(key, snapshot.observed_at, 'A lifecycle claim has no readable target claim')\n"
+                '    if isinstance(image_is_current, Exception):\n'
+                '        raise image_is_current\n'
                 '    eligibility: placement.HostEligibility = placement.AllowedHost()\n'
                 '    if not image_is_current:\n'
             ),
@@ -400,27 +694,31 @@ ROWS: tuple[MoveSpec, ...] = (
                 '            eligibility = placement.TemporaryExclusion(preview.reason)\n'
             ),
             (
-                '    eligibility: placement.HostEligibility = placement.AllowedHost()\n'
                 '    image_is_current = controller.image_is_current(snapshot.deployment, workload=workload)\n'
-                '    preview = (hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),\n'
-                '        controller.settings_path, workload, controller.path)\n'
-                '        if image_is_current and snapshot.state == box.Lifecycle.IDLE_STOPPED else None)\n'
+                '    lifecycle: placement.HostEligibility = placement.AllowedHost()\n'
+                '    if snapshot.state == box.Lifecycle.STARTING:\n'
+                "        lifecycle = placement.TemporaryExclusion('starting')\n"
+                '    elif snapshot.state not in (box.Lifecycle.IDLE_STOPPED, box.Lifecycle.READY):\n'
+                "        lifecycle = placement.TemporaryExclusion('recovery')\n"
+                '    elif isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.action == box.Action.STOP:\n'
+                "        lifecycle = placement.TemporaryExclusion('recovery')\n"
+                '    elif snapshot.state == box.Lifecycle.READY and not generation:\n'
+                "        lifecycle = placement.TemporaryExclusion('starting')\n"
+                '\n'
+                '    eligibility: placement.HostEligibility = placement.AllowedHost()\n'
                 '    if not image_is_current:\n'
                 '        eligibility = placement.FixedExclusion(placement.HANA_IMAGE_STALE)\n'
                 '    elif blocked:\n'
                 "        eligibility = placement.TemporaryExclusion('blocked')\n"
                 '    elif (held or snapshot.claims) and not own_claim:\n'
                 "        eligibility = placement.TemporaryExclusion('busy')\n"
-                '    elif snapshot.state == box.Lifecycle.STARTING:\n'
-                "        eligibility = placement.TemporaryExclusion('starting')\n"
-                '    elif snapshot.state not in (box.Lifecycle.IDLE_STOPPED, box.Lifecycle.READY):\n'
-                "        eligibility = placement.TemporaryExclusion('recovery')\n"
-                '    elif isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.action == box.Action.STOP:\n'
-                "        eligibility = placement.TemporaryExclusion('recovery')\n"
-                '    elif snapshot.state == box.Lifecycle.READY and not generation:\n'
-                "        eligibility = placement.TemporaryExclusion('starting')\n"
-                '    elif isinstance(preview, hana_spend.PermitRefused):\n'
-                '        eligibility = placement.TemporaryExclusion(preview.reason)\n'
+                '    elif isinstance(lifecycle, placement.TemporaryExclusion):\n'
+                '        eligibility = lifecycle\n'
+                '    elif snapshot.state == box.Lifecycle.IDLE_STOPPED:\n'
+                '        preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),\n'
+                '            controller.settings_path, workload, controller.path)\n'
+                '        if isinstance(preview, hana_spend.PermitRefused):\n'
+                '            eligibility = placement.TemporaryExclusion(preview.reason)\n'
             ),
         ),
     ),
@@ -529,18 +827,11 @@ ROWS: tuple[MoveSpec, ...] = (
         CannotMove('The package and command check needs the configured test selection.'),
     ),
     MoveSpec(
-        'GPU gpu_step', 5,
-        'scripts.aws_target.test_step_one_faults.GpuEvidenceFaultTests.test_invalid_gpu_selections_preserve_a_dead_owners_claim',
-        'scripts/aws_target/hana_placement_adapter.py',
-        CannotMove('This path returns the setup result. There is no next step.'),
-    ),
-    MoveSpec(
         'GPU gpu_setup', 2,
         'scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_gpu_setup_checks_the_switch_before_saved_grants',
         'scripts/aws_target/hana_placement_adapter.py',
         Replacement(
             (
-                '    switch = aws_switch(settings)\n'
                 '    if not isinstance(switch, AwsOn):\n'
                 '        return HanaStepRefused(cloud_gate_off_reason(switch))\n'
                 '    try:\n'
@@ -548,11 +839,13 @@ ROWS: tuple[MoveSpec, ...] = (
                 '            return HanaStepRefused(GPU_SETUP_REQUIRED)\n'
             ),
             (
-                '    switch = aws_switch(settings)\n'
                 '    try:\n'
                 "        enabled = settings.text('hana_gpu_route_enabled') == 'on'\n"
-                '        if not isinstance(switch, AwsOn):\n'
-                '            return HanaStepRefused(cloud_gate_off_reason(switch))\n'
+                '    except (OSError, ValueError):\n'
+                '        enabled = False\n'
+                '    if not isinstance(switch, AwsOn):\n'
+                '        return HanaStepRefused(cloud_gate_off_reason(switch))\n'
+                '    try:\n'
                 '        if not enabled:\n'
                 '            return HanaStepRefused(GPU_SETUP_REQUIRED)\n'
             ),
@@ -564,7 +857,6 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/aws_target/hana_placement_adapter.py',
         Replacement(
             (
-                '    destination = key.destination\n'
                 '    repo = eligibility.repository_identity(Path(request.constraints.repository))\n'
                 "    policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',\n"
                 "                      key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)\n"
@@ -572,9 +864,7 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED)\n'
             ),
             (
-                '    destination = key.destination\n'
-                '    empty_command = not key.command\n'
-                '    empty_policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED) if empty_command else None\n'
+                '    empty_policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED) if not key.command else None\n'
                 '    repo = eligibility.repository_identity(Path(request.constraints.repository))\n'
                 "    policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',\n"
                 "                      key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)\n"
@@ -624,22 +914,6 @@ ROWS: tuple[MoveSpec, ...] = (
                 '    if (not isinstance(request.constraints.selection, placement.PinnedHost)\n'
                 '            or request.constraints.selection.target != destination.target):\n'
                 "        policy = placement.FixedExclusion('This target requires --target hana-gpu')\n"
-            ),
-        ),
-    ),
-    MoveSpec(
-        'GPU read_gpu_evidence', 5,
-        'scripts.aws_target.test_step_one_faults.GpuEvidenceFaultTests.test_invalid_gpu_selections_preserve_a_dead_owners_claim',
-        'scripts/aws_target/hana_placement_adapter.py',
-        Replacement(
-            (
-                '    with claim_state.locked(paths.lock):\n'
-                '        for held in claim_state.read_claims(paths):\n'
-            ),
-            (
-                '    claims = claim_state.read_claims(paths)\n'
-                '    with claim_state.locked(paths.lock):\n'
-                '        for held in claims:\n'
             ),
         ),
     ),
@@ -782,13 +1056,21 @@ ROWS: tuple[MoveSpec, ...] = (
                 "        return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')\n"
                 '    if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):\n'
                 "        return ExcludedTarget(target, 'Hana requires an exact queue assignment')\n"
+                '\n'
+                '    return eligibility.read_config(target.settings)\n'
             ),
             (
-                '    transport = hana_placement.read_execution_transport(target)\n'
+                '    try:\n'
+                '        configuration = eligibility.read_config(target.settings)\n'
+                '    except (OSError, ValueError) as error:\n'
+                '        configuration = error\n'
                 '    if target.name == eligibility.MAC_LINUX_TARGET:\n'
                 "        return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')\n"
-                '    if isinstance(transport, (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):\n'
+                '    if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):\n'
                 "        return ExcludedTarget(target, 'Hana requires an exact queue assignment')\n"
+                '    if isinstance(configuration, Exception):\n'
+                '        raise configuration\n'
+                '    return configuration\n'
             ),
         ),
     ),
@@ -911,7 +1193,23 @@ ROWS: tuple[MoveSpec, ...] = (
         'offload.probe_mac', 2,
         'scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_linux_probe_requires_execution_settings_before_ssh_and_fence',
         'scripts/mac_test/offload.py',
-        CannotMove('The Linux probe command uses execution settings that the guard checks.'),
+        Replacement(
+            (
+                '        if not isinstance(config, OffloadConfig):\n'
+                '            raise ValueError("The Linux shell probe requires execution settings")\n'
+                '        from scripts.mac_test import linux_runner\n'
+                '        script = linux_runner.probe_command_script(remote_mirror(repository, target, slot), runner_values(config, target),\n'
+                '                                                   repository.policy_name)\n'
+            ),
+            (
+                '        from scripts.mac_test import linux_runner\n'
+                '        mirror = remote_mirror(repository, target, slot)\n'
+                '        if not isinstance(config, OffloadConfig):\n'
+                '            raise ValueError("The Linux shell probe requires execution settings")\n'
+                '        script = linux_runner.probe_command_script(mirror, runner_values(config, target),\n'
+                '                                                   repository.policy_name)\n'
+            ),
+        ),
     ),
     MoveSpec(
         'offload.probe_mac', 5,
@@ -1048,7 +1346,23 @@ ROWS: tuple[MoveSpec, ...] = (
         'offload.probe_mac', 12,
         'scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_mac_probe_saves_and_clears_the_exact_claims_watch_origin',
         'scripts/mac_test/offload.py',
-        CannotMove('The probe caller completes this helper before it records reachability. Moving the write out of the helper would change its interface.'),
+        Replacement(
+            (
+                '            if watch_root is not None:\n'
+                '                with suppress(OSError, claim_state.StateReadError):\n'
+                '                    save_mac_watch_origin(controller, config.host, watch_root, result.stdout)\n'
+                '            if not linux or not isinstance(config, OffloadConfig):\n'
+                '                return succeeded(probe)\n'
+            ),
+            (
+                '            if not linux or not isinstance(config, OffloadConfig):\n'
+                '                returned_probe = succeeded(probe)\n'
+                '                if watch_root is not None:\n'
+                '                    with suppress(OSError, claim_state.StateReadError):\n'
+                '                        save_mac_watch_origin(controller, config.host, watch_root, result.stdout)\n'
+                '                return returned_probe\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Probe result and backoff helpers', 5,
@@ -1155,7 +1469,6 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/mac_test/offload.py',
         Replacement(
             (
-                '        with path.open("a+") as lock:\n'
                 '            try:\n'
                 '                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
                 '            except BlockingIOError:\n'
@@ -1193,13 +1506,11 @@ ROWS: tuple[MoveSpec, ...] = (
                 '            after = probe_mac(controller, config, repository, target, slot)\n'
             ),
             (
-                '        with path.open("a+") as lock:\n'
+                '            cause_to_save = None\n'
                 '            try:\n'
                 '                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
                 '            except BlockingIOError:\n'
                 '                fcntl.flock(lock, fcntl.LOCK_EX)\n'
-                '                _ = lock.seek(0)\n'
-                '                cause = lock.read()\n'
                 '            else:\n'
                 '                _ = lock.seek(0)\n'
                 '                _ = lock.truncate()\n'
@@ -1224,14 +1535,15 @@ ROWS: tuple[MoveSpec, ...] = (
                 '                    cause = f"floor sweep exited with status {result.status}" + (f": {detail}" if detail else "")\n'
                 '                else:\n'
                 '                    cause = "ok"\n'
-                '                _ = lock.seek(0)\n'
-                '                earlier = lock.read()\n'
+                '                cause_to_save = cause\n'
+                '            after = probe_mac(controller, config, repository, target, slot)\n'
+                '            if cause_to_save is not None:\n'
                 '                _ = lock.seek(0)\n'
                 '                _ = lock.truncate()\n'
-                '                _ = lock.write(cause)\n'
+                '                _ = lock.write(cause_to_save)\n'
                 '                lock.flush()\n'
-                '                cause = earlier\n'
-                '            after = probe_mac(controller, config, repository, target, slot)\n'
+                '            _ = lock.seek(0)\n'
+                '            cause = lock.read()\n'
             ),
         ),
     ),
@@ -1330,29 +1642,59 @@ ROWS: tuple[MoveSpec, ...] = (
     MoveSpec(
         'Probe recovery start and worker', 12,
         'scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_recovery_rejects_missing_saved_mirror_before_copying',
-        'scripts/build_targets/build_targets.py',
+        'scripts/mac_test/offload.py',
         Replacement(
             (
-                '                        saved = controller.mac_repository\n'
-                '                        if target.platform == "macos" and not isinstance(saved, claim_state.MacRepositoryIdentity):\n'
-                '                            return 0\n'
-                '                        if isinstance(saved, claim_state.MacRepositoryIdentity):\n'
-                '                            if saved.mirror_name != repository.name:\n'
-                '                                return 0\n'
-                '                            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)\n'
-                '                        if not offload.copy_tracked_scripts(controller, config):\n'
-                '                            return 0\n'
+                'def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -> bool:\n'
+                '    """Send every tracked script and config file without Git metadata."""\n'
+                '    from scripts.copies import copies\n'
+                '\n'
+                '    controller.copy_failure_detail = ""\n'
+                '    root = Path(__file__).resolve().parents[2]\n'
+                '    listing = controller.capture_copy(["git", "-C", str(root), "ls-files", "-z", "scripts", "config"])\n'
             ),
             (
-                '                        if not offload.copy_tracked_scripts(controller, config):\n'
-                '                            return 0\n'
-                '                        saved = controller.mac_repository\n'
-                '                        if target.platform == "macos" and not isinstance(saved, claim_state.MacRepositoryIdentity):\n'
-                '                            return 0\n'
-                '                        if isinstance(saved, claim_state.MacRepositoryIdentity):\n'
-                '                            if saved.mirror_name != repository.name:\n'
-                '                                return 0\n'
-                '                            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)\n'
+                'def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig, *, after_listing: Callable[[], bool] = lambda: True) -> bool:\n'
+                '    """Send every tracked script and config file without Git metadata."""\n'
+                '    from scripts.copies import copies\n'
+                '\n'
+                '    controller.copy_failure_detail = ""\n'
+                '    root = Path(__file__).resolve().parents[2]\n'
+                '    listing = controller.capture_copy(["git", "-C", str(root), "ls-files", "-z", "scripts", "config"])\n'
+                '    if not after_listing():\n'
+                '        return False\n'
+            ),
+        ),
+        extra_edits=(
+            ('scripts/build_targets/build_targets.py',
+                Replacement(
+                    (
+                        '                        saved = controller.mac_repository\n'
+                        '                        if target.platform == "macos" and not isinstance(saved, claim_state.MacRepositoryIdentity):\n'
+                        '                            return 0\n'
+                        '                        if isinstance(saved, claim_state.MacRepositoryIdentity):\n'
+                        '                            if saved.mirror_name != repository.name:\n'
+                        '                                return 0\n'
+                        '                            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)\n'
+                        '                        if not offload.copy_tracked_scripts(controller, config):\n'
+                        '                            return 0\n'
+                    ),
+                    (
+                        '                        def check_saved_mirror() -> bool:\n'
+                        '                            nonlocal repository\n'
+                        '                            saved = controller.mac_repository\n'
+                        '                            if target.platform == "macos" and not isinstance(saved, claim_state.MacRepositoryIdentity):\n'
+                        '                                return False\n'
+                        '                            if isinstance(saved, claim_state.MacRepositoryIdentity):\n'
+                        '                                if saved.mirror_name != repository.name:\n'
+                        '                                    return False\n'
+                        '                                repository = eligibility.KnownRepository(saved.mirror_name, saved.key)\n'
+                        '                            return True\n'
+                        '\n'
+                        '                        if not offload.copy_tracked_scripts(controller, config, after_listing=check_saved_mirror):\n'
+                        '                            return 0\n'
+                    ),
+                ),
             ),
         ),
     ),
@@ -1397,13 +1739,12 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        return 0\n'
                 '    if not probe:\n'
                 '        return 1\n'
-                '    config = ssh_target_config(target_config.configured_ssh_target(name))\n'
             ),
             (
-                '    config = ssh_target_config(target_config.configured_ssh_target(name)) if probe else None\n'
+                '    skip_probe = not probe\n'
                 '    if not isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n'
                 '        return 0\n'
-                '    if config is None:\n'
+                '    if skip_probe:\n'
                 '        return 1\n'
             ),
         ),
@@ -1621,13 +1962,44 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/build_queue/admission_service.py',
         Replacement(
             (
+                '        if isinstance(shared, _MacHostReading):\n'
+                '            held = shared.claims\n'
+                '        else:\n'
                 '            with claim_state.locked(paths.lock):\n'
                 '                held, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))\n'
+                '        # Routing keeps a busy or blocked Mac eligible so a step can wait for it. Placement must\n'
+                '        # wait too, or each pass makes a new attempt that the Mac refuses. A Mac run skips the\n'
+                '        # repository policy, so this check is the only one that sees a block from another session.\n'
+                '        # An unreadable block or claim record also waits: it can hide a block.\n'
+                '        if (isinstance(eligibility, placement.AllowedHost)\n'
+                '                and (isinstance(shared, _ReadProviderPerKey) or build_targets.mac_run_bypasses_repository_policy(target, kind))\n'
+                '                and isinstance(target, target_config.SshTarget)\n'
+                '                and target.platform == "macos"):\n'
+                '            mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),\n'
+                '                                           session=key.session, configuration=configuration,\n'
+                '                                           mac_scope=destination.scope)\n'
+                '            if mac_answer in ("blocked", "busy", "state"):\n'
+                '                eligibility = placement.TemporaryExclusion(mac_answer)\n'
             ),
             (
-                '            claims = claim_state.read_claims(paths)\n'
+                '        # Routing keeps a busy or blocked Mac eligible so a step can wait for it. Placement must\n'
+                '        # wait too, or each pass makes a new attempt that the Mac refuses. A Mac run skips the\n'
+                '        # repository policy, so this check is the only one that sees a block from another session.\n'
+                '        # An unreadable block or claim record also waits: it can hide a block.\n'
+                '        if (isinstance(eligibility, placement.AllowedHost)\n'
+                '                and (isinstance(shared, _ReadProviderPerKey) or build_targets.mac_run_bypasses_repository_policy(target, kind))\n'
+                '                and isinstance(target, target_config.SshTarget)\n'
+                '                and target.platform == "macos"):\n'
+                '            mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),\n'
+                '                                           session=key.session, configuration=configuration,\n'
+                '                                           mac_scope=destination.scope)\n'
+                '            if mac_answer in ("blocked", "busy", "state"):\n'
+                '                eligibility = placement.TemporaryExclusion(mac_answer)\n'
+                '        if isinstance(shared, _MacHostReading):\n'
+                '            held = shared.claims\n'
+                '        else:\n'
                 '            with claim_state.locked(paths.lock):\n'
-                '                held, _ = claim_state.sweep_mac_replacements(paths, claims)\n'
+                '                held, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))\n'
             ),
         ),
     ),
@@ -1698,7 +2070,6 @@ ROWS: tuple[MoveSpec, ...] = (
                 '                session_id = claim.record.get("holder_session", "")\n'
                 '                if session_id and session_id != claim_state.session_id(key.session):\n'
                 '                    holder = placement.ResourceHolderSession(session_id)\n'
-                '                    break\n'
             ),
             (
                 '            session_id = claim.record.get("holder_session", "")\n'
@@ -1711,7 +2082,6 @@ ROWS: tuple[MoveSpec, ...] = (
                 '                diagnostic = placement.BusyProviderDiagnostic(destination.target, claim.record["what"], claim.record["since"])\n'
                 '                if session_id and session_id != claim_state.session_id(key.session):\n'
                 '                    holder = placement.ResourceHolderSession(session_id)\n'
-                '                    break\n'
             ),
         ),
     ),
@@ -1976,6 +2346,7 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/build_queue/admission_service.py',
         Replacement(
             (
+                '        def recover(sweep: Callable[[], None]) -> None:\n'
                 '            try:\n'
                 '                sweep()\n'
                 '            except (OSError, ValueError) as error:\n'
@@ -1990,8 +2361,10 @@ ROWS: tuple[MoveSpec, ...] = (
                 '                            worker.expedite_all()\n'
             ),
             (
+                '        def recover(sweep: Callable[[], None]) -> None:\n'
                 '            with self.mac_recovery_lock:\n'
                 '                del self.mac_disk_recoveries[host]\n'
+                '                # The immediate probe can still report low disk space.\n'
                 '                self.mac_disk_retry_at[host] = self.clock.monotonic() + self._waiting_pass_interval()\n'
                 '                for (provider, _), worker in self.host_targets.items():\n'
                 '                    if provider == "mac":\n'
@@ -2095,11 +2468,21 @@ ROWS: tuple[MoveSpec, ...] = (
                 'done\n'
                 "'''\n"
                 '        host = record["remote_host"]\n'
+                '        try:\n'
+                '            # A build target registry without a usable unreachable wait raises conf.Unusable, a ValueError.\n'
+                '            probe = eligibility.probe_settings(config, _provider_configuration().read("build_targets"))\n'
+                '            options = offload.ssh_options(probe)\n'
+                '            result = subprocess.run(["ssh", *options, host, "sh -c " + shlex.quote(script)],\n'
+                '                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,\n'
+                '                check=False, timeout=probe.probe_timeout_s)\n'
             ),
             (
-                '        host = record["remote_host"]\n'
-                '        slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1\n'
-                "        script = offload.mirror_selector_script(repository, destination.target, slot) + r'''\n"
+                '        try:\n'
+                '            # A build target registry without a usable unreachable wait raises conf.Unusable, a ValueError.\n'
+                '            probe = eligibility.probe_settings(config, _provider_configuration().read("build_targets"))\n'
+                '            options = offload.ssh_options(probe)\n'
+                '            slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1\n'
+                "            script = offload.mirror_selector_script(repository, destination.target, slot) + r'''\n"
                 'placement_pids=$(select_leftovers) || exit 1\n'
                 'for placement_pid in $placement_pids; do\n'
                 '    placement_start=$(ps -p "$placement_pid" -o lstart=) || continue\n'
@@ -2107,6 +2490,10 @@ ROWS: tuple[MoveSpec, ...] = (
                 '    printf \'%s\\t%s\\n\' "$placement_pid" "$placement_start"\n'
                 'done\n'
                 "'''\n"
+                '            host = record["remote_host"]\n'
+                '            result = subprocess.run(["ssh", *options, host, "sh -c " + shlex.quote(script)],\n'
+                '                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,\n'
+                '                check=False, timeout=probe.probe_timeout_s)\n'
             ),
         ),
     ),
@@ -2135,16 +2522,16 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", self.clock.now())\n'
             ),
             (
-                '            offload.write_backoff(time.time() + config.number("unreachable_backoff_s"), destination.target)\n'
-                '            if result.returncode == 0:\n'
-                '                for line in result.stdout.splitlines():\n'
-                '                    pid, separator, start = line.partition("\\t")\n'
-                '                    if separator and pid.isdecimal() and int(pid) > 0 and start.strip():\n'
-                '                        return execution_identity.ObservedExecution(execution_identity.ProcessExecution(\n'
-                '                            host, record.get("instance_generation", ""), int(pid), start.strip()))\n'
-                '                return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", self.clock.now())\n'
                 '        except (OSError, ValueError, subprocess.TimeoutExpired):\n'
+                '            result = None\n'
+                '        if result is None or result.returncode != 0:\n'
                 '            offload.write_backoff(time.time() + config.number("unreachable_backoff_s"), destination.target)\n'
+                '        if result is not None and result.returncode == 0:\n'
+                '            for line in result.stdout.splitlines():\n'
+                '                pid, separator, start = line.partition("\\t")\n'
+                '                if separator and pid.isdecimal() and int(pid) > 0 and start.strip():\n'
+                '                    return execution_identity.ObservedExecution(execution_identity.ProcessExecution(\n'
+                '                        host, record.get("instance_generation", ""), int(pid), start.strip()))\n'
                 '        return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", self.clock.now())\n'
             ),
         ),
@@ -2196,8 +2583,13 @@ ROWS: tuple[MoveSpec, ...] = (
             (
                 '        try:\n'
                 '            settings = mac_linux.read_settings(backoff.registry)\n'
-                '            if not isinstance(block, mac_test.NoMacBlock):\n'
-                '                return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))\n'
+                '        except (mac_linux.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError):\n'
+                '            settings = None\n'
+                '        if not isinstance(block, mac_test.NoMacBlock):\n'
+                '            return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))\n'
+                '        try:\n'
+                '            if settings is None:\n'
+                '                return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))\n'
                 '            _ = mac_linux.read_guest_main(settings)\n'
                 '        except (mac_linux.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError):\n'
                 '            return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))\n'
@@ -2307,7 +2699,22 @@ ROWS: tuple[MoveSpec, ...] = (
         'Hana validate_assignment', 6,
         'scripts.aws_target.test_step_one_rows.HanaClaimRows.test_assignment_reads_start_only_for_a_valid_local_pid',
         'scripts/aws_target/hana_placement_adapter.py',
-        CannotMove('The return of the configured transport requires the current holder check to succeed.'),
+        Replacement(
+            (
+                '    if (holder.host != store.host_name() or holder.pid <= 0\n'
+                '            or process_start.process_start(holder.pid) != process_start.Started(holder.start_time)):\n'
+                "        return HanaClaimRefused('The local claim holder is not current')\n"
+                '    return transport\n'
+            ),
+            (
+                '    try:\n'
+                '        return transport\n'
+                '    finally:\n'
+                '        if (holder.host != store.host_name() or holder.pid <= 0\n'
+                '                or process_start.process_start(holder.pid) != process_start.Started(holder.start_time)):\n'
+                "            return HanaClaimRefused('The local claim holder is not current')\n"
+            ),
+        ),
     ),
     MoveSpec(
         'Hana validate_assignment', 7,
@@ -2628,10 +3035,10 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        return _release_claims(controller, execution, matching)\n'
             ),
             (
-                '        released = _release_claims(controller, execution, matching)\n'
                 "        if held and not matching and any(claim.record['claim_id'] == execution for claim in held):\n"
+                '            controller.inspect_for_settlement()\n'
                 "            return HanaClaimReleaseRefused('The local Hana claim differs from the assignment or holder')\n"
-                '        return released\n'
+                '        return _release_claims(controller, execution, matching)\n'
             ),
         ),
     ),
@@ -2724,7 +3131,111 @@ ROWS: tuple[MoveSpec, ...] = (
         'Hana recover_assigned_execution', 6,
         'scripts.aws_target.test_hana_placement.HanaPlacementTests.test_recovery_retains_a_lifecycle_claim_before_attempt_lock',
         'scripts/aws_target/hana_placement_adapter.py',
-        CannotMove('The replay needs the confirmed generation and release action that this branch selects.'),
+        Replacement(
+            (
+                '    with claim_state.locked(paths.lock):\n'
+                "        claims = tuple(claim for claim in claim_state.read_claims(paths) if claim.record['claim_id'] == reference.claim_id)\n"
+                '        if claims:\n'
+                '            claim = claims[0]\n'
+                '            if (len(claims) != 1 or not _matches_assigned_claim(claim, assignment, holder)\n'
+                "                    or claim.record.get('remote_host') != assignment.destination.host):\n"
+                "                return HanaSettlementPending('The Hana claim differs from the assignment or holder')\n"
+                "            generation: str | placement.NoProviderClaim = claim.record.get('instance_generation', '')\n"
+                '            release: Callable[[], HanaClaimRelease] = partial(release_assigned, assignment, holder, controller)\n'
+                '        else:\n'
+                '            snapshot = controller.inspect_for_settlement()\n'
+                '            if (not isinstance(snapshot, box.HanaLifecycleEvidence)\n'
+                '                    or any(claim.execution == reference.claim_id for claim in snapshot.claims)\n'
+                '                    or isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == reference.claim_id):\n'
+                "                return HanaSettlementPending('The Hana lifecycle claim remains unresolved')\n"
+                '            generation = placement.NoProviderClaim()\n'
+                '            release = HanaClaimReleased\n'
+                '    return replay_execution_settlement(controller.directory, assignment, retained_generation=generation,\n'
+                '        release_claim=release)\n'
+            ),
+            (
+                '    lifecycle_clear = lambda: True\n'
+                '    with claim_state.locked(paths.lock):\n'
+                "        claims = tuple(claim for claim in claim_state.read_claims(paths) if claim.record['claim_id'] == reference.claim_id)\n"
+                '        if claims:\n'
+                '            claim = claims[0]\n'
+                '            if (len(claims) != 1 or not _matches_assigned_claim(claim, assignment, holder)\n'
+                "                    or claim.record.get('remote_host') != assignment.destination.host):\n"
+                "                return HanaSettlementPending('The Hana claim differs from the assignment or holder')\n"
+                "            generation: str | placement.NoProviderClaim = claim.record.get('instance_generation', '')\n"
+                '            release: Callable[[], HanaClaimRelease] = partial(release_assigned, assignment, holder, controller)\n'
+                '        else:\n'
+                '            snapshot = controller.inspect_for_settlement()\n'
+                '            lifecycle_clear = lambda: (isinstance(snapshot, box.HanaLifecycleEvidence)\n'
+                '                and not any(claim.execution == reference.claim_id for claim in snapshot.claims)\n'
+                '                and not (isinstance(snapshot.operation, box.PendingOperation)\n'
+                '                         and snapshot.operation.execution == reference.claim_id))\n'
+                '            generation = placement.NoProviderClaim()\n'
+                '            release = HanaClaimReleased\n'
+                '    return replay_execution_settlement(controller.directory, assignment, retained_generation=generation,\n'
+                '        release_claim=release, lifecycle_clear=lifecycle_clear)\n'
+            ),
+        ),
+        extra_edits=(
+            ('scripts/aws_target/hana_execution.py',
+                Replacement(
+                    (
+                        '                                release_claim: Callable[[], HanaClaimRelease]) -> HanaSettlement:\n'
+                        '    """Recover the exact assigned dispatch from local proof."""\n'
+                        '    from scripts.aws_target.hana_placement import generation_text\n'
+                        '\n'
+                        '    reference = placement.assigned_claim_reference(assignment)\n'
+                        '    try:\n'
+                        '        row = _read_journal(directory, reference.claim_id)\n'
+                        '        request = _journal_request(row)\n'
+                        '        if ((request.key.episode, request.key.attempt) != (reference.episode, reference.attempt)\n'
+                        '                or request.source_key != assignment.source_key or request.slot != assignment.destination.slot):\n'
+                        "            return HanaSettlementPending('The Hana journal differs from the assignment')\n"
+                        "        if isinstance(retained_generation, placement.NoProviderClaim) and row['command_settled'] is True:\n"
+                        '            settled = _finish_execution_settlement(directory, request)\n'
+                        '        else:\n'
+                        '            if not isinstance(_checked_observation(row, request), hana_protocol.HanaExecutionObservation):\n'
+                        "                return HanaSettlementPending('The Hana journal has no observation for this boot')\n"
+                        '            if isinstance(retained_generation, str) and retained_generation != generation_text(request.key.generation):\n'
+                        "                return HanaSettlementPending('The Hana claim belongs to a different boot')\n"
+                        '            if isinstance(retained_generation, placement.NoProviderClaim):\n'
+                        "                return HanaSettlementPending('The Hana claim is missing before command settlement')\n"
+                        '            settled = settle_execution(directory, request, SavedTerminalProofOnly(), release_claim=release_claim,\n'
+                        "                reason='The Hana command has no accepted result', fence_window=FenceAcknowledgementWindow(0, 1))\n"
+                        '    except (OSError, ValueError, KeyError, TypeError):\n'
+                    ),
+                    (
+                        '                                release_claim: Callable[[], HanaClaimRelease], lifecycle_clear: Callable[[], bool] = lambda: True) -> HanaSettlement:\n'
+                        '    """Recover the exact assigned dispatch from local proof."""\n'
+                        '    from scripts.aws_target.hana_placement import generation_text\n'
+                        '\n'
+                        '    reference = placement.assigned_claim_reference(assignment)\n'
+                        '    try:\n'
+                        '        row = _read_journal(directory, reference.claim_id)\n'
+                        '        if not lifecycle_clear():\n'
+                        "            return HanaSettlementPending('The Hana lifecycle claim remains unresolved')\n"
+                        '        request = _journal_request(row)\n'
+                        '        if ((request.key.episode, request.key.attempt) != (reference.episode, reference.attempt)\n'
+                        '                or request.source_key != assignment.source_key or request.slot != assignment.destination.slot):\n'
+                        "            return HanaSettlementPending('The Hana journal differs from the assignment')\n"
+                        "        if isinstance(retained_generation, placement.NoProviderClaim) and row['command_settled'] is True:\n"
+                        '            settled = _finish_execution_settlement(directory, request)\n'
+                        '        else:\n'
+                        '            if not isinstance(_checked_observation(row, request), hana_protocol.HanaExecutionObservation):\n'
+                        "                return HanaSettlementPending('The Hana journal has no observation for this boot')\n"
+                        '            if isinstance(retained_generation, str) and retained_generation != generation_text(request.key.generation):\n'
+                        "                return HanaSettlementPending('The Hana claim belongs to a different boot')\n"
+                        '            if isinstance(retained_generation, placement.NoProviderClaim):\n'
+                        "                return HanaSettlementPending('The Hana claim is missing before command settlement')\n"
+                        '            settled = settle_execution(directory, request, SavedTerminalProofOnly(), release_claim=release_claim,\n'
+                        "                reason='The Hana command has no accepted result', fence_window=FenceAcknowledgementWindow(0, 1))\n"
+                        '    except (OSError, ValueError, KeyError, TypeError):\n'
+                        '        if not lifecycle_clear():\n'
+                        "            return HanaSettlementPending('The Hana lifecycle claim remains unresolved')\n"
+                    ),
+                ),
+            ),
+        ),
     ),
     MoveSpec(
         'Hana recover_assigned_execution', 7,
@@ -2777,20 +3288,7 @@ ROWS: tuple[MoveSpec, ...] = (
         'Hana recover_assigned_execution', 10,
         'scripts.aws_target.test_hana_placement.HanaPlacementTests.test_recovery_saves_settled_phase_once_and_returns_terminal_result',
         'scripts/aws_target/hana_execution.py',
-        Replacement(
-            (
-                "        if row['phase'] != 'settled':\n"
-                "            row['phase'] = 'settled'\n"
-                '            _save_journal(directory, execution, row)\n'
-                '        return settled\n'
-            ),
-            (
-                "    if row['phase'] != 'settled':\n"
-                "        row['phase'] = 'settled'\n"
-                '        _save_journal(directory, execution, row)\n'
-                '    return settled\n'
-            ),
-        ),
+        CannotMove('The settled journal path returns here. Row 11 runs only when the command has no settled journal.'),
     ),
     MoveSpec(
         'Hana recover_assigned_execution', 11,
@@ -2865,7 +3363,221 @@ ROWS: tuple[MoveSpec, ...] = (
         'Fixed placement candidates', 3,
         'scripts.build_targets.test_ssh_eligibility.SshEligibilityTests.test_fixed_candidates_apply_explicit_settings_only_to_the_pin',
         'scripts/build_targets/build_targets.py',
-        CannotMove('The remote candidate reader uses the selected settings and target.'),
+        Replacement(
+            (
+                '            settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS\n'
+                '            if isinstance(provider_settings, ExplicitProviderSettings) and isinstance(selection, Pinned) and target.name == selection.target:\n'
+                '                target = replace(target, settings=provider_settings.path)\n'
+                '                settings = provider_settings\n'
+                '            candidates.extend(fixed_remote_candidates(\n'
+                '                target, settings, repository, repo_root, package, kind, command, rule, selection=selection))\n'
+                '    source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key\n'
+                '    return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),\n'
+                '        placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),\n'
+                '        command_kind=kind)\n'
+                '\n'
+                '\n'
+                'def fixed_remote_candidates(\n'
+                '    target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,\n'
+                '    repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,\n'
+                '    *, selection: TargetSelection,\n'
+                ') -> tuple[placement.PlacementCandidate, ...]:\n'
+                '    """Read the remote keys that determine the fixed candidate set."""\n'
+                '    from scripts.aws_target import hana_placement, hana_placement_adapter\n'
+                '    from scripts.build_queue import placement\n'
+                '    from scripts.build_targets import target_config\n'
+                '    from scripts.mac_test import eligibility\n'
+                '\n'
+                '    if target.name == eligibility.MAC_LINUX_TARGET:\n'
+                '        return (fixed_mac_linux_candidate(target, settings, repo_root, kind, command, rule),)\n'
+                '\n'
+                '    provider: Literal["mac", "ssh"] = "mac" if target.platform == "macos" else "ssh"\n'
+                '    policy: placement.AllowedHost | placement.FixedExclusion = placement.AllowedHost()\n'
+                '    try:\n'
+                '        configuration = conf.read(target.settings)\n'
+                '        transport = target_config.read_execution_transport(target, configuration=configuration)\n'
+                '        if isinstance(transport, HanaGpuNextestTransport):\n'
+                '            scope = (claim_state.RepositoryScope(repository.name, repository.key)\n'
+                '                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)\n'
+                '            if isinstance(rule, NatedevOnly):\n'
+                '                policy = placement.FixedExclusion(rule.reason)\n'
+                '            elif not isinstance(selection, Pinned) or selection.target != target.name:\n'
+                "                policy = placement.FixedExclusion('This target requires --target hana-gpu')\n"
+                '            else:\n'
+                '                policy = hana_placement_adapter.gpu_step(transport,\n'
+                "                    repository.key if isinstance(repository, eligibility.KnownRepository) else '',\n"
+                '                    package, kind, command, configuration=configuration)\n'
+                "            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)\n"
+                '            return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '        if isinstance(transport, hana_placement.HanaControlTransport):\n'
+                '            scope = (claim_state.RepositoryScope(repository.name, repository.key)\n'
+                '                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)\n'
+                '            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)\n'
+                '            if isinstance(rule, NatedevOnly):\n'
+                '                policy = placement.FixedExclusion(rule.reason)\n'
+                '            elif isinstance(route, hana_placement.HanaStepRefused):\n'
+                '                policy = placement.FixedExclusion(route.reason)\n'
+                '            elif command:\n'
+                "                judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)\n"
+                '                if isinstance(judgment, hana_placement.HanaStepRefused):\n'
+                "                    policy = placement.FixedExclusion('command')\n"
+                "            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)\n"
+                '            return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '\n'
+                '        paths = claim_state.state_paths(target.name)\n'
+                '        if paths.platform == "macos":\n'
+                '            identity = claim_state.mac_repository_identity(str(repo_root))\n'
+                '            if isinstance(identity, claim_state.MacMirrorIdentity):\n'
+                '                scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)\n'
+                '                repository = eligibility.KnownRepository(identity.mirror_name, identity.key)\n'
+                '            else:\n'
+                '                scope = claim_state.WHOLE_MAC\n'
+                '                repository = eligibility.UNKNOWN_REPOSITORY\n'
+                '        else:\n'
+                '            scope = claim_state.target_claim_scope(paths, str(repo_root))\n'
+                '        host = configuration.text("host")\n'
+                '        if isinstance(rule, NatedevOnly):\n'
+                '            policy = placement.FixedExclusion(rule.reason)\n'
+                '        elif (selection == ROUTED and target_config.uses_legacy_mac_layout(target.platform)\n'
+                '                and isinstance(repository, eligibility.KnownRepository)\n'
+                '                and kind in configuration.value(f"offload_exclude.{repository.name}",\n'
+                '                                                eligibility.comma_values, default=set(), allow_blank=True)):\n'
+                '            policy = placement.FixedExclusion("offload_exclude")\n'
+                '        elif not mac_run_bypasses_repository_policy(target, kind):\n'
+                '            answer = eligibility.configured_step_policy(configuration, target.platform, repository, repo_root, package, kind)\n'
+                '            if isinstance(answer, eligibility.IneligibleMacStep):\n'
+                '                policy = placement.FixedExclusion(answer.reason)\n'
+                '    except conf.Unusable:\n'
+                '        destination = placement.PlacementDestination(provider, target.name, target.name, claim_state.WHOLE_MAC)\n'
+                '        return (placement.PlacementCandidate(destination, placement.FixedExclusion("state unreadable"), settings),)\n'
+                '\n'
+                '    destination = placement.PlacementDestination(provider, target.name, host, scope,\n'
+                '                                                 1 if target.platform == "linux" else 0)\n'
+                '    return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '\n'
+                '\n'
+                'def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, repo_root: Path, kind: CommandKind,\n'
+                '                               command: tuple[str, ...], rule: AnyTarget | NatedevOnly\n'
+                '                               ) -> placement.PlacementCandidate:\n'
+                '    """Name the single guest slot for a supported gate or a hand made run (kind HAND_MADE_KIND)."""\n'
+                '    from scripts.build_queue import placement\n'
+                '    from scripts.build_queue.admission_jobs import StepJob\n'
+                '    from scripts.build_targets import mac_linux\n'
+                '    from scripts.lib import build_folders\n'
+                '    from scripts.lib.build_steps import gate_job_for_command\n'
+                '\n'
+                '    host = target.name\n'
+                '    policy: placement.AllowedHost | placement.FixedExclusion\n'
+                '    job = gate_job_for_command(command)\n'
+            ),
+            (
+                '            from scripts.lib.build_steps import GATE_JOB_NOT_RECORDED, gate_job_for_command\n'
+                '\n'
+                '            guest_job = gate_job_for_command(command) if target.name == eligibility.MAC_LINUX_TARGET else GATE_JOB_NOT_RECORDED\n'
+                '            settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS\n'
+                '            if isinstance(provider_settings, ExplicitProviderSettings) and isinstance(selection, Pinned) and target.name == selection.target:\n'
+                '                target = replace(target, settings=provider_settings.path)\n'
+                '                settings = provider_settings\n'
+                '            candidates.extend(fixed_remote_candidates(\n'
+                '                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, guest_job=guest_job))\n'
+                '    source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key\n'
+                '    return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),\n'
+                '        placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),\n'
+                '        command_kind=kind)\n'
+                '\n'
+                '\n'
+                'def fixed_remote_candidates(\n'
+                '    target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,\n'
+                '    repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,\n'
+                '    *, selection: TargetSelection, guest_job: object,\n'
+                ') -> tuple[placement.PlacementCandidate, ...]:\n'
+                '    """Read the remote keys that determine the fixed candidate set."""\n'
+                '    from scripts.aws_target import hana_placement, hana_placement_adapter\n'
+                '    from scripts.build_queue import placement\n'
+                '    from scripts.build_targets import target_config\n'
+                '    from scripts.mac_test import eligibility\n'
+                '\n'
+                '    if target.name == eligibility.MAC_LINUX_TARGET:\n'
+                '        return (fixed_mac_linux_candidate(target, settings, repo_root, kind, guest_job, rule),)\n'
+                '\n'
+                '    provider: Literal["mac", "ssh"] = "mac" if target.platform == "macos" else "ssh"\n'
+                '    policy: placement.AllowedHost | placement.FixedExclusion = placement.AllowedHost()\n'
+                '    try:\n'
+                '        configuration = conf.read(target.settings)\n'
+                '        transport = target_config.read_execution_transport(target, configuration=configuration)\n'
+                '        if isinstance(transport, HanaGpuNextestTransport):\n'
+                '            scope = (claim_state.RepositoryScope(repository.name, repository.key)\n'
+                '                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)\n'
+                '            if isinstance(rule, NatedevOnly):\n'
+                '                policy = placement.FixedExclusion(rule.reason)\n'
+                '            elif not isinstance(selection, Pinned) or selection.target != target.name:\n'
+                "                policy = placement.FixedExclusion('This target requires --target hana-gpu')\n"
+                '            else:\n'
+                '                policy = hana_placement_adapter.gpu_step(transport,\n'
+                "                    repository.key if isinstance(repository, eligibility.KnownRepository) else '',\n"
+                '                    package, kind, command, configuration=configuration)\n'
+                "            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)\n"
+                '            return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '        if isinstance(transport, hana_placement.HanaControlTransport):\n'
+                '            scope = (claim_state.RepositoryScope(repository.name, repository.key)\n'
+                '                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)\n'
+                '            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)\n'
+                '            if isinstance(rule, NatedevOnly):\n'
+                '                policy = placement.FixedExclusion(rule.reason)\n'
+                '            elif isinstance(route, hana_placement.HanaStepRefused):\n'
+                '                policy = placement.FixedExclusion(route.reason)\n'
+                '            elif command:\n'
+                "                judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)\n"
+                '                if isinstance(judgment, hana_placement.HanaStepRefused):\n'
+                "                    policy = placement.FixedExclusion('command')\n"
+                "            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)\n"
+                '            return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '\n'
+                '        paths = claim_state.state_paths(target.name)\n'
+                '        if paths.platform == "macos":\n'
+                '            identity = claim_state.mac_repository_identity(str(repo_root))\n'
+                '            if isinstance(identity, claim_state.MacMirrorIdentity):\n'
+                '                scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)\n'
+                '                repository = eligibility.KnownRepository(identity.mirror_name, identity.key)\n'
+                '            else:\n'
+                '                scope = claim_state.WHOLE_MAC\n'
+                '                repository = eligibility.UNKNOWN_REPOSITORY\n'
+                '        else:\n'
+                '            scope = claim_state.target_claim_scope(paths, str(repo_root))\n'
+                '        host = configuration.text("host")\n'
+                '        if isinstance(rule, NatedevOnly):\n'
+                '            policy = placement.FixedExclusion(rule.reason)\n'
+                '        elif (selection == ROUTED and target_config.uses_legacy_mac_layout(target.platform)\n'
+                '                and isinstance(repository, eligibility.KnownRepository)\n'
+                '                and kind in configuration.value(f"offload_exclude.{repository.name}",\n'
+                '                                                eligibility.comma_values, default=set(), allow_blank=True)):\n'
+                '            policy = placement.FixedExclusion("offload_exclude")\n'
+                '        elif not mac_run_bypasses_repository_policy(target, kind):\n'
+                '            answer = eligibility.configured_step_policy(configuration, target.platform, repository, repo_root, package, kind)\n'
+                '            if isinstance(answer, eligibility.IneligibleMacStep):\n'
+                '                policy = placement.FixedExclusion(answer.reason)\n'
+                '    except conf.Unusable:\n'
+                '        destination = placement.PlacementDestination(provider, target.name, target.name, claim_state.WHOLE_MAC)\n'
+                '        return (placement.PlacementCandidate(destination, placement.FixedExclusion("state unreadable"), settings),)\n'
+                '\n'
+                '    destination = placement.PlacementDestination(provider, target.name, host, scope,\n'
+                '                                                 1 if target.platform == "linux" else 0)\n'
+                '    return (placement.PlacementCandidate(destination, policy, settings),)\n'
+                '\n'
+                '\n'
+                'def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, repo_root: Path, kind: CommandKind,\n'
+                '                               job: object, rule: AnyTarget | NatedevOnly\n'
+                '                               ) -> placement.PlacementCandidate:\n'
+                '    """Name the single guest slot for a supported gate or a hand made run (kind HAND_MADE_KIND)."""\n'
+                '    from scripts.build_queue import placement\n'
+                '    from scripts.build_queue.admission_jobs import StepJob\n'
+                '    from scripts.build_targets import mac_linux\n'
+                '    from scripts.lib import build_folders\n'
+                '\n'
+                '    host = target.name\n'
+                '    policy: placement.AllowedHost | placement.FixedExclusion\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Fixed placement candidates', 11,
@@ -2944,7 +3656,6 @@ ROWS: tuple[MoveSpec, ...] = (
         'scripts/build_targets/build_targets.py',
         Replacement(
             (
-                '    from scripts.lib.atomic_file import write_text_atomic\n'
                 '    if args.probe_marks_file:\n'
                 '        from scripts.mac_test import eligibility\n'
                 '\n'
@@ -2966,20 +3677,10 @@ ROWS: tuple[MoveSpec, ...] = (
                 '    if args.target:\n'
                 '        return command_pinned_eligible(args, routing)\n'
                 '    if args.kind:\n'
-                '        return command_kind_eligible(Path(args.repo_root).resolve(), args.package, cast(StepKind, args.kind), routing, mac_only=args.mac_only, new_step=args.new_step)\n'
-                '    return command_eligible(Path(args.repo_root).resolve(), args.package, routing)\n'
             ),
             (
-                '    from scripts.lib.atomic_file import write_text_atomic\n'
-                '\n'
-                '    routing = LocalRequired(args.local_reason) if args.local_reason else ANY_ELIGIBLE_TARGET\n'
-                '    if args.target:\n'
-                '        status = command_pinned_eligible(args, routing)\n'
-                '    elif args.kind:\n'
-                '        status = command_kind_eligible(Path(args.repo_root).resolve(), args.package,\n'
-                '            cast(StepKind, args.kind), routing, mac_only=args.mac_only, new_step=args.new_step)\n'
-                '    else:\n'
-                '        status = command_eligible(Path(args.repo_root).resolve(), args.package, routing)\n'
+                '    pinned = bool(args.target)\n'
+                '    kind_selected = bool(args.kind)\n'
                 '    if args.probe_marks_file:\n'
                 '        from scripts.mac_test import eligibility\n'
                 '\n'
@@ -2997,7 +3698,10 @@ ROWS: tuple[MoveSpec, ...] = (
                 '        write_text_atomic(Path(args.remote_kinds_file), "".join(\n'
                 '            f"{remote_verb(cast(StepKind, step))}\\t{step}\\n"\n'
                 '            for step in eligibility.remote_step_kinds(args.kind)))\n'
-                '    return status\n'
+                '    routing = LocalRequired(args.local_reason) if args.local_reason else ANY_ELIGIBLE_TARGET\n'
+                '    if pinned:\n'
+                '        return command_pinned_eligible(args, routing)\n'
+                '    if kind_selected:\n'
             ),
         ),
     ),
@@ -3488,7 +4192,902 @@ ROWS: tuple[MoveSpec, ...] = (
         'Hana preview pricing helpers', 2,
         'scripts.aws_target.test_step_one_rows.HanaPricingRows.test_preview_uses_provisioned_type_for_in_memory_exposure',
         'scripts/aws_target/hana_spend.py',
-        CannotMove('The account settings read is inside the decision helper, which receives the projected ledger.'),
+        Replacement(
+            (
+                '    def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False\n'
+                '               ) -> PermitRefused | ledger.SpendingAllowed:\n'
+                '        assess = self.book.placement_spending_preview if placement_preview else self.book.spending_decision\n'
+                '        decision = assess(state, self.account_settings, now)\n'
+                '        if not isinstance(decision, ledger.SpendingAllowed):\n'
+                '            return PermitRefused(decision.reason)\n'
+                '        policy = decision.evidence.policy\n'
+                '        if isinstance(policy, ledger.SpendingPolicyUnavailable):\n'
+                '            return PermitRefused(policy.reason)\n'
+                '        daily, _monthly = ledger.spending_periods(ledger.hana_intervals(\n'
+                "            state, now, policy.box_minimum_seconds, reserve=True), ZoneInfo('UTC'))\n"
+                "        today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()\n"
+                '        if any(usd > self.settings.daily_budget_usd for day, usd in daily.items() if day >= today):\n'
+                "            return PermitRefused('hana_daily_budget_usd')\n"
+                '        return decision\n'
+                '\n'
+                '    def reserve_storage(self, now: int) -> StorageReserved | PermitRefused:\n'
+                '        """Reserve retained storage before provisioning the box."""\n'
+                '        if not self.settings.enabled:\n'
+                "            return PermitRefused('Hana is disabled')\n"
+                '        with self.book.transaction() as state:\n'
+                '            for row in state.hana_storage:\n'
+                '                if isinstance(row.state, ledger.HanaExposureOpen):\n'
+                '                    decision = self._check(state, now)\n'
+                '                    return decision if isinstance(decision, PermitRefused) else StorageReserved(row)\n'
+                '            proposed = ledger.HanaStorageExposure(now, self.settings.storage_usd_per_month)\n'
+                '            candidate = replace(state, hana_storage=[*state.hana_storage, proposed])\n'
+                '            decision = self._check(candidate, now)\n'
+                '            if isinstance(decision, PermitRefused):\n'
+                '                return decision\n'
+                '            state.hana_storage = candidate.hana_storage\n'
+                '            return StorageReserved(proposed)\n'
+                '\n'
+                '    def reserve_setup(self, now: int, expires: int, *, expected_generation: int = 0,\n'
+                '                      before_commit: Callable[[ledger.HanaComputeExposure], None] | None = None\n'
+                '                      ) -> StartReserved | PermitRefused:\n'
+                '        """Reserve or extend setup without a permit."""\n'
+                '        return self._reserve_compute(now, expires, expected_generation=expected_generation, approved_setup=True,\n'
+                '                                     before_commit=before_commit)\n'
+                '\n'
+                '    def record_setup_instance_type(self, generation: int, instance_type: str) -> None:\n'
+                '        """Set the machine type on the exposure for the launched instance."""\n'
+                '        with self.book.transaction() as state:\n'
+                '            state.hana_compute = [replace(row, instance_type=instance_type)\n'
+                '                                  if row.generation == generation else row for row in state.hana_compute]\n'
+                '\n'
+                '    def close_setup(self, now: int, generation: int) -> None:\n'
+                '        """Close the compute reservation for this approved setup."""\n'
+                '        with self.book.transaction() as state:\n'
+                '            state.hana_compute = [replace(row, state=ledger.HanaExposureClosed(now))\n'
+                '                                  if row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen)\n'
+                '                                  else row for row in state.hana_compute]\n'
+                '\n'
+                '    def _provisioned_instance_type(self) -> str:\n'
+                '        path = _setup_record_path(self.book)\n'
+                '        try:\n'
+                '            saved = remote.read_record(path)\n'
+                '        except FileNotFoundError:\n'
+                '            return self.settings.instance_type\n'
+                "        if saved.get('instance') and 'instance_type' in saved:\n"
+                "            return ledger.text(saved, 'instance_type')\n"
+                '        return self.settings.instance_type\n'
+                '\n'
+                '    def reserve_start(self, now: int, expires: int) -> StartReserved | PermitRefused:\n'
+                '        """Reserve a demand start before its boot identity exists."""\n'
+                '        return self._reserve_compute(now, expires, expected_generation=0)\n'
+                '\n'
+                '    def preview_start(self, now: int, expires: int) -> StartAffordable | PermitRefused:\n'
+                '        """Check the same projected exposure without changing account evidence."""\n'
+                '        if not self.settings.enabled:\n'
+                "            return PermitRefused('Hana is disabled')\n"
+                '        if type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:\n'
+                "            return PermitRefused('The permit deadline is outside its renewal window')\n"
+                '        with self.book.locked_snapshot() as state:\n'
+                '            fence = state.hana_lifecycle_fence\n'
+                '            if isinstance(fence, ledger.HanaLifecycleFence) and now < fence.at:\n'
+                "                return PermitRefused('The permit time precedes the current lifecycle fence')\n"
+                '            if any(isinstance(row.state, ledger.HanaExposureOpen) for row in state.hana_compute):\n'
+                "                return PermitRefused('Confirm the previous stop before another start')\n"
+                '            candidate, _proposed = self._project_compute(state, now, expires)\n'
+                '            decision = self._check(candidate, now, placement_preview=True)\n'
+            ),
+            (
+                '    def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False, account: Path | ledger.SpendingSettings | None = None\n'
+                '               ) -> PermitRefused | ledger.SpendingAllowed:\n'
+                '        assess = self.book.placement_spending_preview if placement_preview else self.book.spending_decision\n'
+                '        decision = assess(state, self.account_settings if account is None else account, now)\n'
+                '        if not isinstance(decision, ledger.SpendingAllowed):\n'
+                '            return PermitRefused(decision.reason)\n'
+                '        policy = decision.evidence.policy\n'
+                '        if isinstance(policy, ledger.SpendingPolicyUnavailable):\n'
+                '            return PermitRefused(policy.reason)\n'
+                '        daily, _monthly = ledger.spending_periods(ledger.hana_intervals(\n'
+                "            state, now, policy.box_minimum_seconds, reserve=True), ZoneInfo('UTC'))\n"
+                "        today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()\n"
+                '        if any(usd > self.settings.daily_budget_usd for day, usd in daily.items() if day >= today):\n'
+                "            return PermitRefused('hana_daily_budget_usd')\n"
+                '        return decision\n'
+                '\n'
+                '    def reserve_storage(self, now: int) -> StorageReserved | PermitRefused:\n'
+                '        """Reserve retained storage before provisioning the box."""\n'
+                '        if not self.settings.enabled:\n'
+                "            return PermitRefused('Hana is disabled')\n"
+                '        with self.book.transaction() as state:\n'
+                '            for row in state.hana_storage:\n'
+                '                if isinstance(row.state, ledger.HanaExposureOpen):\n'
+                '                    decision = self._check(state, now)\n'
+                '                    return decision if isinstance(decision, PermitRefused) else StorageReserved(row)\n'
+                '            proposed = ledger.HanaStorageExposure(now, self.settings.storage_usd_per_month)\n'
+                '            candidate = replace(state, hana_storage=[*state.hana_storage, proposed])\n'
+                '            decision = self._check(candidate, now)\n'
+                '            if isinstance(decision, PermitRefused):\n'
+                '                return decision\n'
+                '            state.hana_storage = candidate.hana_storage\n'
+                '            return StorageReserved(proposed)\n'
+                '\n'
+                '    def reserve_setup(self, now: int, expires: int, *, expected_generation: int = 0,\n'
+                '                      before_commit: Callable[[ledger.HanaComputeExposure], None] | None = None\n'
+                '                      ) -> StartReserved | PermitRefused:\n'
+                '        """Reserve or extend setup without a permit."""\n'
+                '        return self._reserve_compute(now, expires, expected_generation=expected_generation, approved_setup=True,\n'
+                '                                     before_commit=before_commit)\n'
+                '\n'
+                '    def record_setup_instance_type(self, generation: int, instance_type: str) -> None:\n'
+                '        """Set the machine type on the exposure for the launched instance."""\n'
+                '        with self.book.transaction() as state:\n'
+                '            state.hana_compute = [replace(row, instance_type=instance_type)\n'
+                '                                  if row.generation == generation else row for row in state.hana_compute]\n'
+                '\n'
+                '    def close_setup(self, now: int, generation: int) -> None:\n'
+                '        """Close the compute reservation for this approved setup."""\n'
+                '        with self.book.transaction() as state:\n'
+                '            state.hana_compute = [replace(row, state=ledger.HanaExposureClosed(now))\n'
+                '                                  if row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen)\n'
+                '                                  else row for row in state.hana_compute]\n'
+                '\n'
+                '    def _provisioned_instance_type(self) -> str:\n'
+                '        path = _setup_record_path(self.book)\n'
+                '        try:\n'
+                '            saved = remote.read_record(path)\n'
+                '        except FileNotFoundError:\n'
+                '            return self.settings.instance_type\n'
+                "        if saved.get('instance') and 'instance_type' in saved:\n"
+                "            return ledger.text(saved, 'instance_type')\n"
+                '        return self.settings.instance_type\n'
+                '\n'
+                '    def reserve_start(self, now: int, expires: int) -> StartReserved | PermitRefused:\n'
+                '        """Reserve a demand start before its boot identity exists."""\n'
+                '        return self._reserve_compute(now, expires, expected_generation=0)\n'
+                '\n'
+                '    def preview_start(self, now: int, expires: int) -> StartAffordable | PermitRefused:\n'
+                '        """Check the same projected exposure without changing account evidence."""\n'
+                '        if not self.settings.enabled:\n'
+                "            return PermitRefused('Hana is disabled')\n"
+                '        if type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:\n'
+                "            return PermitRefused('The permit deadline is outside its renewal window')\n"
+                '        with self.book.locked_snapshot() as state:\n'
+                '            fence = state.hana_lifecycle_fence\n'
+                '            if isinstance(fence, ledger.HanaLifecycleFence) and now < fence.at:\n'
+                "                return PermitRefused('The permit time precedes the current lifecycle fence')\n"
+                '            if any(isinstance(row.state, ledger.HanaExposureOpen) for row in state.hana_compute):\n'
+                "                return PermitRefused('Confirm the previous stop before another start')\n"
+                '            try:\n'
+                '                account = ledger.read_settings(self.account_settings)\n'
+                '            except (OSError, ValueError, ArithmeticError) as error:\n'
+                '                return PermitRefused(str(error))\n'
+                '            candidate, _proposed = self._project_compute(state, now, expires)\n'
+                '            decision = self._check(candidate, now, placement_preview=True, account=account)\n'
+            ),
+        ),
+        extra_edits=(
+            ('scripts/aws_target/ledger.py',
+                Replacement(
+                    (
+                        '    def placement_spending_preview(self, state: LedgerEvidence, settings_path: Path, now: int) -> SpendingDecision:\n'
+                        '        """Project spending for placement with one read of the pricing inputs."""\n'
+                        "        return self._decide(state, settings_path, 'start', now, placement_preview=True)\n"
+                        '\n'
+                        '    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate) -> str:\n'
+                        '        """Refresh prices and apply the account bill cap to the proposed reservations."""\n'
+                        '        readings = self.read_bills()\n'
+                        '        self._price_gates(state, readings, now)\n'
+                        '        complete_days = self.read_complete_day_amounts(settings, now)\n'
+                        '        return self._reservation_cap(state, settings, now, costs, readings, complete_days)\n'
+                        '\n'
+                        '    def _reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                         costs: CostEstimate, readings: Sequence[ChargeRead],\n'
+                        '                         complete_days: Sequence[CompleteDayAmount]) -> str:\n'
+                        '        """Apply the account bill cap to the priced resource reservations."""\n'
+                        '        days = gate_spend_days(state, settings, readings, now, reserve=True)\n'
+                        '        fixed_daily, fixed_monthly = _reserved_fixed_costs(state, settings, costs)\n'
+                        '        if any(is_billed_day(r) and r.period_end <= now for r in readings):\n'
+                        '            fixed_daily = fixed_monthly = Decimal(0)\n'
+                        '        today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()\n'
+                        '        intervals = tuple(charge for day in days for charge in day.intervals)\n'
+                        '        zone = settings.accounting_zone\n'
+                        '        daily, monthly = spending_periods(intervals, zone)\n'
+                        "        reason = ''\n"
+                        '        for day, amount in daily.items():\n'
+                        '            if day >= today:\n'
+                        '                bounds = period_bounds(date.fromisoformat(day), zone)\n'
+                        '                adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)\n'
+                        '                count = _limit_amount(amount, adjustment, fixed_daily, settings.limit_reserve_usd).limit_count\n'
+                        '                if count >= settings.daily_limit_usd:\n'
+                        "                    reason = 'daily_limit'\n"
+                        '        if not reason and any(_limit_amount(\n'
+                        '                amount, complete_day_adjustment(complete_days, intervals, state.gate_reservations,\n'
+                        "                                                *_month_bounds(date.fromisoformat(month + '-01'), zone)),\n"
+                        '                fixed_monthly, settings.limit_reserve_usd).limit_count >= settings.monthly_limit_usd\n'
+                        '                for month, amount in monthly.items() if month >= today[:7]):\n'
+                        "            reason = 'monthly_limit'\n"
+                        '        return reason\n'
+                        '\n'
+                        '    def require_gate_launchable(self, attempt: str) -> None:\n'
+                        '        """Refuse a saved launch while cleanup owns the booking."""\n'
+                        '        _ = self._launchable_gate(self.read_snapshot(), attempt)\n'
+                        '\n'
+                        '    @staticmethod\n'
+                        '    def _launchable_gate(state: LedgerEvidence, attempt: str) -> GateReservation:\n'
+                        '        booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)\n'
+                        '        if booking is None or not gate_is_open(booking):\n'
+                        "            raise LedgerUnavailable('The gate booking is no longer open')\n"
+                        '        if isinstance(booking.cleanup, GateCleanupPending):\n'
+                        "            raise GateCleanupInProgress('The gate booking is in cleanup')\n"
+                        '        return booking\n'
+                        '\n'
+                        '    def gate_region(self, attempt: str, region: str) -> None:\n'
+                        '        """Retain the region before AWS can accept a launch."""\n'
+                        '        with self._locked() as state:\n'
+                        '            booking = self._launchable_gate(state, attempt)\n'
+                        '            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:\n'
+                        '        """Save the worker identity before an attempt can launch a box."""\n'
+                        '        with self._locked() as state:\n'
+                        '            booking = self._launchable_gate(state, attempt)\n'
+                        '            if booking.placement_claim and booking.expires <= now:\n'
+                        "                raise LedgerUnavailable('The gate booking cannot take a worker')\n"
+                        '            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_gate_quota_refusal(self, pool: SpotQuotaPool, now: float) -> None:\n'
+                        '        """Save the time and live vCPU count for the refused quota class."""\n'
+                        '        with self._locked() as state:\n'
+                        '            state.gate_quota_refusals = [row for row in state.gate_quota_refusals if row.pool != pool]\n'
+                        '            state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), int(now)))\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        "    def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',\n"
+                        '                     expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,\n'
+                        '                     cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED) -> None:\n'
+                        '        """Preserve confirmed termination against every later outcome."""\n'
+                        '        with self._locked() as state:\n'
+                        '            if isinstance(expected_owner, NoGateCleanupOwnerCheck):\n'
+                        '                booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)\n'
+                        '            else:\n'
+                        '                booking = require_gate_cleanup_owner(state, attempt, expected_owner)\n'
+                        '            if booking is not None and isinstance(booking.state, GateTerminated):\n'
+                        '                if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region\n'
+                        '                        or not booking.state.confirms(cleanup.instances)):\n'
+                        "                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')\n"
+                        '                return\n'
+                        '            if isinstance(cleanup, GateCleanupTargets):\n'
+                        '                if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)\n'
+                        '                        or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)\n'
+                        '                        or outcome.instance_id not in cleanup.instances):\n'
+                        "                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')\n"
+                        '                if isinstance(booking.cleanup.result_seen_at, int):\n'
+                        '                    outcome = replace(outcome, at=booking.cleanup.result_seen_at)\n'
+                        '                outcome = replace(outcome, additional_instances=tuple(\n'
+                        '                    sorted(set(cleanup.instances) - {outcome.instance_id})))\n'
+                        '            elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):\n'
+                        "                raise GateCleanupInProgress('The gate booking is in cleanup')\n"
+                        '            now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at\n'
+                        '            cooldown = inf\n'
+                        '            if state.gate_quota_refusals:\n'
+                        '                try:\n'
+                        "                    cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')\n"
+                        '                except conf.Unusable:\n'
+                        '                    # Save the outcome and clear marks by count even if the cooldown is unavailable.\n'
+                        '                    pass\n'
+                        '            if isinstance(outcome, GateRunning):\n'
+                        '                # Clear expired marks before this launch increases the count.\n'
+                        '                state.clear_ended_quota_refusals(now, cooldown)\n'
+                        '            state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,\n'
+                        '                                               cleanup=GATE_CLEANUP_NOT_STARTED)\n'
+                        '                                       if row.attempt == attempt else row for row in state.gate_reservations]\n'
+                        '            state.clear_ended_quota_refusals(now, cooldown)\n'
+                        '            self._price_gates(state, self.read_bills(), now)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:\n'
+                        '        if observation.state == "unknown":\n'
+                        '            raise ObservationRejected("unknown does not confirm an instance lifecycle state")\n'
+                        '        with self._locked() as state:\n'
+                        '            conflicts = [r for r in state.observations if r.at == observation.at and r.state not in (observation.state, "unknown")]\n'
+                        '            if conflicts:\n'
+                        '                if not confirms_transition:\n'
+                        '                    raise LedgerUnavailable("conflicting instance observations")\n'
+                        '                state.observations = [r for r in state.observations if r not in conflicts]\n'
+                        '            if observation not in state.observations:\n'
+                        '                state.observations.append(observation)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def pending_compute_requests(self) -> tuple[ComputeRequest, ...]:\n'
+                        '        if not self.path.exists():\n'
+                        '            return ()\n'
+                        '        return tuple(r for r in self.read_snapshot().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))\n'
+                        '\n'
+                        '    def record_compute_request(self, request: ComputeRequest) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(isinstance(r.resolution, ComputeUnconfirmed) for r in state.compute_requests):\n'
+                        "                raise LedgerUnavailable('reconcile the outstanding compute request before another deployment')\n"
+                        '            state.compute_requests.append(request)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def resolve_compute_request(self, request: ComputeRequest,\n'
+                        '                                resolution: ComputeInstanceConfirmed | ComputeResourcesAbsent) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if request not in state.compute_requests or not isinstance(request.resolution, ComputeUnconfirmed):\n'
+                        "                raise LedgerUnavailable('the compute request is no longer outstanding')\n"
+                        '            state.compute_requests[state.compute_requests.index(request)] = replace(request, resolution=resolution)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_price(self, sample: PriceSample) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(p.at == sample.at and p.usd_per_hour != sample.usd_per_hour for p in state.prices):\n'
+                        '                raise LedgerUnavailable("conflicting price observations")\n'
+                        '            if sample not in state.prices:\n'
+                        '                state.prices.append(sample)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_inventory(self, inventory: ResourceInventory) -> None:\n'
+                        '        if (not inventory.resources and not inventory.builder_removed\n'
+                        '                or len({p.name for p in inventory.resources}) != len(inventory.resources)):\n'
+                        '            raise LedgerUnavailable("expected distinct priced resources")\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(r.at == inventory.at and r != inventory for r in state.inventories):\n'
+                        '                raise LedgerUnavailable("conflicting resource inventories")\n'
+                        '            if inventory not in state.inventories:\n'
+                        '                state.inventories.append(inventory)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def reconcile(self, reading: CostReconciliation) -> None:\n'
+                        '        if reading.period_end <= reading.period_start:\n'
+                        '            raise LedgerUnavailable("invalid Cost Explorer period")\n'
+                        '        with self._locked() as state:\n'
+                        '            if reading in state.reconciliations:\n'
+                        '                return\n'
+                        '            state.reconciliations.append(reading)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def refresh_prices(self, settings_path: Path, now: int,\n'
+                        '                       fetch: Callable[[int], Sequence[PriceSample]]) -> bool:\n'
+                        '        """Ask the injected source for prices only when the configured interval expires."""\n'
+                        '        settings = read_settings(settings_path)\n'
+                        '        with self._locked() as state:\n'
+                        '            if state.price_refresh_at and now - state.price_refresh_at < settings.price_refresh_seconds:\n'
+                        '                return False\n'
+                        '            for sample in fetch(now):\n'
+                        '                if sample not in state.prices:\n'
+                        '                    state.prices.append(sample)\n'
+                        '            state.price_refresh_at = now\n'
+                        '            self._save(state)\n'
+                        '        return True\n'
+                        '\n'
+                        '    def _reconcile_charge(self, state: LedgerEvidence, reading: ChargeRead) -> None:\n'
+                        "        key = (reading.period_start, reading.period_end, 'Cost Explorer')\n"
+                        '        established: dict[str, Decimal] = {}\n'
+                        '        query_usd = reading.query_usd\n'
+                        '        for saved in state.reconciliations:\n'
+                        '            if (saved.period_start, saved.period_end, saved.source) == key:\n'
+                        '                if saved.at != reading.at:\n'
+                        '                    query_usd += saved.query_usd\n'
+                        '                else:\n'
+                        '                    query_usd = saved.query_usd\n'
+                        '                for day in saved.established_days:\n'
+                        '                    established[day.day] = max(established.get(day.day, Decimal(0)), day.usd)\n'
+                        '        reconciliation = CostReconciliation(reading.at, reading.period_start, reading.period_end,\n'
+                        "                                             reading.actual_usd, 'Cost Explorer', query_usd,\n"
+                        '                                             tuple(EstablishedDayCost(day, usd) for day, usd in sorted(established.items())))\n'
+                        '        if reconciliation in state.reconciliations and state.charge_refresh_at >= reading.at:\n'
+                        '            return\n'
+                        '        state.reconciliations = [r for r in state.reconciliations\n'
+                        '                                 if (r.period_start, r.period_end, r.source) != key]\n'
+                        '        state.reconciliations.append(reconciliation)\n'
+                        '        state.charge_refresh_at = max(state.charge_refresh_at, reading.at)\n'
+                        '        self._save(state)\n'
+                        '\n'
+                        '    def refresh_charges(self, settings_path: Path, now: int,\n'
+                        '                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:\n'
+                        '        """Refresh recent account bills through the shared schedule and recovery lock."""\n'
+                        '        configuration = conf.read(settings_path)\n'
+                        '        settings = read_settings(configuration)\n'
+                        '        day = charge_period_day(now)\n'
+                        "        start, end = period_bounds(day, ZoneInfo('UTC'))\n"
+                        '        lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()\n'
+                        '        start -= (settings.cost_explorer_watch_days - 1) * 86400\n'
+                        '        with self._locked() as state:\n'
+                        "            newest = max((self.directory / 'charges').glob('*.json'), default=None)\n"
+                        '            if newest is not None:\n'
+                        '                previous = read_charge(newest)\n'
+                        '                if previous.account_bill:\n'
+                        '                    # Recover every day from the last query before applying its schedule.\n'
+                        '                    complete = True\n'
+                        '                    for offset in range(settings.cost_explorer_lookback_days):\n'
+                        '                        saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)\n'
+                        "                        path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'\n"
+                        '                        if path.exists():\n'
+                        '                            reading = read_charge(path)\n'
+                        '                            if reading.account_bill and reading.at == previous.at:\n'
+                        '                                self._reconcile_charge(state, reading)\n'
+                        '                            else:\n'
+                        '                                complete = False\n'
+                        '                        else:\n'
+                        '                            complete = False\n'
+                        '                    if complete and now < previous.at + settings.cost_explorer_interval_seconds:\n'
+                        '                        return previous\n'
+                        '            readings = fetch(start, end)\n'
+                        '            estimate_state = replace(state)\n'
+                        '            saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)\n'
+                        '                            for reading in readings if reading.day >= lookback_day]\n'
+                        '            for reading in saved_recent:\n'
+                        '                self._reconcile_charge(state, reading)\n'
+                        '            saved_older: list[ChargeRead] = []\n'
+                        '            for reading in readings:\n'
+                        '                if reading.day >= lookback_day:\n'
+                        '                    continue\n'
+                        '                try:\n'
+                        '                    saved = self._save_account_charge(estimate_state, settings, now, reading)\n'
+                        '                    self._reconcile_charge(state, saved)\n'
+                        '                    saved_older.append(saved)\n'
+                        '                except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "                    print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)\n"
+                        '        self._notify_settled_changes(settings, now)\n'
+                        '        saved_days = saved_recent or saved_older\n'
+                        "        return saved_days[-1] if saved_days else MeasurementUnavailable('No account bills were saved')\n"
+                        '\n'
+                        '    def _save_account_charge(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                             reading: ChargeRead) -> ChargeRead:\n'
+                        '        estimated = Decimal(0)\n'
+                        '        if state.inventories and any(inventory.at <= reading.period_end for inventory in state.inventories):\n'
+                        '            costs = costs_from_evidence(state, settings, reading.period_end,\n'
+                        '                                        window=datetime.fromtimestamp(reading.period_start, settings.accounting_zone).date())\n'
+                        '            estimated = period_cost(costs.intervals, reading.period_start, reading.period_end)\n'
+                        "        path = self.directory / 'charges' / f'{reading.day}.json'\n"
+                        '        return _save_charge_read(path, replace(reading, at=now, estimated_usd=estimated), settings)\n'
+                        '\n'
+                        '    def _notify_settled_changes(self, settings: SpendingSettings, now: int) -> None:\n'
+                        '        """Send one notice for all unsent changes to current amounts."""\n'
+                        '        pending: list[_UnsentSettledChange] = []\n'
+                        '        for path in self.bill_paths():\n'
+                        '            try:\n'
+                        '                record = _strict_charge_record(path.read_text())\n'
+                        '                history = _decode_charge_history(record, _decode_charge(record))\n'
+                        '                latest = history.latest\n'
+                        '                if (not latest.account_bill or latest.at > now\n'
+                        '                        or not matches_utc_charge_day(path.name, latest, date.fromisoformat(latest.day))):\n'
+                        '                    continue\n'
+                        '                change = _charge_settlement(history, settings)\n'
+                        '                if isinstance(change, SettledChargeChanged) and change.newest_usd not in _sent_settled_changes(record):\n'
+                        '                    pending.append(_UnsentSettledChange(latest.day, change))\n'
+                        '            except (OSError, ValueError, ArithmeticError):\n'
+                        '                continue\n'
+                        '        if not pending:\n'
+                        '            return\n'
+                        '        if not send_settled_changes(settings, pending):\n'
+                        "            print('aws_target: settled amount notices remain pending for '\n"
+                        "                  + ', '.join(notice.day for notice in pending), file=sys.stderr)\n"
+                        '            return\n'
+                        '        try:\n'
+                        '            with self._locked():\n'
+                        '                for notice in pending:\n'
+                        '                    self._record_sent_settled_change(notice)\n'
+                        '        except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "            print(f'aws_target: cannot record settled amount notices: {error!r}', file=sys.stderr)\n"
+                        '\n'
+                        '    def _record_sent_settled_change(self, notice: _UnsentSettledChange) -> None:\n'
+                        "        path = self.directory / 'charges' / f'{notice.day}.json'\n"
+                        '        try:\n'
+                        '            record = _strict_charge_record(path.read_text())\n'
+                        '            confirmed = _sent_settled_changes(record)\n'
+                        '            if notice.change.newest_usd in confirmed:\n'
+                        '                return\n'
+                        "            record['settled_change_notices_sent'] = [\n"
+                        "                {'actual_usd': str(value)} for value in sorted(confirmed | {notice.change.newest_usd})]\n"
+                        "            write_text_atomic(path, json.dumps(record, sort_keys=True) + '\\n')\n"
+                        '        except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "            print(f'aws_target: cannot record settled amount notice for {notice.day}: {error!r}', file=sys.stderr)\n"
+                        '\n'
+                        '    def _save_estimate(self, state: LedgerEvidence, costs: CostEstimate) -> None:\n'
+                        '        established = {r: r for r in costs.established_reconciliations}\n'
+                        '        state.reconciliations = [established.get(r, r) for r in state.reconciliations]\n'
+                        '        self._save(state)\n'
+                        '\n'
+                        '    def estimate(self, settings: SpendingSettings, now: int) -> CostEstimate:\n'
+                        '        with self._locked() as state:\n'
+                        '            self._price_gates(state, self.read_bills(), now)\n'
+                        '            costs = _charges(state, settings, now)\n'
+                        '            self._save_estimate(state, costs)\n'
+                        '            return costs\n'
+                        '\n'
+                        '    def decision_is_current(self, decision: SpendingDecision) -> bool:\n'
+                        '        """Confirm that durable evidence contains this exact decision."""\n'
+                        '        try:\n'
+                        '            with self._locked() as state:\n'
+                        '                return state.decision == decision_record(decision)\n'
+                        '        except (OSError, ValueError):\n'
+                        '            return False\n'
+                        '\n'
+                        '    def permission_for_decision(self, decision: SpendingDecision) -> AdmissionPermission:\n'
+                        '        if not self.decision_is_current(decision):\n'
+                        "            return PermissionUnavailable(decision.at, 'current decision has no durable publication')\n"
+                        '        return decode_permission(decision_record(decision))\n'
+                        '\n'
+                        '    def _guard_estimate(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                        readings: Sequence[ChargeRead]) -> CostEstimate:\n'
+                        '        self._price_gates(state, readings, now)\n'
+                        '        costs = _charges(state, settings, now, current_window=True)\n'
+                        '        latest = max((row for row in readings if is_billed_day(row) and row.period_end <= now),\n'
+                        '                     key=lambda row: row.day, default=None)\n'
+                        '        if latest is None or not latest.usage_types:\n'
+                        '            return costs\n'
+                        '        return _add_idle_bill_carry(state, costs, settings, readings, latest)\n'
+                        '\n'
+                        '    def _decide(self, state: LedgerEvidence, settings_path: Path,\n'
+                        '                purpose: SpendingPurpose, now: int, *, placement_preview: bool = False) -> SpendingDecision:\n'
+                        '        evidence = GuardEvidence(purpose, (), CostEvidenceUnavailable("costs have not been validated"))\n'
+                        '        try:\n'
+                        '            settings = read_settings(settings_path)\n'
+                    ),
+                    (
+                        '    def placement_spending_preview(self, state: LedgerEvidence, settings_path: Path | SpendingSettings, now: int) -> SpendingDecision:\n'
+                        '        """Project spending for placement with one read of the pricing inputs."""\n'
+                        "        return self._decide(state, settings_path, 'start', now, placement_preview=True)\n"
+                        '\n'
+                        '    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate) -> str:\n'
+                        '        """Refresh prices and apply the account bill cap to the proposed reservations."""\n'
+                        '        readings = self.read_bills()\n'
+                        '        self._price_gates(state, readings, now)\n'
+                        '        complete_days = self.read_complete_day_amounts(settings, now)\n'
+                        '        return self._reservation_cap(state, settings, now, costs, readings, complete_days)\n'
+                        '\n'
+                        '    def _reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                         costs: CostEstimate, readings: Sequence[ChargeRead],\n'
+                        '                         complete_days: Sequence[CompleteDayAmount]) -> str:\n'
+                        '        """Apply the account bill cap to the priced resource reservations."""\n'
+                        '        days = gate_spend_days(state, settings, readings, now, reserve=True)\n'
+                        '        fixed_daily, fixed_monthly = _reserved_fixed_costs(state, settings, costs)\n'
+                        '        if any(is_billed_day(r) and r.period_end <= now for r in readings):\n'
+                        '            fixed_daily = fixed_monthly = Decimal(0)\n'
+                        '        today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()\n'
+                        '        intervals = tuple(charge for day in days for charge in day.intervals)\n'
+                        '        zone = settings.accounting_zone\n'
+                        '        daily, monthly = spending_periods(intervals, zone)\n'
+                        "        reason = ''\n"
+                        '        for day, amount in daily.items():\n'
+                        '            if day >= today:\n'
+                        '                bounds = period_bounds(date.fromisoformat(day), zone)\n'
+                        '                adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)\n'
+                        '                count = _limit_amount(amount, adjustment, fixed_daily, settings.limit_reserve_usd).limit_count\n'
+                        '                if count >= settings.daily_limit_usd:\n'
+                        "                    reason = 'daily_limit'\n"
+                        '        if not reason and any(_limit_amount(\n'
+                        '                amount, complete_day_adjustment(complete_days, intervals, state.gate_reservations,\n'
+                        "                                                *_month_bounds(date.fromisoformat(month + '-01'), zone)),\n"
+                        '                fixed_monthly, settings.limit_reserve_usd).limit_count >= settings.monthly_limit_usd\n'
+                        '                for month, amount in monthly.items() if month >= today[:7]):\n'
+                        "            reason = 'monthly_limit'\n"
+                        '        return reason\n'
+                        '\n'
+                        '    def require_gate_launchable(self, attempt: str) -> None:\n'
+                        '        """Refuse a saved launch while cleanup owns the booking."""\n'
+                        '        _ = self._launchable_gate(self.read_snapshot(), attempt)\n'
+                        '\n'
+                        '    @staticmethod\n'
+                        '    def _launchable_gate(state: LedgerEvidence, attempt: str) -> GateReservation:\n'
+                        '        booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)\n'
+                        '        if booking is None or not gate_is_open(booking):\n'
+                        "            raise LedgerUnavailable('The gate booking is no longer open')\n"
+                        '        if isinstance(booking.cleanup, GateCleanupPending):\n'
+                        "            raise GateCleanupInProgress('The gate booking is in cleanup')\n"
+                        '        return booking\n'
+                        '\n'
+                        '    def gate_region(self, attempt: str, region: str) -> None:\n'
+                        '        """Retain the region before AWS can accept a launch."""\n'
+                        '        with self._locked() as state:\n'
+                        '            booking = self._launchable_gate(state, attempt)\n'
+                        '            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:\n'
+                        '        """Save the worker identity before an attempt can launch a box."""\n'
+                        '        with self._locked() as state:\n'
+                        '            booking = self._launchable_gate(state, attempt)\n'
+                        '            if booking.placement_claim and booking.expires <= now:\n'
+                        "                raise LedgerUnavailable('The gate booking cannot take a worker')\n"
+                        '            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_gate_quota_refusal(self, pool: SpotQuotaPool, now: float) -> None:\n'
+                        '        """Save the time and live vCPU count for the refused quota class."""\n'
+                        '        with self._locked() as state:\n'
+                        '            state.gate_quota_refusals = [row for row in state.gate_quota_refusals if row.pool != pool]\n'
+                        '            state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), int(now)))\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        "    def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',\n"
+                        '                     expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,\n'
+                        '                     cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED) -> None:\n'
+                        '        """Preserve confirmed termination against every later outcome."""\n'
+                        '        with self._locked() as state:\n'
+                        '            if isinstance(expected_owner, NoGateCleanupOwnerCheck):\n'
+                        '                booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)\n'
+                        '            else:\n'
+                        '                booking = require_gate_cleanup_owner(state, attempt, expected_owner)\n'
+                        '            if booking is not None and isinstance(booking.state, GateTerminated):\n'
+                        '                if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region\n'
+                        '                        or not booking.state.confirms(cleanup.instances)):\n'
+                        "                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')\n"
+                        '                return\n'
+                        '            if isinstance(cleanup, GateCleanupTargets):\n'
+                        '                if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)\n'
+                        '                        or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)\n'
+                        '                        or outcome.instance_id not in cleanup.instances):\n'
+                        "                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')\n"
+                        '                if isinstance(booking.cleanup.result_seen_at, int):\n'
+                        '                    outcome = replace(outcome, at=booking.cleanup.result_seen_at)\n'
+                        '                outcome = replace(outcome, additional_instances=tuple(\n'
+                        '                    sorted(set(cleanup.instances) - {outcome.instance_id})))\n'
+                        '            elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):\n'
+                        "                raise GateCleanupInProgress('The gate booking is in cleanup')\n"
+                        '            now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at\n'
+                        '            cooldown = inf\n'
+                        '            if state.gate_quota_refusals:\n'
+                        '                try:\n'
+                        "                    cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')\n"
+                        '                except conf.Unusable:\n'
+                        '                    # Save the outcome and clear marks by count even if the cooldown is unavailable.\n'
+                        '                    pass\n'
+                        '            if isinstance(outcome, GateRunning):\n'
+                        '                # Clear expired marks before this launch increases the count.\n'
+                        '                state.clear_ended_quota_refusals(now, cooldown)\n'
+                        '            state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,\n'
+                        '                                               cleanup=GATE_CLEANUP_NOT_STARTED)\n'
+                        '                                       if row.attempt == attempt else row for row in state.gate_reservations]\n'
+                        '            state.clear_ended_quota_refusals(now, cooldown)\n'
+                        '            self._price_gates(state, self.read_bills(), now)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:\n'
+                        '        if observation.state == "unknown":\n'
+                        '            raise ObservationRejected("unknown does not confirm an instance lifecycle state")\n'
+                        '        with self._locked() as state:\n'
+                        '            conflicts = [r for r in state.observations if r.at == observation.at and r.state not in (observation.state, "unknown")]\n'
+                        '            if conflicts:\n'
+                        '                if not confirms_transition:\n'
+                        '                    raise LedgerUnavailable("conflicting instance observations")\n'
+                        '                state.observations = [r for r in state.observations if r not in conflicts]\n'
+                        '            if observation not in state.observations:\n'
+                        '                state.observations.append(observation)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def pending_compute_requests(self) -> tuple[ComputeRequest, ...]:\n'
+                        '        if not self.path.exists():\n'
+                        '            return ()\n'
+                        '        return tuple(r for r in self.read_snapshot().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))\n'
+                        '\n'
+                        '    def record_compute_request(self, request: ComputeRequest) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(isinstance(r.resolution, ComputeUnconfirmed) for r in state.compute_requests):\n'
+                        "                raise LedgerUnavailable('reconcile the outstanding compute request before another deployment')\n"
+                        '            state.compute_requests.append(request)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def resolve_compute_request(self, request: ComputeRequest,\n'
+                        '                                resolution: ComputeInstanceConfirmed | ComputeResourcesAbsent) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if request not in state.compute_requests or not isinstance(request.resolution, ComputeUnconfirmed):\n'
+                        "                raise LedgerUnavailable('the compute request is no longer outstanding')\n"
+                        '            state.compute_requests[state.compute_requests.index(request)] = replace(request, resolution=resolution)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_price(self, sample: PriceSample) -> None:\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(p.at == sample.at and p.usd_per_hour != sample.usd_per_hour for p in state.prices):\n'
+                        '                raise LedgerUnavailable("conflicting price observations")\n'
+                        '            if sample not in state.prices:\n'
+                        '                state.prices.append(sample)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def record_inventory(self, inventory: ResourceInventory) -> None:\n'
+                        '        if (not inventory.resources and not inventory.builder_removed\n'
+                        '                or len({p.name for p in inventory.resources}) != len(inventory.resources)):\n'
+                        '            raise LedgerUnavailable("expected distinct priced resources")\n'
+                        '        with self._locked() as state:\n'
+                        '            if any(r.at == inventory.at and r != inventory for r in state.inventories):\n'
+                        '                raise LedgerUnavailable("conflicting resource inventories")\n'
+                        '            if inventory not in state.inventories:\n'
+                        '                state.inventories.append(inventory)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def reconcile(self, reading: CostReconciliation) -> None:\n'
+                        '        if reading.period_end <= reading.period_start:\n'
+                        '            raise LedgerUnavailable("invalid Cost Explorer period")\n'
+                        '        with self._locked() as state:\n'
+                        '            if reading in state.reconciliations:\n'
+                        '                return\n'
+                        '            state.reconciliations.append(reading)\n'
+                        '            self._save(state)\n'
+                        '\n'
+                        '    def refresh_prices(self, settings_path: Path, now: int,\n'
+                        '                       fetch: Callable[[int], Sequence[PriceSample]]) -> bool:\n'
+                        '        """Ask the injected source for prices only when the configured interval expires."""\n'
+                        '        settings = read_settings(settings_path)\n'
+                        '        with self._locked() as state:\n'
+                        '            if state.price_refresh_at and now - state.price_refresh_at < settings.price_refresh_seconds:\n'
+                        '                return False\n'
+                        '            for sample in fetch(now):\n'
+                        '                if sample not in state.prices:\n'
+                        '                    state.prices.append(sample)\n'
+                        '            state.price_refresh_at = now\n'
+                        '            self._save(state)\n'
+                        '        return True\n'
+                        '\n'
+                        '    def _reconcile_charge(self, state: LedgerEvidence, reading: ChargeRead) -> None:\n'
+                        "        key = (reading.period_start, reading.period_end, 'Cost Explorer')\n"
+                        '        established: dict[str, Decimal] = {}\n'
+                        '        query_usd = reading.query_usd\n'
+                        '        for saved in state.reconciliations:\n'
+                        '            if (saved.period_start, saved.period_end, saved.source) == key:\n'
+                        '                if saved.at != reading.at:\n'
+                        '                    query_usd += saved.query_usd\n'
+                        '                else:\n'
+                        '                    query_usd = saved.query_usd\n'
+                        '                for day in saved.established_days:\n'
+                        '                    established[day.day] = max(established.get(day.day, Decimal(0)), day.usd)\n'
+                        '        reconciliation = CostReconciliation(reading.at, reading.period_start, reading.period_end,\n'
+                        "                                             reading.actual_usd, 'Cost Explorer', query_usd,\n"
+                        '                                             tuple(EstablishedDayCost(day, usd) for day, usd in sorted(established.items())))\n'
+                        '        if reconciliation in state.reconciliations and state.charge_refresh_at >= reading.at:\n'
+                        '            return\n'
+                        '        state.reconciliations = [r for r in state.reconciliations\n'
+                        '                                 if (r.period_start, r.period_end, r.source) != key]\n'
+                        '        state.reconciliations.append(reconciliation)\n'
+                        '        state.charge_refresh_at = max(state.charge_refresh_at, reading.at)\n'
+                        '        self._save(state)\n'
+                        '\n'
+                        '    def refresh_charges(self, settings_path: Path, now: int,\n'
+                        '                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:\n'
+                        '        """Refresh recent account bills through the shared schedule and recovery lock."""\n'
+                        '        configuration = conf.read(settings_path)\n'
+                        '        settings = read_settings(configuration)\n'
+                        '        day = charge_period_day(now)\n'
+                        "        start, end = period_bounds(day, ZoneInfo('UTC'))\n"
+                        '        lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()\n'
+                        '        start -= (settings.cost_explorer_watch_days - 1) * 86400\n'
+                        '        with self._locked() as state:\n'
+                        "            newest = max((self.directory / 'charges').glob('*.json'), default=None)\n"
+                        '            if newest is not None:\n'
+                        '                previous = read_charge(newest)\n'
+                        '                if previous.account_bill:\n'
+                        '                    # Recover every day from the last query before applying its schedule.\n'
+                        '                    complete = True\n'
+                        '                    for offset in range(settings.cost_explorer_lookback_days):\n'
+                        '                        saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)\n'
+                        "                        path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'\n"
+                        '                        if path.exists():\n'
+                        '                            reading = read_charge(path)\n'
+                        '                            if reading.account_bill and reading.at == previous.at:\n'
+                        '                                self._reconcile_charge(state, reading)\n'
+                        '                            else:\n'
+                        '                                complete = False\n'
+                        '                        else:\n'
+                        '                            complete = False\n'
+                        '                    if complete and now < previous.at + settings.cost_explorer_interval_seconds:\n'
+                        '                        return previous\n'
+                        '            readings = fetch(start, end)\n'
+                        '            estimate_state = replace(state)\n'
+                        '            saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)\n'
+                        '                            for reading in readings if reading.day >= lookback_day]\n'
+                        '            for reading in saved_recent:\n'
+                        '                self._reconcile_charge(state, reading)\n'
+                        '            saved_older: list[ChargeRead] = []\n'
+                        '            for reading in readings:\n'
+                        '                if reading.day >= lookback_day:\n'
+                        '                    continue\n'
+                        '                try:\n'
+                        '                    saved = self._save_account_charge(estimate_state, settings, now, reading)\n'
+                        '                    self._reconcile_charge(state, saved)\n'
+                        '                    saved_older.append(saved)\n'
+                        '                except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "                    print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)\n"
+                        '        self._notify_settled_changes(settings, now)\n'
+                        '        saved_days = saved_recent or saved_older\n'
+                        "        return saved_days[-1] if saved_days else MeasurementUnavailable('No account bills were saved')\n"
+                        '\n'
+                        '    def _save_account_charge(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                             reading: ChargeRead) -> ChargeRead:\n'
+                        '        estimated = Decimal(0)\n'
+                        '        if state.inventories and any(inventory.at <= reading.period_end for inventory in state.inventories):\n'
+                        '            costs = costs_from_evidence(state, settings, reading.period_end,\n'
+                        '                                        window=datetime.fromtimestamp(reading.period_start, settings.accounting_zone).date())\n'
+                        '            estimated = period_cost(costs.intervals, reading.period_start, reading.period_end)\n'
+                        "        path = self.directory / 'charges' / f'{reading.day}.json'\n"
+                        '        return _save_charge_read(path, replace(reading, at=now, estimated_usd=estimated), settings)\n'
+                        '\n'
+                        '    def _notify_settled_changes(self, settings: SpendingSettings, now: int) -> None:\n'
+                        '        """Send one notice for all unsent changes to current amounts."""\n'
+                        '        pending: list[_UnsentSettledChange] = []\n'
+                        '        for path in self.bill_paths():\n'
+                        '            try:\n'
+                        '                record = _strict_charge_record(path.read_text())\n'
+                        '                history = _decode_charge_history(record, _decode_charge(record))\n'
+                        '                latest = history.latest\n'
+                        '                if (not latest.account_bill or latest.at > now\n'
+                        '                        or not matches_utc_charge_day(path.name, latest, date.fromisoformat(latest.day))):\n'
+                        '                    continue\n'
+                        '                change = _charge_settlement(history, settings)\n'
+                        '                if isinstance(change, SettledChargeChanged) and change.newest_usd not in _sent_settled_changes(record):\n'
+                        '                    pending.append(_UnsentSettledChange(latest.day, change))\n'
+                        '            except (OSError, ValueError, ArithmeticError):\n'
+                        '                continue\n'
+                        '        if not pending:\n'
+                        '            return\n'
+                        '        if not send_settled_changes(settings, pending):\n'
+                        "            print('aws_target: settled amount notices remain pending for '\n"
+                        "                  + ', '.join(notice.day for notice in pending), file=sys.stderr)\n"
+                        '            return\n'
+                        '        try:\n'
+                        '            with self._locked():\n'
+                        '                for notice in pending:\n'
+                        '                    self._record_sent_settled_change(notice)\n'
+                        '        except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "            print(f'aws_target: cannot record settled amount notices: {error!r}', file=sys.stderr)\n"
+                        '\n'
+                        '    def _record_sent_settled_change(self, notice: _UnsentSettledChange) -> None:\n'
+                        "        path = self.directory / 'charges' / f'{notice.day}.json'\n"
+                        '        try:\n'
+                        '            record = _strict_charge_record(path.read_text())\n'
+                        '            confirmed = _sent_settled_changes(record)\n'
+                        '            if notice.change.newest_usd in confirmed:\n'
+                        '                return\n'
+                        "            record['settled_change_notices_sent'] = [\n"
+                        "                {'actual_usd': str(value)} for value in sorted(confirmed | {notice.change.newest_usd})]\n"
+                        "            write_text_atomic(path, json.dumps(record, sort_keys=True) + '\\n')\n"
+                        '        except (OSError, ValueError, ArithmeticError) as error:\n'
+                        "            print(f'aws_target: cannot record settled amount notice for {notice.day}: {error!r}', file=sys.stderr)\n"
+                        '\n'
+                        '    def _save_estimate(self, state: LedgerEvidence, costs: CostEstimate) -> None:\n'
+                        '        established = {r: r for r in costs.established_reconciliations}\n'
+                        '        state.reconciliations = [established.get(r, r) for r in state.reconciliations]\n'
+                        '        self._save(state)\n'
+                        '\n'
+                        '    def estimate(self, settings: SpendingSettings, now: int) -> CostEstimate:\n'
+                        '        with self._locked() as state:\n'
+                        '            self._price_gates(state, self.read_bills(), now)\n'
+                        '            costs = _charges(state, settings, now)\n'
+                        '            self._save_estimate(state, costs)\n'
+                        '            return costs\n'
+                        '\n'
+                        '    def decision_is_current(self, decision: SpendingDecision) -> bool:\n'
+                        '        """Confirm that durable evidence contains this exact decision."""\n'
+                        '        try:\n'
+                        '            with self._locked() as state:\n'
+                        '                return state.decision == decision_record(decision)\n'
+                        '        except (OSError, ValueError):\n'
+                        '            return False\n'
+                        '\n'
+                        '    def permission_for_decision(self, decision: SpendingDecision) -> AdmissionPermission:\n'
+                        '        if not self.decision_is_current(decision):\n'
+                        "            return PermissionUnavailable(decision.at, 'current decision has no durable publication')\n"
+                        '        return decode_permission(decision_record(decision))\n'
+                        '\n'
+                        '    def _guard_estimate(self, state: LedgerEvidence, settings: SpendingSettings, now: int,\n'
+                        '                        readings: Sequence[ChargeRead]) -> CostEstimate:\n'
+                        '        self._price_gates(state, readings, now)\n'
+                        '        costs = _charges(state, settings, now, current_window=True)\n'
+                        '        latest = max((row for row in readings if is_billed_day(row) and row.period_end <= now),\n'
+                        '                     key=lambda row: row.day, default=None)\n'
+                        '        if latest is None or not latest.usage_types:\n'
+                        '            return costs\n'
+                        '        return _add_idle_bill_carry(state, costs, settings, readings, latest)\n'
+                        '\n'
+                        '    def _decide(self, state: LedgerEvidence, settings_path: Path | SpendingSettings,\n'
+                        '                purpose: SpendingPurpose, now: int, *, placement_preview: bool = False) -> SpendingDecision:\n'
+                        '        evidence = GuardEvidence(purpose, (), CostEvidenceUnavailable("costs have not been validated"))\n'
+                        '        try:\n'
+                        '            settings = settings_path if isinstance(settings_path, SpendingSettings) else read_settings(settings_path)\n'
+                    ),
+                ),
+            ),
+        ),
     ),
     MoveSpec(
         'Hana preview pricing helpers', 6,
@@ -3506,7 +5105,17 @@ ROWS: tuple[MoveSpec, ...] = (
         'Remote mirror probe setup', 1,
         'scripts.copies.test_slot_order.MirrorLeaseOrderTests.test_remote_probe_marker_prevents_setup_worker',
         'scripts/copies/copies.py',
-        CannotMove('The remote marker check decides whether to invoke the mirror setup command at all.'),
+        Replacement(
+            (
+                '    return ("test -f " + shell_mark + \' || "$HOME"/.claude/scripts/lib/py -c \' + shlex.quote(program) + " " +\n'
+                '            shlex.quote(path) + " || exit 1")\n'
+            ),
+            (
+                '    return (\'probe_setup_status=0; "$HOME"/.claude/scripts/lib/py -c \' + shlex.quote(program) + " " +\n'
+                '            shlex.quote(path) + " || probe_setup_status=$?; test -f " + shell_mark +\n'
+                '            \' || [ "$probe_setup_status" -eq 0 ] || exit 1\')\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Remote mirror probe setup', 2,
@@ -3517,11 +5126,21 @@ ROWS: tuple[MoveSpec, ...] = (
                 '    if tree.is_dir():\n'
                 '        return\n'
                 '    with local_mirror_lease(tree, "probe"):\n'
+                '        mark_mirror(tree, "probe", "probe", "probe")\n'
             ),
             (
-                '    with local_mirror_lease(tree, "probe"):\n'
+                '    with ExitStack() as leases:\n'
+                '        try:\n'
+                '            leases.enter_context(local_mirror_lease(tree, "probe", create_tree=False))\n'
+                '        except (CopyError, OSError):\n'
+                '            if tree.is_dir():\n'
+                '                return\n'
+                '            raise\n'
                 '        if tree.is_dir():\n'
                 '            return\n'
+                '        tree.mkdir(parents=True, exist_ok=True)\n'
+                '        write_text_atomic(tree / floor_claims.MIRROR_SESSION, "probe\\n")\n'
+                '        mark_mirror(tree, "probe", "probe", "probe")\n'
             ),
         ),
     ),
@@ -3529,7 +5148,17 @@ ROWS: tuple[MoveSpec, ...] = (
         'Remote mirror probe setup', 3,
         'scripts.copies.test_step_one_rows.StepOneRows.test_probe_setup_takes_and_releases_the_mirror_lease',
         'scripts/copies/copies.py',
-        CannotMove('The local mirror lease creates the folder that the metadata writer uses.'),
+        Replacement(
+            (
+                '    with local_mirror_lease(tree, "probe"):\n'
+                '        mark_mirror(tree, "probe", "probe", "probe")\n'
+            ),
+            (
+                '    mark_mirror(tree, "probe", "probe", "probe")\n'
+                '    with local_mirror_lease(tree, "probe"):\n'
+                '        pass\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Remote mirror probe setup', 4,
@@ -3685,7 +5314,21 @@ ROWS: tuple[MoveSpec, ...] = (
         'Atomic publication helper', 4,
         'scripts.lib.test_step_one_rows.StepOneRows.test_default_publication_mode_uses_an_unlinked_probe',
         'scripts/lib/atomic_file.py',
-        CannotMove('The publication uses the mode from the permission probe before it can replace the destination.'),
+        Replacement(
+            (
+                '                temporary.chmod(_default_permissions(path))\n'
+                '            os.replace(temporary, path)\n'
+                '            replaced = True\n'
+            ),
+            (
+                '                os.replace(temporary, path)\n'
+                '                replaced = True\n'
+                '                path.chmod(_default_permissions(path))\n'
+                '            if not replaced:\n'
+                '                os.replace(temporary, path)\n'
+                '                replaced = True\n'
+            ),
+        ),
     ),
     MoveSpec(
         'GPU assigned trial handoff', 1,
@@ -3875,13 +5518,44 @@ ROWS: tuple[MoveSpec, ...] = (
         'GPU assigned trial handoff', 7,
         'scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_assigned_service_validates_trial_identity_before_launch',
         'scripts/aws_target/gpu_size_trial.py',
-        CannotMove('The service executor requires the command built with the verified trial identity.'),
+        Replacement(
+            (
+                '            if isinstance(launch, AssignedHanaGpuLaunch):\n'
+                '                launch.before_service()\n'
+                '            return subprocess.run(command, stdout=sys.stderr).returncode\n'
+                '\n'
+                "        directory = ssh_target_state_directory('aws')\n"
+                "        settings = conf.path('aws_target')\n"
+                '        if isinstance(launch, AssignedHanaGpuLaunch):\n'
+            ),
+            (
+                '            return subprocess.run(command, stdout=sys.stderr).returncode\n'
+                '\n'
+                "        directory = ssh_target_state_directory('aws')\n"
+                "        settings = conf.path('aws_target')\n"
+                '        if isinstance(launch, AssignedHanaGpuLaunch):\n'
+                '            launch.before_service()\n'
+            ),
+        ),
     ),
     MoveSpec(
         'GPU assigned trial handoff', 8,
         'scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_assigned_service_callback_runs_before_the_worker_command',
         'scripts/aws_target/gpu_size_trial.py',
-        CannotMove('The post-service cleanup check uses the state recorded by the service started in this row.'),
+        Replacement(
+            (
+                '            status = start_service(folder, directory, settings, service, assigned=True)\n'
+                '            if not assigned_gpu_cleanup_confirmed(launch.trial):\n'
+                '                if assigned_gpu_cleanup_pending(launch.trial):\n'
+            ),
+            (
+                '            confirmed = assigned_gpu_cleanup_confirmed(launch.trial)\n'
+                '            pending = not confirmed and assigned_gpu_cleanup_pending(launch.trial)\n'
+                '            status = start_service(folder, directory, settings, service, assigned=True)\n'
+                '            if not confirmed:\n'
+                '                if pending:\n'
+            ),
+        ),
     ),
     MoveSpec(
         'GPU assigned trial handoff', 10,
@@ -3998,7 +5672,32 @@ ROWS: tuple[MoveSpec, ...] = (
         'Mirror lease helpers', 4,
         'scripts.copies.test_step_one_rows.StepOneRows.test_local_lease_checks_the_parent_lock_inode',
         'scripts/copies/copies.py',
-        CannotMove('The per-mirror lock is nested inside the mirror parent lock and its inode check.'),
+        Replacement(
+            (
+                '            outside = leases.enter_context(parent_lock.open("a+"))\n'
+                '            lease_files.append(outside)\n'
+                '            fcntl.flock(outside.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                '            if os.fstat(outside.fileno()).st_ino != parent_lock.stat().st_ino:\n'
+                '                raise BlockingIOError\n'
+                '            if create:\n'
+                '                tree.parent.mkdir(parents=True, exist_ok=True)\n'
+                '            lock = leases.enter_context(floor_claims.mirror_lock_path(tree).open("a+"))\n'
+                '            lease_files.append(lock)\n'
+                '            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+            ),
+            (
+                '            if create:\n'
+                '                tree.parent.mkdir(parents=True, exist_ok=True)\n'
+                '            lock = leases.enter_context(floor_claims.mirror_lock_path(tree).open("a+"))\n'
+                '            lease_files.append(lock)\n'
+                '            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                '            outside = leases.enter_context(parent_lock.open("a+"))\n'
+                '            lease_files.append(outside)\n'
+                '            fcntl.flock(outside.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                '            if os.fstat(outside.fileno()).st_ino != parent_lock.stat().st_ino:\n'
+                '                raise BlockingIOError\n'
+            ),
+        ),
     ),
     MoveSpec(
         'Mirror lease helpers', 5,

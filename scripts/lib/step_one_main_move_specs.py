@@ -8,7 +8,18 @@ ROWS: tuple[MoveSpec, ...] = (
         "free_now", 1,
         "scripts.build_queue.test_mac_run.MacRunTests.test_quoted_origin_uses_the_shared_repository_scope",
         "scripts/mac_test/mac_test.py",
-        CannotMove("The guest check selects the non-mac-linux branch. The registration read belongs to the other branch."),
+        Replacement(
+            "    guest = paths.platform == \"macos\" and mac_kind is MacClaimKind.GUEST\n" +
+            "    target_settings = configuration\n" +
+            "    if paths.target == eligibility.MAC_LINUX_TARGET:\n" +
+            "        if not eligibility.mac_linux_enabled(conf.read(\"build_targets\")):\n",
+            "    linux_guest = paths.target == eligibility.MAC_LINUX_TARGET\n" +
+            "    guest_enabled = not linux_guest or eligibility.mac_linux_enabled(conf.read(\"build_targets\"))\n" +
+            "    guest = paths.platform == \"macos\" and mac_kind is MacClaimKind.GUEST\n" +
+            "    target_settings = configuration\n" +
+            "    if linux_guest:\n" +
+            "        if not guest_enabled:\n",
+        ),
     ),
     MoveSpec(
         "free_now", 2,
@@ -32,19 +43,20 @@ ROWS: tuple[MoveSpec, ...] = (
             "        if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),\n" +
             "                                                   eligibility.ActiveBackoff):\n" +
             "            return \"backoff\"\n",
-            "        backoff = (eligibility.read_backoff(time.time(), paths.target)\n" +
-            "                   if not recover_mac_backoff else None)\n" +
+            "        backoff = None\n" +
+            "        backoff_error: Exception | None = None\n" +
+            "        if not recover_mac_backoff:\n" +
+            "            try:\n" +
+            "                backoff = eligibility.read_backoff(time.time(), paths.target)\n" +
+            "            except (OSError, ValueError) as error:\n" +
+            "                backoff_error = error\n" +
             "        if not target_settings.value(\"offload\", conf.on_off):\n" +
             "            return \"off\"\n" +
+            "        if backoff_error is not None:\n" +
+            "            raise backoff_error\n" +
             "        if isinstance(backoff, eligibility.ActiveBackoff):\n" +
             "            return \"backoff\"\n",
         ),
-    ),
-    MoveSpec(
-        "free_now", 6,
-        "scripts.mac_test.test_target_state.TargetStateTests.test_free_now_uses_only_the_selected_targets_backoff",
-        "scripts/mac_test/mac_test.py",
-        CannotMove("The backoff exit needs the timer from this read."),
     ),
     MoveSpec(
         "free_now", 7,
@@ -67,18 +79,27 @@ ROWS: tuple[MoveSpec, ...] = (
             "                                                   eligibility.ActiveBackoff):\n" +
             "            return \"backoff\"\n" +
             "    session = claim_state.submitting_session(session)\n",
+            "    timer_active = False\n" +
             "    if paths.target == eligibility.MAC_LINUX_TARGET:\n" +
             "        if not eligibility.mac_linux_enabled(conf.read(\"build_targets\")):\n" +
             "            return \"off\"\n" +
+            "        timer_active = not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),\n" +
+            "                                                               eligibility.ActiveBackoff)\n" +
             "    elif not guest:\n" +
             "        if isinstance(target_settings, conf.UseConfiguredValue):\n" +
             "            path = eligibility.config_path() if isinstance(settings, eligibility.DefaultMacSettings) else settings\n" +
             "            target_settings = conf.read(path)\n" +
             "        if not target_settings.value(\"offload\", conf.on_off):\n" +
             "            return \"off\"\n" +
-            "    session = claim_state.submitting_session(session)\n" +
-            "    if (paths.target == eligibility.MAC_LINUX_TARGET or not guest) and not recover_mac_backoff and isinstance(\n" +
-            "            eligibility.read_backoff(time.time(), paths.target), eligibility.ActiveBackoff):\n" +
+            "        timer_active = not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),\n" +
+            "                                                               eligibility.ActiveBackoff)\n" +
+            "    try:\n" +
+            "        session = claim_state.submitting_session(session)\n" +
+            "    except (OSError, ValueError):\n" +
+            "        if timer_active:\n" +
+            "            return \"backoff\"\n" +
+            "        raise\n" +
+            "    if timer_active:\n" +
             "        return \"backoff\"\n",
         ),
     ),
@@ -124,8 +145,48 @@ ROWS: tuple[MoveSpec, ...] = (
     MoveSpec(
         "free_now", 11,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_failed_reach_stays_bad_for_every_repository_until_a_good_probe",
-        "scripts/mac_test/claim_state.py",
-        CannotMove("The repository key completes the Linux scope. The mirror scope belongs to the macOS branch."),
+        "scripts/mac_test/mac_test.py",
+        Replacement(
+            "    if paths.platform == \"linux\":\n" +
+            "        scope = target_claim_scope(paths, str(repo_root))\n" +
+            "    else:\n" +
+            "        if isinstance(mac_scope, claim_state.ResolveMacRepository):\n" +
+            "            if isinstance(mac_repository, claim_state.ResolveMacRepository):\n" +
+            "                mac_repository = claim_state.mac_repository_identity(str(repo_root))\n" +
+            "            mac_scope = (RepositoryScope(mac_repository.mirror_name, mac_repository.key)\n" +
+            "                         if isinstance(mac_repository, claim_state.MacMirrorIdentity) else WHOLE_MAC)\n" +
+            "        scope = mac_scope\n" +
+            "    if guest and not isinstance(scope, RepositoryScope):\n" +
+            "        return \"state\"\n" +
+            "    try:\n" +
+            "        block = blocking_claim_block(paths, session)\n" +
+            "        if not isinstance(block, NoMacBlock):\n" +
+            "            return \"blocked\"\n" +
+            "        claims = read_claims(paths)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n",
+            "    if paths.platform != \"linux\":\n" +
+            "        if isinstance(mac_scope, claim_state.ResolveMacRepository):\n" +
+            "            if isinstance(mac_repository, claim_state.ResolveMacRepository):\n" +
+            "                mac_repository = claim_state.mac_repository_identity(str(repo_root))\n" +
+            "            mac_scope = (RepositoryScope(mac_repository.mirror_name, mac_repository.key)\n" +
+            "                         if isinstance(mac_repository, claim_state.MacMirrorIdentity) else WHOLE_MAC)\n" +
+            "        scope = mac_scope\n" +
+            "    if guest and not isinstance(scope, RepositoryScope):\n" +
+            "        return \"state\"\n" +
+            "    try:\n" +
+            "        block = blocking_claim_block(paths, session)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n" +
+            "    if paths.platform == \"linux\":\n" +
+            "        scope = target_claim_scope(paths, str(repo_root))\n" +
+            "    if not isinstance(block, NoMacBlock):\n" +
+            "        return \"blocked\"\n" +
+            "    try:\n" +
+            "        claims = read_claims(paths)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n",
+        ),
     ),
     MoveSpec(
         "free_now", 12,
@@ -140,19 +201,6 @@ ROWS: tuple[MoveSpec, ...] = (
         CannotMove("The block exit needs the decoded block."),
     ),
     MoveSpec(
-        "free_now", 15,
-        "scripts.mac_test.test_mac_test.MacTestCommandTests.test_free_now_reads_past_own_block_to_free_or_busy",
-        "scripts/mac_test/mac_test.py",
-        Replacement(
-            "        if not isinstance(block, NoMacBlock):\n" +
-            "            return \"blocked\"\n" +
-            "        claims = read_claims(paths)\n",
-            "        claims = read_claims(paths)\n" +
-            "        if not isinstance(block, NoMacBlock):\n" +
-            "            return \"blocked\"\n",
-        ),
-    ),
-    MoveSpec(
         "free_now", 16,
         "scripts.mac_test.test_mac_test.MacTestCommandTests.test_free_now_answers_for_the_named_repository",
         "scripts/mac_test/mac_test.py",
@@ -162,7 +210,34 @@ ROWS: tuple[MoveSpec, ...] = (
         "free_now", 17,
         "scripts.mac_test.test_mac_test.MacTestCommandTests.test_free_now_answers_for_the_named_repository",
         "scripts/mac_test/mac_test.py",
-        CannotMove("The error exit handles an exception from this read. There is no read result on that branch."),
+        Replacement(
+            "        claims = read_claims(paths)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n" +
+            "    repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == \"linux\"\n" +
+            "                       else scope.name if isinstance(scope, RepositoryScope) else None)\n",
+            "        files = claim_state.claim_files(paths)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n" +
+            "    repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == \"linux\"\n" +
+            "                       else scope.name if isinstance(scope, RepositoryScope) else None)\n" +
+            "    try:\n" +
+            "        claims = read_claims(paths, files=files)\n" +
+            "    except (OSError, StateReadError):\n" +
+            "        return \"state\"\n",
+        ),
+        extra_edits=(
+            ("scripts/mac_test/claim_state.py", Replacement(
+                "def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:\n" +
+                "    \"\"\"Read saved claim scopes from oldest to newest.\"\"\"\n" +
+                "    held: list[HeldClaim] = []\n" +
+                "    for path in claim_files(paths):\n",
+                "def read_claims(paths: StatePaths, *, files: tuple[Path, ...] | None = None) -> tuple[HeldClaim, ...]:\n" +
+                "    \"\"\"Read saved claim scopes from oldest to newest.\"\"\"\n" +
+                "    held: list[HeldClaim] = []\n" +
+                "    for path in claim_files(paths) if files is None else files:\n",
+            )),
+        ),
     ),
     MoveSpec(
         "free_now", 18,
@@ -177,25 +252,23 @@ ROWS: tuple[MoveSpec, ...] = (
             "    except (OSError, StateReadError):\n" +
             "        return \"state\"\n" +
             "    repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == \"linux\"\n" +
-            "                       else scope.name if isinstance(scope, RepositoryScope) else None)\n" +
-            "    if repository_name is not None and isinstance(\n" +
-            "            eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):\n" +
-            "        return \"busy\"\n",
-            "    state_unavailable = False\n" +
+            "                       else scope.name if isinstance(scope, RepositoryScope) else None)\n",
+            "    def timer_repository_name() -> str | None:\n" +
+            "        return (None if guest else repository.repo_name(str(repo_root)) if paths.platform == \"linux\"\n" +
+            "                else scope.name if isinstance(scope, RepositoryScope) else None)\n" +
+            "\n" +
             "    try:\n" +
             "        block = blocking_claim_block(paths, session)\n" +
             "        if not isinstance(block, NoMacBlock):\n" +
             "            return \"blocked\"\n" +
             "        claims = read_claims(paths)\n" +
             "    except (OSError, StateReadError):\n" +
-            "        state_unavailable = True\n" +
-            "    repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == \"linux\"\n" +
-            "                       else scope.name if isinstance(scope, RepositoryScope) else None)\n" +
-            "    if state_unavailable:\n" +
+            "        try:\n" +
+            "            _ = timer_repository_name()\n" +
+            "        except (OSError, ValueError):\n" +
+            "            pass\n" +
             "        return \"state\"\n" +
-            "    if repository_name is not None and isinstance(\n" +
-            "            eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):\n" +
-            "        return \"busy\"\n",
+            "    repository_name = timer_repository_name()\n",
         ),
     ),
     MoveSpec(
@@ -203,12 +276,6 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_version_decline_stays_repository_specific_after_backoff_expires",
         "scripts/mac_test/mac_test.py",
         CannotMove("The busy timer lookup uses the repository name as its file key."),
-    ),
-    MoveSpec(
-        "free_now", 20,
-        "scripts.mac_test.test_mac_test.MacTestCommandTests.test_free_now_answers_for_the_named_repository",
-        "scripts/mac_test/mac_test.py",
-        CannotMove("The busy exit needs the timer value."),
     ),
     MoveSpec(
         "free_now", 21,
@@ -253,13 +320,17 @@ ROWS: tuple[MoveSpec, ...] = (
             "                       and (guest or not ((cleanup_claim_matches(paths, claim, scope)\n" +
             "                                          and recoverable_kept_claim(claim.record))\n" +
             "                                         or (not copy and claim_scope_matches(paths, claim, scope)\n" +
-            "                                             and copy_gives_way(claim.record)))))\n",
-            "        active = tuple(claim for claim in claims\n" +
-            "                       if (guest or not ((cleanup_claim_matches(paths, claim, scope)\n" +
-            "                                          and recoverable_kept_claim(claim.record))\n" +
-            "                                         or (not copy and claim_scope_matches(paths, claim, scope)\n" +
-            "                                             and copy_gives_way(claim.record))))\n" +
-            "                       and run_is_live(claim.record))\n",
+            "                                             and copy_gives_way(claim.record)))))\n" +
+            "        held = bool(mac_claim_holders(scope, active, kind=mac_kind, mirror_name=repository_name or \"\"))\n",
+            "        active = []\n" +
+            "        for claim in claims:\n" +
+            "            cleanup = (not guest and cleanup_claim_matches(paths, claim, scope)\n" +
+            "                       and recoverable_kept_claim(claim.record))\n" +
+            "            if not run_is_live(claim.record) or cleanup:\n" +
+            "                continue\n" +
+            "            if guest or copy or not claim_scope_matches(paths, claim, scope) or not copy_gives_way(claim.record):\n" +
+            "                active.append(claim)\n" +
+            "        held = bool(mac_claim_holders(scope, tuple(active), kind=mac_kind, mirror_name=repository_name or \"\"))\n",
         ),
     ),
     MoveSpec(
@@ -276,12 +347,6 @@ ROWS: tuple[MoveSpec, ...] = (
             "                                         or (cleanup_claim_matches(paths, claim, scope)\n" +
             "                                             and recoverable_kept_claim(claim.record)))))\n",
         ),
-    ),
-    MoveSpec(
-        "free_now", 24,
-        "scripts.mac_test.test_mac_test.MacTestCommandTests.test_copy_claim_record_status_and_free_now",
-        "scripts/mac_test/mac_test.py",
-        CannotMove("The overlap check takes the active claims that this exemption selects."),
     ),
     MoveSpec(
         "free_now", 25,
@@ -340,12 +405,6 @@ ROWS: tuple[MoveSpec, ...] = (
         ),
     ),
     MoveSpec(
-        "free_now", 31,
-        "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_failed_reach_stays_bad_for_every_repository_until_a_good_probe",
-        "scripts/mac_test/mac_test.py",
-        CannotMove("The failed-probe exit needs the probe mark."),
-    ),
-    MoveSpec(
         "free_now", 32,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_failed_reach_stays_bad_for_every_repository_until_a_good_probe",
         "scripts/mac_test/mac_test.py",
@@ -353,27 +412,14 @@ ROWS: tuple[MoveSpec, ...] = (
             "    if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe):\n" +
             "        return \"bad\"\n" +
             "    if guest:\n" +
-            "        return \"free\"\n" +
-            "    if repository_name is not None and eligibility.linux_version_decline_path(paths.target, repository_name).exists():\n" +
-            "        return \"bad\"\n" +
-            "    return \"free\"\n",
+            "        return \"free\"\n",
             "    failed_probe = eligibility.read_failed_probe(paths.target)\n" +
-            "    declined = (repository_name is not None\n" +
-            "                and eligibility.linux_version_decline_path(paths.target, repository_name).exists())\n" +
+            "    guest_result = \"free\" if guest else None\n" +
             "    if isinstance(failed_probe, eligibility.FailedProbe):\n" +
             "        return \"bad\"\n" +
-            "    if guest:\n" +
-            "        return \"free\"\n" +
-            "    if declined:\n" +
-            "        return \"bad\"\n" +
-            "    return \"free\"\n",
+            "    if guest_result is not None:\n" +
+            "        return guest_result\n",
         ),
-    ),
-    MoveSpec(
-        "free_now", 34,
-        "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_version_decline_stays_repository_specific_after_backoff_expires",
-        "scripts/mac_test/mac_test.py",
-        CannotMove("The bad exit needs the result of the version-decline lookup."),
     ),
     MoveSpec(
         "free_now", 35,
@@ -442,19 +488,6 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_mend_and_unreadable_journals_refuse_evidence",
         "scripts/aws_target/hana_placement_adapter.py",
         CannotMove("The route refusal uses the result of configured_route."),
-    ),
-    MoveSpec(
-        "Hana read_evidence", 4,
-        "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_mend_and_unreadable_journals_refuse_evidence",
-        "scripts/aws_target/hana_placement_adapter.py",
-        Replacement(
-            "    if isinstance(step, HanaStepRefused):\n" +
-            "        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('command'))\n" +
-            "    controller = controller_for(transport, read_only=True)\n",
-            "    controller = controller_for(transport, read_only=True)\n" +
-            "    if isinstance(step, HanaStepRefused):\n" +
-            "        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('command'))\n",
-        ),
     ),
     MoveSpec(
         "Hana read_evidence", 6,
@@ -710,6 +743,11 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_placement_releases_only_a_dead_claim_after_lifecycle_abandonment",
         "scripts/aws_target/hana_execution.py",
         Replacement(
+            "                             cancelled: bool = False) -> HanaSettlement:\n" +
+            "    \"\"\"Close an unpublished claim or resume release of a confirmed admission refusal.\"\"\"\n" +
+            "    execution = reference.claim_id\n" +
+            "    try:\n" +
+            "        with _journal_lock(directory, execution):\n" +
             "            if execution_path(directory, execution).exists():\n" +
             "                row = _read_journal(directory, execution)\n" +
             "                if (_journal_attempt(row) != (reference.episode, reference.attempt)\n" +
@@ -724,15 +762,14 @@ ROWS: tuple[MoveSpec, ...] = (
             "                    'episode': reference.episode, 'attempt': reference.attempt, 'phase': 'fenced',\n" +
             "                    'evidence': hana_protocol.encode_evidence(execution_identity.ExecutionNotStarted()), 'publication_attempted': False,\n" +
             "                    'command_settled': True, 'outcome': {'kind': kind, 'reason': detail}}\n" +
-            "                _save_journal(directory, execution, row)\n" +
-            "            if row['phase'] == 'settled':\n" +
-            "                return _settled_dispatch(row)\n" +
-            "        released = release_claim()\n" +
-            "        if isinstance(released, HanaClaimReleaseRefused):\n" +
-            "            return HanaCleanupPending(released.reason, _settled_dispatch(row))\n" +
-            "        with _journal_lock(directory, execution):\n",
-            "            journal_exists = execution_path(directory, execution).exists()\n" +
-            "            if journal_exists:\n" +
+            "                _save_journal(directory, execution, row)\n",
+            "                             cancelled: bool = False,\n" +
+            "                             before_fence: Callable[[], None] = lambda: None) -> HanaSettlement:\n" +
+            "    \"\"\"Close an unpublished claim or resume release of a confirmed admission refusal.\"\"\"\n" +
+            "    execution = reference.claim_id\n" +
+            "    try:\n" +
+            "        with _journal_lock(directory, execution):\n" +
+            "            if execution_path(directory, execution).exists():\n" +
             "                row = _read_journal(directory, execution)\n" +
             "                if (_journal_attempt(row) != (reference.episode, reference.attempt)\n" +
             "                        or row.get('kind') != 'unpublished' and (row['command_settled'] is not True\n" +
@@ -746,15 +783,59 @@ ROWS: tuple[MoveSpec, ...] = (
             "                    'episode': reference.episode, 'attempt': reference.attempt, 'phase': 'fenced',\n" +
             "                    'evidence': hana_protocol.encode_evidence(execution_identity.ExecutionNotStarted()), 'publication_attempted': False,\n" +
             "                    'command_settled': True, 'outcome': {'kind': kind, 'reason': detail}}\n" +
-            "            if row['phase'] == 'settled':\n" +
-            "                return _settled_dispatch(row)\n" +
-            "        released = release_claim()\n" +
-            "        if not journal_exists:\n" +
-            "            with _journal_lock(directory, execution):\n" +
-            "                _save_journal(directory, execution, row)\n" +
-            "        if isinstance(released, HanaClaimReleaseRefused):\n" +
-            "            return HanaCleanupPending(released.reason, _settled_dispatch(row))\n" +
-            "        with _journal_lock(directory, execution):\n",
+            "                before_fence()\n" +
+            "                _save_journal(directory, execution, row)\n",
+        ),
+        extra_edits=(
+            ("scripts/aws_target/hana_placement_adapter.py", Replacement(
+                "                    *, detached_only: bool = False) -> HanaClaimRelease:\n" +
+                "    from scripts.aws_target import hana_box as box\n" +
+                "\n" +
+                "    snapshot = controller.inspect_for_settlement()\n",
+                "                    *, detached_only: bool = False,\n" +
+                "                    snapshot: box.HanaLifecycleEvidence | HanaUnprovisioned | HanaLifecycleUnavailable | None = None\n" +
+                "                    ) -> HanaClaimRelease:\n" +
+                "    from scripts.aws_target import hana_box as box\n" +
+                "\n" +
+                "    if snapshot is None:\n" +
+                "        snapshot = controller.inspect_for_settlement()\n",
+            )),
+            ("scripts/aws_target/hana_placement_adapter.py", Replacement(
+                "                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n" +
+                "                        reason='The Hana start owner exited')\n",
+                "                    from contextlib import ExitStack\n" +
+                "                    from scripts.aws_target.controller_lock import control_lock\n" +
+                "\n" +
+                "                    with ExitStack() as inspection:\n" +
+                "                        inspection_started = False\n" +
+                "                        lock_error: Exception | None = None\n" +
+                "\n" +
+                "                        def take_lock_before_fence() -> None:\n" +
+                "                            nonlocal inspection_started, lock_error\n" +
+                "                            inspection_started = True\n" +
+                "                            try:\n" +
+                "                                _ = inspection.enter_context(control_lock(controller.directory))\n" +
+                "                            except (OSError, ValueError, KeyError, TypeError) as error:\n" +
+                "                                lock_error = error\n" +
+                "\n" +
+                "                        def release_after_inspection() -> HanaClaimRelease:\n" +
+                "                            if not inspection_started:\n" +
+                "                                return release()\n" +
+                "                            try:\n" +
+                "                                if lock_error is not None:\n" +
+                "                                    raise lock_error\n" +
+                "                                try:\n" +
+                "                                    settlement = controller.read_saved_lifecycle()\n" +
+                "                                finally:\n" +
+                "                                    inspection.close()\n" +
+                "                            except (OSError, ValueError, KeyError, TypeError) as error:\n" +
+                "                                settlement = HanaLifecycleUnavailable(type(error).__name__, int(controller.clock()))\n" +
+                "                            return release(snapshot=settlement)\n" +
+                "\n" +
+                "                        closed = settle_unpublished_claim(controller.directory, reference,\n" +
+                "                            release_claim=release_after_inspection, reason='The Hana start owner exited',\n" +
+                "                            before_fence=take_lock_before_fence)\n",
+            )),
         ),
     ),
     MoveSpec(
@@ -775,13 +856,96 @@ ROWS: tuple[MoveSpec, ...] = (
         "Hana read_evidence", 28,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_placement_releases_only_a_dead_claim_after_lifecycle_abandonment",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The attached and detached release paths need the fresh lifecycle before they can select a claim."),
+        Replacement(
+            "                    *, detached_only: bool = False) -> HanaClaimRelease:\n" +
+            "    from scripts.aws_target import hana_box as box\n" +
+            "\n" +
+            "    snapshot = controller.inspect_for_settlement()\n" +
+            "    if isinstance(snapshot, HanaUnprovisioned):\n" +
+            "        return HanaClaimReleaseRefused('No Hana deployment is available for release')\n" +
+            "    if isinstance(snapshot, HanaLifecycleUnavailable):\n" +
+            "        return HanaClaimReleaseRefused(f'The Hana lifecycle evidence is unavailable ({snapshot.reason})')\n" +
+            "    current = any(claim.execution == execution for claim in snapshot.claims)\n" +
+            "    pending = isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == execution\n" +
+            "    if detached_only:\n" +
+            "        if current:\n" +
+            "            return HanaClaimReleaseRefused('Hana still holds the lifecycle claim')\n" +
+            "        if pending or snapshot.state in (box.Lifecycle.STARTING, box.Lifecycle.STOPPING):\n" +
+            "            return box.lifecycle_release_block(snapshot.state, snapshot.operation)\n" +
+            "    elif not matching and not current:\n" +
+            "        return box.lifecycle_release_block(snapshot.state, snapshot.operation) if pending else HanaClaimReleased()\n" +
+            "    elif snapshot.claims:\n" +
+            "        if len(snapshot.claims) != 1 or not current:\n" +
+            "            return HanaClaimReleaseRefused('The Hana lifecycle claim differs from the assignment')\n" +
+            "        released = controller.release(execution)\n",
+            "                    *, detached_only: bool = False, controller_locked: bool = False) -> HanaClaimRelease:\n" +
+            "    from scripts.aws_target import hana_box as box\n" +
+            "\n" +
+            "    from scripts.aws_target.controller_lock import control_lock\n" +
+            "\n" +
+            "    if not detached_only and matching and not controller_locked:\n" +
+            "        with control_lock(controller.directory):\n" +
+            "            return _release_claims(controller, execution, matching, controller_locked=True)\n" +
+            "    snapshot = controller.inspect_for_settlement(lock_held=controller_locked)\n" +
+            "    if isinstance(snapshot, HanaUnprovisioned):\n" +
+            "        return HanaClaimReleaseRefused('No Hana deployment is available for release')\n" +
+            "    if isinstance(snapshot, HanaLifecycleUnavailable):\n" +
+            "        return HanaClaimReleaseRefused(f'The Hana lifecycle evidence is unavailable ({snapshot.reason})')\n" +
+            "    current = any(claim.execution == execution for claim in snapshot.claims)\n" +
+            "    pending = isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == execution\n" +
+            "    if detached_only:\n" +
+            "        if current:\n" +
+            "            return HanaClaimReleaseRefused('Hana still holds the lifecycle claim')\n" +
+            "        if pending or snapshot.state in (box.Lifecycle.STARTING, box.Lifecycle.STOPPING):\n" +
+            "            return box.lifecycle_release_block(snapshot.state, snapshot.operation)\n" +
+            "    elif not matching and not current:\n" +
+            "        return box.lifecycle_release_block(snapshot.state, snapshot.operation) if pending else HanaClaimReleased()\n" +
+            "    elif snapshot.claims:\n" +
+            "        if len(snapshot.claims) != 1 or not current:\n" +
+            "            return HanaClaimReleaseRefused('The Hana lifecycle claim differs from the assignment')\n" +
+            "        released = controller.release(execution, lock_held=controller_locked)\n",
+        ),
+        extra_edits=(
+            ("scripts/aws_target/hana_box.py", Replacement(
+                "from collections.abc import Callable\n",
+                "from collections.abc import Callable\n" +
+                "from contextlib import nullcontext\n",
+            )),
+            ("scripts/aws_target/hana_box.py", Replacement(
+                "    def inspect_for_settlement(self) -> HanaLifecycleEvidence | HanaUnprovisioned | HanaLifecycleUnavailable:\n" +
+                "        \"\"\"Read the lifecycle evidence needed to close an existing claim.\"\"\"\n" +
+                "        try:\n" +
+                "            with control_lock(self.directory):\n",
+                "    def inspect_for_settlement(self, *, lock_held: bool = False\n" +
+                "                               ) -> HanaLifecycleEvidence | HanaUnprovisioned | HanaLifecycleUnavailable:\n" +
+                "        \"\"\"Read the lifecycle evidence needed to close an existing claim.\"\"\"\n" +
+                "        try:\n" +
+                "            with (nullcontext() if lock_held else control_lock(self.directory)):\n",
+            )),
+            ("scripts/aws_target/hana_box.py", Replacement(
+                "    def release(self, execution: str) -> HanaClaimRelease:\n" +
+                "        \"\"\"Keep unresolved starts owned until lifecycle recovery settles them.\"\"\"\n" +
+                "        with control_lock(self.directory):\n",
+                "    def release(self, execution: str, *, lock_held: bool = False) -> HanaClaimRelease:\n" +
+                "        \"\"\"Keep unresolved starts owned until lifecycle recovery settles them.\"\"\"\n" +
+                "        with (nullcontext() if lock_held else control_lock(self.directory)):\n",
+            )),
+        ),
     ),
     MoveSpec(
         "Hana read_evidence", 32,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_placement_releases_a_dead_claim_after_command_admission_refusal",
-        "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The unlink ends the detached release helper. The second journal lock belongs to the unpublished caller after release."),
+        "scripts/aws_target/hana_execution.py",
+        Replacement(
+            "        released = release_claim()\n" +
+            "        if isinstance(released, HanaClaimReleaseRefused):\n" +
+            "            return HanaCleanupPending(released.reason, _settled_dispatch(row))\n" +
+            "        with _journal_lock(directory, execution):\n",
+            "        with _journal_lock(directory, execution):\n" +
+            "            released = release_claim()\n" +
+            "            if isinstance(released, HanaClaimReleaseRefused):\n" +
+            "                return HanaCleanupPending(released.reason, _settled_dispatch(row))\n",
+        ),
     ),
     MoveSpec(
         "Hana read_evidence", 33,
@@ -811,17 +975,96 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_placement_releases_only_a_dead_claim_after_lifecycle_abandonment",
         "scripts/aws_target/hana_execution.py",
         Replacement(
+            "                             cancelled: bool = False) -> HanaSettlement:\n" +
+            "    \"\"\"Close an unpublished claim or resume release of a confirmed admission refusal.\"\"\"\n" +
+            "    execution = reference.claim_id\n" +
+            "    try:\n" +
+            "        with _journal_lock(directory, execution):\n" +
+            "            if execution_path(directory, execution).exists():\n" +
+            "                row = _read_journal(directory, execution)\n" +
+            "                if (_journal_attempt(row) != (reference.episode, reference.attempt)\n" +
+            "                        or row.get('kind') != 'unpublished' and (row['command_settled'] is not True\n" +
+            "                            or not isinstance(_terminal(row), execution_identity.HanaCommandAdmissionRefused))):\n" +
+            "                    return HanaSettlementPending('The Hana attempt already has a command dispatch')\n" +
+            "            else:\n" +
+            "                refusal = isinstance(reason, execution_identity.HanaCommandAdmissionRefused) and not cancelled\n" +
+            "                kind = 'hana_command_admission_refused' if refusal else 'cancelled' if cancelled else 'prelaunch'\n" +
+            "                detail = reason if isinstance(reason, str) else reason.reason\n" +
+            "                row: dict[str, object] = {'version': 1, 'kind': 'unpublished', 'claim_id': execution,\n" +
+            "                    'episode': reference.episode, 'attempt': reference.attempt, 'phase': 'fenced',\n" +
+            "                    'evidence': hana_protocol.encode_evidence(execution_identity.ExecutionNotStarted()), 'publication_attempted': False,\n" +
+            "                    'command_settled': True, 'outcome': {'kind': kind, 'reason': detail}}\n" +
+            "                _save_journal(directory, execution, row)\n" +
+            "            if row['phase'] == 'settled':\n" +
+            "                return _settled_dispatch(row)\n" +
+            "        released = release_claim()\n" +
+            "        if isinstance(released, HanaClaimReleaseRefused):\n" +
+            "            return HanaCleanupPending(released.reason, _settled_dispatch(row))\n" +
             "        with _journal_lock(directory, execution):\n" +
             "            row = _read_journal(directory, execution)\n" +
             "            row['phase'] = 'settled'\n" +
             "            _save_journal(directory, execution, row)\n" +
             "            return _settled_dispatch(row)\n",
+            "                             cancelled: bool = False,\n" +
+            "                             before_settled_save: Callable[[], None] = lambda: None) -> HanaSettlement:\n" +
+            "    \"\"\"Close an unpublished claim or resume release of a confirmed admission refusal.\"\"\"\n" +
+            "    execution = reference.claim_id\n" +
+            "    try:\n" +
+            "        with _journal_lock(directory, execution):\n" +
+            "            if execution_path(directory, execution).exists():\n" +
+            "                row = _read_journal(directory, execution)\n" +
+            "                if (_journal_attempt(row) != (reference.episode, reference.attempt)\n" +
+            "                        or row.get('kind') != 'unpublished' and (row['command_settled'] is not True\n" +
+            "                            or not isinstance(_terminal(row), execution_identity.HanaCommandAdmissionRefused))):\n" +
+            "                    return HanaSettlementPending('The Hana attempt already has a command dispatch')\n" +
+            "            else:\n" +
+            "                refusal = isinstance(reason, execution_identity.HanaCommandAdmissionRefused) and not cancelled\n" +
+            "                kind = 'hana_command_admission_refused' if refusal else 'cancelled' if cancelled else 'prelaunch'\n" +
+            "                detail = reason if isinstance(reason, str) else reason.reason\n" +
+            "                row: dict[str, object] = {'version': 1, 'kind': 'unpublished', 'claim_id': execution,\n" +
+            "                    'episode': reference.episode, 'attempt': reference.attempt, 'phase': 'fenced',\n" +
+            "                    'evidence': hana_protocol.encode_evidence(execution_identity.ExecutionNotStarted()), 'publication_attempted': False,\n" +
+            "                    'command_settled': True, 'outcome': {'kind': kind, 'reason': detail}}\n" +
+            "                _save_journal(directory, execution, row)\n" +
+            "            if row['phase'] == 'settled':\n" +
+            "                return _settled_dispatch(row)\n" +
+            "        released = release_claim()\n" +
+            "        if isinstance(released, HanaClaimReleaseRefused):\n" +
+            "            return HanaCleanupPending(released.reason, _settled_dispatch(row))\n" +
             "        with _journal_lock(directory, execution):\n" +
             "            row = _read_journal(directory, execution)\n" +
             "            row['phase'] = 'settled'\n" +
-            "            result = _settled_dispatch(row)\n" +
+            "            before_settled_save()\n" +
             "            _save_journal(directory, execution, row)\n" +
-            "            return result\n",
+            "            return _settled_dispatch(row)\n",
+        ),
+        extra_edits=(
+            ("scripts/aws_target/hana_placement_adapter.py", Replacement(
+                "                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n" +
+                "                        reason='The Hana start owner exited')\n" +
+                "                    if isinstance(closed, HanaSettled):\n" +
+                "                        if attached:\n" +
+                "                            refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()\n" +
+                "                            if not isinstance(refreshed, box.HanaLifecycleEvidence):\n" +
+                "                                return placement.HostEvidenceUnavailable(key, now, 'The Hana lifecycle evidence is unavailable')\n" +
+                "                            snapshot = refreshed\n",
+                "                    refreshed = None\n" +
+                "\n" +
+                "                    def refresh_before_save() -> None:\n" +
+                "                        nonlocal refreshed\n" +
+                "                        if attached:\n" +
+                "                            refreshed = controller.inspect_for_settlement() if resources_held else controller.inspect()\n" +
+                "\n" +
+                "                    closed = settle_unpublished_claim(controller.directory, reference, release_claim=release,\n" +
+                "                        reason='The Hana start owner exited', before_settled_save=refresh_before_save)\n" +
+                "                    if isinstance(closed, HanaSettled):\n" +
+                "                        if attached:\n" +
+                "                            if refreshed is None:\n" +
+                "                                refresh_before_save()\n" +
+                "                            if not isinstance(refreshed, box.HanaLifecycleEvidence):\n" +
+                "                                return placement.HostEvidenceUnavailable(key, now, 'The Hana lifecycle evidence is unavailable')\n" +
+                "                            snapshot = refreshed\n",
+            )),
         ),
     ),
     MoveSpec(
@@ -876,60 +1119,6 @@ ROWS: tuple[MoveSpec, ...] = (
         ),
     ),
     MoveSpec(
-        "Hana read_evidence", 43,
-        "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_placement_releases_only_a_dead_claim_after_lifecycle_abandonment",
-        "scripts/aws_target/hana_placement_adapter.py",
-        Replacement(
-            "    eligibility: placement.HostEligibility = placement.AllowedHost()\n" +
-            "    if not controller.image_is_current(snapshot.deployment, workload=workload):\n" +
-            "        eligibility = placement.FixedExclusion(placement.HANA_IMAGE_STALE)\n" +
-            "    elif blocked:\n" +
-            "        eligibility = placement.TemporaryExclusion('blocked')\n" +
-            "    elif (held or snapshot.claims) and not own_claim:\n" +
-            "        eligibility = placement.TemporaryExclusion('busy')\n" +
-            "    elif snapshot.state == box.Lifecycle.STARTING:\n" +
-            "        eligibility = placement.TemporaryExclusion('starting')\n" +
-            "    elif snapshot.state not in (box.Lifecycle.IDLE_STOPPED, box.Lifecycle.READY):\n" +
-            "        eligibility = placement.TemporaryExclusion('recovery')\n" +
-            "    elif isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.action == box.Action.STOP:\n" +
-            "        eligibility = placement.TemporaryExclusion('recovery')\n" +
-            "    elif snapshot.state == box.Lifecycle.READY and not generation:\n" +
-            "        eligibility = placement.TemporaryExclusion('starting')\n" +
-            "    elif snapshot.state == box.Lifecycle.IDLE_STOPPED:\n" +
-            "        preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),\n" +
-            "            controller.settings_path, workload, controller.path)\n" +
-            "        if isinstance(preview, hana_spend.PermitRefused):\n" +
-            "            eligibility = placement.TemporaryExclusion(preview.reason)\n" +
-            "    return placement.FreshHostEvidence(key, snapshot.observed_at, generation, eligibility,\n" +
-            "        tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)\n",
-            "    image_current = controller.image_is_current(snapshot.deployment, workload=workload)\n" +
-            "    preview = None\n" +
-            "    stop_pending = isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.action == box.Action.STOP\n" +
-            "    if image_current and snapshot.state == box.Lifecycle.IDLE_STOPPED and not stop_pending:\n" +
-            "        preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),\n" +
-            "            controller.settings_path, workload, controller.path)\n" +
-            "    eligibility: placement.HostEligibility = placement.AllowedHost()\n" +
-            "    if not image_current:\n" +
-            "        eligibility = placement.FixedExclusion(placement.HANA_IMAGE_STALE)\n" +
-            "    elif blocked:\n" +
-            "        eligibility = placement.TemporaryExclusion('blocked')\n" +
-            "    elif (held or snapshot.claims) and not own_claim:\n" +
-            "        eligibility = placement.TemporaryExclusion('busy')\n" +
-            "    elif snapshot.state == box.Lifecycle.STARTING:\n" +
-            "        eligibility = placement.TemporaryExclusion('starting')\n" +
-            "    elif snapshot.state not in (box.Lifecycle.IDLE_STOPPED, box.Lifecycle.READY):\n" +
-            "        eligibility = placement.TemporaryExclusion('recovery')\n" +
-            "    elif stop_pending:\n" +
-            "        eligibility = placement.TemporaryExclusion('recovery')\n" +
-            "    elif snapshot.state == box.Lifecycle.READY and not generation:\n" +
-            "        eligibility = placement.TemporaryExclusion('starting')\n" +
-            "    elif isinstance(preview, hana_spend.PermitRefused):\n" +
-            "        eligibility = placement.TemporaryExclusion(preview.reason)\n" +
-            "    return placement.FreshHostEvidence(key, snapshot.observed_at, generation, eligibility,\n" +
-            "        tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)\n",
-        ),
-    ),
-    MoveSpec(
         "Hana read_evidence", 45,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_distinct_probes_share_one_preview_until_it_expires",
         "scripts/aws_target/hana_spend.py",
@@ -948,7 +1137,42 @@ ROWS: tuple[MoveSpec, ...] = (
         "Hana read_evidence", 46,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_distinct_probes_share_one_preview_until_it_expires",
         "scripts/aws_target/hana_spend.py",
-        CannotMove("The cache-miss settings read is conditional on the input comparison. There is no cache-miss path before the stat."),
+        Replacement(
+            "            inputs = _preview_inputs(book, account, workload, lifecycle)\n" +
+            "            version = inputs[workload]\n" +
+            "            current_workload = isinstance(version, _PreviewFileVersion) and version.stamp == configuration.stamp\n" +
+            "            now, started = time.time(), time.monotonic()\n" +
+            "            saved = self.cached\n" +
+            "            if (current_workload and isinstance(saved, _SharedPlacementPreview) and saved.inputs == inputs\n" +
+            "                    and saved.checked_at <= now < saved.deadline and started < saved.monotonic_deadline):\n" +
+            "                return saved.result\n" +
+            "            self.cached = _NoPlacementPreview()\n" +
+            "            with conf.diagnostics() as configuration_warnings:\n" +
+            "                permit = hana_guest.read_permit_window(configuration)\n" +
+            "                settings = _read_start_settings(configuration, enabled=_hana_on(configuration),\n" +
+            "                                                permit_max_seconds=permit.permit_max_seconds)\n" +
+            "                try:\n" +
+            "                    max_age = configuration.whole('preview_max_age_s')\n" +
+            "                except conf.Unusable:\n" +
+            "                    max_age = 0\n",
+            "            with conf.diagnostics() as configuration_warnings:\n" +
+            "                permit = hana_guest.read_permit_window(configuration)\n" +
+            "                settings = _read_start_settings(configuration, enabled=_hana_on(configuration),\n" +
+            "                                                permit_max_seconds=permit.permit_max_seconds)\n" +
+            "                try:\n" +
+            "                    max_age = configuration.whole('preview_max_age_s')\n" +
+            "                except conf.Unusable:\n" +
+            "                    max_age = 0\n" +
+            "                inputs = _preview_inputs(book, account, workload, lifecycle)\n" +
+            "                version = inputs[workload]\n" +
+            "                current_workload = isinstance(version, _PreviewFileVersion) and version.stamp == configuration.stamp\n" +
+            "                now, started = time.time(), time.monotonic()\n" +
+            "                saved = self.cached\n" +
+            "                if (current_workload and isinstance(saved, _SharedPlacementPreview) and saved.inputs == inputs\n" +
+            "                        and saved.checked_at <= now < saved.deadline and started < saved.monotonic_deadline):\n" +
+            "                    return saved.result\n" +
+            "                self.cached = _NoPlacementPreview()\n",
+        ),
     ),
     MoveSpec(
         "Hana read_evidence", 47,
@@ -959,12 +1183,219 @@ ROWS: tuple[MoveSpec, ...] = (
             "                    max_age = configuration.whole('preview_max_age_s')\n" +
             "                except conf.Unusable:\n" +
             "                    max_age = 0\n" +
-            "                result = HanaSpending(book, account, settings).preview_start(int(now), int(now) + settings.permit_max_seconds)\n",
             "                result = HanaSpending(book, account, settings).preview_start(int(now), int(now) + settings.permit_max_seconds)\n" +
-            "                try:\n" +
-            "                    max_age = configuration.whole('preview_max_age_s')\n" +
-            "                except conf.Unusable:\n" +
-            "                    max_age = 0\n",
+            "            # Git recovery emits a warning and can change without a live file change.\n" +
+            "            if (current_workload and max_age > 0 and not configuration_warnings\n" +
+            "                    and inputs == _preview_inputs(book, account, workload, lifecycle)):\n" +
+            "                self.cached = _SharedPlacementPreview(inputs, result, now, now + max_age, started + max_age)\n" +
+            "            return result\n" +
+            "\n" +
+            "\n" +
+            "_placement_preview = _PlacementPreview()\n" +
+            "\n" +
+            "\n" +
+            "def preview_placement_start(book: ledger.CostLedger, account: Path, configuration: conf.ConfigRead, lifecycle: Path\n" +
+            "                            ) -> StartAffordable | PermitRefused:\n" +
+            "    \"\"\"Project eligibility for a stopped Hana box.\"\"\"\n" +
+            "    return _placement_preview.read(book, account, configuration, lifecycle)\n" +
+            "\n" +
+            "\n" +
+            "class HanaSpending[Settings: StartPermitSettings]:\n" +
+            "    \"\"\"Serialize permits and lifecycle evidence with the account ledger.\"\"\"\n" +
+            "\n" +
+            "    def __init__(self, book: ledger.CostLedger, account_settings: Path, settings: Settings):\n" +
+            "        self.book: ledger.CostLedger = book\n" +
+            "        self.account_settings: Path = account_settings\n" +
+            "        self.settings: Settings = settings\n" +
+            "\n" +
+            "    def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False\n" +
+            "               ) -> PermitRefused | ledger.SpendingAllowed:\n" +
+            "        assess = self.book.placement_spending_preview if placement_preview else self.book.spending_decision\n" +
+            "        decision = assess(state, self.account_settings, now)\n" +
+            "        if not isinstance(decision, ledger.SpendingAllowed):\n" +
+            "            return PermitRefused(decision.reason)\n" +
+            "        policy = decision.evidence.policy\n" +
+            "        if isinstance(policy, ledger.SpendingPolicyUnavailable):\n" +
+            "            return PermitRefused(policy.reason)\n" +
+            "        daily, _monthly = ledger.spending_periods(ledger.hana_intervals(\n" +
+            "            state, now, policy.box_minimum_seconds, reserve=True), ZoneInfo('UTC'))\n" +
+            "        today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()\n" +
+            "        if any(usd > self.settings.daily_budget_usd for day, usd in daily.items() if day >= today):\n" +
+            "            return PermitRefused('hana_daily_budget_usd')\n" +
+            "        return decision\n" +
+            "\n" +
+            "    def reserve_storage(self, now: int) -> StorageReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve retained storage before provisioning the box.\"\"\"\n" +
+            "        if not self.settings.enabled:\n" +
+            "            return PermitRefused('Hana is disabled')\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            for row in state.hana_storage:\n" +
+            "                if isinstance(row.state, ledger.HanaExposureOpen):\n" +
+            "                    decision = self._check(state, now)\n" +
+            "                    return decision if isinstance(decision, PermitRefused) else StorageReserved(row)\n" +
+            "            proposed = ledger.HanaStorageExposure(now, self.settings.storage_usd_per_month)\n" +
+            "            candidate = replace(state, hana_storage=[*state.hana_storage, proposed])\n" +
+            "            decision = self._check(candidate, now)\n" +
+            "            if isinstance(decision, PermitRefused):\n" +
+            "                return decision\n" +
+            "            state.hana_storage = candidate.hana_storage\n" +
+            "            return StorageReserved(proposed)\n" +
+            "\n" +
+            "    def reserve_setup(self, now: int, expires: int, *, expected_generation: int = 0,\n" +
+            "                      before_commit: Callable[[ledger.HanaComputeExposure], None] | None = None\n" +
+            "                      ) -> StartReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve or extend setup without a permit.\"\"\"\n" +
+            "        return self._reserve_compute(now, expires, expected_generation=expected_generation, approved_setup=True,\n" +
+            "                                     before_commit=before_commit)\n" +
+            "\n" +
+            "    def record_setup_instance_type(self, generation: int, instance_type: str) -> None:\n" +
+            "        \"\"\"Set the machine type on the exposure for the launched instance.\"\"\"\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            state.hana_compute = [replace(row, instance_type=instance_type)\n" +
+            "                                  if row.generation == generation else row for row in state.hana_compute]\n" +
+            "\n" +
+            "    def close_setup(self, now: int, generation: int) -> None:\n" +
+            "        \"\"\"Close the compute reservation for this approved setup.\"\"\"\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            state.hana_compute = [replace(row, state=ledger.HanaExposureClosed(now))\n" +
+            "                                  if row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen)\n" +
+            "                                  else row for row in state.hana_compute]\n" +
+            "\n" +
+            "    def _provisioned_instance_type(self) -> str:\n" +
+            "        path = _setup_record_path(self.book)\n" +
+            "        try:\n" +
+            "            saved = remote.read_record(path)\n" +
+            "        except FileNotFoundError:\n" +
+            "            return self.settings.instance_type\n" +
+            "        if saved.get('instance') and 'instance_type' in saved:\n" +
+            "            return ledger.text(saved, 'instance_type')\n" +
+            "        return self.settings.instance_type\n" +
+            "\n" +
+            "    def reserve_start(self, now: int, expires: int) -> StartReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve a demand start before its boot identity exists.\"\"\"\n" +
+            "        return self._reserve_compute(now, expires, expected_generation=0)\n" +
+            "\n" +
+            "    def preview_start(self, now: int, expires: int) -> StartAffordable | PermitRefused:\n" +
+            "        \"\"\"Check the same projected exposure without changing account evidence.\"\"\"\n" +
+            "        if not self.settings.enabled:\n" +
+            "            return PermitRefused('Hana is disabled')\n" +
+            "        if type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:\n" +
+            "            return PermitRefused('The permit deadline is outside its renewal window')\n",
+            "                max_age = 0\n" +
+            "\n" +
+            "                def read_preview_age() -> None:\n" +
+            "                    nonlocal max_age\n" +
+            "                    try:\n" +
+            "                        max_age = configuration.whole('preview_max_age_s')\n" +
+            "                    except conf.Unusable:\n" +
+            "                        pass\n" +
+            "\n" +
+            "                spending = HanaSpending(book, account, settings)\n" +
+            "                spending.after_validation = read_preview_age\n" +
+            "                result = spending.preview_start(int(now), int(now) + settings.permit_max_seconds)\n" +
+            "            # Git recovery emits a warning and can change without a live file change.\n" +
+            "            if (current_workload and max_age > 0 and not configuration_warnings\n" +
+            "                    and inputs == _preview_inputs(book, account, workload, lifecycle)):\n" +
+            "                self.cached = _SharedPlacementPreview(inputs, result, now, now + max_age, started + max_age)\n" +
+            "            return result\n" +
+            "\n" +
+            "\n" +
+            "_placement_preview = _PlacementPreview()\n" +
+            "\n" +
+            "\n" +
+            "def preview_placement_start(book: ledger.CostLedger, account: Path, configuration: conf.ConfigRead, lifecycle: Path\n" +
+            "                            ) -> StartAffordable | PermitRefused:\n" +
+            "    \"\"\"Project eligibility for a stopped Hana box.\"\"\"\n" +
+            "    return _placement_preview.read(book, account, configuration, lifecycle)\n" +
+            "\n" +
+            "\n" +
+            "class HanaSpending[Settings: StartPermitSettings]:\n" +
+            "    \"\"\"Serialize permits and lifecycle evidence with the account ledger.\"\"\"\n" +
+            "\n" +
+            "    def __init__(self, book: ledger.CostLedger, account_settings: Path, settings: Settings):\n" +
+            "        self.book: ledger.CostLedger = book\n" +
+            "        self.account_settings: Path = account_settings\n" +
+            "        self.settings: Settings = settings\n" +
+            "        self.after_validation: Callable[[], None] | None = None\n" +
+            "\n" +
+            "    def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False\n" +
+            "               ) -> PermitRefused | ledger.SpendingAllowed:\n" +
+            "        assess = self.book.placement_spending_preview if placement_preview else self.book.spending_decision\n" +
+            "        decision = assess(state, self.account_settings, now)\n" +
+            "        if not isinstance(decision, ledger.SpendingAllowed):\n" +
+            "            return PermitRefused(decision.reason)\n" +
+            "        policy = decision.evidence.policy\n" +
+            "        if isinstance(policy, ledger.SpendingPolicyUnavailable):\n" +
+            "            return PermitRefused(policy.reason)\n" +
+            "        daily, _monthly = ledger.spending_periods(ledger.hana_intervals(\n" +
+            "            state, now, policy.box_minimum_seconds, reserve=True), ZoneInfo('UTC'))\n" +
+            "        today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()\n" +
+            "        if any(usd > self.settings.daily_budget_usd for day, usd in daily.items() if day >= today):\n" +
+            "            return PermitRefused('hana_daily_budget_usd')\n" +
+            "        return decision\n" +
+            "\n" +
+            "    def reserve_storage(self, now: int) -> StorageReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve retained storage before provisioning the box.\"\"\"\n" +
+            "        if not self.settings.enabled:\n" +
+            "            return PermitRefused('Hana is disabled')\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            for row in state.hana_storage:\n" +
+            "                if isinstance(row.state, ledger.HanaExposureOpen):\n" +
+            "                    decision = self._check(state, now)\n" +
+            "                    return decision if isinstance(decision, PermitRefused) else StorageReserved(row)\n" +
+            "            proposed = ledger.HanaStorageExposure(now, self.settings.storage_usd_per_month)\n" +
+            "            candidate = replace(state, hana_storage=[*state.hana_storage, proposed])\n" +
+            "            decision = self._check(candidate, now)\n" +
+            "            if isinstance(decision, PermitRefused):\n" +
+            "                return decision\n" +
+            "            state.hana_storage = candidate.hana_storage\n" +
+            "            return StorageReserved(proposed)\n" +
+            "\n" +
+            "    def reserve_setup(self, now: int, expires: int, *, expected_generation: int = 0,\n" +
+            "                      before_commit: Callable[[ledger.HanaComputeExposure], None] | None = None\n" +
+            "                      ) -> StartReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve or extend setup without a permit.\"\"\"\n" +
+            "        return self._reserve_compute(now, expires, expected_generation=expected_generation, approved_setup=True,\n" +
+            "                                     before_commit=before_commit)\n" +
+            "\n" +
+            "    def record_setup_instance_type(self, generation: int, instance_type: str) -> None:\n" +
+            "        \"\"\"Set the machine type on the exposure for the launched instance.\"\"\"\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            state.hana_compute = [replace(row, instance_type=instance_type)\n" +
+            "                                  if row.generation == generation else row for row in state.hana_compute]\n" +
+            "\n" +
+            "    def close_setup(self, now: int, generation: int) -> None:\n" +
+            "        \"\"\"Close the compute reservation for this approved setup.\"\"\"\n" +
+            "        with self.book.transaction() as state:\n" +
+            "            state.hana_compute = [replace(row, state=ledger.HanaExposureClosed(now))\n" +
+            "                                  if row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen)\n" +
+            "                                  else row for row in state.hana_compute]\n" +
+            "\n" +
+            "    def _provisioned_instance_type(self) -> str:\n" +
+            "        path = _setup_record_path(self.book)\n" +
+            "        try:\n" +
+            "            saved = remote.read_record(path)\n" +
+            "        except FileNotFoundError:\n" +
+            "            return self.settings.instance_type\n" +
+            "        if saved.get('instance') and 'instance_type' in saved:\n" +
+            "            return ledger.text(saved, 'instance_type')\n" +
+            "        return self.settings.instance_type\n" +
+            "\n" +
+            "    def reserve_start(self, now: int, expires: int) -> StartReserved | PermitRefused:\n" +
+            "        \"\"\"Reserve a demand start before its boot identity exists.\"\"\"\n" +
+            "        return self._reserve_compute(now, expires, expected_generation=0)\n" +
+            "\n" +
+            "    def preview_start(self, now: int, expires: int) -> StartAffordable | PermitRefused:\n" +
+            "        \"\"\"Check the same projected exposure without changing account evidence.\"\"\"\n" +
+            "        refusal: PermitRefused | None = None\n" +
+            "        if not self.settings.enabled:\n" +
+            "            refusal = PermitRefused('Hana is disabled')\n" +
+            "        elif type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:\n" +
+            "            refusal = PermitRefused('The permit deadline is outside its renewal window')\n" +
+            "        if self.after_validation is not None:\n" +
+            "            self.after_validation()\n" +
+            "        if refusal is not None:\n" +
+            "            return refusal\n",
         ),
     ),
     MoveSpec(
@@ -992,7 +1423,17 @@ ROWS: tuple[MoveSpec, ...] = (
         "Hana read_evidence", 51,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_ledger_change_refreshes_an_allowed_preview",
         "scripts/aws_target/hana_spend.py",
-        CannotMove("The post-price input recheck compares the result of this pricing pass with its inputs before publication."),
+        Replacement(
+            "                result = HanaSpending(book, account, settings).preview_start(int(now), int(now) + settings.permit_max_seconds)\n" +
+            "            # Git recovery emits a warning and can change without a live file change.\n" +
+            "            if (current_workload and max_age > 0 and not configuration_warnings\n" +
+            "                    and inputs == _preview_inputs(book, account, workload, lifecycle)):\n",
+            "                inputs_match = (current_workload and max_age > 0\n" +
+            "                                and inputs == _preview_inputs(book, account, workload, lifecycle))\n" +
+            "                result = HanaSpending(book, account, settings).preview_start(int(now), int(now) + settings.permit_max_seconds)\n" +
+            "            # Git recovery emits a warning and can change without a live file change.\n" +
+            "            if inputs_match and not configuration_warnings:\n",
+        ),
     ),
     MoveSpec(
         "Hana read_evidence", 53,
@@ -1035,7 +1476,15 @@ ROWS: tuple[MoveSpec, ...] = (
         "Hana fixed_policy", 5,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_disabled_and_wrong_repository_create_no_provider_calls",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The command check is the last check on this path. There is no later machine read."),
+        Replacement(
+            "    if isinstance(identity, eligibility.UnknownRepository) or identity.key != settings.repository_key:\n" +
+            "        return HanaStepRefused('repo')\n" +
+            "    if kind not in settings.kinds:\n",
+            "    command_refused = kind not in settings.kinds\n" +
+            "    if isinstance(identity, eligibility.UnknownRepository) or identity.key != settings.repository_key:\n" +
+            "        return HanaStepRefused('repo')\n" +
+            "    if command_refused:\n",
+        ),
     ),
     MoveSpec(
         "Hana fixed_policy", 6,
@@ -1050,12 +1499,6 @@ ROWS: tuple[MoveSpec, ...] = (
         CannotMove("The repository refusal reads the selected workload settings."),
     ),
     MoveSpec(
-        "GPU gpu_step", 3,
-        "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_admits_only_the_pinned_configured_test_in_one_slot",
-        "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("Selection validation needs the configured tests."),
-    ),
-    MoveSpec(
         "GPU gpu_step", 4,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_admits_only_the_pinned_configured_test_in_one_slot",
         "scripts/aws_target/hana_placement_adapter.py",
@@ -1064,10 +1507,16 @@ ROWS: tuple[MoveSpec, ...] = (
             "            gpu_command_matches(command, package, test) for test in targets)):\n" +
             "        return placement.FixedExclusion(GPU_SELECTION_REQUIRED)\n" +
             "    setup = gpu_setup(transport, configuration=settings)\n",
-            "    setup = gpu_setup(transport, configuration=settings)\n" +
+            "    setup_error: Exception | None = None\n" +
+            "    try:\n" +
+            "        setup = gpu_setup(transport, configuration=settings)\n" +
+            "    except (OSError, ValueError, KeyError) as error:\n" +
+            "        setup_error = error\n" +
             "    if kind != 'test' or not targets or (command and not any(\n" +
             "            gpu_command_matches(command, package, test) for test in targets)):\n" +
-            "        return placement.FixedExclusion(GPU_SELECTION_REQUIRED)\n",
+            "        return placement.FixedExclusion(GPU_SELECTION_REQUIRED)\n" +
+            "    if setup_error is not None:\n" +
+            "        raise setup_error\n",
         ),
     ),
     MoveSpec(
@@ -1091,10 +1540,16 @@ ROWS: tuple[MoveSpec, ...] = (
             "            return HanaStepRefused(GPU_SETUP_REQUIRED)\n" +
             "        sizes = tuple(settings.words('hana_gpu_instance_types'))\n" +
             "        record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')\n",
-            "        sizes = tuple(settings.words('hana_gpu_instance_types'))\n" +
-            "        record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')\n" +
+            "        setup_error: Exception | None = None\n" +
+            "        try:\n" +
+            "            sizes = tuple(settings.words('hana_gpu_instance_types'))\n" +
+            "            record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')\n" +
+            "        except (OSError, ValueError) as error:\n" +
+            "            setup_error = error\n" +
             "        if settings.text('hana_gpu_route_enabled') != 'on':\n" +
-            "            return HanaStepRefused(GPU_SETUP_REQUIRED)\n",
+            "            return HanaStepRefused(GPU_SETUP_REQUIRED)\n" +
+            "        if setup_error is not None:\n" +
+            "            raise setup_error\n",
         ),
     ),
     MoveSpec(
@@ -1108,24 +1563,6 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_refuses_when_setup_is_off_or_missing_a_type",
         "scripts/aws_target/hana_placement_adapter.py",
         CannotMove("This exit completes setup. There is no later machine step."),
-    ),
-    MoveSpec(
-        "GPU read_gpu_evidence", 1,
-        "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_reconciled_termination_releases_the_retained_slot",
-        "scripts/aws_target/hana_placement_adapter.py",
-        Replacement(
-            "    repo = eligibility.repository_identity(Path(request.constraints.repository))\n" +
-            "    policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',\n" +
-            "                      key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)\n" +
-            "    if not key.command:\n" +
-            "        policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED)\n",
-            "    empty_command_policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED) if not key.command else None\n" +
-            "    repo = eligibility.repository_identity(Path(request.constraints.repository))\n" +
-            "    policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',\n" +
-            "                      key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)\n" +
-            "    if empty_command_policy is not None:\n" +
-            "        policy = empty_command_policy\n",
-        ),
     ),
     MoveSpec(
         "GPU read_gpu_evidence", 4,
@@ -1190,19 +1627,26 @@ ROWS: tuple[MoveSpec, ...] = (
             "    except (OSError, ledger.LedgerUnavailable):\n" +
             "        return False\n",
             "    directory = ssh_target_state_directory('aws')\n" +
-            "    try:\n" +
-            "        with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:\n" +
+            "    with ExitStack() as held:\n" +
+            "        try:\n" +
+            "            lock = held.enter_context((directory / 'gpu-size-trial/controller.lock').open('rb'))\n" +
             "            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)\n" +
-            "            try:\n" +
-            "                if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:\n" +
-            "                    return True\n" +
-            "            except (OSError, ValueError):\n" +
-            "                pass\n" +
+            "            locked = True\n" +
+            "        except OSError:\n" +
+            "            locked = False\n" +
+            "        try:\n" +
+            "            if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:\n" +
+            "                return True\n" +
+            "        except (OSError, ValueError):\n" +
+            "            pass\n" +
+            "        if not locked:\n" +
+            "            return False\n" +
+            "        try:\n" +
             "            rows = [row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations\n" +
             "                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial]\n" +
             "            return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)\n" +
-            "    except (OSError, ledger.LedgerUnavailable):\n" +
-            "        return False\n",
+            "        except (OSError, ledger.LedgerUnavailable):\n" +
+            "            return False\n",
         ),
     ),
     MoveSpec(
@@ -1304,12 +1748,6 @@ ROWS: tuple[MoveSpec, ...] = (
         ),
     ),
     MoveSpec(
-        "GPU read_gpu_evidence", 13,
-        "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_reconciled_termination_releases_the_retained_slot",
-        "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The blocked exit needs the result of the block read."),
-    ),
-    MoveSpec(
         "GPU read_gpu_evidence", 14,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_reconciled_termination_releases_the_retained_slot",
         "scripts/aws_target/hana_placement_adapter.py",
@@ -1397,7 +1835,21 @@ ROWS: tuple[MoveSpec, ...] = (
         "Linux target eligibility", 7,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_new_step_copies_the_tree_and_deduplicates_the_probe",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The bad path that starts recovery never takes the capacity exclusion. The exclusion already exits on the other path."),
+        Replacement(
+            "    if new_step and not isinstance(selection, Pinned) and answer == \"bad\":\n" +
+            "        start_probe_recovery(target, repo_root, package, kind)\n" +
+            "    if answer not in (\"free\", \"bad\"):\n" +
+            "        return ExcludedTarget(target, answer)\n" +
+            "    if answer == \"bad\":\n" +
+            "        return EligibleTarget(target)\n",
+            "    if answer not in (\"free\", \"bad\"):\n" +
+            "        return ExcludedTarget(target, answer)\n" +
+            "    if answer == \"bad\":\n" +
+            "        eligible = EligibleTarget(target)\n" +
+            "        if new_step and not isinstance(selection, Pinned):\n" +
+            "            start_probe_recovery(target, repo_root, package, kind)\n" +
+            "        return eligible\n",
+        ),
     ),
     MoveSpec(
         "Linux target eligibility", 8,
@@ -1407,21 +1859,12 @@ ROWS: tuple[MoveSpec, ...] = (
             "    if answer not in (\"free\", \"bad\"):\n" +
             "        return ExcludedTarget(target, answer)\n" +
             "    if answer == \"bad\":\n" +
-            "        return EligibleTarget(target)\n" +
-            "    from scripts.mac_test import offload\n" +
-            "\n" +
-            "    probe_settings = eligibility.probe_settings(config) if isinstance(config, conf.ConfigRead) else config\n" +
-            "    if isinstance(offload.probe_reachability(offload.ProcessController(), probe_settings), offload.UnreachableHost):\n" +
-            "        return ExcludedTarget(target, \"unreachable\")\n",
-            "    from scripts.mac_test import offload\n" +
-            "\n" +
-            "    probe_settings = eligibility.probe_settings(config) if isinstance(config, conf.ConfigRead) else config\n" +
+            "        return EligibleTarget(target)\n",
+            "    eligible = EligibleTarget(target) if answer == \"bad\" else None\n" +
             "    if answer not in (\"free\", \"bad\"):\n" +
             "        return ExcludedTarget(target, answer)\n" +
-            "    if answer == \"bad\":\n" +
-            "        return EligibleTarget(target)\n" +
-            "    if isinstance(offload.probe_reachability(offload.ProcessController(), probe_settings), offload.UnreachableHost):\n" +
-            "        return ExcludedTarget(target, \"unreachable\")\n",
+            "    if eligible is not None:\n" +
+            "        return eligible\n",
         ),
     ),
     MoveSpec(
@@ -1525,7 +1968,24 @@ ROWS: tuple[MoveSpec, ...] = (
         "macOS target eligibility", 9,
         "scripts.build_targets.test_build_targets.StepKindEligibilityTests.test_explicit_session_keeps_the_block_exemption_out_of_the_environment",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The recovery query requires a bad capacity result. The blocked and backoff branches do not have one."),
+        Replacement(
+            "    if answer in (\"blocked\", \"backoff\"):\n" +
+            "        return ExcludedTarget(target, answer)\n" +
+            "    if answer == \"bad\" and not recover_mac_backoff:\n" +
+            "        if request_disk_recovery is not None:\n" +
+            "            recovery = request_disk_recovery(config.host, MacDiskRecoveryQuery())\n" +
+            "            if isinstance(recovery, MacDiskRecoveryActive):\n" +
+            "                return MacDiskRecoveryPending(target, \"disk\", recovery.disk)\n" +
+            "        return EligibleTarget(target)\n",
+            "    if answer == \"bad\" and not recover_mac_backoff:\n" +
+            "        if request_disk_recovery is not None:\n" +
+            "            recovery = request_disk_recovery(config.host, MacDiskRecoveryQuery())\n" +
+            "            if isinstance(recovery, MacDiskRecoveryActive):\n" +
+            "                return MacDiskRecoveryPending(target, \"disk\", recovery.disk)\n" +
+            "        return EligibleTarget(target)\n" +
+            "    if answer in (\"blocked\", \"backoff\"):\n" +
+            "        return ExcludedTarget(target, answer)\n",
+        ),
     ),
     MoveSpec(
         "macOS target eligibility", 11,
@@ -1542,10 +2002,17 @@ ROWS: tuple[MoveSpec, ...] = (
             "            return ExcludedTarget(target, \"busy\")\n" +
             "        if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
             "            return ExcludedTarget(target, \"backoff\")\n",
-            "        if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
-            "            return ExcludedTarget(target, \"backoff\")\n" +
+            "        backoff_error: Exception | None = None\n" +
+            "        try:\n" +
+            "            backoff_active = isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff)\n" +
+            "        except (OSError, ValueError) as error:\n" +
+            "            backoff_error = error\n" +
             "        if isinstance(probe, offload.UnresolvedSlotStartup):\n" +
-            "            return ExcludedTarget(target, \"busy\")\n",
+            "            return ExcludedTarget(target, \"busy\")\n" +
+            "        if backoff_error is not None:\n" +
+            "            raise backoff_error\n" +
+            "        if backoff_active:\n" +
+            "            return ExcludedTarget(target, \"backoff\")\n",
         ),
     ),
     MoveSpec(
@@ -1582,7 +2049,29 @@ ROWS: tuple[MoveSpec, ...] = (
         "Shared SSH step policy", 2,
         "scripts.build_targets.test_build_targets.RecordedStepKindTests.test_step_policy_passes_the_snapshot_backoff_to_each_remote_kind",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The off check runs inside the policy call, after verb selection."),
+        Replacement(
+            "    first, *rest = eligibility.remote_step_kinds(kind)\n" +
+            "    repository = eligibility.mac_step_eligibility(config, repo_root, package,\n" +
+            "        remote_verb(cast(StepKind, first)), name, kind=first, backoff=backoff)\n",
+            "    if not config.value(\"offload\", conf.on_off):\n" +
+            "        return ExcludedTarget(target, \"off\")\n" +
+            "    first, *rest = eligibility.remote_step_kinds(kind)\n" +
+            "    repository = eligibility.mac_step_eligibility(config, repo_root, package,\n" +
+            "        remote_verb(cast(StepKind, first)), name, kind=first, backoff=backoff, offload_checked=True)\n",
+        ),
+        extra_edits=(
+            ("scripts/mac_test/eligibility.py", Replacement(
+                "                         | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY\n" +
+                "                         ) -> KnownRepository | IneligibleMacStep:\n" +
+                "    \"\"\"Share repository, package/workspace and backoff rules with eligible --kind.\"\"\"\n" +
+                "    enabled = config.enabled if isinstance(config, OffloadConfig) else config.value(\"offload\", conf.on_off)\n",
+                "                         | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,\n" +
+                "                         offload_checked: bool = False\n" +
+                "                         ) -> KnownRepository | IneligibleMacStep:\n" +
+                "    \"\"\"Share repository, package/workspace and backoff rules with eligible --kind.\"\"\"\n" +
+                "    enabled = offload_checked or (config.enabled if isinstance(config, OffloadConfig) else config.value(\"offload\", conf.on_off))\n",
+            )),
+        ),
     ),
     MoveSpec(
         "Shared SSH step policy", 3,
@@ -1682,7 +2171,44 @@ ROWS: tuple[MoveSpec, ...] = (
         "offload.probe_mac", 4,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_recovery_copies_an_absent_mirror_before_the_real_linux_shell_probe",
         "scripts/mac_test/offload.py",
-        CannotMove("The mirror setup in the next row belongs to the macOS branch."),
+        Replacement(
+            "        if isinstance(probe_reachability(controller, config), UnreachableHost):\n" +
+            "            return _record_probe_failure(target, \"SSH reachability check failed\")\n" +
+            "        timeout_s = linux_runner.positive_setting(config.values, \"shell_timeout_s\") + config.probe_timeout_s\n" +
+            "    else:\n" +
+            "        script = probe_script(repository, target, slot)\n" +
+            "        timeout_s = config.probe_timeout_s\n" +
+            "    identity = controller.claim_identity\n" +
+            "    watch_root = offload_mirror_root.get() if not linux else None\n" +
+            "    if isinstance(identity, claim_state.ClaimIdentity):\n" +
+            "        path = pending_start_path(target, identity, scope_key=controller.claim_scope_key)\n" +
+            "        path.parent.mkdir(parents=True, exist_ok=True)\n" +
+            "        write_text_atomic(path, pending_start_key(identity))\n" +
+            "        prepare = prepare_start_fence_command(identity, target, scope_key=controller.claim_scope_key,\n" +
+            "                                              machine_id_timeout=timeout_s if watch_root is not None else None)\n" +
+            "        script = (\"(\\n\" + script + \"\\n)\\nprobe_status=$?\\n\"\n" +
+            "                  + \"if [ \\\"$probe_status\\\" -eq 0 ]; then\\n\"\n" +
+            "                  + prepare + \" || exit 1\\nfi\\n\"\n" +
+            "                  + 'exit \"$probe_status\"')\n",
+            "        timeout_s = linux_runner.positive_setting(config.values, \"shell_timeout_s\") + config.probe_timeout_s\n" +
+            "    else:\n" +
+            "        script = probe_script(repository, target, slot)\n" +
+            "        timeout_s = config.probe_timeout_s\n" +
+            "    identity = controller.claim_identity\n" +
+            "    watch_root = offload_mirror_root.get() if not linux else None\n" +
+            "    if isinstance(identity, claim_state.ClaimIdentity):\n" +
+            "        path = pending_start_path(target, identity, scope_key=controller.claim_scope_key)\n" +
+            "        path.parent.mkdir(parents=True, exist_ok=True)\n" +
+            "        write_text_atomic(path, pending_start_key(identity))\n" +
+            "        prepare = prepare_start_fence_command(identity, target, scope_key=controller.claim_scope_key,\n" +
+            "                                              machine_id_timeout=timeout_s if watch_root is not None else None)\n" +
+            "        script = (\"(\\n\" + script + \"\\n)\\nprobe_status=$?\\n\"\n" +
+            "                  + \"if [ \\\"$probe_status\\\" -eq 0 ]; then\\n\"\n" +
+            "                  + prepare + \" || exit 1\\nfi\\n\"\n" +
+            "                  + 'exit \"$probe_status\"')\n" +
+            "    if linux and isinstance(config, OffloadConfig) and isinstance(probe_reachability(controller, config), UnreachableHost):\n" +
+            "        return _record_probe_failure(target, \"SSH reachability check failed\")\n",
+        ),
     ),
     MoveSpec(
         "offload.probe_mac", 9,
@@ -2032,21 +2558,23 @@ ROWS: tuple[MoveSpec, ...] = (
             "                pid = os.posix_spawn(arguments[0], arguments, dict(os.environ), setsid=True,\n" +
             "                    file_actions=tuple((os.POSIX_SPAWN_DUP2, output.fileno(), fd) for fd in (0, 1, 2)))\n" +
             "        finally:\n" +
-            "            os.set_inheritable(lock.fileno(), False)\n",
+            "            os.set_inheritable(lock.fileno(), False)\n" +
+            "        threading.Thread(target=os.waitpid, args=(pid, 0), name=\"probe-recovery-reaper\", daemon=True).start()\n",
             "        arguments = [str(Path(__file__).parents[1] / \"lib/py\"), str(Path(__file__)), \"recover-probe\",\n" +
             "                     \"--target\", target.name, \"--repo-root\", str(repo_root), \"--package\", package,\n" +
             "                     \"--kind\", kind, \"--recovery-fd\", str(lock.fileno())]\n" +
             "        os.set_inheritable(lock.fileno(), True)\n" +
             "        try:\n" +
-            "            try:\n" +
-            "                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n" +
-            "            except BlockingIOError:\n" +
-            "                return\n" +
             "            with open(os.devnull, \"r+\") as output:\n" +
+            "                try:\n" +
+            "                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n" +
+            "                except BlockingIOError:\n" +
+            "                    return\n" +
             "                pid = os.posix_spawn(arguments[0], arguments, dict(os.environ), setsid=True,\n" +
             "                    file_actions=tuple((os.POSIX_SPAWN_DUP2, output.fileno(), fd) for fd in (0, 1, 2)))\n" +
             "        finally:\n" +
-            "            os.set_inheritable(lock.fileno(), False)\n",
+            "            os.set_inheritable(lock.fileno(), False)\n" +
+            "        threading.Thread(target=os.waitpid, args=(pid, 0), name=\"probe-recovery-reaper\", daemon=True).start()\n",
         ),
     ),
     MoveSpec(
@@ -2065,10 +2593,15 @@ ROWS: tuple[MoveSpec, ...] = (
             "        config = ssh_target_config(target)\n" +
             "        if isinstance(config, ExcludedTarget):\n" +
             "            return 0\n",
-            "    target = target_config.configured_ssh_target(args.target)\n" +
-            "    config = ssh_target_config(target)\n" +
-            "    with os.fdopen(args.recovery_fd):\n" +
+            "    with os.fdopen(args.recovery_fd) as recovery_lock:\n" +
+            "        fcntl.flock(recovery_lock, fcntl.LOCK_UN)\n" +
+            "        target = target_config.configured_ssh_target(args.target)\n" +
+            "        config = ssh_target_config(target)\n" +
             "        if isinstance(config, ExcludedTarget):\n" +
+            "            return 0\n" +
+            "        try:\n" +
+            "            fcntl.flock(recovery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n" +
+            "        except BlockingIOError:\n" +
             "            return 0\n",
         ),
     ),
@@ -2113,7 +2646,26 @@ ROWS: tuple[MoveSpec, ...] = (
         "Probe recovery start and worker", 9,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_new_step_copies_the_tree_and_deduplicates_the_probe",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The claim runs under the same mirror lease. A failed lease has no claim target."),
+        Replacement(
+            "                    try:\n" +
+            "                        leases.enter_context(copies.remote_lease(offload.request_mirror(config, request, repository)))\n" +
+            "                    except copies.BusyRemoteMirror:\n" +
+            "                        return 0\n" +
+            "                    claim = offload.claim_for_run(controller, config, request, repository,\n" +
+            "                        mac_repository=(mac_repository if isinstance(mac_repository, claim_state.MacRepositoryIdentity)\n" +
+            "                                        else claim_state.NO_SAVED_MAC_REPOSITORY))\n" +
+            "                    if not isinstance(claim, offload.FreshMacClaim):\n" +
+            "                        return 0\n",
+            "                    claim = offload.claim_for_run(controller, config, request, repository,\n" +
+            "                        mac_repository=(mac_repository if isinstance(mac_repository, claim_state.MacRepositoryIdentity)\n" +
+            "                                        else claim_state.NO_SAVED_MAC_REPOSITORY))\n" +
+            "                    if not isinstance(claim, offload.FreshMacClaim):\n" +
+            "                        return 0\n" +
+            "                    try:\n" +
+            "                        leases.enter_context(copies.remote_lease(offload.request_mirror(config, request, repository)))\n" +
+            "                    except copies.BusyRemoteMirror:\n" +
+            "                        return 0\n",
+        ),
     ),
     MoveSpec(
         "Probe recovery start and worker", 10,
@@ -2198,34 +2750,74 @@ ROWS: tuple[MoveSpec, ...] = (
         "Probe recovery start and worker", 16,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_recovery_copies_an_absent_mirror_before_the_real_linux_shell_probe",
         "scripts/mac_test/offload.py",
-        CannotMove("The remote stamp completes script copying. The next source copy requires the helper to finish successfully."),
+        Replacement(
+            "def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -> bool:\n",
+            "def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig, *,\n" +
+            "                         before_stamp: Callable[[], bool] = lambda: True) -> bool:\n",
+        ),
+        extra_edits=(
+            ("scripts/mac_test/offload.py", Replacement(
+                "    stamp = controller.capture_copy([*ssh_prefix(config),\n" +
+                "        \"printf '%s\\\\n' \" + shlex.quote(commit.stdout.strip())\n" +
+                "        + ' > \"$HOME/.claude/.build-target-script-commit\"'])\n",
+                "    if not before_stamp():\n" +
+                "        return False\n" +
+                "    stamp = controller.capture_copy([*ssh_prefix(config),\n" +
+                "        \"printf '%s\\\\n' \" + shlex.quote(commit.stdout.strip())\n" +
+                "        + ' > \"$HOME/.claude/.build-target-script-commit\"'])\n",
+            )),
+            ("scripts/build_targets/build_targets.py", Replacement(
+                "                        if not offload.copy_tracked_scripts(controller, config):\n" +
+                "                            return 0\n" +
+                "                        selected = replace(request, slot=claim.slot)\n" +
+                "                        copied = offload.copy_tree_with_key(controller, config, selected, repository)\n" +
+                "                        if isinstance(copied, offload.TreeCopyFailed):\n" +
+                "                            return 0\n",
+                "                        def copy_before_stamp() -> bool:\n" +
+                "                            selected = replace(request, slot=claim.slot)\n" +
+                "                            copied = offload.copy_tree_with_key(controller, config, selected, repository)\n" +
+                "                            return not isinstance(copied, offload.TreeCopyFailed)\n" +
+                "\n" +
+                "                        if not offload.copy_tracked_scripts(controller, config, before_stamp=copy_before_stamp):\n" +
+                "                            return 0\n",
+            )),
+        ),
     ),
     MoveSpec(
         "Probe recovery start and worker", 17,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_recovery_copies_an_absent_mirror_before_the_real_linux_shell_probe",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The remote probe needs the selected slot and the successful source copy."),
+        Replacement(
+            "                        selected = replace(request, slot=claim.slot)\n" +
+            "                        copied = offload.copy_tree_with_key(controller, config, selected, repository)\n" +
+            "                        if isinstance(copied, offload.TreeCopyFailed):\n" +
+            "                            return 0\n" +
+            "                        _ = offload.probe_mac(controller, config, repository, target.name, claim.slot,\n" +
+            "                                              record_version_decline=False)\n",
+            "                        _ = offload.probe_mac(controller, config, repository, target.name, claim.slot,\n" +
+            "                                              record_version_decline=False)\n" +
+            "                        selected = replace(request, slot=claim.slot)\n" +
+            "                        copied = offload.copy_tree_with_key(controller, config, selected, repository)\n" +
+            "                        if isinstance(copied, offload.TreeCopyFailed):\n" +
+            "                            return 0\n",
+        ),
     ),
     MoveSpec(
         "Probe recovery start and worker", 18,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_recovery_preserves_the_repository_decline_when_tools_still_differ",
         "scripts/build_targets/build_targets.py",
-        Replacement(
-            "                        _ = offload.probe_mac(controller, config, repository, target.name, claim.slot,\n" +
-            "                                              record_version_decline=False)\n" +
-            "                    finally:\n" +
-            "                        _ = offload.release_claim(controller, target.name)\n",
-            "                    finally:\n" +
-            "                        _ = offload.release_claim(controller, target.name)\n" +
-            "                    _ = offload.probe_mac(controller, config, repository, target.name, claim.slot,\n" +
-            "                                          record_version_decline=False)\n",
-        ),
+        CannotMove("The probe prepares the fence for the active claim. Release clears the identity and removes the pending-start record."),
     ),
     MoveSpec(
         "Probe recovery start and worker", 19,
         "scripts.mac_test.test_failed_probe_mark.FailedProbeTests.test_stopped_recovery_releases_its_claim_and_the_next_step_can_recover",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The exception outcome follows the release in finally. The exception path cannot resume the claim body."),
+        Replacement(
+            "                    finally:\n",
+            "                    except offload.OffloadInterrupted as interrupted:\n" +
+            "                        return 128 + interrupted.signal_number\n" +
+            "                    finally:\n",
+        ),
     ),
     MoveSpec(
         "Probe recovery start and worker", 20,
@@ -2309,11 +2901,16 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.build_queue.test_admission_service.LocalHoldPlacementTests.test_mac_cycle_includes_a_cleanup_claim_written_during_ssh",
         "scripts/build_queue/admission_service.py",
         Replacement(
-            "        with claim_state.locked(paths.lock):\n" +
-            "            probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}\n",
-            "        probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}\n" +
-            "        with claim_state.locked(paths.lock):\n" +
-            "            pass\n",
+            "        mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()\n" +
+            "                          if claim.record.get(\"remote_host\") == settings.host\n" +
+            "                          and not claim.record.get(\"cleanup_pending\", False)\n" +
+            "                          and isinstance(mirror := claim_state.saved_mac_repository(claim.record),\n" +
+            "                                         claim_state.MacMirrorIdentity)})\n",
+            "            mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()\n" +
+            "                              if claim.record.get(\"remote_host\") == settings.host\n" +
+            "                              and not claim.record.get(\"cleanup_pending\", False)\n" +
+            "                              and isinstance(mirror := claim_state.saved_mac_repository(claim.record),\n" +
+            "                                             claim_state.MacMirrorIdentity)})\n",
         ),
     ),
     MoveSpec(
@@ -2358,7 +2955,223 @@ ROWS: tuple[MoveSpec, ...] = (
         "Admission shared macOS reading", 9,
         "scripts.build_queue.test_admission_service.LocalHoldPlacementTests.test_good_mac_probe_ends_active_backoff",
         "scripts/build_queue/admission_service.py",
-        CannotMove("The reader must own the recovery probe before it can skip the backoff reread."),
+        Replacement(
+            "    def _begin_mac_backoff_probe(self, target: str) -> bool:\n" +
+            "        \"\"\"Allow one recovery probe per target in each waiting pass interval.\"\"\"\n" +
+            "        from scripts.mac_test import eligibility\n" +
+            "\n" +
+            "        if not isinstance(eligibility.read_backoff(time.time(), target), eligibility.ActiveBackoff):\n" +
+            "            return False\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            if self.clock.monotonic() < self.mac_recovery_retry_at.get(target, 0):\n" +
+            "                return False\n" +
+            "            self.mac_recovery_retry_at[target] = float(\"inf\")\n" +
+            "            return True\n" +
+            "\n" +
+            "    def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest) -> MacDiskRecoveryState:\n" +
+            "        \"\"\"Read the recovery state and start a sweep if requested.\"\"\"\n" +
+            "        from scripts.build_targets.build_targets import MacDiskRecoveryActive, MacDiskRecoveryInactive, MacDiskSweep\n" +
+            "\n" +
+            "        def recover(sweep: Callable[[], None]) -> None:\n" +
+            "            try:\n" +
+            "                sweep()\n" +
+            "            except (OSError, ValueError) as error:\n" +
+            "                print(f\"memory admission: Mac disk recovery failed: {error}\", file=sys.stderr)\n" +
+            "            finally:\n" +
+            "                with self.mac_recovery_lock:\n" +
+            "                    del self.mac_disk_recoveries[host]\n" +
+            "                    # The immediate probe can still report low disk space.\n" +
+            "                    self.mac_disk_retry_at[host] = self.clock.monotonic() + self._waiting_pass_interval()\n" +
+            "                    for (provider, _), worker in self.host_targets.items():\n" +
+            "                        if provider == \"mac\":\n" +
+            "                            worker.expedite_all()\n" +
+            "\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            active = self.mac_disk_recoveries.get(host)\n" +
+            "            if active is not None:\n" +
+            "                disk = request.disk if isinstance(request, MacDiskSweep) else active\n" +
+            "                return MacDiskRecoveryActive(disk)\n" +
+            "            if (not isinstance(request, MacDiskSweep) or self.closed\n" +
+            "                    or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0)):\n" +
+            "                return MacDiskRecoveryInactive()\n" +
+            "            self.mac_disk_recoveries[host] = request.disk\n" +
+            "            try:\n" +
+            "                threading.Thread(target=recover, args=(request.run,), name=\"mac-disk-recovery\", daemon=True).start()\n" +
+            "            except RuntimeError:\n" +
+            "                del self.mac_disk_recoveries[host]\n" +
+            "                raise\n" +
+            "            return MacDiskRecoveryActive(request.disk)\n" +
+            "\n" +
+            "    def _mac_step_policies(self, target: target_config.LocalTarget | target_config.SshTarget,\n" +
+            "                           configuration: conf.ConfigRead, cycle: _MacHostProbeCycle,\n" +
+            "                           ) -> dict[placement.HostEvidenceKey, _MacStepPolicy]:\n" +
+            "        \"\"\"Select the mirrors required by the steps in this cycle.\"\"\"\n" +
+            "        from scripts.build_targets import build_targets\n" +
+            "        from scripts.mac_test import eligibility\n" +
+            "\n" +
+            "        policies: dict[placement.HostEvidenceKey, _MacStepPolicy] = {}\n" +
+            "        for key in cycle.keys:\n" +
+            "            sent = key.command_kind\n" +
+            "            kind = eligibility.recorded_step_kind(key.step) if isinstance(sent, placement.CommandKindNotSent) else sent\n" +
+            "            if kind in placement.STEP_COMMAND_KINDS:\n" +
+            "                try:\n" +
+            "                    policies[key] = build_targets.step_policy(target, Path(key.repository), key.package, kind,\n" +
+            "                        backoff=eligibility.NO_BACKOFF, configuration=configuration)\n" +
+            "                except (OSError, UnicodeError, ValueError) as error:\n" +
+            "                    policies[key] = placement.HostEvidenceUnavailable(key, cycle.observed_at, str(error))\n" +
+            "        return policies\n" +
+            "\n" +
+            "    def _read_mac_host(self, target: target_config.LocalTarget | target_config.SshTarget,\n" +
+            "                       configuration: conf.ConfigRead, cycle: _MacHostProbeCycle) -> _MacHostReading:\n" +
+            "        \"\"\"Read the Mac once and refresh the local claims after SSH.\"\"\"\n" +
+            "        from scripts.mac_test import claim_state, eligibility\n" +
+            "\n" +
+            "        name = target.name\n" +
+            "        settings = eligibility.probe_settings(configuration)\n" +
+            "        policies = self._mac_step_policies(target, configuration, cycle)\n" +
+            "        setup_mirrors = sorted({policy.legacy_mirror_name for policy in policies.values()\n" +
+            "                                if isinstance(policy, eligibility.KnownRepository)})\n" +
+            "        paths = claim_state.state_paths(name)\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}\n" +
+            "        mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()\n" +
+            "                          if claim.record.get(\"remote_host\") == settings.host\n" +
+            "                          and not claim.record.get(\"cleanup_pending\", False)\n" +
+            "                          and isinstance(mirror := claim_state.saved_mac_repository(claim.record),\n" +
+            "                                         claim_state.MacMirrorIdentity)})\n" +
+            "        probe = self._probe_mac_host(name, settings, mirrors, setup_mirrors)\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))\n" +
+            "        return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)\n" +
+            "\n" +
+            "    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],\n" +
+            "                        setup_mirrors: list[eligibility.LegacyMirrorName],\n" +
+            "                        ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:\n" +
+            "        \"\"\"Run one shared command when the host permits a probe.\"\"\"\n" +
+            "        from scripts.mac_test import eligibility, offload\n" +
+            "\n" +
+            "        configuration = settings.configuration\n" +
+            "        if not configuration.value(\"offload\", conf.on_off) and not mirrors:\n" +
+            "            return _MacHostExcluded(\"off\")\n" +
+            "        recover = self._begin_mac_backoff_probe(name)\n" +
+            "        try:\n" +
+            "            if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            probe = offload.probe_mac_host(offload.ProcessController(), settings, name, mirrors,\n" +
+            "                                           setup_mirrors=setup_mirrors)\n",
+            "    def _begin_mac_backoff_probe(self, target: str, *, before_mark: Callable[[], None] = lambda: None) -> bool:\n" +
+            "        \"\"\"Allow one recovery probe per target in each waiting pass interval.\"\"\"\n" +
+            "        from scripts.mac_test import eligibility\n" +
+            "\n" +
+            "        if not isinstance(eligibility.read_backoff(time.time(), target), eligibility.ActiveBackoff):\n" +
+            "            return False\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            if self.clock.monotonic() < self.mac_recovery_retry_at.get(target, 0):\n" +
+            "                return False\n" +
+            "            before_mark()\n" +
+            "            self.mac_recovery_retry_at[target] = float(\"inf\")\n" +
+            "            return True\n" +
+            "\n" +
+            "    def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest) -> MacDiskRecoveryState:\n" +
+            "        \"\"\"Read the recovery state and start a sweep if requested.\"\"\"\n" +
+            "        from scripts.build_targets.build_targets import MacDiskRecoveryActive, MacDiskRecoveryInactive, MacDiskSweep\n" +
+            "\n" +
+            "        def recover(sweep: Callable[[], None]) -> None:\n" +
+            "            try:\n" +
+            "                sweep()\n" +
+            "            except (OSError, ValueError) as error:\n" +
+            "                print(f\"memory admission: Mac disk recovery failed: {error}\", file=sys.stderr)\n" +
+            "            finally:\n" +
+            "                with self.mac_recovery_lock:\n" +
+            "                    del self.mac_disk_recoveries[host]\n" +
+            "                    # The immediate probe can still report low disk space.\n" +
+            "                    self.mac_disk_retry_at[host] = self.clock.monotonic() + self._waiting_pass_interval()\n" +
+            "                    for (provider, _), worker in self.host_targets.items():\n" +
+            "                        if provider == \"mac\":\n" +
+            "                            worker.expedite_all()\n" +
+            "\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            active = self.mac_disk_recoveries.get(host)\n" +
+            "            if active is not None:\n" +
+            "                disk = request.disk if isinstance(request, MacDiskSweep) else active\n" +
+            "                return MacDiskRecoveryActive(disk)\n" +
+            "            if (not isinstance(request, MacDiskSweep) or self.closed\n" +
+            "                    or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0)):\n" +
+            "                return MacDiskRecoveryInactive()\n" +
+            "            self.mac_disk_recoveries[host] = request.disk\n" +
+            "            try:\n" +
+            "                threading.Thread(target=recover, args=(request.run,), name=\"mac-disk-recovery\", daemon=True).start()\n" +
+            "            except RuntimeError:\n" +
+            "                del self.mac_disk_recoveries[host]\n" +
+            "                raise\n" +
+            "            return MacDiskRecoveryActive(request.disk)\n" +
+            "\n" +
+            "    def _mac_step_policies(self, target: target_config.LocalTarget | target_config.SshTarget,\n" +
+            "                           configuration: conf.ConfigRead, cycle: _MacHostProbeCycle,\n" +
+            "                           ) -> dict[placement.HostEvidenceKey, _MacStepPolicy]:\n" +
+            "        \"\"\"Select the mirrors required by the steps in this cycle.\"\"\"\n" +
+            "        from scripts.build_targets import build_targets\n" +
+            "        from scripts.mac_test import eligibility\n" +
+            "\n" +
+            "        policies: dict[placement.HostEvidenceKey, _MacStepPolicy] = {}\n" +
+            "        for key in cycle.keys:\n" +
+            "            sent = key.command_kind\n" +
+            "            kind = eligibility.recorded_step_kind(key.step) if isinstance(sent, placement.CommandKindNotSent) else sent\n" +
+            "            if kind in placement.STEP_COMMAND_KINDS:\n" +
+            "                try:\n" +
+            "                    policies[key] = build_targets.step_policy(target, Path(key.repository), key.package, kind,\n" +
+            "                        backoff=eligibility.NO_BACKOFF, configuration=configuration)\n" +
+            "                except (OSError, UnicodeError, ValueError) as error:\n" +
+            "                    policies[key] = placement.HostEvidenceUnavailable(key, cycle.observed_at, str(error))\n" +
+            "        return policies\n" +
+            "\n" +
+            "    def _read_mac_host(self, target: target_config.LocalTarget | target_config.SshTarget,\n" +
+            "                       configuration: conf.ConfigRead, cycle: _MacHostProbeCycle) -> _MacHostReading:\n" +
+            "        \"\"\"Read the Mac once and refresh the local claims after SSH.\"\"\"\n" +
+            "        from scripts.mac_test import claim_state, eligibility\n" +
+            "\n" +
+            "        name = target.name\n" +
+            "        settings = eligibility.probe_settings(configuration)\n" +
+            "        policies = self._mac_step_policies(target, configuration, cycle)\n" +
+            "        setup_mirrors = sorted({policy.legacy_mirror_name for policy in policies.values()\n" +
+            "                                if isinstance(policy, eligibility.KnownRepository)})\n" +
+            "        paths = claim_state.state_paths(name)\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}\n" +
+            "        mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()\n" +
+            "                          if claim.record.get(\"remote_host\") == settings.host\n" +
+            "                          and not claim.record.get(\"cleanup_pending\", False)\n" +
+            "                          and isinstance(mirror := claim_state.saved_mac_repository(claim.record),\n" +
+            "                                         claim_state.MacMirrorIdentity)})\n" +
+            "        probe = self._probe_mac_host(name, settings, mirrors, setup_mirrors)\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))\n" +
+            "        return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)\n" +
+            "\n" +
+            "    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],\n" +
+            "                        setup_mirrors: list[eligibility.LegacyMirrorName],\n" +
+            "                        ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:\n" +
+            "        \"\"\"Run one shared command when the host permits a probe.\"\"\"\n" +
+            "        from scripts.mac_test import eligibility, offload\n" +
+            "\n" +
+            "        configuration = settings.configuration\n" +
+            "        if not configuration.value(\"offload\", conf.on_off) and not mirrors:\n" +
+            "            return _MacHostExcluded(\"off\")\n" +
+            "        early_probe: offload.MacHostProbeSnapshot | offload.UnavailableProbe | None = None\n" +
+            "\n" +
+            "        def probe_before_mark() -> None:\n" +
+            "            nonlocal early_probe\n" +
+            "            early_probe = offload.probe_mac_host(offload.ProcessController(), settings, name, mirrors,\n" +
+            "                                                setup_mirrors=setup_mirrors)\n" +
+            "\n" +
+            "        recover = self._begin_mac_backoff_probe(name, before_mark=probe_before_mark)\n" +
+            "        try:\n" +
+            "            if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            probe = (early_probe if early_probe is not None else\n" +
+            "                     offload.probe_mac_host(offload.ProcessController(), settings, name, mirrors,\n" +
+            "                                            setup_mirrors=setup_mirrors))\n",
+        ),
     ),
     MoveSpec(
         "Admission shared macOS reading", 10,
@@ -2394,7 +3207,39 @@ ROWS: tuple[MoveSpec, ...] = (
         "Admission shared macOS reading", 13,
         "scripts.build_queue.test_admission_service.LocalHoldPlacementTests.test_mac_backoff_probes_each_target_once_across_policy_keys",
         "scripts/build_queue/admission_service.py",
-        CannotMove("The recovery lock runs in finally when the unavailable branch returns. That branch has no later operation outside cleanup."),
+        Replacement(
+            "        try:\n" +
+            "            if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            probe = offload.probe_mac_host(offload.ProcessController(), settings, name, mirrors,\n" +
+            "                                           setup_mirrors=setup_mirrors)\n" +
+            "            if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            if isinstance(probe, offload.UnavailableProbe):\n" +
+            "                offload.write_backoff(time.time() + configuration.number(\"unreachable_backoff_s\"), name, wait=not recover)\n" +
+            "                return _MacHostExcluded(\"unreachable\")\n" +
+            "            return probe\n" +
+            "        finally:\n" +
+            "            if recover:\n",
+            "        retry_saved = False\n" +
+            "        try:\n" +
+            "            if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            probe = offload.probe_mac_host(offload.ProcessController(), settings, name, mirrors,\n" +
+            "                                           setup_mirrors=setup_mirrors)\n" +
+            "            if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):\n" +
+            "                return _MacHostExcluded(\"backoff\")\n" +
+            "            if isinstance(probe, offload.UnavailableProbe):\n" +
+            "                if recover:\n" +
+            "                    with self.mac_recovery_lock:\n" +
+            "                        self.mac_recovery_retry_at[name] = self.clock.monotonic() + self._waiting_pass_interval()\n" +
+            "                    retry_saved = True\n" +
+            "                offload.write_backoff(time.time() + configuration.number(\"unreachable_backoff_s\"), name, wait=not recover)\n" +
+            "                return _MacHostExcluded(\"unreachable\")\n" +
+            "            return probe\n" +
+            "        finally:\n" +
+            "            if recover and not retry_saved:\n",
+        ),
     ),
     MoveSpec(
         "Admission shared macOS reading", 14,
@@ -2499,13 +3344,60 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.build_queue.test_admission_service.LocalHoldPlacementTests.test_mac_disk_probe_returns_pending_before_the_sweep_ends",
         "scripts/build_queue/admission_service.py",
         Replacement(
+            "        def recover(sweep: Callable[[], None]) -> None:\n" +
+            "            try:\n" +
+            "                sweep()\n" +
+            "            except (OSError, ValueError) as error:\n" +
+            "                print(f\"memory admission: Mac disk recovery failed: {error}\", file=sys.stderr)\n" +
+            "            finally:\n" +
+            "                with self.mac_recovery_lock:\n" +
+            "                    del self.mac_disk_recoveries[host]\n" +
+            "                    # The immediate probe can still report low disk space.\n" +
+            "                    self.mac_disk_retry_at[host] = self.clock.monotonic() + self._waiting_pass_interval()\n" +
+            "                    for (provider, _), worker in self.host_targets.items():\n" +
+            "                        if provider == \"mac\":\n" +
+            "                            worker.expedite_all()\n" +
+            "\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            active = self.mac_disk_recoveries.get(host)\n" +
+            "            if active is not None:\n" +
+            "                disk = request.disk if isinstance(request, MacDiskSweep) else active\n" +
+            "                return MacDiskRecoveryActive(disk)\n" +
+            "            if (not isinstance(request, MacDiskSweep) or self.closed\n" +
+            "                    or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0)):\n" +
+            "                return MacDiskRecoveryInactive()\n" +
             "            self.mac_disk_recoveries[host] = request.disk\n" +
             "            try:\n" +
             "                threading.Thread(target=recover, args=(request.run,), name=\"mac-disk-recovery\", daemon=True).start()\n" +
             "            except RuntimeError:\n" +
             "                del self.mac_disk_recoveries[host]\n" +
             "                raise\n",
-            "            threading.Thread(target=recover, args=(request.run,), name=\"mac-disk-recovery\", daemon=True).start()\n" +
+            "        def recover() -> None:\n" +
+            "            start_sweep.wait()\n" +
+            "            try:\n" +
+            "                request.run()\n" +
+            "            except (OSError, ValueError) as error:\n" +
+            "                print(f\"memory admission: Mac disk recovery failed: {error}\", file=sys.stderr)\n" +
+            "            finally:\n" +
+            "                with self.mac_recovery_lock:\n" +
+            "                    del self.mac_disk_recoveries[host]\n" +
+            "                    # The immediate probe can still report low disk space.\n" +
+            "                    self.mac_disk_retry_at[host] = self.clock.monotonic() + self._waiting_pass_interval()\n" +
+            "                    for (provider, _), worker in self.host_targets.items():\n" +
+            "                        if provider == \"mac\":\n" +
+            "                            worker.expedite_all()\n" +
+            "\n" +
+            "        with self.mac_recovery_lock:\n" +
+            "            active = self.mac_disk_recoveries.get(host)\n" +
+            "            if active is not None:\n" +
+            "                disk = request.disk if isinstance(request, MacDiskSweep) else active\n" +
+            "                return MacDiskRecoveryActive(disk)\n" +
+            "            if (not isinstance(request, MacDiskSweep) or self.closed\n" +
+            "                    or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0)):\n" +
+            "                return MacDiskRecoveryInactive()\n" +
+            "            start_sweep = threading.Event()\n" +
+            "            threading.Thread(target=recover, name=\"mac-disk-recovery\", daemon=True).start()\n" +
+            "            start_sweep.set()\n" +
             "            self.mac_disk_recoveries[host] = request.disk\n",
         ),
     ),
@@ -2527,14 +3419,13 @@ ROWS: tuple[MoveSpec, ...] = (
             "    except (OSError, ValueError):\n" +
             "        return placement.TemporaryExclusion(\"mac_linux_settings_unreadable\")\n" +
             "    try:\n" +
-            "        backoff = eligibility.read_backoff(now, eligibility.MAC_LINUX_TARGET, strict=True)\n" +
-            "        if isinstance(backoff, eligibility.ActiveBackoff):\n" +
-            "            return placement.TemporaryExclusion(\"mac_linux_backoff\")\n" +
-            "        if isinstance(backoff, eligibility.UnreadableBackoff):\n" +
-            "            return placement.TemporaryExclusion(\"mac_linux_backoff_unreadable\")\n" +
-            "        failed_at = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET).stat().st_mtime\n",
+            "        backoff = eligibility.read_backoff(now, eligibility.MAC_LINUX_TARGET, strict=True)\n",
+            "    backoff_error: Exception | None = None\n" +
             "    try:\n" +
             "        backoff = eligibility.read_backoff(now, eligibility.MAC_LINUX_TARGET, strict=True)\n" +
+            "    except (target_config.ConfigError, OSError) as error:\n" +
+            "        backoff_error = error\n" +
+            "    try:\n" +
             "        registry = _provider_configuration().read(\"build_targets\")\n" +
             "        target = records.effective_target(eligibility.MAC_LINUX_TARGET,\n" +
             "            placement.ConfiguredProviderSettings(), configuration=registry)\n" +
@@ -2547,11 +3438,8 @@ ROWS: tuple[MoveSpec, ...] = (
             "    except (OSError, ValueError):\n" +
             "        return placement.TemporaryExclusion(\"mac_linux_settings_unreadable\")\n" +
             "    try:\n" +
-            "        if isinstance(backoff, eligibility.ActiveBackoff):\n" +
-            "            return placement.TemporaryExclusion(\"mac_linux_backoff\")\n" +
-            "        if isinstance(backoff, eligibility.UnreadableBackoff):\n" +
-            "            return placement.TemporaryExclusion(\"mac_linux_backoff_unreadable\")\n" +
-            "        failed_at = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET).stat().st_mtime\n",
+            "        if backoff_error is not None:\n" +
+            "            raise backoff_error\n",
         ),
     ),
     MoveSpec(
@@ -2618,16 +3506,7 @@ ROWS: tuple[MoveSpec, ...] = (
         "Hana claim_assigned", 7,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_start_timeout_retains_exact_capacity",
         "scripts/aws_target/hana_box.py",
-        Replacement(
-            "        with control_lock(self.directory):\n" +
-            "            row = self._read()\n" +
-            "            if isinstance(row, NoDeployment) or not row.claims or row.claims[0].execution != execution:\n" +
-            "                return ClaimRefused(row.reason if isinstance(row, BoxRecord) and row.reason else 'No current claim owns this execution')\n",
-            "        row = self._read()\n" +
-            "        with control_lock(self.directory):\n" +
-            "            if isinstance(row, NoDeployment) or not row.claims or row.claims[0].execution != execution:\n" +
-            "                return ClaimRefused(row.reason if isinstance(row, BoxRecord) and row.reason else 'No current claim owns this execution')\n",
-        ),
+        CannotMove("The image check uses the deployment identity from the lifecycle read. Moving the read outside the lock changes this row alone."),
     ),
     MoveSpec(
         "Hana claim_assigned", 8,
@@ -2744,24 +3623,20 @@ ROWS: tuple[MoveSpec, ...] = (
             "            or record.get('repo_key') != scope.key\n" +
             "            or record['pid'] != holder.pid or record['proc_start'] != holder.start_time\n" +
             "            or record['submitting_session'] != claim_state.session_id(assignment.session)\n" +
-            "            or record.get('remote_host') != destination.host or record.get('cleanup_pending')):\n" +
-            "        return HanaClaimRefused('the exact claim is not adopted')\n",
-            "    except (OSError, ValueError, KeyError, TypeError) as error:\n" +
-            "        return HanaClaimRefused(f'adoption evidence is unavailable: {error}')\n" +
-            "    if (record['claim_id'] != reference.claim_id or record['episode'] != reference.episode\n" +
+            "            or record.get('remote_host') != destination.host or record.get('cleanup_pending')):\n",
+            "        claim_differs = (record['claim_id'] != reference.claim_id or record['episode'] != reference.episode\n" +
             "            or record['attempt'] != reference.attempt or record.get('repo_name') != scope.name\n" +
             "            or record.get('repo_key') != scope.key\n" +
             "            or record['pid'] != holder.pid or record['proc_start'] != holder.start_time\n" +
             "            or record['submitting_session'] != claim_state.session_id(assignment.session)\n" +
-            "            or record.get('remote_host') != destination.host or record.get('cleanup_pending')):\n" +
-            "        return HanaClaimRefused('the exact claim is not adopted')\n" +
-            "    try:\n" +
+            "            or record.get('remote_host') != destination.host or record.get('cleanup_pending'))\n" +
             "        controller = controller_for(transport, read_only=True)\n" +
             "        snapshot = controller.read_saved_lifecycle()\n" +
             "    except (OSError, ValueError, KeyError, TypeError) as error:\n" +
             "        return HanaClaimRefused(f'adoption evidence is unavailable: {error}')\n" +
             "    if isinstance(snapshot, HanaUnprovisioned):\n" +
-            "        return HanaClaimRefused('adoption evidence is unavailable: the Hana lifecycle row is missing')\n",
+            "        return HanaClaimRefused('adoption evidence is unavailable: the Hana lifecycle row is missing')\n" +
+            "    if claim_differs:\n",
         ),
     ),
     MoveSpec(
@@ -2847,7 +3722,85 @@ ROWS: tuple[MoveSpec, ...] = (
         "GPU run_gpu_assignment", 3,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_returns_the_pass_or_fail_status_and_output",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The next step handles refusals by reporting the exact holder. It needs the validated process start."),
+        Replacement(
+            "    pid = os.getpid()\n" +
+            "    process = process_start.process_start(pid)\n" +
+            "    if not isinstance(process, process_start.Started):\n" +
+            "        raise ValueError('The Hana GPU claim holder is unavailable')\n" +
+            "    holder = placement.ClaimHolderIdentity(store.host_name(), pid, process.start)\n" +
+            "    record: claim_state.RemoteJobClaim = {\n" +
+            "        'claim_id': claim_id, 'episode': assignment.episode, 'attempt': assignment.attempt,\n" +
+            "        'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,\n" +
+            "        'proc_start': holder.start_time, 'what': 'Hana GPU nextest', 'worktree': str(repo),\n" +
+            "        'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,\n" +
+            "        'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),\n" +
+            "    }\n" +
+            "\n" +
+            "    def check_step() -> tuple[str, ...]:\n" +
+            "        policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
+            "        if isinstance(policy, placement.FixedExclusion):\n" +
+            "            raise ValueError(policy.reason)\n" +
+            "        setup = gpu_setup(transport)\n" +
+            "        if isinstance(setup, HanaStepRefused):\n" +
+            "            raise ValueError(setup.reason)\n" +
+            "        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):\n" +
+            "            raise ValueError('The Hana GPU target is held')\n" +
+            "        return setup\n" +
+            "\n" +
+            "    def before_service() -> None:\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            _ = check_step()\n" +
+            "            current = claim_state.read_run(path)\n" +
+            "            if isinstance(current, claim_state.NoRun) or current != record:\n" +
+            "                raise ValueError('The assigned Hana GPU claim changed')\n" +
+            "\n" +
+            "    result: gpu_size_trial.HanaGpuNextestResult | HanaStepRefused\n" +
+            "    claimed = False\n" +
+            "    source_changed = False\n" +
+            "    try:\n" +
+            "        sizes = check_step()\n",
+            "    try:\n" +
+            "        first_policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
+            "    except (OSError, ValueError, KeyError) as error:\n" +
+            "        first_policy = placement.FixedExclusion(str(error))\n" +
+            "    pid = os.getpid()\n" +
+            "    process = process_start.process_start(pid)\n" +
+            "    if not isinstance(process, process_start.Started):\n" +
+            "        raise ValueError('The Hana GPU claim holder is unavailable')\n" +
+            "    holder = placement.ClaimHolderIdentity(store.host_name(), pid, process.start)\n" +
+            "    record: claim_state.RemoteJobClaim = {\n" +
+            "        'claim_id': claim_id, 'episode': assignment.episode, 'attempt': assignment.attempt,\n" +
+            "        'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,\n" +
+            "        'proc_start': holder.start_time, 'what': 'Hana GPU nextest', 'worktree': str(repo),\n" +
+            "        'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,\n" +
+            "        'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),\n" +
+            "    }\n" +
+            "\n" +
+            "    def check_step(policy: placement.AllowedHost | placement.FixedExclusion | None = None) -> tuple[str, ...]:\n" +
+            "        if policy is None:\n" +
+            "            policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
+            "        if isinstance(policy, placement.FixedExclusion):\n" +
+            "            raise ValueError(policy.reason)\n" +
+            "        setup = gpu_setup(transport)\n" +
+            "        if isinstance(setup, HanaStepRefused):\n" +
+            "            raise ValueError(setup.reason)\n" +
+            "        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):\n" +
+            "            raise ValueError('The Hana GPU target is held')\n" +
+            "        return setup\n" +
+            "\n" +
+            "    def before_service() -> None:\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            _ = check_step()\n" +
+            "            current = claim_state.read_run(path)\n" +
+            "            if isinstance(current, claim_state.NoRun) or current != record:\n" +
+            "                raise ValueError('The assigned Hana GPU claim changed')\n" +
+            "\n" +
+            "    result: gpu_size_trial.HanaGpuNextestResult | HanaStepRefused\n" +
+            "    claimed = False\n" +
+            "    source_changed = False\n" +
+            "    try:\n" +
+            "        sizes = check_step(first_policy)\n",
+        ),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 4,
@@ -2858,10 +3811,16 @@ ROWS: tuple[MoveSpec, ...] = (
             "        if isinstance(policy, placement.FixedExclusion):\n" +
             "            raise ValueError(policy.reason)\n" +
             "        setup = gpu_setup(transport)\n",
-            "        setup = gpu_setup(transport)\n" +
+            "        setup_error: Exception | None = None\n" +
+            "        try:\n" +
+            "            setup = gpu_setup(transport)\n" +
+            "        except (OSError, ValueError, KeyError) as error:\n" +
+            "            setup_error = error\n" +
             "        policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
             "        if isinstance(policy, placement.FixedExclusion):\n" +
-            "            raise ValueError(policy.reason)\n",
+            "            raise ValueError(policy.reason)\n" +
+            "        if setup_error is not None:\n" +
+            "            raise setup_error\n",
         ),
     ),
     MoveSpec(
@@ -2873,15 +3832,19 @@ ROWS: tuple[MoveSpec, ...] = (
             "        if isinstance(setup, HanaStepRefused):\n" +
             "            raise ValueError(setup.reason)\n" +
             "        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):\n" +
-            "            raise ValueError('The Hana GPU target is held')\n" +
-            "        return setup\n",
-            "        blocked = not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock)\n" +
+            "            raise ValueError('The Hana GPU target is held')\n",
+            "        block_error: Exception | None = None\n" +
+            "        try:\n" +
+            "            blocked = not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock)\n" +
+            "        except (OSError, ValueError) as error:\n" +
+            "            block_error = error\n" +
             "        setup = gpu_setup(transport)\n" +
             "        if isinstance(setup, HanaStepRefused):\n" +
             "            raise ValueError(setup.reason)\n" +
+            "        if block_error is not None:\n" +
+            "            raise block_error\n" +
             "        if blocked:\n" +
-            "            raise ValueError('The Hana GPU target is held')\n" +
-            "        return setup\n",
+            "            raise ValueError('The Hana GPU target is held')\n",
         ),
     ),
     MoveSpec(
@@ -2889,14 +3852,68 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_returns_the_pass_or_fail_status_and_output",
         "scripts/aws_target/hana_placement_adapter.py",
         Replacement(
+            "    def check_step() -> tuple[str, ...]:\n" +
+            "        policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
+            "        if isinstance(policy, placement.FixedExclusion):\n" +
+            "            raise ValueError(policy.reason)\n" +
+            "        setup = gpu_setup(transport)\n" +
+            "        if isinstance(setup, HanaStepRefused):\n" +
+            "            raise ValueError(setup.reason)\n" +
+            "        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):\n" +
+            "            raise ValueError('The Hana GPU target is held')\n" +
+            "        return setup\n" +
+            "\n" +
+            "    def before_service() -> None:\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            _ = check_step()\n" +
+            "            current = claim_state.read_run(path)\n" +
+            "            if isinstance(current, claim_state.NoRun) or current != record:\n" +
+            "                raise ValueError('The assigned Hana GPU claim changed')\n" +
+            "\n" +
+            "    result: gpu_size_trial.HanaGpuNextestResult | HanaStepRefused\n" +
+            "    claimed = False\n" +
+            "    source_changed = False\n" +
+            "    try:\n" +
             "        sizes = check_step()\n" +
-            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
-            "            source_changed = True\n" +
-            "            raise ValueError('The caller source changed before capture')\n",
-            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
-            "            source_changed = True\n" +
-            "            raise ValueError('The caller source changed before capture')\n" +
-            "        sizes = check_step()\n",
+            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n",
+            "    def check_step(*, before_block: Callable[[], None] | None = None) -> tuple[str, ...]:\n" +
+            "        policy = gpu_step(transport, identity.key, package, 'test', command)\n" +
+            "        if isinstance(policy, placement.FixedExclusion):\n" +
+            "            raise ValueError(policy.reason)\n" +
+            "        setup = gpu_setup(transport)\n" +
+            "        if isinstance(setup, HanaStepRefused):\n" +
+            "            raise ValueError(setup.reason)\n" +
+            "        if before_block is not None:\n" +
+            "            before_block()\n" +
+            "        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):\n" +
+            "            raise ValueError('The Hana GPU target is held')\n" +
+            "        return setup\n" +
+            "\n" +
+            "    def before_service() -> None:\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            _ = check_step()\n" +
+            "            current = claim_state.read_run(path)\n" +
+            "            if isinstance(current, claim_state.NoRun) or current != record:\n" +
+            "                raise ValueError('The assigned Hana GPU claim changed')\n" +
+            "\n" +
+            "    result: gpu_size_trial.HanaGpuNextestResult | HanaStepRefused\n" +
+            "    claimed = False\n" +
+            "    source_changed = False\n" +
+            "    source_key: str | None = None\n" +
+            "    source_error: Exception | None = None\n" +
+            "\n" +
+            "    def read_before_block() -> None:\n" +
+            "        nonlocal source_key, source_error\n" +
+            "        try:\n" +
+            "            source_key = treekey.tree_key(str(repo))\n" +
+            "        except (OSError, ValueError, KeyError, subprocess.SubprocessError, copies.CopyError) as error:\n" +
+            "            source_error = error\n" +
+            "\n" +
+            "    try:\n" +
+            "        sizes = check_step(before_block=read_before_block)\n" +
+            "        if source_error is not None:\n" +
+            "            raise source_error\n" +
+            "        if source_key != assignment.source_key.key:\n",
         ),
     ),
     MoveSpec(
@@ -2921,16 +3938,7 @@ ROWS: tuple[MoveSpec, ...] = (
         "GPU run_gpu_assignment", 11,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_returns_the_pass_or_fail_status_and_output",
         "scripts/aws_target/hana_placement_adapter.py",
-        Replacement(
-            "            if claim_state.read_claims(paths):\n" +
-            "                raise ValueError('The Hana GPU slot is busy')\n" +
-            "            write_text_atomic(path, json.dumps(record) + '\\n')\n" +
-            "            claimed = True\n",
-            "            write_text_atomic(path, json.dumps(record) + '\\n')\n" +
-            "            claimed = True\n" +
-            "            if any(held.path != path or held.record != record for held in claim_state.read_claims(paths)):\n" +
-            "                raise ValueError('The Hana GPU slot is busy')\n",
-        ),
+        CannotMove("The claim write needs the empty-slot result. Writing first can overwrite the claim that requires a busy refusal."),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 12,
@@ -2968,13 +3976,46 @@ ROWS: tuple[MoveSpec, ...] = (
         "GPU run_gpu_assignment", 14,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_returns_the_pass_or_fail_status_and_output",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The trial needs the queue authorization returned by this step."),
+        Replacement(
+            "        consume = wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder)\n" +
+            "        permission = admission_client.consume_permission(consume)\n" +
+            "        while (isinstance(permission, wire.DispatchStatus)\n" +
+            "                and isinstance(permission.permission, placement.PermissionAvailable)\n" +
+            "                and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',\n" +
+            "                    'claim holder is not a live coordinator descendant')\n" +
+            "                and time.monotonic() < deadline):\n" +
+            "            time.sleep(0.25)\n" +
+            "            permission = admission_client.consume_permission(consume)\n" +
+            "        if not isinstance(permission, wire.FirstAuthorization):\n" +
+            "            raise ValueError('The queue did not authorize the Hana GPU step')\n" +
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))\n",
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))\n" +
+            "        consume = wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder)\n" +
+            "        permission = admission_client.consume_permission(consume)\n" +
+            "        while (isinstance(permission, wire.DispatchStatus)\n" +
+            "                and isinstance(permission.permission, placement.PermissionAvailable)\n" +
+            "                and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',\n" +
+            "                    'claim holder is not a live coordinator descendant')\n" +
+            "                and time.monotonic() < deadline):\n" +
+            "            time.sleep(0.25)\n" +
+            "            permission = admission_client.consume_permission(consume)\n" +
+            "        if not isinstance(permission, wire.FirstAuthorization):\n" +
+            "            raise ValueError('The queue did not authorize the Hana GPU step')\n",
+        ),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 15,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_returns_the_pass_or_fail_status_and_output",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The lock lives in the before-service callback. The trial must call it after setup."),
+        Replacement(
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))\n",
+            "        before_service()\n" +
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, lambda: None))\n",
+        ),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 16,
@@ -3003,7 +4044,105 @@ ROWS: tuple[MoveSpec, ...] = (
         "GPU run_gpu_assignment", 18,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_reports_infrastructure_refusal_after_cleanup",
         "scripts/aws_target/hana_placement_adapter.py",
-        CannotMove("The claim release already runs after building the refusal. Moving the caught exit into release would bypass that handler."),
+        Replacement(
+            "    try:\n" +
+            "        sizes = check_step()\n" +
+            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
+            "            source_changed = True\n" +
+            "            raise ValueError('The caller source changed before capture')\n" +
+            "        commit = copies.capture_source(repo)\n" +
+            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
+            "            source_changed = True\n" +
+            "            raise ValueError('The caller source changed during capture')\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            if claim_state.read_claims(paths):\n" +
+            "                raise ValueError('The Hana GPU slot is busy')\n" +
+            "            write_text_atomic(path, json.dumps(record) + '\\n')\n" +
+            "            claimed = True\n" +
+            "        deadline = time.monotonic() + conf.read(transport.settings).number('api_timeout_s')\n" +
+            "        consume = wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder)\n" +
+            "        permission = admission_client.consume_permission(consume)\n" +
+            "        while (isinstance(permission, wire.DispatchStatus)\n" +
+            "                and isinstance(permission.permission, placement.PermissionAvailable)\n" +
+            "                and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',\n" +
+            "                    'claim holder is not a live coordinator descendant')\n" +
+            "                and time.monotonic() < deadline):\n" +
+            "            time.sleep(0.25)\n" +
+            "            permission = admission_client.consume_permission(consume)\n" +
+            "        if not isinstance(permission, wire.FirstAuthorization):\n" +
+            "            raise ValueError('The queue did not authorize the Hana GPU step')\n" +
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))\n" +
+            "    except (OSError, ValueError, KeyError, wire.AdmissionUnavailable, subprocess.SubprocessError, copies.CopyError,\n" +
+            "            GateRefused) as error:\n" +
+            "        source_changed |= isinstance(error, copies.PreparationError) and str(error).startswith('SourceChanged:')\n" +
+            "        result = HanaStepRefused(str(error))\n" +
+            "    service_started = False\n" +
+            "    settled = not claimed\n" +
+            "    if claimed:\n" +
+            "        # Keep the assignment pending if the exact claim cannot be read or released.\n" +
+            "        service_started = True\n" +
+            "        try:\n" +
+            "            with claim_state.locked(paths.lock):\n" +
+            "                current = claim_state.read_run(path)\n" +
+            "                service_started = current != record\n" +
+            "                if current == record or (current == dict(record, cleanup_pending=True)\n" +
+            "                        and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)):\n" +
+            "                    path.unlink()\n" +
+            "                    settled = True\n" +
+            "        except (OSError, claim_state.StateReadError):\n" +
+            "            pass\n",
+            "    failure: Exception | None = None\n" +
+            "    try:\n" +
+            "        sizes = check_step()\n" +
+            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
+            "            source_changed = True\n" +
+            "            raise ValueError('The caller source changed before capture')\n" +
+            "        commit = copies.capture_source(repo)\n" +
+            "        if treekey.tree_key(str(repo)) != assignment.source_key.key:\n" +
+            "            source_changed = True\n" +
+            "            raise ValueError('The caller source changed during capture')\n" +
+            "        with claim_state.locked(paths.lock):\n" +
+            "            if claim_state.read_claims(paths):\n" +
+            "                raise ValueError('The Hana GPU slot is busy')\n" +
+            "            write_text_atomic(path, json.dumps(record) + '\\n')\n" +
+            "            claimed = True\n" +
+            "        deadline = time.monotonic() + conf.read(transport.settings).number('api_timeout_s')\n" +
+            "        consume = wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder)\n" +
+            "        permission = admission_client.consume_permission(consume)\n" +
+            "        while (isinstance(permission, wire.DispatchStatus)\n" +
+            "                and isinstance(permission.permission, placement.PermissionAvailable)\n" +
+            "                and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',\n" +
+            "                    'claim holder is not a live coordinator descendant')\n" +
+            "                and time.monotonic() < deadline):\n" +
+            "            time.sleep(0.25)\n" +
+            "            permission = admission_client.consume_permission(consume)\n" +
+            "        if not isinstance(permission, wire.FirstAuthorization):\n" +
+            "            raise ValueError('The queue did not authorize the Hana GPU step')\n" +
+            "        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),\n" +
+            "            launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))\n" +
+            "    except (OSError, ValueError, KeyError, wire.AdmissionUnavailable, subprocess.SubprocessError, copies.CopyError,\n" +
+            "            GateRefused) as error:\n" +
+            "        failure = error\n" +
+            "    service_started = False\n" +
+            "    settled = not claimed\n" +
+            "    if claimed:\n" +
+            "        # Keep the assignment pending if the exact claim cannot be read or released.\n" +
+            "        service_started = True\n" +
+            "        try:\n" +
+            "            with claim_state.locked(paths.lock):\n" +
+            "                current = claim_state.read_run(path)\n" +
+            "                service_started = current != record\n" +
+            "                if current == record or (current == dict(record, cleanup_pending=True)\n" +
+            "                        and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)):\n" +
+            "                    path.unlink()\n" +
+            "                    settled = True\n" +
+            "        except (OSError, claim_state.StateReadError):\n" +
+            "            pass\n" +
+            "    if failure is not None:\n" +
+            "        source_changed |= isinstance(failure, copies.PreparationError) and str(failure).startswith('SourceChanged:')\n" +
+            "        result = HanaStepRefused(str(failure))\n",
+        ),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 19,
@@ -3026,20 +4165,7 @@ ROWS: tuple[MoveSpec, ...] = (
         "GPU run_gpu_assignment", 20,
         "scripts.aws_target.test_hana_placement.HanaGpuPlacementTests.test_retains_capacity_when_cleanup_has_no_confirmation",
         "scripts/aws_target/hana_placement_adapter.py",
-        Replacement(
-            "                current = claim_state.read_run(path)\n" +
-            "                service_started = current != record\n" +
-            "                if current == record or (current == dict(record, cleanup_pending=True)\n" +
-            "                        and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)):\n" +
-            "                    path.unlink()\n" +
-            "                    settled = True\n",
-            "                current = claim_state.read_run(path)\n" +
-            "                service_started = current != record\n" +
-            "                cleanup_pending = current == dict(record, cleanup_pending=True)\n" +
-            "                if current == record or cleanup_pending:\n" +
-            "                    path.unlink()\n" +
-            "                    settled = not cleanup_pending or gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)\n",
-        ),
+        CannotMove("The exact claim and cleanup result select the file to delete. Deleting first can remove a different claim."),
     ),
     MoveSpec(
         "GPU run_gpu_assignment", 21,
@@ -3192,7 +4318,26 @@ ROWS: tuple[MoveSpec, ...] = (
         "Fixed placement candidates", 9,
         "scripts.aws_target.test_hana_placement.HanaPlacementTests.test_disallowed_workloads_remain_excluded_when_pinned",
         "scripts/build_targets/build_targets.py",
-        CannotMove("The exact judgment requires an enabled Hana route."),
+        Replacement(
+            "            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)\n" +
+            "            if isinstance(rule, NatedevOnly):\n" +
+            "                policy = placement.FixedExclusion(rule.reason)\n" +
+            "            elif isinstance(route, hana_placement.HanaStepRefused):\n" +
+            "                policy = placement.FixedExclusion(route.reason)\n" +
+            "            elif command:\n" +
+            "                judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)\n" +
+            "                if isinstance(judgment, hana_placement.HanaStepRefused):\n" +
+            "                    policy = placement.FixedExclusion('command')\n",
+            "            judgment = (hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)\n" +
+            "                        if command else None)\n" +
+            "            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)\n" +
+            "            if isinstance(rule, NatedevOnly):\n" +
+            "                policy = placement.FixedExclusion(rule.reason)\n" +
+            "            elif isinstance(route, hana_placement.HanaStepRefused):\n" +
+            "                policy = placement.FixedExclusion(route.reason)\n" +
+            "            elif isinstance(judgment, hana_placement.HanaStepRefused):\n" +
+            "                policy = placement.FixedExclusion('command')\n",
+        ),
     ),
     MoveSpec(
         "Fixed placement candidates", 10,
@@ -3357,26 +4502,7 @@ ROWS: tuple[MoveSpec, ...] = (
         "Target registry and settings helpers", 10,
         "scripts.build_targets.test_ssh_eligibility.SshEligibilityTests.test_linux_only_work_keeps_linux_capacity_without_a_mac",
         "scripts/mac_test/eligibility.py",
-        Replacement(
-            "    return OffloadConfig(\n" +
-            "        enabled=config.text(\"offload\") == \"on\",\n" +
-            "        connection=connection_settings(config),\n" +
-            "        probe_timeout_s=config.number(\"probe_timeout_s\"),\n" +
-            "        unreachable_backoff_s=config.number(\"unreachable_backoff_s\"),\n" +
-            "        free_floor_gib=config.number(\"free_floor_gib\"),\n" +
-            "        default_target_budget_gib=config.text(\"target_budget_gib\" if \"target_budget_gib\" in values else \"mac_budget_gib\"),\n",
-            "    probe_timeout = config.number(\"probe_timeout_s\")\n" +
-            "    retry_delay = config.number(\"unreachable_backoff_s\")\n" +
-            "    floor = config.number(\"free_floor_gib\")\n" +
-            "    budget = config.text(\"target_budget_gib\" if \"target_budget_gib\" in values else \"mac_budget_gib\")\n" +
-            "    return OffloadConfig(\n" +
-            "        enabled=config.text(\"offload\") == \"on\",\n" +
-            "        connection=connection_settings(config),\n" +
-            "        probe_timeout_s=probe_timeout,\n" +
-            "        unreachable_backoff_s=retry_delay,\n" +
-            "        free_floor_gib=floor,\n" +
-            "        default_target_budget_gib=budget,\n",
-        ),
+        CannotMove("The full settings function returns here. The light probe reads belong to a different function."),
     ),
     MoveSpec(
         "Configuration reading and recovery", 1,
@@ -3533,20 +4659,26 @@ ROWS: tuple[MoveSpec, ...] = (
         "scripts.build_queue.test_mac_run.MacRunTests.test_mac_capacity_shares_global_alias_and_ssh_https_origins",
         "scripts/buildlog/repository.py",
         Replacement(
+            "        # A worktree origin can activate a conditional include in another scope.\n" +
             "        result = _git_config(common, \"--local\", \"--includes\", \"--null\", \"--get-all\", \"remote.origin.url\")\n" +
             "        if result.returncode == 1:\n" +
             "            return \"\"\n" +
             "        result.check_returncode()\n" +
             "        urls.append(result.stdout.split(\"\\0\", 1)[0])\n" +
-            "        fields = _mac_rewrites_without_worktree(common).split(\"\\0\")\n" +
-            "        scopes = (\"command\",)\n",
-            "        fields = _mac_rewrites_without_worktree(common).split(\"\\0\")\n" +
+            "        fields = _mac_rewrites_without_worktree(common).split(\"\\0\")\n",
+            "        rewrite_error: Exception | None = None\n" +
+            "        try:\n" +
+            "            fields = _mac_rewrites_without_worktree(common).split(\"\\0\")\n" +
+            "        except (OSError, ValueError, subprocess.SubprocessError) as error:\n" +
+            "            rewrite_error = error\n" +
+            "        # A worktree origin can activate a conditional include in another scope.\n" +
             "        result = _git_config(common, \"--local\", \"--includes\", \"--null\", \"--get-all\", \"remote.origin.url\")\n" +
             "        if result.returncode == 1:\n" +
             "            return \"\"\n" +
             "        result.check_returncode()\n" +
             "        urls.append(result.stdout.split(\"\\0\", 1)[0])\n" +
-            "        scopes = (\"command\",)\n",
+            "        if rewrite_error is not None:\n" +
+            "            raise rewrite_error\n",
         ),
     ),
     MoveSpec(
@@ -3739,7 +4871,25 @@ ROWS: tuple[MoveSpec, ...] = (
         "Atomic publication helper", 3,
         "scripts.lib.test_atomic_file.AtomicFileTests.test_new_file_mode_publishes_complete_private_text_and_preserves_existing_permissions",
         "scripts/lib/atomic_file.py",
-        CannotMove("The permission probe is a fallback in this step. The result is needed before setting the mode."),
+        Replacement(
+            "            if mode is not None:\n" +
+            "                temporary.chmod(mode)\n" +
+            "            elif path.exists():\n" +
+            "                temporary.chmod(path.stat().st_mode)\n" +
+            "            elif new_file_mode is not None:\n" +
+            "                temporary.chmod(new_file_mode)\n" +
+            "            else:\n" +
+            "                temporary.chmod(_default_permissions(path))\n",
+            "            default_mode = _default_permissions(path)\n" +
+            "            if mode is not None:\n" +
+            "                temporary.chmod(mode)\n" +
+            "            elif path.exists():\n" +
+            "                temporary.chmod(path.stat().st_mode)\n" +
+            "            elif new_file_mode is not None:\n" +
+            "                temporary.chmod(new_file_mode)\n" +
+            "            else:\n" +
+            "                temporary.chmod(default_mode)\n",
+        ),
     ),
     MoveSpec(
         "Atomic publication helper", 5,

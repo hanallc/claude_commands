@@ -22,7 +22,7 @@ SCRATCH_TOOL = (str(INSTALLED / "scripts/lib/py"), str(INSTALLED / "scripts/lib/
 LOG_LIMIT = 12 * 1024
 SINGLE_TEST = re.compile(rb"^Ran 1 test in ", re.MULTILINE)
 PASS = re.compile(rb"^OK\r?$", re.MULTILINE)
-FAIL = re.compile(rb"^FAILED \([^\n]+\)\r?$", re.MULTILINE)
+FAIL = re.compile(rb"^FAILED \(failures=[1-9][0-9]*\)\r?$", re.MULTILINE)
 CLEANUP = """\
 from pathlib import Path
 import sys
@@ -58,6 +58,7 @@ class MoveSpec:
     file: str
     change: Replacement | CannotMove
     other_tests: tuple[str, ...] = ()
+    extra_edits: tuple[tuple[str, Replacement], ...] = ()
 
 
 class Result(Enum):
@@ -123,18 +124,21 @@ def run_test(folder: Path, test: str, environment: dict[str, str]) -> Result:
     return Result.TEST_ERROR
 
 
-def apply_move(source: Path, original: bytes, change: Replacement) -> bool:
-    old = change.old.encode()
-    if original.count(old) != 1:
-        return False
-    updated = original.replace(old, change.new.encode(), 1)
-    try:
-        _ = compile(updated, str(source), "exec")
-    except SyntaxError as error:
-        print(f"{source.name}: {error}", flush=True)
-        return False
-    _ = source.write_bytes(updated)
-    return True
+def prepare_move(folder: Path, edits: Sequence[tuple[str, Replacement]],
+                 originals: dict[Path, bytes]) -> dict[Path, bytes]:
+    updated: dict[Path, bytes] = {}
+    for name, change in edits:
+        source = source_file(folder, name)
+        if source not in originals:
+            originals[source] = source.read_bytes()
+        original = updated.get(source, originals[source])
+        old = change.old.encode()
+        if original.count(old) != 1:
+            raise ValueError(f"{name}: the old text must occur once")
+        updated[source] = original.replace(old, change.new.encode(), 1)
+    for source, contents in updated.items():
+        _ = compile(contents, str(source), "exec")
+    return updated
 
 
 def source_file(folder: Path, name: str) -> Path:
@@ -178,25 +182,26 @@ def measure(folder: Path, rows: Sequence[MoveSpec]) -> int:
     baseline_green = sum(run_test(folder, test, environment) is Result.GREEN for test in tests)
     print(f"Baseline green {baseline_green}/{len(tests)}.", flush=True)
     if baseline_green == len(tests):
-        originals = {source: source.read_bytes() for source in
-                     dict.fromkeys(source_file(folder, row.file) for row in rows
-                                   if isinstance(row.change, Replacement))}
+        originals: dict[Path, bytes] = {}
         for row in rows:
             if isinstance(row.change, CannotMove):
                 continue
-            source = source_file(folder, row.file)
-            original = originals[source]
-            _ = source.write_bytes(original)
-            if not apply_move(source, original, row.change):
+            try:
+                updated = prepare_move(folder, ((row.file, row.change), *row.extra_edits), originals)
+            except (OSError, SyntaxError, ValueError) as error:
+                print(f"{row.entry_point} {row.row}: {error}", flush=True)
                 results[row] = Result.APPLY_FAILED
                 continue
             try:
+                for source, contents in updated.items():
+                    _ = source.write_bytes(contents)
                 result = run_test(folder, row.test, environment)
                 results[row] = Result.WEAK if result is Result.GREEN else result
             finally:
-                _ = source.write_bytes(original)
+                for source in updated:
+                    _ = source.write_bytes(originals[source])
     print_table(rows, results)
-    report_errors = {Result.APPLY_FAILED, Result.TIMEOUT, Result.TEST_ERROR}
+    report_errors = {Result.WEAK, Result.APPLY_FAILED, Result.TIMEOUT, Result.TEST_ERROR}
     return int(baseline_green != len(tests) or any(result in report_errors for result in results.values()))
 
 
