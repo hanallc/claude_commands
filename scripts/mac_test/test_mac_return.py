@@ -60,6 +60,7 @@ class MacReturnTests(OffloadCommandFixture):
         self.clear_events()
 
     def test_next_run_checks_and_releases_the_kept_claim_after_reboot(self) -> None:
+        self.environment["CLAUDE_CODE_SESSION_ID"] = "fixture-mac-return"
         kept = self.lose_mac_run()
         self.reboot_fixture_mac()
 

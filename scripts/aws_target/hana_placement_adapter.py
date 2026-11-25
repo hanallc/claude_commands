@@ -543,7 +543,7 @@ def _read_hana_target(target_name: str, transport: HanaControlTransport, workloa
         after_claims = placement.TemporaryExclusion('recovery')
     elif snapshot.state == box.Lifecycle.READY and not generation:
         after_claims = placement.TemporaryExclusion('starting')
-    elif snapshot.state == box.Lifecycle.IDLE_STOPPED:
+    elif snapshot.state == box.Lifecycle.IDLE_STOPPED and isinstance(before_block, placement.AllowedHost):
         preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),
             controller.settings_path, workload, controller.path)
         if isinstance(preview, hana_spend.PermitRefused):

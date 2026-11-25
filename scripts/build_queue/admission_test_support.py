@@ -1254,7 +1254,8 @@ def private_provider_evidence(fixture: AdmissionFixture, plan: service.TargetRea
             held.scope, record["claim_id"], record["episode"], record["attempt"])
         if supplies_holder:
             holder_claim = reference
-            if isinstance(eligibility, placement.AllowedHost) and row.holds_work and not row.gives_way:
+            if (isinstance(eligibility, placement.AllowedHost) and row.holds_work and not row.gives_way
+                    and not (row.recoverable and record.get("cleanup_pending", False))):
                 eligibility = placement.TemporaryExclusion("busy")
             if eligibility == placement.TemporaryExclusion("busy"):
                 diagnostic = placement.BusyProviderDiagnostic(key.target, record["what"], record["since"])
@@ -1408,6 +1409,9 @@ def caller_admission(test: unittest.TestCase, root: Path, environment: dict[str,
     _caller_services[str(fixture.socket_path)] = fixture
     test.addCleanup(_caller_services.pop, str(fixture.socket_path))
     fixture.clock.epoch = time.time()
+    hold_paths = {key: environment[key] for key in ("BUILD_HOLD_DIR", "BUILD_HOLD_RELEASE_DIR")
+                  if key in environment}
+    _ = cast(object, fixture.enter_context(mock.patch.dict(os.environ, hold_paths)))
     _ = environment.setdefault("LINT_CONFIG_READER", os.environ["LINT_CONFIG_READER"])
     if not records.owner_given(environment):
         # A child process with no owner says the fixture started it, so the queue never refuses it.

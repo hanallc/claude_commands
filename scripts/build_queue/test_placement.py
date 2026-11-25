@@ -1147,7 +1147,11 @@ class PlacementTests(unittest.TestCase):
                     records.HistoryPeakSizing(peak, records.FirstProgramPeak(peak), fixture.clock.now()))
                 request = replace(request, profile=profile, constraints=replace(request.constraints,
                     command=("gate.py", flag), candidates=(candidate,)))
-                availability = mock.Mock(return_value=placement.Available())
+                def for_mode(*, mode: SuiteMode) -> placement.Available | placement.Unavailable:
+                    return placement.Available() if mode.value == request.profile.step else placement.Unavailable(
+                        "the other gate mode is unavailable")
+
+                availability = mock.Mock(side_effect=for_mode)
                 provider = mock.Mock(spec=service.CloudGateProvider, availability=availability)
                 fixture.server.target_probe = fixture.server.read_provider_target
                 with (mock.patch.object(service, "scaler_provider", return_value=provider),
@@ -1156,7 +1160,8 @@ class PlacementTests(unittest.TestCase):
                     worker = fixture.target_worker(candidate.destination.target)
                     assert isinstance(worker, ManualTargetWorker)
                     _ = worker.probe_next()
-                    availability.assert_called_once_with(mode=mode)
+                    self.assertEqual(availability.call_args_list, [
+                        mock.call(mode=SuiteMode.GATE), mock.call(mode=SuiteMode.TARGETED)])
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
 
@@ -1189,13 +1194,11 @@ class PlacementTests(unittest.TestCase):
         class SingleReadWorker(service.TargetReadingWorker):
             @override
             def _read(self) -> None:
-                LauncherHangGuard("Request settlement evidence").event(self.requested)
-                with self.lock:
-                    if self.stopped.is_set():
-                        return
-                _ = self.probe_once()
-                reading.set()
+                LauncherHangGuard("Request settlement evidence").event(read_dispatch)
+                if not self.stopped.is_set():
+                    _ = self.probe_once()
 
+        read_dispatch = threading.Event()
         pending = placement.Pending("launch unknown")
         cases = [(pending, True, False, True, 1),
                  (placement.Settled(), True, False, True, 0),
@@ -1206,9 +1209,12 @@ class PlacementTests(unittest.TestCase):
         for result, supports_reconcile, report_during_read, expired, expected_calls in cases:
             with (self.subTest(result=result, supports_reconcile=supports_reconcile,
                                report_during_read=report_during_read, expired=expired),
-                  PlacementFixture(private_child_starts=True) as fixture):
+                  PlacementFixture(private_child_starts=True) as fixture,
+                  mock.patch.object(service, "TargetReadingWorker", SingleReadWorker)):
+                read_dispatch.clear()
+                _ = fixture.callback(read_dispatch.set)
                 request = mac_linux_and_natedev_request(fixture) if guest else scaler_gate_request(fixture)
-                key = publish_candidate(fixture, request).plan.key
+                _ = publish_candidate(fixture, request)
                 assignment = assignment_for(fixture, request)
                 scaler: tuple[aws_ledger.GateDispatchBinding, Path] | None = None
                 if guest:
@@ -1272,13 +1278,14 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(service, provider_name, return_value=provider),
                       mock.patch.object(aws_ledger.GateDispatchJournal, "settle", settle_scaler),
                       mock.patch.object(cloud_gate, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
-                      mock.patch.object(cloud_gate, "start_reconcile_service") as start_reconcile,
-                      mock.patch.object(service, "TargetReadingWorker", SingleReadWorker)):
+                      mock.patch.object(cloud_gate, "start_reconcile_service") as start_reconcile):
                     self.assertIsInstance(fixture.server.handle_request(wire.SettlementRequest(assignment))[0], wire.Ok)
                     if guest:
                         _ = fixture.run_pass()
-                    worker = fixture.server.target_workers[key]
+                    attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                    worker = fixture.server.dispatch_workers[attempt]
                     assert isinstance(worker, SingleReadWorker)
+                    read_dispatch.set()
                     if report_during_read:
                         try:
                             guard.event(reading)
@@ -1604,8 +1611,12 @@ class PlacementTests(unittest.TestCase):
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("no quota"))
             guest_only = replace(request, constraints=replace(request.constraints, candidates=request.constraints.candidates[1:2]))
             _ = publish_candidate(fixture, guest_only)
-            local_only = replace(request, constraints=replace(request.constraints, candidates=request.constraints.candidates[2:]))
-            _ = publish_candidate(fixture, local_only, placement.TemporaryExclusion("blocked"))
+            hold = fixture.root / "holders" / "fixture"
+            hold.parent.mkdir()
+            _ = hold.write_text(json.dumps({
+                "holder": "fixture", "since": "2026-10-31T12:00:00+00:00",
+                "for": "fixture hold", "release_eta": "unknown", "keep": [],
+            }))
             fixture.restart()
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("no quota"))
             _ = publish_candidate(fixture, guest_only)
@@ -1988,7 +1999,6 @@ class PlacementTests(unittest.TestCase):
             assert isinstance(decoded, wire.ViewReply)
             running, = (row for row in decoded.reading.view.running if row.assignment_host == native.destination.host)
             self.assertEqual(running.placement_candidates, (
-                placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("the guest is off")),
                 placement.CandidateEligibility(native.destination, ALLOWED_HOST),
                 placement.CandidateEligibility(local.destination,
                     placement.FixedExclusion("the target does not support this command"))))
@@ -2453,19 +2463,24 @@ class PlacementTests(unittest.TestCase):
     def test_a_pending_mac_start_keeps_its_place_without_overriding_a_local_hold(self) -> None:
         with PlacementFixture() as fixture:
             head = placement_request(fixture, since=fixture.clock.now() - 60)
-            local = replace(head, constraints=replace(head.constraints, candidates=(local_candidate(fixture),)))
-            _ = publish_candidate(fixture, local, placement.TemporaryExclusion("blocked"))
+            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+            hold = fixture.root / "holders" / "fixture"
+            hold.parent.mkdir()
+            _ = hold.write_text(json.dumps({
+                "holder": "fixture", "since": "2026-10-31T12:00:00+00:00",
+                "for": "fixture hold", "release_eta": "unknown",
+                "keep": [{"pid": later.owner.pid, "start_time": later.owner.start_time}],
+            }))
             _ = publish_candidate(fixture, head)
             head = replace(head, constraints=replace(head.constraints,
                 candidates=(*head.constraints.candidates, local_candidate(fixture))))
             _ = assignment_for(fixture, head)
 
-            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
             granted, = fixture.connect(later).replies()
             self.assertIsInstance(granted, wire.LocalPlacementGranted)
             self.assertEqual(set(fixture.caller_reservations()), {later.episode})
 
-            _ = publish_candidate(fixture, local)
+            hold.unlink()
             _ = fixture.run_pass()
             self.assertEqual(fixture.queue_pids(), [head.owner.pid])
 
@@ -3149,8 +3164,9 @@ class PlacementTests(unittest.TestCase):
             replacement, = fixture.server.handle_request(request)
             assert isinstance(replacement, wire.LocalPlacementGranted), replacement
             self.assertEqual(replacement.assignment.destination.target, "natedev")
-            self.assertEqual(fixture.server.wait_candidates(request.episode)[0],
-                placement.CandidateEligibility(guest.destination, placement.FixedExclusion(failure.reason)))
+            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+            self.assertEqual(saved.placement_candidates[0], placement.CandidateEligibility(
+                guest.destination, placement.FixedExclusion("the Mac Linux guest did not confirm a start")))
             self.assertEqual((replacement.assignment.episode, replacement.assignment.since), (guest.episode, guest.since))
             replacement_key = execution_identity.attempt_key(request.episode, replacement.assignment.attempt)
             self.assertNotEqual(replacement_key, attempt)
@@ -4364,10 +4380,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.assertNotEqual(fixture.server.target_reading_key(request, destination), before)
             starting = placement.TemporaryExclusion("starting")
             _ = fixture.server.publish_fixture_target(request, destination, starting)
-            reply_to = cast(Callable[[wire.PlacementRequest, placement.ResourceHolder], wire.Reply],
-                            getattr(fixture.server, "_placement_reply"))
-
-            reply = reply_to(request, placement.ResourceHolderUnknown())
+            reply, = fixture.server.handle_request(request)
 
             assert isinstance(reply, wire.PlacementWait)
             self.assertEqual([(notice.target, notice.reason) for notice in reply.retry_notices], [("fixture", "starting")])
@@ -4450,6 +4463,9 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
         with PlacementFixture() as fixture:
             settings, request = self.idle_hana(fixture)
             destination = request.constraints.candidates[0].destination
+            key = fixture.server.target_reading_key(request, destination)
+            plan = service.TargetReadingPlan(key, (build_targets.PlacementRepository(
+                Path(request.constraints.repository), destination.scope),))
             read_transport = target_config.read_execution_transport
 
             def edit_workload(target: target_config.SshTarget, *,
@@ -4462,9 +4478,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
 
             with (mock.patch.object(target_config, "read_execution_transport", side_effect=edit_workload) as read,
                   mock.patch.object(hana_spend.HanaSpending, "preview_start", return_value=hana_spend.StartAffordable(0))):
-                evidence = fixture.observe_target(request, destination)
-            assert isinstance(evidence, service.CheckedTarget), evidence
-            self.assertEqual(evidence.eligibility, ALLOWED_HOST)
+                observed = fixture.server.read_provider_target(plan)
+            evidence = observed.value
+            assert isinstance(evidence, build_targets.TargetReady), evidence
+            self.assertEqual(build_targets.check_placement_run(evidence, destination, request.constraints,
+                episode=request.episode, step=request.profile.step), ALLOWED_HOST)
+            self.assertNotEqual(fixture.server.target_reading_key(request, destination), key)
             read.assert_called_once()
             self.assertEqual(conf.read(settings).text("execution_transport"), "ssh")
 
@@ -4551,8 +4570,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 # An unattended reader counts an invalid switch as off; it does not recover the committed value.
                 _ = settings.write_text(good.replace("enabled=on", "enabled=broken"))
                 evidence = self.read_target(fixture, request)
-                assert isinstance(evidence, service.CheckedTarget), evidence
-                self.assertEqual(evidence.eligibility, placement.FixedExclusion("off"))
+                self.assertIsInstance(evidence, service.TargetIsOff)
                 self.assertEqual(start.call_count, 2)
 
     def test_linux_kinds_recovers_the_committed_command(self) -> None:
@@ -4644,7 +4662,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 check_healthy()
 
     def test_client_and_service_recover_the_same_linux_policy(self) -> None:
-        with PlacementFixture() as fixture, redirect_stderr(io.StringIO()) as warnings:
+        with PlacementFixture() as fixture, conf.report_key_changes(), redirect_stderr(io.StringIO()) as warnings:
             settings, request, _destination = self.target_settings_fixture(fixture)
             self.commit_settings(settings)
             _ = settings.write_text(settings.read_text().replace("kinds=check", "kinds=broken"))
@@ -4721,7 +4739,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.commit_settings(mac_settings)
             _ = mac_settings.write_text(mac_settings.read_text().replace(
                 "mirror_root=~/fixture-mirrors", "mirror_root=/outside"))
-            reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nrc=0\n", "")
+            reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nmirror_setup=0\tready\nrc=0\n", "")
             with mock.patch.object(offload.ProcessController, "capture", return_value=reply) as probe:
                 evidence = self.read_target(fixture, request)
             assert isinstance(evidence, service.CheckedTarget), evidence
@@ -4837,13 +4855,24 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                                for line in good.splitlines()) + "\n"
             _ = settings.write_text(broken)
             repository = eligibility.KnownRepository("hana")
-            with (mock.patch.object(eligibility, "repository_identity", return_value=repository),
+            fixture.server.target_probe = fixture.server.read_provider_target
+            with (mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker),
+                  mock.patch.object(eligibility, "repository_identity", return_value=repository),
                   mock.patch.object(eligibility, "read_failed_probe", return_value=eligibility.FailedProbe()),
+                  mock.patch.object(offload.ProcessController, "capture",
+                                    return_value=offload.CommandOutput(0, "", "")),
                   mock.patch.object(build_targets, "start_probe_recovery") as start):
-                evidence = self.read_target(fixture, request)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                worker = fixture.target_worker(destination.target)
+                assert isinstance(worker, ManualTargetWorker)
+                _ = worker.probe_next()
+                evidence = fixture.server.check_target(request, destination)
                 assert isinstance(evidence, service.CheckedTarget), evidence
                 self.assertEqual(evidence.eligibility, ALLOWED_HOST)
-                start.assert_called_once()
+                _ = fixture.run_pass()
+                self.assertEqual(assignment_for(fixture, request).destination, destination)
+                start.assert_called_once_with(target_config.SshTarget(destination.target, "linux", settings),
+                                              Path(request.constraints.repository), request.constraints.package, "check")
 
             _ = settings.write_text(good)
             args = build_targets.CliArguments()
@@ -4884,9 +4913,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 request = replace(request, profile=replace(request.profile, step=step), constraints=replace(
                     request.constraints, repository=str(repository), command_kind=sent,
                     candidates=(placement.PlacementCandidate(destination),)))
-                reachable = offload.CommandOutput(0, "", "")
-                with (mock.patch.object(offload.ProcessController, "capture", return_value=reachable),
-                      mock.patch.object(mac_test, "free_now", return_value="free")):
+                reachable = offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
+                with mock.patch.object(offload.ProcessController, "capture", return_value=reachable):
                     evidence = fixture.observe_target(request, destination)
                 admitted = isinstance(sent, placement.CommandKindNotSent) and step == "nextest" or (
                     sent in placement.MAC_RUN_KINDS and platform == "macos")
@@ -4921,16 +4949,19 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             repository = fixture.root / "hana"
             (repository / ".git").mkdir(parents=True)
             _ = (fixture.root / "build_targets.conf").write_text(
-                "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n")
+                "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
+                + UNREACHABLE_WAIT_FIXTURE)
             _ = write_config_fixture(fixture.root / "box.conf",
                 "offload=on\nhost=fixture-box\nkinds=test,lint,check,doc,build\n", template="mac_test")
             request = placement_request(fixture)
             destination = placement.PlacementDestination("ssh", "box", "fixture-box", RepositoryScope("hana"))
             request = replace(request, constraints=replace(request.constraints, repository=str(repository),
                 command_kind="install", candidates=(placement.PlacementCandidate(destination),)))
-            with mock.patch.object(mac_test, "free_now", return_value="busy"):
+            reachable = offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
+            with (mock.patch.object(offload.ProcessController, "capture", return_value=reachable),
+                  mock.patch.object(mac_test, "claim_capacity", return_value="busy")):
                 evidence = fixture.observe_target(request, destination)
-            assert isinstance(evidence, service.CheckedTarget)
+            assert isinstance(evidence, service.CheckedTarget), evidence
             self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("busy"))
 
     def test_an_episode_keeps_its_first_constraints_across_a_land_a_busy_target_and_a_restart(self) -> None:
@@ -5625,8 +5656,12 @@ class NatedevOnlyHoldTests(unittest.TestCase):
     def test_a_natedev_build_hold_never_keeps_a_free_mac_from_a_run_that_allows_it(self) -> None:
         with PlacementFixture() as fixture:
             def hold_natedev(request: wire.PlacementRequest) -> wire.PlacementRequest:
-                # The local candidate is first, so this is the natedev build hold reading.
-                _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
+                hold = fixture.root / "holders" / "fixture"
+                hold.parent.mkdir()
+                _ = hold.write_text(json.dumps({
+                    "holder": "fixture", "since": "2026-10-31T12:00:00+00:00",
+                    "for": "fixture hold", "release_eta": "unknown", "keep": [],
+                }))
                 return request
 
             cause = self.mac_takes_the_run_after_a_natedev_wait(fixture, hold_natedev)

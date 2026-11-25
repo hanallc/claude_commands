@@ -1254,18 +1254,18 @@ class OffloadCommandTests(OffloadCommandFixture):
     def test_configuration_declines_before_claiming(self) -> None:
         self.config["offload"] = "off"
         self.sync_config()
-        self.assert_declined(self.command(), "off")
+        self.assert_declined(self.command(assigned_adapter=True), "off")
         self.assertEqual(self.events(), [])
 
         self.config["offload"] = "on"
         _ = self.config.pop("linux_only.hana")
         self.sync_config()
-        self.assert_declined(self.command(), "repo")
+        self.assert_declined(self.command(assigned_adapter=True), "repo")
         self.assertEqual(self.events(), [])
 
         self.config["linux_only.hana"] = "hana,platform_only"
         self.sync_config()
-        self.assert_declined(self.command(), "linux_only")
+        self.assert_declined(self.command(assigned_adapter=True), "linux_only")
         self.assertEqual(self.events(), [])
 
     def test_directory_outside_git_declines_as_unknown_repository(self) -> None:

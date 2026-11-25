@@ -2774,7 +2774,7 @@ class RepositoryClaimReading:
     version_declined: bool
 
 
-def read_repository_claims(paths: StatePaths, scope: ClaimScope, repository_name: str, *,
+def read_repository_claims(scope: ClaimScope, repository_name: str, *,
                            target: str, now: float, strict: bool = False) -> RepositoryClaimReading:
     """Read the mirror timer and version state for one repository."""
     from scripts.mac_test import eligibility
@@ -2782,7 +2782,7 @@ def read_repository_claims(paths: StatePaths, scope: ClaimScope, repository_name
     directory = eligibility.ssh_target_state_directory(target)
     busy = (eligibility.read_mirror_busy(now, repository_name, target, strict=strict, directory=directory)
             if repository_name else eligibility.NO_BACKOFF)
-    declined = bool(repository_name and paths.platform == "linux"
+    declined = bool(repository_name
                     and eligibility.linux_version_decline_path(target, repository_name, directory=directory).exists())
     return RepositoryClaimReading(scope, busy, declined)
 
@@ -2871,7 +2871,7 @@ def free_now(
         snapshot = read_claim_snapshot(paths)
         if claims_block_session(snapshot.block, session):
             return "blocked"
-        reading = read_repository_claims(paths, scope, name, target=target, now=now)
+        reading = read_repository_claims(scope, name, target=target, now=now)
     except (OSError, StateReadError, ConfigError):
         return "state"
     answer = claim_capacity(snapshot, reading, session, kind=mac_kind, copy=copy)

@@ -948,6 +948,7 @@ def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: 
                           request_disk_recovery: RequestMacDiskRecovery | ReadDiskWithoutSweep = READ_DISK_WITHOUT_SWEEP,
                           claim_snapshots: MutableMapping[Path, mac_test.ClaimSnapshot] | ReadClaimSnapshot = READ_CLAIM_SNAPSHOT,
                           recover_mac_backoff: bool = False,
+                          transport: hana_placement.ExecutionTransport | None = None,
                           ) -> TargetReading:
     """Read one target and its repository places."""
     from scripts.aws_target import hana_placement
@@ -963,7 +964,8 @@ def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: 
             if not eligibility.mac_linux_enabled(registry):
                 return TargetOff(now)
         elif isinstance(target, SshTarget):
-            transport = target_config.read_execution_transport(target, configuration=settings)
+            if transport is None:
+                transport = target_config.read_execution_transport(target, configuration=settings)
             if isinstance(transport, (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
                 hana = hana_placement.read_placement_target(target, transport, settings)
                 if isinstance(hana, hana_placement.HanaTargetOff):
@@ -1041,7 +1043,7 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
         if key in readings:
             continue
         scope = key.scope
-        claims = mac_test.read_repository_claims(paths, scope, key.mirror_name, target=name, now=now, strict=True)
+        claims = mac_test.read_repository_claims(scope, key.mirror_name, target=name, now=now, strict=True)
         if platform == "macos" and not guest and isinstance(identity, eligibility.KnownRepository):
             setup_mirrors.add(identity.legacy_mirror_name)
         if scope not in pools:

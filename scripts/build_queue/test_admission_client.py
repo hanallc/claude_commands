@@ -1030,6 +1030,7 @@ class ClientTests(unittest.TestCase):
             _ = (fixture.root / "build_targets.conf").write_text(
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+            fixture.hold_starts()
             request = fixture.request(step="check")
 
             arguments = ["place-step", "--once", "--wait-events", "--kind", "final",

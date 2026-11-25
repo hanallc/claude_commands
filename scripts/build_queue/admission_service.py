@@ -51,7 +51,7 @@ from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
 from scripts.build_queue import person_actions, queue_snapshot
 from scripts.build_targets import target_config
-from scripts.build_targets.execution_transport import ExecutionTransport, HanaGpuNextestTransport
+from scripts.build_targets.execution_transport import ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
@@ -1309,10 +1309,18 @@ class ScalerPlacementReading:
 
 
 @dataclass(frozen=True)
+class LinuxProbeRecovery:
+    repository: Path
+    package: str
+    kind: build_targets.StepKind
+
+
+@dataclass(frozen=True)
 class TargetReadingPlan:
     key: placement.TargetReadingKey
     repositories: tuple[build_targets.PlacementRepository, ...]
     claim_snapshots: dict[Path, mac_test.ClaimSnapshot] = field(default_factory=dict, compare=False, repr=False)
+    recovery: LinuxProbeRecovery | None = None
 
 
 @dataclass(frozen=True)
@@ -2136,7 +2144,7 @@ class AdmissionServer:
         self.reading_groups: dict[placement.TargetReadingKey | MacClaimReadingGroup, TargetReadingWorker] = {}
         self.dispatch_workers: dict[str, TargetReadingWorker] = {}
         self.mac_recovery_lock: threading.Lock = threading.Lock()
-        self.mac_recovery_retry_at: dict[str, float] = {}
+        self.probe_recovery_retry_at: dict[str, float] = {}
         self.mac_disk_recoveries: dict[str, offload.MacDiskShort] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
         self.spacing: records.StartSpacing = records.ReadyToStart()
@@ -3518,7 +3526,7 @@ class AdmissionServer:
         token = _PASS_PROVIDER_CONFIGURATION.set(ProviderConfiguration())
         placement_pass = _PASS_PLACEMENT.set(PlacementPass())
         try:
-            with target_config.command_configuration():
+            with target_config.command_configuration(), conf.report_key_changes():
                 result = self._pass(configuration)
                 self._answer_parked_placements()
                 return result
@@ -4074,7 +4082,7 @@ class AdmissionServer:
         waits: dict[str, PublishedPlacementReply] = {}
         for episode, request in self.placement_requests.items():
             digest = self.placement_request_digests.get(episode)
-            if digest is None or not self._placement_waiting(request) or self._needs_mac_linux_state(request):
+            if digest is None or not self._placement_waiting(request):
                 continue
             reply = self._placement_reply(request)
             if isinstance(reply, (wire.PlacementWait, wire.DispatchStatus)):
@@ -4499,6 +4507,7 @@ class AdmissionServer:
 
         active = self.current_assignments.keys()
         plans: dict[placement.TargetReadingKey, set[PlacementRepository]] = {}
+        recoveries: dict[placement.TargetReadingKey, LinuxProbeRecovery] = {}
         snapshots = _PASS_PLACEMENT.get().readings
         for request in self.placement_requests.values():
             if request.episode not in active and not self._placement_waiting(request):
@@ -4524,9 +4533,14 @@ class AdmissionServer:
                         continue
                 root = Path(request.constraints.repository)
                 plans.setdefault(key, set()).add(PlacementRepository(root, destination.scope))
+                if (key not in recoveries and key.provider == "ssh" and key.target != "mac-linux"
+                        and isinstance(candidate.eligibility, placement.AllowedHost)
+                        and not isinstance(selection, placement.PinnedHost)
+                        and (recovery := self._probe_recovery_request(request, root)) is not None):
+                    recoveries[key] = recovery
         grouped: dict[TargetReadingWorker, list[TargetReadingPlan]] = {}
         for key, repositories in plans.items():
-            plan = TargetReadingPlan(key, tuple(sorted(repositories, key=repr)))
+            plan = TargetReadingPlan(key, tuple(sorted(repositories, key=repr)), recovery=recoveries.get(key))
             worker = self._target_worker(key)
             grouped.setdefault(worker, []).append(plan)
         for worker, target_plans in grouped.items():
@@ -4585,13 +4599,18 @@ class AdmissionServer:
                 return TargetObservation(plan, started, MissingTargetReading("target settings changed"))
             recover = key.provider == "mac" and self._begin_mac_backoff_probe(key.target)
             try:
+                transport = (configuration.transport(target)
+                             if isinstance(target, target_config.SshTarget) and key.target != "mac-linux" else None)
+                if (plan.recovery is not None and isinstance(target, target_config.SshTarget)
+                        and target.platform == "linux" and isinstance(transport, SshCommandTransport)):
+                    self._recover_linux_probe(target, plan.recovery)
                 reading = build_targets.read_placement_target(target, key.host, settings, plan.repositories,
                     registry=registry, request_disk_recovery=self._request_mac_disk_recovery,
-                    recover_mac_backoff=recover, claim_snapshots=plan.claim_snapshots)
+                    recover_mac_backoff=recover, claim_snapshots=plan.claim_snapshots, transport=transport)
             finally:
                 if recover:
                     with self.mac_recovery_lock:
-                        self.mac_recovery_retry_at[key.target] = self.clock.monotonic() + self._waiting_pass_interval()
+                        self.probe_recovery_retry_at[key.target] = self.clock.monotonic() + self._waiting_pass_interval()
             return TargetObservation(plan, started, reading)
 
     def check_local_target(self, request: wire.PlacementRequest) -> CheckedTarget:
@@ -4698,7 +4717,8 @@ class AdmissionServer:
                 configuration = _provider_configuration()
                 target = configuration.target(destination.target, key.settings)
                 if isinstance(target, target_config.SshTarget):
-                    transport = configuration.transport(target)
+                    with conf.report_key_changes():
+                        transport = configuration.transport(target)
                     if isinstance(transport, hana_placement.HanaControlTransport):
                         memory = self._hana_memory_eligibility(request, configuration.read(transport.settings))
                         if isinstance(memory, placement.TemporaryExclusion):
@@ -4763,10 +4783,37 @@ class AdmissionServer:
         if not isinstance(eligibility.read_backoff(time.time(), target), eligibility.ActiveBackoff):
             return False
         with self.mac_recovery_lock:
-            if self.clock.monotonic() < self.mac_recovery_retry_at.get(target, 0):
+            if self.clock.monotonic() < self.probe_recovery_retry_at.get(target, 0):
                 return False
-            self.mac_recovery_retry_at[target] = float("inf")
+            self.probe_recovery_retry_at[target] = float("inf")
             return True
+
+    @staticmethod
+    def _probe_recovery_request(request: wire.PlacementRequest, root: Path) -> LinuxProbeRecovery | None:
+        from scripts.mac_test import eligibility
+
+        kind = request.constraints.command_kind
+        if isinstance(kind, placement.CommandKindNotSent):
+            kind = cast(placement.CommandKind, eligibility.recorded_step_kind(request.profile.step))
+        if kind not in ("check", "lint", "doc", "test", "build", "example", "final"):
+            return None
+        return LinuxProbeRecovery(root, request.constraints.package, kind)
+
+    def _recover_linux_probe(self, target: target_config.SshTarget, recovery: LinuxProbeRecovery) -> None:
+        from scripts.build_targets import build_targets
+        from scripts.mac_test import eligibility
+
+        if not isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
+            return
+        with self.mac_recovery_lock:
+            now = self.clock.monotonic()
+            if self.closed or now < self.probe_recovery_retry_at.get(target.name, 0):
+                return
+            self.probe_recovery_retry_at[target.name] = now + self._waiting_pass_interval()
+        try:
+            build_targets.start_probe_recovery(target, recovery.repository, recovery.package, recovery.kind)
+        except (OSError, ValueError) as error:
+            print(f"memory admission: Cannot start recovery for {target.name}: {error}", file=sys.stderr)
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest) -> MacDiskRecoveryState:
         """Read the recovery state and start a sweep if requested."""
@@ -5204,6 +5251,8 @@ class AdmissionServer:
                 continue
             evidence = self._checked_target(request, destination)
             if isinstance(evidence, TargetIsOff):
+                if isinstance(selection, placement.MacOnlyHost) and destination.target == "mac":
+                    result.append(placement.CandidateEligibility(destination, placement.TemporaryExclusion("off")))
                 if isinstance(selection, placement.PinnedHost) and selection.target == destination.target:
                     result.append(placement.CandidateEligibility(destination, placement.pinned_target_off(destination.target)))
                 continue
@@ -5559,9 +5608,11 @@ class AdmissionServer:
                 delayed[target] = placement.ProviderRetryNotice(target, attempt.state.reason,
                     attempt.retry.deadline - report.received_at)
         retry_notices = tuple(delayed.values())
+        saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
+        candidates = saved.placement_candidates if saved is not None else self._placement_match(request).candidates
         stale_hana = (any(isinstance(candidate.eligibility, placement.FixedExclusion)
                           and candidate.eligibility.reason == placement.HANA_IMAGE_STALE
-                          for candidate in self._placement_match(request).candidates)
+                          for candidate in candidates)
                       and not any(attempt.assignment.episode == request.episode
                                   and attempt.retry == placement.DoNotRetry(placement.HANA_IMAGE_STALE)
                                   for attempt in self.assignments.values()))
@@ -5591,7 +5642,6 @@ class AdmissionServer:
             return wire.PlacementWait(request.episode, request.since, position,
                 self._placement_match(request).candidates, provider_diagnostics=diagnostics,
                 mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
-        saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
             state = self._assignment_state(saved)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
@@ -5675,8 +5725,6 @@ class AdmissionServer:
             if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired | records.RunLimitWait):
                 return wire.PlacementWait(request.episode, request.since, position, candidates,
                     wait, diagnostics, disk_exclusions, retry_notices)
-        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates):
-            return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
             and candidate.eligibility.reason in ("blocked", "busy", "starting")]
@@ -5684,7 +5732,8 @@ class AdmissionServer:
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
             for candidate in candidates)
-        if blocked and (blocked[0].destination.provider == "local" or not local_possible):
+        needs_evidence = any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates)
+        if blocked and (blocked[0].destination.provider == "local" or not (local_possible or needs_evidence)):
             candidate = blocked[0]
             if candidate.destination.provider == "local":
                 holder = self._placement_match(request).local_holder
@@ -5695,7 +5744,7 @@ class AdmissionServer:
             assert isinstance(candidate.eligibility, placement.TemporaryExclusion)
             return wire.PlacementWait(request.episode, request.since, position, candidates,
                 wire.PlacementResourceWait(candidate.destination.target, candidate.eligibility.reason, holder), diagnostics, disk_exclusions, retry_notices)
-        if isinstance(wait, wire.Wait):
+        if isinstance(wait, wire.Wait) and not needs_evidence:
             return wire.PlacementWait(request.episode, request.since, position,
                 candidates, wait, diagnostics, disk_exclusions, retry_notices)
         return wire.PlacementWait(request.episode, request.since, position,
@@ -6039,6 +6088,10 @@ class AdmissionServer:
         worker = self.dispatch_workers.pop(key, None)
         if worker is not None:
             worker.forget_dispatch(key)
+            if worker not in self.dispatch_workers.values():
+                planned = {plan.key for plan in worker.plans}
+                self.target_workers = {target: reader for target, reader in self.target_workers.items()
+                                       if reader is not worker or target in planned}
         if current and request is not None and self._placement_waiting(request):
             self._save_place(request, self._placement_row(request))
         if persist_change:
@@ -6375,6 +6428,7 @@ class AdmissionServer:
                 if self.prerequisites.get(request.episode) == request.prerequisite:
                     return [wire.Ok()]
                 self.prerequisites[request.episode] = request.prerequisite
+                self._schedule_pass()
             else:
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
@@ -6412,6 +6466,7 @@ class AdmissionServer:
             if (isinstance(self.pending_configuration, NoPass)
                     and request.episode not in self.current_assignments
                     and request.episode not in self.reservations
+                    and not self._needs_mac_linux_state(request)
                     and isinstance(self.published, PublishedReplies)
                     and (published := self.published.placement_replies.get(request.episode)) is not None
                     and published.input_event_count == self.input_event_count
