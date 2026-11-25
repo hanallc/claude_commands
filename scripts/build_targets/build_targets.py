@@ -908,8 +908,6 @@ class SshTargetReading:
     battery: offload.HostBattery
     repository_keys: Mapping[PlacementRepository, SshRepositoryKey] = field(
         default_factory=dict[PlacementRepository, SshRepositoryKey])
-    guest_keys_by_git_dir: Mapping[str, SshRepositoryKey | None] = field(
-        default_factory=dict[str, SshRepositoryKey | None], kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -983,21 +981,15 @@ def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: 
         return TargetUnavailable(now, f"state unreadable: {error}")
 
 
-def _legacy_guest_scope(scope: claim_state.ClaimScope) -> bool:
-    return isinstance(scope, claim_state.RepositoryScope) and not scope.key
-
-
 def _mac_repository_key(scope: claim_state.ClaimScope) -> SshRepositoryKey:
     return SshRepositoryKey(scope, scope.name if isinstance(scope, claim_state.RepositoryScope) else "")
 
 
-def ssh_repository_facts(paths: claim_state.StatePaths, kind: mac_test.MacClaimKind,
+def ssh_repository_facts(paths: claim_state.StatePaths,
                          entry: PlacementRepository) -> tuple[SshRepositoryKey, eligibility.RepositoryIdentity]:
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import eligibility
 
     scope = entry.scope
-    if kind is mac_test.MacClaimKind.GUEST and _legacy_guest_scope(scope):
-        scope = claim_state.target_claim_scope(paths, str(entry.root))
     if paths.platform == "macos":
         mac_identity = (eligibility.KnownRepository(scope.name, scope.key)
                         if isinstance(scope, claim_state.RepositoryScope) else eligibility.UNKNOWN_REPOSITORY)
@@ -1013,7 +1005,7 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
                         recover_mac_backoff: bool,
                         ) -> TargetReady | TargetUnavailable:
     from scripts.build_targets import mac_linux
-    from scripts.buildlog import repository, store
+    from scripts.buildlog import store
     from scripts.build_queue import placement
     from scripts.mac_test import eligibility, mac_test, offload
 
@@ -1040,17 +1032,13 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
     pools: dict[claim_state.ClaimScope, RepositoryPlaces] = {}
     setup_mirrors: set[eligibility.LegacyMirrorName] = set()
     repository_keys: dict[PlacementRepository, SshRepositoryKey] = {}
-    guest_keys_by_git_dir: dict[str, SshRepositoryKey | None] = {}
     for entry in repositories:
-        key, identity = ssh_repository_facts(paths, kind, entry)
-        repository_keys[entry] = key
-        scope = key.scope
-        if guest and isinstance(scope, claim_state.RepositoryScope) and scope.key:
-            common = repository.git_common_dir(str(entry.root))
-            if common is not None and guest_keys_by_git_dir.setdefault(common, key) != key:
-                guest_keys_by_git_dir[common] = None
+        key, identity = ssh_repository_facts(paths, entry)
+        if platform != "macos":
+            repository_keys[entry] = key
         if key in readings:
             continue
+        scope = key.scope
         claims = mac_test.read_repository_claims(paths, scope, key.mirror_name, target=name, now=now, strict=True)
         if platform == "macos" and not guest and isinstance(identity, eligibility.KnownRepository):
             setup_mirrors.add(identity.legacy_mirror_name)
@@ -1152,8 +1140,7 @@ def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: co
             execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
                 host, record.get("instance_generation", ""), process.pid, process.start_time))
         executions.append((reference, execution))
-    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery, repository_keys,
-                                guest_keys_by_git_dir=guest_keys_by_git_dir)
+    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery, repository_keys)
     return TargetReady(now, host, {}, provider, tuple(adopted), tuple(cleanup), tuple(executions),
                        holder=holder, provider_diagnostic=diagnostic)
 
@@ -1175,19 +1162,14 @@ def placement_run_generation(reading: TargetReady, command: tuple[str, ...]) -> 
     return reading.generation
 
 
-def _placement_repository_key(provider: SshTargetReading, entry: PlacementRepository) -> SshRepositoryKey | None:
+def _placement_repository_key(provider: SshTargetReading, entry: PlacementRepository) -> SshRepositoryKey:
     from scripts.buildlog import repository
-    from scripts.mac_test import mac_test
 
+    if provider.snapshot.paths.platform == "macos":
+        return _mac_repository_key(entry.scope)
     observed = provider.repository_keys.get(entry)
     if observed is not None:
         return observed
-    if provider.snapshot.paths.platform == "macos":
-        if provider.kind is mac_test.MacClaimKind.GUEST and _legacy_guest_scope(entry.scope):
-            # Linked worktrees share the Git directory that identifies the saved repository key.
-            common = repository.git_common_dir(str(entry.root))
-            return provider.guest_keys_by_git_dir.get(common) if common is not None else None
-        return _mac_repository_key(entry.scope)
     return SshRepositoryKey(entry.scope, repository.repo_name(str(entry.root)) or "")
 
 
@@ -1196,8 +1178,7 @@ def placement_place(reading: TargetReady, entry: PlacementRepository) -> Reposit
     if not isinstance(provider, SshTargetReading):
         return next(iter(reading.places.values()), None)
     if provider.repositories:
-        key = _placement_repository_key(provider, entry)
-        facts = provider.repositories.get(key) if key is not None else None
+        facts = provider.repositories.get(_placement_repository_key(provider, entry))
         return facts.place if facts is not None else None
     return reading.places.get(entry)
 
@@ -1224,8 +1205,7 @@ def check_placement_run(reading: TargetReading, destination: placement.Placement
         return hana_placement.check_placement_run(reading.provider, destination, constraints, episode=episode, step=step)
 
     provider = reading.provider
-    key = _placement_repository_key(provider, entry)
-    facts = provider.repositories.get(key) if key is not None else None
+    facts = provider.repositories.get(_placement_repository_key(provider, entry))
     if provider.target.name != destination.target or facts is None:
         return placement.EvidenceNeeded("repository place was not read")
     bypass = False

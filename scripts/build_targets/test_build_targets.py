@@ -995,9 +995,8 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         other.mkdir()
         key = "https://fixture.invalid/hana"
         scope = claim_state.RepositoryScope("hana", key)
-        guest_scope = claim_state.RepositoryScope("claude")
-        first = build_targets.PlacementRepository(self.root, guest_scope)
-        second = build_targets.PlacementRepository(other, guest_scope)
+        first = build_targets.PlacementRepository(self.root, scope)
+        second = build_targets.PlacementRepository(other, claim_state.RepositoryScope("other", key))
         native_place = build_targets.PlacementRepository(self.root, scope)
         guest = target_config.SshTarget("mac-linux", "linux", self.root / "mac_linux.conf")
         native = target_config.SshTarget("mac", "macos", self.settings)
@@ -1009,9 +1008,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         snapshots: dict[Path, mac_test.ClaimSnapshot] = {}
         settings = conf.read(self.settings)
         registry = conf.read("build_targets")
-        mirrors = {str(self.root): fixture_mac_mirror(self.root, "hana", key),
-                   str(other): fixture_mac_mirror(other, "other", key)}
-        with (mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__),
+        with (mock.patch.object(claim_state, "mac_repository_identity") as resolve,
               mock.patch.object(mac_test, "read_claims", wraps=mac_test.read_claims) as claims,
               mock.patch.object(offload, "probe_mac_host", return_value=native_probe),
               mock.patch.object(mac_linux, "read_settings"),
@@ -1022,26 +1019,26 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                                                          registry=registry, claim_snapshots=snapshots)
         claims.assert_called_once()
         probe_guest.assert_called_once()
+        resolve.assert_not_called()
         assert isinstance(mac, build_targets.TargetReady), mac
         assert isinstance(linux, build_targets.TargetReady), linux
-        with mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__):
-            first_place = build_targets.placement_place(linux, first)
-            second_place = build_targets.placement_place(linux, second)
+        first_place = build_targets.placement_place(linux, first)
+        second_place = build_targets.placement_place(linux, second)
         assert first_place is not None and second_place is not None
         self.assertEqual(build_targets.placement_place(mac, native_place), first_place)
         self.assertTrue(first_place.pool.overlaps(second_place.pool))
         self.assertEqual(first_place.limit, 1)
 
-        destination = placement.PlacementDestination("ssh", "mac-linux", "test-guest", guest_scope, 1)
+        destination = placement.PlacementDestination("ssh", "mac-linux", "test-guest", scope, 1)
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("fixture"),
             ("cargo", "nextest", "run"), str(self.root), "portable", NoOwningSession(),
             (placement.PlacementCandidate(destination),), command_kind="test")
         check = build_targets.check_placement_run
-        with mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__):
-            self.assertEqual(check(linux, destination, constraints, episode="first", step="nextest"),
-                             placement.TemporaryExclusion("busy"))
-            self.assertEqual(check(linux, destination, replace(constraints, repository=str(other)),
-                                   episode="second", step="nextest"), placement.AllowedHost())
+        self.assertEqual(check(linux, destination, constraints, episode="first", step="nextest"),
+                         placement.TemporaryExclusion("busy"))
+        self.assertEqual(check(linux, replace(destination, scope=second.scope),
+                               replace(constraints, repository=str(other)), episode="second", step="nextest"),
+                         placement.AllowedHost())
 
     def kind_output(self, kind: str, package: str = "", free_gib: float = 60) -> str:
         output = io.StringIO()

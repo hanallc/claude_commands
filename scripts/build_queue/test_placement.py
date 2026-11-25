@@ -5222,7 +5222,7 @@ class OpenPlacesTests(unittest.TestCase):
         paths = claim_state.StatePaths(self.fixture.root / "mac-claims")
         repositories: dict[build_targets.SshRepositoryKey, build_targets.SshRepositoryReading] = {}
         for entry in plan.repositories:
-            key, identity = build_targets.ssh_repository_facts(paths, mac_test.MacClaimKind.MIRROR, entry)
+            key, identity = build_targets.ssh_repository_facts(paths, entry)
             repositories[key] = build_targets.SshRepositoryReading(
                 mac_test.RepositoryClaimReading(entry.scope,
                     eligibility.ActiveBackoff() if entry.root in self.busy_mirrors else eligibility.NO_BACKOFF, False),
@@ -5299,8 +5299,13 @@ class OpenPlacesTests(unittest.TestCase):
 
     def test_guest_assignment_debits_the_native_repository_pool(self) -> None:
         guest = self.request(mac_linux_candidate(), age=60)
-        native = self.request(self.native(), age=30)
-        _ = self.queue(guest)
+        key = "https://fixture.invalid/claude"
+        candidate = self.native()
+        native = self.request(replace(candidate, destination=replace(
+            candidate.destination, scope=RepositoryScope("claude", key))), age=30)
+        identity = claim_state.ResolvedMacMirror(key, "claude", "claude.json", "claude", str(self.fixture.root))
+        with mock.patch.object(claim_state, "mac_repository_identity", return_value=identity):
+            _ = self.queue(guest)
         _ = self.queue(native)
         self.probes.update({"mac-linux": True, "mac": True})
         self.read_places()
@@ -5309,6 +5314,8 @@ class OpenPlacesTests(unittest.TestCase):
 
     def test_the_guest_has_one_place_across_repositories(self) -> None:
         guest = mac_linux_candidate()
+        guest = replace(guest, destination=replace(
+            guest.destination, scope=RepositoryScope("claude", "https://fixture.invalid/claude")))
         first = self.request(guest, age=60)
         other_scope = RepositoryScope("other", "https://fixture.invalid/other")
         other_guest = replace(guest, destination=replace(guest.destination, scope=other_scope))
@@ -5377,15 +5384,25 @@ class OpenPlacesTests(unittest.TestCase):
         keyless = mac_linux_candidate()
         older = self.request(keyless, age=60)
         older = replace(older, constraints=replace(older.constraints, repository=str(checkout)))
-        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands:
+        run_pass = self.fixture.server.run_pass
+        with (mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands,
+              mock.patch.object(self.fixture.server, "run_pass") as admission_pass):
+            def check_pass() -> gate.PassResult | gate.UnusableAdmissionConfiguration:
+                before = len(commands.call_args_list)
+                result = run_pass()
+                git_commands = [call for call in commands.call_args_list[before:]
+                                if cast(Sequence[str], call.args[0])[0] == "git"]
+                self.assertEqual(git_commands, [])
+                return result
+
+            admission_pass.side_effect = check_pass
             reply, = self.fixture.server.handle_request(older)
-        git_commands = [call for call in commands.call_args_list if cast(Sequence[str], call.args[0])[0] == "git"]
-        self.assertEqual(git_commands, [])
+        admission_pass.assert_called_once()
         assert isinstance(reply, wire.Assignment), reply
         self.assertEqual(reply.assignment.destination, keyless.destination)
         self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
 
-    def test_guest_waiters_resolve_each_checkout_once_per_pass(self) -> None:
+    def test_guest_waiters_resolve_at_intake_and_reuse_their_scopes(self) -> None:
         self.apply_mirror_filter = True
         self.fixture.server.target_probe = self.fixture.server.read_provider_target
         guest = mac_linux_candidate()
@@ -5399,21 +5416,100 @@ class OpenPlacesTests(unittest.TestCase):
         requests = (first, second,
                     replace(third, constraints=replace(third.constraints, repository=str(second_root))),
                     replace(fourth, constraints=replace(fourth.constraints, repository=str(second_root))))
-        for request in requests:
-            _ = self.queue(request)
         mirrors = {str(root): claim_state.ResolvedMacMirror(
             f"https://fixture.invalid/{name}", name, f"{name}.json", name, str(root))
             for root, name in ((first_root, "first"), (second_root, "second"))}
         with (mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__) as origin,
               mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain())):
+            for request in requests:
+                _ = self.queue(request)
+            self.assertCountEqual(origin.call_args_list,
+                                  [mock.call(request.constraints.repository) for request in requests])
+            origin.reset_mock()
+            self.fixture.restart()
+            self.fixture.server.target_probe = self.fixture.server.read_provider_target
+            _ = self.fixture.run_pass()
             worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(requests[0], guest.destination)]
             assert isinstance(worker, ManualTargetWorker)
             _ = worker.probe_next()
-            self.assertCountEqual(origin.call_args_list, [mock.call(str(first_root)), mock.call(str(second_root))])
-            origin.reset_mock()
             _ = self.fixture.run_pass()
+            self.assertEqual(assignment_for(self.fixture, requests[0]).destination, guest.destination)
         origin.assert_not_called()
-        self.assertEqual(assignment_for(self.fixture, requests[0]).destination, guest.destination)
+        self.assertEqual(set(self.fixture.server.current_assignments), {requests[0].episode})
+
+    def test_unresolved_guest_repository_scope_survives_restart(self) -> None:
+        guest = mac_linux_candidate()
+        request = self.request(guest, age=30)
+        self.assertNotIn(request.episode, self.fixture.server.guest_repository_scopes)
+        with mock.patch.object(claim_state, "mac_repository_identity", return_value=claim_state.WHOLE_MAC) as resolve:
+            _ = self.queue(request)
+            resolve.assert_called_once_with(request.constraints.repository)
+            self.assertEqual(self.fixture.server.guest_repository_scopes[request.episode], claim_state.WHOLE_MAC)
+            resolve.reset_mock()
+            self.fixture.restart()
+            _ = self.queue(request)
+            resolve.assert_not_called()
+        self.assertEqual(self.fixture.server.guest_repository_scopes[request.episode], claim_state.WHOLE_MAC)
+
+    def test_an_older_keyless_guest_clone_uses_the_existing_repository_reading(self) -> None:
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        root = self.fixture.root / "claude"
+        older_root = self.fixture.root / "older-clone"
+        remote = "https://fixture.invalid/claude"
+        _ = subprocess.run(["git", "init", "-q", str(root)],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run(["git", "clone", "--no-local", "-q", str(root), str(older_root)],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        target = target_config.SshTarget("mac-linux", "linux", self.fixture.root / "mac_linux.conf")
+        guest = build_targets.fixed_mac_linux_candidate(target, build_targets.CONFIGURED_PROVIDER_SETTINGS,
+            root, "run", (), build_targets.AnyTarget())
+        self.assertEqual(guest.destination.scope, RepositoryScope("claude", remote))
+        younger = self.request(guest, age=30)
+        younger = replace(younger, constraints=replace(younger.constraints, repository=str(root)))
+        _ = self.queue(younger)
+        worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(younger, guest.destination)]
+        assert isinstance(worker, ManualTargetWorker)
+        with mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()):
+            _ = worker.probe_next()
+        keyless = mac_linux_candidate()
+        older = self.request(keyless, age=60)
+        older = replace(older, constraints=replace(older.constraints, repository=str(older_root)))
+        self.assertEqual(assignment_for(self.fixture, older).destination, keyless.destination)
+        self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
+
+    def test_thirty_seen_keyless_guest_requests_need_no_git_in_the_next_pass(self) -> None:
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        guest = mac_linux_candidate()
+        requests: list[wire.PlacementRequest] = []
+        for index in range(30):
+            checkout = self.fixture.root / f"legacy-checkout-{index}"
+            _ = subprocess.run(["git", "init", "-q", str(checkout)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "https://fixture.invalid/claude"],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            request = self.request(guest, age=30 - index)
+            requests.append(replace(request, constraints=replace(request.constraints, repository=str(checkout))))
+            _ = self.queue(requests[-1])
+        worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(requests[0], guest.destination)]
+        assert isinstance(worker, ManualTargetWorker)
+        with (mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()),
+              mock.patch.object(mac_test, "claim_capacity", return_value="busy")):
+            _ = worker.probe_next()
+            _ = self.fixture.run_pass()
+        self.assertEqual(len(self.fixture.server.placement_requests), 30)
+        self.assertFalse(self.fixture.server.current_assignments)
+        with (mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()),
+              mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands):
+            for request in requests:
+                _ = self.queue(request)
+            _ = worker.probe_next()
+            _ = self.fixture.run_pass()
+        git_commands = [call for call in commands.call_args_list if cast(Sequence[str], call.args[0])[0] == "git"]
+        self.assertEqual(len(git_commands), 0)
         self.assertEqual(set(self.fixture.server.current_assignments), {requests[0].episode})
 
     def test_thirty_guest_checkouts_need_no_git_in_the_next_pass(self) -> None:
