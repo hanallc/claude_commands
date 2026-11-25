@@ -306,8 +306,7 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
                         for attempt in saved:
                             if isinstance(attempt.state, placement.CurrentAssignment):
                                 submitted = self.admission.server.placement_requests[attempt.assignment.episode]
-                                key = self.admission.server.host_evidence_key(submitted, attempt.assignment.destination)
-                                self.admission.server.publish_host_evidence(self.admission.server.host_probe(key))
+                                self.admission.server.probe_target(submitted, attempt.assignment.destination)
                     _ = self.admission.run_pass()
                     with self.admission.loop_turn():
                         self.assertTrue(all(isinstance(self.admission.server.assignments[execution_identity.attempt_key(

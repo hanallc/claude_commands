@@ -137,7 +137,7 @@ The status check uses cached provider evidence and starts no probe.
 Status and settlement apply the same evidence expiry check.
 Both paths compute the evidence key from the submitted request and current configuration.
 Settlement schedules the probe before it reads the shared evidence result.
-Local placements release their reader subscriptions when their reservations end.
+Local placements read the natedev hold once per pass and check each caller's lineage.
 
 The service has no repository slot request.
 
@@ -664,11 +664,20 @@ Restart restores unconsumed and consumed attempts without changing their identit
 Only checked local submitting owners receive process watches.
 Remote execution identities retain their host and generation, separate from those submitting owners.
 
-Each provider evidence key includes the session, destination, scope, command policy and configuration generation.
-Each background reader publishes immutable evidence through the service wake path.
-The loop takes no provider lock and performs no remote probe.
-Evidence expires after the existing waiting poll interval plus the target probe timeout.
-Stale evidence prevents a new decision that needs it; it never releases a provider claim.
+The service reads open places once per enabled target and repository in each placement pass.
+A background worker reads each target for its effective settings and publishes the result through the service wake path.
+The loop uses the same reading for every run that can use the target.
+The run's pin, repository, command, package, and session filter that reading.
+The queue gives each open place to the first eligible run in its current order.
+Each assignment uses one place in every capacity pool that it shares.
+Natedev also requires memory. If the first eligible natedev run cannot fit, later natedev runs wait.
+The service can still assign remote places in that pass.
+A target that is off supplies no place. Only a run pinned to that target shows the reason.
+Evidence expires after the waiting pass interval plus the probe timeout.
+Stale evidence prevents a new grant that needs it.
+The final claim controls launch permission. A refused claim returns the run to its existing place under the retry rule.
+A kept Mac cleanup claim is available for takeover only to its owning session.
+The shared reading must follow the refusal report before that session can retry.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
 The Mac claim count uses `build_slots.configured_maximum` to read the repository limit or host default in `build_folders.conf`.

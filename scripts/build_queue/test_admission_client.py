@@ -756,16 +756,20 @@ class ClientTests(unittest.TestCase):
                 finish_probe = threading.Event()
                 local_evidence_ready = threading.Event()
 
-                def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    if key.destination.provider == "local":
-                        if not local_evidence_ready.is_set():
-                            return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "the local evidence is not ready")
-                        return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                def provider(plan: service.TargetReadingPlan) -> service.TargetObservation:
                     if not finish_probe.wait(10):
-                        raise AssertionError("the test did not release its private evidence reader")
-                    return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                        raise AssertionError("the test did not release its private target reader")
+                    return fixture.read_target(plan)
 
-                fixture.server.host_probe = provider
+                fixture.server.target_probe = provider
+                read_local = fixture.server.check_local_target
+
+                def local_read(request: wire.PlacementRequest) -> service.CheckedTarget:
+                    if not local_evidence_ready.is_set():
+                        return service.CheckedTarget(fixture.clock.now(), placement.EvidenceNeeded("the local reading is not ready"))
+                    return read_local(request)
+
+                fixture.server.check_local_target = local_read
                 assignment_file = fixture.root / "assignment.json"
                 arguments = ["place-step", "--once", "--wait-events", *(["--local-only"] if execution_target == "local" else []),
                     "--pid", str(request.owner.pid), "--episode", request.episode,
@@ -804,9 +808,7 @@ class ClientTests(unittest.TestCase):
                             if execution_target != "local":
                                 remote = next(candidate.destination for candidate in submitted.constraints.candidates
                                               if candidate.destination.provider == "mac")
-                                fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                                    fixture.server.host_evidence_key(submitted, remote), fixture.clock.now(), "",
-                                    placement.TemporaryExclusion("busy")))
+                                _ = fixture.server.publish_fixture_target(submitted, remote, placement.TemporaryExclusion("busy"))
                         _ = fixture.run_pass()
                         self.assertEqual(client.main(arguments), 78)
                         lines = output.getvalue().splitlines()
@@ -845,8 +847,7 @@ class ClientTests(unittest.TestCase):
                             with fixture.loop_turn():
                                 remote = next(candidate.destination for candidate in submitted.constraints.candidates
                                               if candidate.destination.provider == "mac")
-                                fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                                    fixture.server.host_evidence_key(submitted, remote), fixture.clock.now(), "", allowed))
+                                _ = fixture.server.publish_fixture_target(submitted, remote, allowed)
                         _ = fixture.run_pass()
                         self.assertEqual(client.main(arguments), 0)
                         lines = output.getvalue().splitlines()
@@ -878,9 +879,7 @@ class ClientTests(unittest.TestCase):
                                 self.assertEqual((recovered.episode, recovered.owner),
                                                  (submitted.episode, submitted.owner))
                             with fixture.loop_turn():
-                                fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                                    fixture.server.host_evidence_key(submitted, saved_remote.destination), fixture.clock.now(), "",
-                                    placement.TemporaryExclusion("busy")))
+                                _ = fixture.server.publish_fixture_target(submitted, saved_remote.destination, placement.TemporaryExclusion("busy"))
                             if execution_target == "mac-handoff":
                                 self.assertEqual(client.main(["report-prerequisite", "--assignment-file",
                                     str(assignment_file), "--token", "after-grant"]), 0)
@@ -965,14 +964,12 @@ class ClientTests(unittest.TestCase):
                 finish_probe = threading.Event()
                 _ = fixture.callback(finish_probe.set)
 
-                def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    # Only the test supplies Mac evidence until the assertions finish.
-                    if key.destination.target == "mac":
+                def provider(plan: service.TargetReadingPlan) -> service.TargetObservation:
+                    if plan.key.target == "mac":
                         _ = finish_probe.wait()
-                    return placement.HostEvidenceUnavailable(
-                        key, fixture.clock.now(), "the test has not published provider evidence")
+                    return fixture.read_target(plan)
 
-                fixture.server.host_probe = provider
+                fixture.server.target_probe = provider
                 arguments = ["place-step", "--once", "--wait-events", *selection,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -986,8 +983,7 @@ class ClientTests(unittest.TestCase):
                         submitted = fixture.server.placement_requests[request.episode]
                         destination = next(candidate.destination for candidate in submitted.constraints.candidates
                                            if candidate.destination.target == "mac")
-                        fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                            fixture.server.host_evidence_key(submitted, destination), fixture.clock.now(), "", exclusion))
+                        _ = fixture.server.publish_fixture_target(submitted, destination, exclusion)
                     _ = fixture.run_pass()
                     _ = output.seek(0)
                     _ = output.truncate()
@@ -1035,8 +1031,7 @@ class ClientTests(unittest.TestCase):
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
-            fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
-                key, fixture.clock.now(), "provider evidence is not ready")
+
             arguments = ["place-step", "--once", "--wait-events", "--kind", "final",
                 "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
                 "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
@@ -1073,8 +1068,7 @@ class ClientTests(unittest.TestCase):
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
-            fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
-                key, fixture.clock.now(), "the test has not published provider evidence")
+
             arguments = ["place-step", "--once", "--wait-events", "--mac-only", "--kind", "build",
                 "--pid", str(request.owner.pid), "--episode", request.episode,
                 "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1104,8 +1098,7 @@ class ClientTests(unittest.TestCase):
                 _ = (fixture.root / "build_targets.conf").write_text(
                     "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
-                fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
-                    key, fixture.clock.now(), "the test has not published provider evidence")
+
                 arguments = ["place-step", "--once", "--wait-events", "--target", "mac", "--kind", kind,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1122,7 +1115,6 @@ class ClientTests(unittest.TestCase):
     def queued_mac_row(self, fixture: AdmissionFixture, place: Callable[[Callable[[list[str]], tuple[int, str, str]]], None]
                        ) -> str:
         """Place a Mac step for this process through the real place-step path; return its queue row text."""
-        from scripts.build_queue import placement
         from scripts.build_queue.queue_lines import step_text
         from scripts.lib.build_steps import RECORDED_STEP_NAMES
 
@@ -1132,8 +1124,7 @@ class ClientTests(unittest.TestCase):
             f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
         _ = (fixture.root / "build_targets.conf").write_text(
             "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-        fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
-            key, fixture.clock.now(), "the test has not published provider evidence")
+
         start = records.process_start_time(os.getpid())
         assert start is not None
         fixture.proc.register(wire.Owner(os.getpid(), start))

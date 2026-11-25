@@ -317,8 +317,9 @@ def backoff_path(target: str = "mac") -> Path:
     return directory / "unreachable_until"
 
 
-def read_backoff(now: float, target: str = "mac", *, strict: bool = False) -> BackoffState:
-    path = backoff_path(target)
+def read_backoff(now: float, target: str = "mac", *, strict: bool = False,
+                 directory: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> BackoffState:
+    path = backoff_path(target) if isinstance(directory, conf.UseConfiguredValue) else directory / "unreachable_until"
     try:
         until = float(path.read_text(encoding="utf-8").strip())
     except FileNotFoundError:
@@ -347,17 +348,25 @@ def read_failed_probe(target: str = "mac") -> FailedProbeState:
     return FailedProbe() if (state_directory(target) / "failed_probe").exists() else NoFailedProbe()
 
 
-def mirror_busy_path(repository: str, target: str = "mac") -> Path:
+def mirror_busy_path(repository: str, target: str = "mac", *,
+                     directory: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> Path:
     """Keep one refusal time for each target and repository."""
-    return state_directory(target) / f"mirror-busy-{quote(repository, safe='')}.until"
+    root = state_directory(target) if isinstance(directory, conf.UseConfiguredValue) else directory
+    return root / f"mirror-busy-{quote(repository, safe='')}.until"
 
 
-def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
+def read_mirror_busy(now: float, repository: str, target: str = "mac", *, strict: bool = False,
+                     directory: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> BackoffState:
+    path = mirror_busy_path(repository, target, directory=directory)
     try:
-        until = float(mirror_busy_path(repository, target).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        until = float(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return NO_BACKOFF
-    return ACTIVE_BACKOFF if math.isfinite(until) and until > now else NO_BACKOFF
+    except (OSError, ValueError) as error:
+        return UnreadableBackoff(str(error)) if strict else NO_BACKOFF
+    if not math.isfinite(until):
+        return UnreadableBackoff("mirror busy time is not finite") if strict else NO_BACKOFF
+    return ACTIVE_BACKOFF if until > now else NO_BACKOFF
 
 
 @dataclass(frozen=True)
@@ -535,6 +544,8 @@ def backoff_eligibility(repository: KnownRepository, target: str,
     return repository
 
 
-def linux_version_decline_path(target: str, repository_name: str) -> Path:
+def linux_version_decline_path(target: str, repository_name: str, *,
+                               directory: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> Path:
     """Use one decline record for each repository name."""
-    return state_directory(target) / f"version-decline-{repository_name}"
+    root = state_directory(target) if isinstance(directory, conf.UseConfiguredValue) else directory
+    return root / f"version-decline-{repository_name}"

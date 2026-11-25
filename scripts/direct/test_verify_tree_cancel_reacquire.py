@@ -42,7 +42,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
                     candidate.destination.provider == "local"
                     and isinstance(candidate.eligibility, placement.TemporaryExclusion)
                     and candidate.eligibility.reason == "blocked"
-                    for candidate in self.admission.server.placement_eligibility.get(episode, ()))
+                    for candidate in self.admission.server.wait_candidates(episode))
 
         wait_until(lambda: blocked_episode() and not lock.exists(), self.root, processes=(process,))
         self.assertEqual(self.admission.server.placement_requests[episode].episode, episode)

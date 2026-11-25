@@ -27,7 +27,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
 from scripts.buildlog import repository, treekey
-from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
+from scripts.build_queue.admission_test_support import AdmissionFixture, PrivateTargetReading, private_caller_provider
 from scripts.build_targets import target_config
 from scripts.copies import copies
 from scripts.copies.copies_test_support import AdmissionWaitReached, copies_environment, stop_before_slot
@@ -147,13 +147,6 @@ class SlotOrderTests(unittest.TestCase):
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
-        server = self.queue.server
-        provider_probe = server.host_probe
-
-        def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            return server.read_provider_evidence(key) if key.destination.provider == "local" else provider_probe(key)
-
-        server.host_probe = probe
         self.queue.clock.epoch = time.time()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment,
             "PYTHONPATH": str(CHECKOUT), "SLOT_ORDER_CHECKOUT": str(CHECKOUT),
@@ -779,11 +772,6 @@ placement_once
             "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5"}
         _ = shutil.copy2(tools.root / "build_targets.conf", Path(environment["CONF_DIR"]) / "build_targets.conf")
         _ = shutil.copy2(tools.root / "mac settings.conf", Path(environment["CONF_DIR"]) / "mac settings.conf")
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if key.destination.provider == "local":
-                return placement.FreshHostEvidence(key, self.queue.clock.now(), "", placement.AllowedHost())
-            return placement.HostEvidenceUnavailable(key, self.queue.clock.now(), "The fixture has no remote provider.")
-        _ = self.enterContext(mock.patch.object(self.queue.server, "host_probe", new=provider))
         self.source = tools.root
         return environment
 
@@ -905,10 +893,8 @@ placement_once
         _ = self.enterContext(locked_environment({**os.environ, **environment}, self.queue.loop_access))
         self.addCleanup(reap, f"COPY_SLOT_TEST_ROOT={self.root}")
 
-        def read_host(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if key.destination.provider == "local":
-                return self.queue.server.read_provider_evidence(key)
-            return private_caller_provider(self.queue, environment, key)
+        def read_host(plan: admission_service.TargetReadingPlan) -> admission_service.TargetObservation:
+            return private_caller_provider(self.queue, environment, plan)
 
         # Keep each Cargo step at the socket until the test releases it.
         endpoint = self.queue.socket_dir / "cargo.sock"
@@ -996,7 +982,7 @@ placement_once
             return {path for path in self.slot_root.glob("*/*/[0-9]*")
                     if path.name.isdecimal() and path.is_dir() and build_folders.build_folder_state(path) == "held"}
 
-        with (mock.patch.object(self.queue.server, "host_probe", new=read_host),
+        with (mock.patch.object(self.queue.server, "target_probe", new=read_host),
               mock.patch.object(self.queue.server, "reply_filter", new=observe_wait),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ExitStack() as steps):
             listener.bind(str(endpoint))
@@ -1570,18 +1556,24 @@ placement_once
                         TEST_REMOTE_RELEASE=str(ready), BUILDLOG_OFF="0", BUILDLOG_SYNC="1")
                 else:
                     case_environment["TEST_RUNNER_BUSY_UNTIL"] = str(ready)
-                def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    evidence = private_caller_provider(self.queue, case_environment, key)
-                    if scenario == "retry":
-                        local = key.destination.provider == "local"
-                        if local != ready.exists():
-                            assert isinstance(evidence, placement.FreshHostEvidence)
-                            return replace(evidence, eligibility=placement.TemporaryExclusion("busy"))
-                    return evidence
+                def provider(plan: admission_service.TargetReadingPlan) -> admission_service.TargetObservation:
+                    observation = private_caller_provider(self.queue, case_environment, plan)
+                    if scenario == "retry" and ready.exists() and isinstance(reading := observation.value, PrivateTargetReading):
+                        return replace(observation, value=replace(reading, eligibility=placement.TemporaryExclusion("busy")))
+                    return observation
+
+                read_local = self.queue.server.check_local_target
+
+                def local_read(request: wire.PlacementRequest) -> admission_service.CheckedTarget:
+                    reading = read_local(request)
+                    if scenario == "retry" and not ready.exists():
+                        return replace(reading, eligibility=placement.TemporaryExclusion("busy"))
+                    return reading
 
                 self.waiting.clear()
                 first_request, first_reply = len(self.requests), len(self.replies)
-                with (mock.patch.object(self.queue.server, "host_probe", new=provider),
+                with (mock.patch.object(self.queue.server, "target_probe", new=provider),
+                      mock.patch.object(self.queue.server, "check_local_target", new=local_read),
                       mock.patch.dict(os.environ, case_environment)):
                     process = self.start(words, "--apply-uncommitted", str(tools.root), "--merge", revision)
                     if source_record:

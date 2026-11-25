@@ -106,19 +106,36 @@ class HanaPlacementTests(CostFixture):
         profile = records.StepProfile('hana', step, str(self.root), records.ExpectedPeak(1024, 'fallback', 0))
         return wire.PlacementRequest(self.assignment.episode, self.assignment.owner, self.assignment.since, profile, constraints)
 
-    def evidence(self, request: wire.PlacementRequest) -> placement.HostEvidence:
-        key = placement.HostEvidenceKey(self.assignment.destination, request.constraints.session,
-            request.constraints.command, 'fixture-config', str(self.root), 'hana', request.profile.step, command_kind='check')
+    def reading(self) -> hana.HanaTargetReading:
         workload = conf.read(self.target.settings, load=conf.read_bytes)
         transport = target_config.read_execution_transport(self.target, configuration=workload)
         assert isinstance(transport, hana.HanaControlTransport), transport
         with mock.patch('time.time', self.clock), mock.patch('time.monotonic', self.clock):
-            return hana.read_evidence(key, request, transport=transport, workload=workload)
+            return hana.read_placement_target(self.target, transport, workload)
 
-    def eligibility(self) -> placement.HostEligibility:
-        evidence = self.evidence(self.request())
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        return evidence.eligibility
+    def eligibility(self, *, request: wire.PlacementRequest | None = None) -> placement.HostEligibility:
+        run = self.request() if request is None else request
+        reading = self.reading()
+        assert isinstance(reading, hana.HanaTargetReady), reading
+        return hana.check_placement_run(reading.provider, self.assignment.destination, run.constraints,
+                                        episode=run.episode, step=run.profile.step)
+
+    def test_one_hana_read_serves_runs_with_different_commands_and_claims(self) -> None:
+        _ = self.ready()
+        with mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspect:
+            reading = self.reading()
+            assert isinstance(reading, hana.HanaTargetReady)
+            run = self.request()
+            destination = self.assignment.destination
+            self.assertEqual(hana.check_placement_run(
+                reading.provider, destination, run.constraints, episode=run.episode, step='check'), placement.AllowedHost())
+            self.assertEqual(hana.check_placement_run(
+                reading.provider, destination, run.constraints, episode='other', step='check'),
+                placement.TemporaryExclusion('busy'))
+            self.assertEqual(hana.check_placement_run(
+                reading.provider, destination, run.constraints, episode='other', step='mend'),
+                placement.FixedExclusion('command'))
+        inspect.assert_called_once_with()
 
     def test_missing_image_digest_excludes_the_box_before_assignment(self) -> None:
         (self.state / 'hana/setup.json').unlink()
@@ -223,10 +240,8 @@ class HanaPlacementTests(CostFixture):
                 self.assertIsInstance(claim.result(timeout=5), hana.HanaClaimResourcesHeld)
                 inspect = worker.submit(self.controller.inspect)
                 self.assertIsInstance(inspect.result(timeout=5), box.HanaResourcesHeld)
-                evidence = worker.submit(self.evidence, self.request())
-                snapshot = evidence.result(timeout=5)
-                assert isinstance(snapshot, placement.FreshHostEvidence)
-                self.assertEqual(snapshot.eligibility, placement.TemporaryExclusion('busy'))
+                answer = worker.submit(self.eligibility)
+                self.assertEqual(answer.result(timeout=5), placement.TemporaryExclusion('busy'))
                 bound = worker.submit(self.controller.execution_bound, execution)
                 self.assertFalse(bound.result(timeout=5))
                 tick = worker.submit(self.controller.tick)
@@ -324,26 +339,18 @@ with hana_command_lock(directory) as access:
         self.clock.advance(1)
         self.assertEqual(self.controller.tick(), box.Lifecycle.STARTING)
         with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-            evidence = self.evidence(other)
-            assert isinstance(evidence, placement.FreshHostEvidence)
-            self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
+            self.assertEqual(self.eligibility(request=other), placement.TemporaryExclusion('busy'))
             self.clock.advance(1)
             self.assertEqual(self.controller.tick(), box.Lifecycle.IDLE_STOPPED)
-        evidence = self.evidence(other)
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
+        self.assertEqual(self.eligibility(request=other), placement.TemporaryExclusion('busy'))
         with (hana_command_lock(self.state) as access,
                 mock.patch.object(process_start, 'process_start', return_value=process_start.Gone())):
             self.assertIs(access, HanaCommandAccess.ACQUIRED)
-            evidence = self.evidence(other)
-            assert isinstance(evidence, placement.FreshHostEvidence)
-            self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
+            self.assertEqual(self.eligibility(request=other), placement.TemporaryExclusion('busy'))
             self.assertEqual(claim_state.read_claims(claim_state.state_paths('fixture')), ())
             self.assertIsInstance(hana_execution.read_claim_execution(self.state, pending.reference),
                                   execution_identity.ExecutionNotStarted)
-        evidence = self.evidence(other)
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        self.assertIsInstance(evidence.eligibility, placement.AllowedHost)
+        self.assertIsInstance(self.eligibility(request=other), placement.AllowedHost)
         self.assertEqual(claim_state.read_claims(claim_state.state_paths('fixture')), ())
         self.assertIsInstance(hana_execution.read_claim_execution(self.state, pending.reference),
                               execution_identity.ExecutionNotStarted)
@@ -385,16 +392,12 @@ with hana_command_lock(directory) as access:
         self.assertTrue(execution.claim_dispatch_pending(self.state, claim))
         release.assert_called_once()
         other = replace(self.request(), episode='other')
-        evidence = self.evidence(other)
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
+        self.assertEqual(self.eligibility(request=other), placement.TemporaryExclusion('busy'))
         with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
             for state in (box.Lifecycle.STOPPING, box.Lifecycle.STOPPING, box.Lifecycle.IDLE_STOPPED):
                 self.clock.advance(1)
                 self.assertEqual(self.controller.tick(), state)
-            evidence = self.evidence(other)
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        self.assertEqual(evidence.eligibility, placement.AllowedHost())
+            self.assertEqual(self.eligibility(request=other), placement.AllowedHost())
         self.assertEqual(claim_state.read_claims(claim_state.state_paths('fixture')), ())
         self.assertTrue(execution.claim_admission_refused(self.state, claim))
 
@@ -428,8 +431,8 @@ with hana_command_lock(directory) as access:
         adopted = self.ready()
         before = len(self.provider.calls)
         with mock.patch.object(eligibility, 'read_config', side_effect=AssertionError('No SSH settings')):
-            evidence = self.evidence(self.request())
-        assert isinstance(evidence, placement.FreshHostEvidence)
+            evidence = self.reading()
+        assert isinstance(evidence, hana.HanaTargetReady)
         self.assertIn(adopted.reserved.claim, evidence.claims)
         snapshot = self.controller.inspect()
         assert isinstance(snapshot, hana.HanaLifecycleEvidence)
@@ -437,11 +440,9 @@ with hana_command_lock(directory) as access:
         self.assertEqual(len(self.provider.calls), before)
 
     def test_mend_and_unreadable_journals_refuse_evidence(self) -> None:
-        mend = self.evidence(self.request(step='mend'))
-        assert isinstance(mend, placement.FreshHostEvidence)
-        self.assertEqual(mend.eligibility, placement.FixedExclusion('command'))
+        self.assertEqual(self.eligibility(request=self.request(step='mend')), placement.FixedExclusion('command'))
         _ = self.controller.path.write_text('{')
-        self.assertIsInstance(self.evidence(self.request()), placement.HostEvidenceUnavailable)
+        self.assertIsInstance(self.reading(), hana.HanaTargetUnavailable)
 
     def test_spending_preview_matches_reservation_without_saving(self) -> None:
         book = ledger.CostLedger(self.state)
@@ -466,9 +467,8 @@ with hana_command_lock(directory) as access:
         first = self.clock.now
         with self.preview_calls() as calls:
             for index in range(10):
-                evidence = self.evidence(replace(self.request(), episode=f'fixture-episode-{index}'))
-                assert isinstance(evidence, placement.FreshHostEvidence)
-                self.assertEqual(evidence.eligibility, placement.AllowedHost())
+                run = replace(self.request(), episode=f'fixture-episode-{index}')
+                self.assertEqual(self.eligibility(request=run), placement.AllowedHost())
             self.clock.advance(PREVIEW_SECONDS - 1)
             self.assertEqual(self.eligibility(), placement.AllowedHost())
             self.assertEqual(calls, [first])
@@ -821,16 +821,18 @@ class HanaGpuPlacementTests(CostFixture):
         _ = self.run_fake_gpu('Unconfirmed termination', confirm_cleanup=False)
         claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
         destination = self.assignment.destination
-        transport = target_config.read_execution_transport(target_config.configured_ssh_target(destination.target))
+        target = target_config.configured_ssh_target(destination.target)
+        transport = target_config.read_execution_transport(target)
         from scripts.build_targets.execution_transport import HanaGpuNextestTransport
         assert isinstance(transport, HanaGpuNextestTransport)
-        key = placement.HostEvidenceKey(destination, self.assignment.session, self.command, 'fixture',
-            package=self.package, command_kind='test')
+        configuration = conf.read(transport.settings)
+        def read_gpu() -> hana.HanaTargetReady:
+            reading = hana.read_placement_target(target, transport, configuration)
+            assert isinstance(reading, hana.HanaTargetReady), reading
+            return reading
         constraints = placement.PlacementConstraints(self.assignment.source_key, self.command, str(self.root),
             self.package, self.assignment.session, (self.candidate(),), placement.PinnedHost(destination.target),
             command_kind='test')
-        profile = records.StepProfile(self.package, 'nextest', 'source', records.ExpectedPeak(1024, 'fallback', 0))
-        request = wire.PlacementRequest(self.assignment.episode, self.assignment.owner, 0, profile, constraints)
         book = ledger.CostLedger(self.account_dir)
         worker_lock = self.account_dir / 'gpu-size-trial'
         booking = ledger.GateReservation('cloud-attempt', 10, 20, Decimal(1), Decimal(0),
@@ -843,17 +845,18 @@ class HanaGpuPlacementTests(CostFixture):
                 mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials)):
             with control_lock(worker_lock), book.transaction() as state:
                 state.gate_reservations = [other_trial]
-            self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
+            self.assertTrue(read_gpu().cleanup_claims)
             with book.transaction() as state:
                 state.gate_reservations.append(booking)
-            self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
+            self.assertTrue(read_gpu().cleanup_claims)
             with control_lock(worker_lock):
                 with book.transaction() as state:
                     state.gate_reservations = [other_trial, closed]
-                self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
-            evidence = adapter.read_gpu_evidence(transport, key, request)
+                self.assertTrue(read_gpu().cleanup_claims)
+            evidence = read_gpu()
             self.assertFalse(evidence.cleanup_claims)
-            self.assertEqual(evidence.eligibility, placement.AllowedHost())
+            self.assertEqual(hana.check_placement_run(evidence.provider, destination, constraints,
+                episode=self.assignment.episode, step='nextest'), placement.AllowedHost())
             self.assertFalse(adapter.gpu_claim_pending(destination.target, claim))
 
     def test_refused_service_start_releases_its_slot(self) -> None:

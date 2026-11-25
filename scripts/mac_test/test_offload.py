@@ -58,6 +58,7 @@ from scripts.mac_test.offload_test_support import (
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
+
 RUN_SUBPROCESS = subprocess.run
 START_SUBPROCESS = subprocess.Popen
 
@@ -969,8 +970,7 @@ class OffloadSettingsTests(unittest.TestCase):
         request = wire.PlacementRequest(local.episode,
             placement.SubmittingOwner(fixture.server.host, local.owner.pid, local.owner.start_time),
             local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
-        fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-            fixture.server.host_evidence_key(request, target), fixture.clock.now(), "", placement.AllowedHost()))
+        _ = fixture.server.publish_fixture_target(request, target)
         assigned, = fixture.server.handle_request(request)
         self.assertIsInstance(assigned, wire.Assignment)
         assignment_file = self.root / "probe.assignment"
@@ -1045,10 +1045,7 @@ class MacPlacementWaitTests(unittest.TestCase):
                 fixture.server.host, child.pid, child.start_time), fixture.clock.now() - 3100,
                 parent.profile, constraints, identity=parent.identity, run=run,
                 purpose=placement.SpeculativeCopy(parent.episode, parent.since))
-            key = fixture.server.host_evidence_key(request, mac)
-            busy = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.TemporaryExclusion("busy"))
-            fixture.server.publish_host_evidence(busy)
-
+            _ = fixture.server.publish_fixture_target(request, mac, placement.TemporaryExclusion("busy"))
             reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait)
             self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
@@ -1065,8 +1062,7 @@ class MacPlacementWaitTests(unittest.TestCase):
             self.assertIsInstance(fixture.server.handle_request(younger)[0], wire.Admitted)
             self.assertNotIn(request.episode, fixture.server.reservations)
 
-            fixture.server.publish_host_evidence(replace(busy, observed_at=fixture.clock.now(),
-                                                         eligibility=placement.AllowedHost()))
+            _ = fixture.server.publish_fixture_target(request, mac)
             assigned, = fixture.server.handle_request(request)
             assert isinstance(assigned, wire.Assignment)
             self.assertEqual(assigned.assignment.destination, mac)
@@ -1642,8 +1638,7 @@ class OffloadCommandTests(OffloadCommandFixture):
             self.assertTrue(assigned)
             for saved in assigned:
                 submitted = admission.server.placement_requests[saved.assignment.episode]
-                key = admission.server.host_evidence_key(submitted, saved.assignment.destination)
-                admission.server.publish_host_evidence(admission.server.host_probe(key))
+                admission.server.probe_target(submitted, saved.assignment.destination)
         _ = admission.run_pass()
         with admission.loop_turn():
             self.assertTrue(all(isinstance(admission.server.assignments[execution_identity.attempt_key(

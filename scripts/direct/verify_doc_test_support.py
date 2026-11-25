@@ -131,7 +131,7 @@ class VerifyDocFixture(unittest.TestCase):
     def start_admission(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
-        admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
+        admission.server.target_probe = lambda plan: private_caller_provider(admission, self.environment, plan)
         _ = caller_provider_controls(self, admission)
 
     def build_fixture(self) -> None:

@@ -9,24 +9,22 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.admission_protocol_v1_fixture import parse_reply as decode_legacy
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, ScopeActivityReader
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
+from scripts.lint.memory_test_support import admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
 
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import io
 import json
 import math
 import errno
 import os
 from pathlib import Path
-from queue import Queue
 import stat
 import select
 import shutil
 import signal
-import shlex
 import socket
 import sys
 import tempfile
@@ -40,7 +38,6 @@ from unittest import mock
 
 if TYPE_CHECKING:
     from scripts.build_queue.test_placement import PlacementFixture
-    from scripts.mac_test import offload
 
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture
 from scripts.lint import memory_admit as gate
@@ -564,38 +561,24 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(repeated, wire.Assignment), repeated
             self.assertNotEqual(repeated.assignment.attempt, assignment.attempt)
 
-    def test_placement_poll_sees_new_provider_evidence_after_the_timer_pass(self) -> None:
-        from scripts.build_queue.test_placement import PlacementFixture, placement_request
+    def test_placement_poll_uses_a_new_target_read_after_the_timer_pass(self) -> None:
+        from scripts.build_queue.test_placement import ManualTargetWorker, PlacementFixture, placement_request
 
-        with PlacementFixture() as fixture:
+        with PlacementFixture() as fixture, mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker):
             fixture.configure(waiting_pass_seconds=10)
             request = placement_request(fixture)
-            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-            busy = placement.FreshHostEvidence(key, fixture.clock.now(), "host", placement.TemporaryExclusion("busy"))
-            host_reader = cast(Callable[[placement.HostEvidenceKey, float], service.HostEvidenceReader],
-                               getattr(fixture.server, "_host_evidence_reader"))
-            with mock.patch.object(service.HostEvidenceWorker, "_read"):
-                reader = host_reader(key, 10)
-            reader.publish(busy)
+            destination = request.constraints.candidates[0].destination
+            observation = fixture.server.publish_fixture_target(request, destination, placement.TemporaryExclusion("busy"))
             initial, = fixture.connect(request).replies()
-            assert isinstance(initial, wire.PlacementWait)
-            self.assertEqual(initial.eligibility[0].eligibility, busy.eligibility)
-            fixture.clock.advance(0.25)
-            receive = cast(Callable[[dict[int, service.ConnectionReadiness], bool], None],
-                           getattr(fixture.server, "_receive_requests"))
-
-            def store_then_receive(ready: dict[int, service.ConnectionReadiness], listener_ready: bool) -> None:
-                reader.publish(replace(busy, eligibility=placement.AllowedHost()))
-                receive(ready, listener_ready)
-
-            with mock.patch.object(fixture.server, "_receive_requests", side_effect=store_then_receive):
-                self.assert_unchanged_placement_poll(fixture, request, initial)
-            # The timer reads evidence stored after the loop checks its events.
-            fixture.clock.advance(fixture.server.next_pass - fixture.clock.monotonic())
-            reader.publish(replace(busy, observed_at=fixture.clock.now(), eligibility=placement.AllowedHost()))
+            assert isinstance(initial, wire.PlacementWait), initial
+            self.assertEqual(initial.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+            _ = fixture.server.publish_fixture_target(request, destination)
+            fixture.clock.advance(10)
             fixture.server.run_once(0)
-            repeated, = fixture.connect(request).replies()
-            self.assertIsInstance(repeated, wire.Assignment)
+            started, = fixture.connect(request).replies()
+            assert isinstance(started, wire.Assignment), started
+            self.assertEqual(started.assignment.destination, destination)
+            self.assertEqual(observation.plan.key.target, destination.target)
 
     def test_placement_control_distinguishes_missing_requests_from_owner_mismatches(self) -> None:
         from scripts.build_queue.test_placement import PlacementFixture, assignment_for, placement_request, publish_candidate
@@ -664,7 +647,7 @@ class PlacementStatusTests(unittest.TestCase):
         next_pass = fixture.server.next_pass
         with mock.patch.object(fixture.server, "persist") as persist, \
                 mock.patch.object(fixture.server, "_record_caller_version") as record_version, \
-                mock.patch.object(fixture.server, "_request_host_evidence",
+                mock.patch.object(fixture.server, "_prepare_target_readings",
                     side_effect=AssertionError("status must not request evidence")):
             reply, = fixture.server.handle_request(status_wire.PlacementStatusRequest(
                 assignment.episode, assignment.attempt, code_version="status-reader"))
@@ -1150,11 +1133,11 @@ class PlacementStatusTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             entered, release = threading.Event(), threading.Event()
 
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            def probe(plan: service.TargetReadingPlan) -> service.TargetObservation:
                 entered.set()
                 if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
                     raise AssertionError("the test did not release the probe")
-                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "private blocked probe")
+                return service.TargetObservation(plan, fixture.clock.now(), service.MissingTargetReading("private blocked probe"))
 
             request = placement_request(fixture)
             _ = publish_candidate(fixture, request)
@@ -1167,16 +1150,17 @@ class PlacementStatusTests(unittest.TestCase):
             fixture.server.assignments[attempt] = replace(fixture.server.assignments[attempt],
                 holder=placement.ClaimHolderIdentity(fixture.server.host, holder.pid, holder.start_time))
             fixture.clock.advance(1)
-            evidence = publish_candidate(fixture, request, claims=())
+            _ = publish_candidate(fixture, request, claims=())
             status = self.read_only_status(fixture, assignment)
             assert isinstance(status, status_wire.KnownPlacementStatus)
             self.assertEqual(status.state, placement.CurrentAssignment())
             config = fixture.server.last_usable_configuration
             assert isinstance(config, records.MemoryConfig)
             fixture.clock.advance(config.waiting_pass_seconds + conf.read("mac_test").number("probe_timeout_s") + 1)
-            self.assertIsInstance(fixture.server.host_evidence(evidence.key), placement.StaleHostEvidence)
+            checked = fixture.server.check_target(request, assignment.destination)
+            self.assertEqual(checked, service.MissingTargetReading("provider evidence expired"))
             fixture.proc.kill(holder)
-            fixture.server.host_probe = probe
+            fixture.server.target_probe = probe
             try:
                 status = self.read_only_status(fixture, assignment)
                 assert isinstance(status, status_wire.KnownPlacementStatus)
@@ -1203,11 +1187,11 @@ class PlacementStatusTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             entered, release = threading.Event(), threading.Event()
 
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            def probe(plan: service.TargetReadingPlan) -> service.TargetObservation:
                 entered.set()
                 if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
                     raise AssertionError("the test did not release the changed configuration probe")
-                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "private blocked probe")
+                return service.TargetObservation(plan, fixture.clock.now(), service.MissingTargetReading("private blocked probe"))
 
             request = placement_request(fixture)
             _ = publish_candidate(fixture, request)
@@ -1223,19 +1207,14 @@ class PlacementStatusTests(unittest.TestCase):
             old_evidence = publish_candidate(fixture, request, claims=())
             settings = conf.path("mac_test")
             _ = settings.write_text(settings.read_text() + "\n# private configuration generation\n")
-            current_key = fixture.server.host_evidence_key(request, assignment.destination)
-            self.assertNotEqual(current_key, old_evidence.key)
-            self.assertIsInstance(fixture.server.host_evidence(old_evidence.key), placement.FreshHostEvidence)
-            self.assertIsInstance(fixture.server.host_evidence(current_key), placement.HostEvidenceUnavailable)
+            current_key = fixture.server.target_reading_key(request, assignment.destination)
+            self.assertNotEqual(current_key, old_evidence.plan.key)
+            self.assertIsInstance(fixture.server.check_target(request, assignment.destination), service.MissingTargetReading)
             fixture.proc.kill(holder)
             status = self.read_only_status(fixture, assignment)
             assert isinstance(status, status_wire.KnownPlacementStatus)
             self.assertEqual(status.state, placement.CurrentAssignment())
-            self.assertEqual(fixture.server.placement_host_keys[(request.episode, assignment.destination)], old_evidence.key)
-            with mock.patch.object(fixture.server, "_request_host_evidence", return_value=old_evidence):
-                _ = fixture.run_pass()
-                self.assertEqual(fixture.server.assignments[attempt].state, placement.CurrentAssignment())
-            fixture.server.host_probe = probe
+            fixture.server.target_probe = probe
             try:
                 _ = fixture.run_pass()
                 self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
@@ -1251,49 +1230,18 @@ class PlacementStatusTests(unittest.TestCase):
             self.assertIsInstance(replay, wire.PlacementWait)
             self.assertEqual(fixture.server.assignments[attempt].state, placement.ClosedAssignment("lost"))
 
-    def test_released_local_placement_requests_no_evidence_and_keeps_no_subscription(self) -> None:
+    def test_released_local_placement_starts_no_target_worker(self) -> None:
         from scripts.build_queue.test_placement import PlacementFixture, placement_request, local_candidate
 
         with PlacementFixture() as fixture:
-            entered, release = threading.Event(), threading.Event()
-            fixture.server.background_local_evidence = True
-
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                entered.set()
-                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                    raise AssertionError("the test did not release the local probe")
-                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "private blocked local probe")
-
-            fixture.server.host_probe = probe
             request = placement_request(fixture)
             request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
-            try:
-                waiting, = fixture.server.handle_request(request)
-                self.assertIsInstance(waiting, wire.PlacementWait)
-                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                key, = fixture.server.host_readers
-                worker = fixture.server.host_readers[key].worker
-                with worker.lock:
-                    self.assertIn(key, worker.subscriptions)
-                fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                    key, fixture.clock.now(), "", placement.AllowedHost()))
-                granted, = fixture.server.handle_request(request)
-                assert isinstance(granted, wire.LocalPlacementGranted)
-                with mock.patch.object(fixture.server, "_request_host_evidence",
-                        side_effect=AssertionError("a released local placement must not request evidence")) as request_evidence:
-                    self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
-                        "release-local-subscription", granted.grant.reservation, 0)), [wire.Ok()])
-                    _ = fixture.run_pass()
-                    request_evidence.assert_not_called()
-                self.assertNotIn(key, fixture.server.host_readers)
-                self.assertNotIn(key, fixture.server.host_requests)
-                self.assertNotIn(key, fixture.server.host_observations)
-                self.assertNotIn(key, fixture.server.placement_host_keys.values())
-                with worker.lock:
-                    self.assertNotIn(key, worker.subscriptions)
-                    self.assertNotIn(key, worker.due)
-            finally:
-                release.set()
+            granted, = fixture.server.handle_request(request)
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                "release-local-placement", granted.grant.reservation, 0)), [wire.Ok()])
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.target_workers, {})
 
     def test_saved_attempt_status_is_read_only_for_current_closed_and_unknown(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
@@ -1531,1069 +1479,64 @@ class StateCheckTests(unittest.TestCase):
                 self.assertEqual(service.read_state(fixture.state_dir), old)
 
 
-class MacProbe:
-    """Answer the Mac probe command in the test and count the calls."""
-
-    def __init__(self) -> None:
-        self.answer: Callable[[Sequence[str]], offload.CapturedCommandResult] | None = None
-        self.call_count: int = 0
-
-    def reply(self, output: offload.CapturedCommandResult) -> None:
-        self.answer = lambda _arguments: output
-
-    def capture(self, arguments: Sequence[str], _deadline: object = None) -> offload.CapturedCommandResult:
-        self.call_count += 1
-        assert self.answer is not None, "the Mac probe has no answer"
-        return self.answer(arguments)
-
-
-@dataclass(frozen=True)
-class MacBackoffTestFixture:
-    admission: AdmissionFixture
-    backoff: Path
-    key: placement.HostEvidenceKey
-    probe: MacProbe
-
-    def eligibility(self) -> placement.HostEligibility:
-        evidence = self.admission.server.read_provider_evidence(self.key)
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        return evidence.eligibility
-
-
-def mac_cycle_probe_ok(_fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-    from scripts.mac_test import offload
-
-    return lambda _arguments: offload.CommandOutput(
-        0, "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
-
-
-@dataclass(frozen=True)
-class MacDiskSweepFixture:
-    admission: AdmissionFixture
-    key: placement.HostEvidenceKey
-    started: threading.Event
-    release: threading.Event
-    inline: threading.Event
-    disk_ready: threading.Event
-    readings: Queue[placement.HostEvidence]
-
-    def subscribe(self, key: placement.HostEvidenceKey) -> service.HostEvidenceReader:
-        reader = cast(Callable[[placement.HostEvidenceKey, float], service.HostEvidenceReader],
-                      getattr(self.admission.server, "_host_evidence_reader"))
-        return reader(key, test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def other_key(self) -> placement.HostEvidenceKey:
-        server = self.admission.server
-        other = replace(self.key, package="another-package")
-        request = server.host_requests[self.key]
-        server.host_requests[other] = replace(request, constraints=replace(request.constraints, package=other.package))
-        return other
-
-
 class LocalHoldPlacementTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
 
-    def test_close_between_the_loop_check_and_clear_does_not_lose_its_wake(self) -> None:
-        from queue import Queue
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
+    def test_one_target_read_serves_every_waiting_session(self) -> None:
+        from scripts.build_queue.test_placement import ManualTargetWorker, PlacementFixture, placement_request
 
-        with AdmissionFixture() as fixture:
-            entered, release, clearing, allow_clear = (threading.Event() for _ in range(4))
-            outcomes: Queue[str] = Queue()
+        with PlacementFixture() as fixture, mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker):
+            destination = placement_request(fixture).constraints.candidates[0].destination
+            requests = [placement_request(fixture, session=OwningSession(f"session-{index}")) for index in range(16)]
+            for request in requests:
+                reply, = fixture.server.handle_request(request)
+                self.assertIsInstance(reply, wire.PlacementWait)
+            probe = mock.Mock(wraps=fixture.server.target_probe)
+            fixture.server.target_probe = probe
+            worker = fixture.target_worker(destination.target)
+            self.assertEqual(len(worker.plans), 1)
+            self.assertTrue(worker.probe_once())
+            probe.assert_called_once()
+            self.assertEqual(len(worker.observations), 1)
 
-            class ObservedWorker(service.HostEvidenceWorker):
-                @override
-                def _read(self) -> None:
-                    try:
-                        super()._read()
-                    finally:
-                        outcomes.put("ended")
+    def test_each_target_settings_file_controls_reading_age(self) -> None:
+        from scripts.build_queue.test_placement import PlacementFixture, placement_request, publish_candidate, write_config_fixture
 
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                entered.set()
-                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                    raise AssertionError("the test did not release the probe")
-                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "private probe")
-
+        with PlacementFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=1)
+            _ = fixture.run_pass()
             request = placement_request(fixture)
-            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-            worker = ObservedWorker(key, probe, fixture.clock, fixture.server.reading_events, 60)
-            try:
-                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                original_clear = worker.requested.clear
-                original_wait = worker.requested.wait
+            requests: list[wire.PlacementRequest] = []
+            for seconds in (2, 8):
+                settings = fixture.root / f"mac-{seconds}.conf"
+                _ = write_config_fixture(settings, f"probe_timeout_s={seconds}\n", template="mac_test")
+                candidates = tuple(replace(candidate, settings=placement.ExplicitProviderSettings(settings))
+                                   for candidate in request.constraints.candidates)
+                changed = replace(request, constraints=replace(request.constraints, candidates=candidates))
+                requests.append(changed)
+                _ = publish_candidate(fixture, changed)
+            fixture.clock.advance(4)
+            short, long = requests
+            for item, expected in ((short, service.MissingTargetReading), (long, service.CheckedTarget)):
+                destination = item.constraints.candidates[0].destination
+                self.assertIsInstance(fixture.server.check_target(item, destination), expected)
 
-                def clear() -> None:
-                    clearing.set()
-                    if not allow_clear.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                        raise AssertionError("the test did not permit the event clear")
-                    original_clear()
+    def test_ended_waiter_leaves_no_target_worker(self) -> None:
+        from scripts.build_queue.test_placement import ManualTargetWorker, PlacementFixture, placement_request
 
-                def wait(timeout: float | None = None) -> bool:
-                    if worker.stopped.is_set():
-                        outcomes.put("waited after close")
-                        return True
-                    return original_wait(timeout)
-
-                with mock.patch.object(worker.requested, "clear", side_effect=clear), \
-                     mock.patch.object(worker.requested, "wait", side_effect=wait):
-                    worker.remove(key)
-                    release.set()
-                    self.assertTrue(clearing.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                    worker.close()
-                    allow_clear.set()
-                    self.assertEqual(outcomes.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS), "ended")
-                    worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                    self.assertFalse(worker.thread.is_alive())
-            finally:
-                worker.close()
-                release.set()
-                allow_clear.set()
-                worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def test_an_empty_probe_schedule_reuses_its_live_worker_for_a_new_request(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
-
-        with AdmissionFixture() as fixture:
-            entered, release, empty_wait, published = (threading.Event() for _ in range(4))
-            delays: list[float | None] = []
-
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                entered.set()
-                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                    raise AssertionError("the test did not release the probe")
-                return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-
-            fixture.server.host_probe = probe
+        with PlacementFixture() as fixture, mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker):
             request = placement_request(fixture)
-            try:
-                _ = fixture.server.handle_request(request)
-                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                key, = fixture.server.host_readers
-                worker = fixture.server.host_readers[key].worker
-                original_wait = worker.requested.wait
-                original_write = os.eventfd_write
-
-                def wait(timeout: float | None = None) -> bool:
-                    delays.append(timeout)
-                    empty_wait.set()
-                    return original_wait(timeout)
-
-                def notify(fd: int, value: int) -> None:
-                    original_write(fd, value)
-                    if threading.current_thread() is worker.thread:
-                        published.set()
-
-                with mock.patch.object(worker.requested, "wait", side_effect=wait), \
-                     mock.patch.object(os, "eventfd_write", side_effect=notify):
-                    _ = fixture.server.handle_request(wire.CancelPlacement(
-                        "cancel", request.episode, request.owner, "ended"))
-                    with worker.lock:
-                        self.assertEqual(worker.due, {})
-                    release.set()
-                    self.assertTrue(empty_wait.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                    self.assertIsNone(delays[0])
-                    self.assertTrue(worker.thread.is_alive())
-                    next_request = replace(request, episode="later", constraints=replace(
-                        request.constraints, command=("cargo", "check")))
-                    _ = fixture.server.handle_request(next_request)
-                    next_key = fixture.server.host_evidence_key(next_request, key.destination)
-                    self.assertIs(fixture.server.host_readers[next_key].worker, worker)
-                    self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                    self.assertIsInstance(fixture.server.host_evidence(next_key), placement.FreshHostEvidence)
-                    self.assertTrue(worker.thread.is_alive())
-            finally:
-                for worker in fixture.server.host_targets.values():
-                    worker.close()
-                release.set()
-                for worker in fixture.server.host_targets.values():
-                    worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def test_ended_requests_remove_their_probe_schedule_keys(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import (
-            PlacementFixture, placement_request, publish_candidate, assignment_for,
-            adopt_assignment, consume_permission,
-        )
-
-        for ending in ("cancelled", "completed"):
-            with self.subTest(ending=ending), PlacementFixture() as fixture:
-                entered, release = threading.Event(), threading.Event()
-
-                def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    entered.set()
-                    if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                        raise AssertionError("the test did not release the probe")
-                    return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-
-                fixture.server.host_probe = probe
-                request = placement_request(fixture)
-                try:
-                    reply, = fixture.server.handle_request(request)
-                    self.assertIsInstance(reply, wire.PlacementWait)
-                    self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                    key, = fixture.server.host_readers
-                    worker = fixture.server.host_readers[key].worker
-                    if ending == "completed":
-                        _ = publish_candidate(fixture, request)
-                        assignment = assignment_for(fixture, request)
-                        claim = adopt_assignment(fixture, request, assignment)
-                        authorized, = fixture.server.handle_request(consume_permission("launch", assignment, claim))
-                        self.assertIsInstance(authorized, wire.FirstAuthorization)
-                        _ = fixture.server.handle_request(wire.ExecutionReport("done", assignment, claim,
-                            execution_identity.ExecutionNotStarted(), placement.AttemptCompleted(0), placement.DispatchPathSettled()))
-                    else:
-                        _ = fixture.server.handle_request(wire.CancelPlacement("cancel", request.episode, request.owner, "ended"))
-                    self.assertNotIn(key, fixture.server.host_readers)
-                    self.assertNotIn(key, fixture.server.host_requests)
-                    with worker.lock:
-                        self.assertNotIn(key, worker.due)
-                    worker.close()
-                    release.set()
-                    worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                    self.assertFalse(worker.thread.is_alive())
-                    with worker.lock:
-                        self.assertNotIn(key, worker.due)
-                        self.assertNotIn(key, worker.observations)
-                finally:
-                    for worker in fixture.server.host_targets.values():
-                        worker.close()
-                    release.set()
-                    for worker in fixture.server.host_targets.values():
-                        worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def test_pass_reads_provider_configuration_once_as_the_queue_grows(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import target_config
-
-        with AdmissionFixture() as fixture:
-            settings = fixture.root / "linux.conf"
-            _ = write_config_fixture(settings, "probe_timeout_s=1\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
-                "targets=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
-                + UNREACHABLE_WAIT_FIXTURE)
-            request = placement_request(fixture)
-            candidate, = request.constraints.candidates
-            destination = replace(candidate.destination, provider="ssh", target="linux")
-            request = replace(request, constraints=replace(request.constraints,
-                candidates=(replace(candidate, destination=destination),)))
-            fixture.server.placement_requests[request.episode] = request
-
-            with mock.patch.object(io, "open", wraps=io.open) as io_open, \
-                    mock.patch("builtins.open", wraps=open) as builtin_open, \
-                    mock.patch.object(target_config, "read_execution_transport",
-                                      wraps=target_config.read_execution_transport) as read_transport:
-                def settings_opens() -> int:
-                    return sum(cast(tuple[object, ...], call.args)[0] in (settings, str(settings))
-                               for opener in (io_open, builtin_open) for call in opener.call_args_list)
-
-                _ = fixture.run_pass()
-                first = fixture.server.placement_host_keys[(request.episode, destination)]
-                first_counts = settings_opens(), read_transport.call_count
-                self.assertEqual(fixture.server.host_readers[first].timeout, 1)
-                for index in range(12):
-                    extra = replace(request, episode=f"extra-{index}")
-                    fixture.server.placement_requests[extra.episode] = extra
-                _ = write_config_fixture(settings, "probe_timeout_s=4\n", template="mac_test")
-                io_open.reset_mock()
-                builtin_open.reset_mock()
-                read_transport.reset_mock()
-                _ = fixture.run_pass()
-                self.assertEqual((settings_opens(), read_transport.call_count), first_counts)
-                self.assertEqual(first_counts, (1, 1))
-                current = fixture.server.placement_host_keys[(request.episode, destination)]
-                self.assertNotEqual(current.configuration_generation, first.configuration_generation)
-                self.assertEqual(fixture.server.host_readers[current].timeout, 4)
-                self.assertEqual(len(fixture.server.placement_host_keys), 13)
-                self.assertEqual(set(fixture.server.placement_host_keys.values()), {current})
-
-    def test_each_settings_file_controls_its_evidence_age(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
-
-        with AdmissionFixture() as fixture:
-            entered, release = threading.Event(), threading.Event()
-
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                entered.set()
-                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                    raise AssertionError("the test did not release the probe")
-                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "private probe")
-
-            fixture.server.host_probe = probe
-            keys: list[placement.HostEvidenceKey] = []
-            try:
-                for name, timeout in (("long", 10), ("short", 1)):
-                    path = fixture.root / (name + ".conf")
-                    _ = write_config_fixture(path, f"probe_timeout_s={timeout}\n", template="mac_test")
-                    request = placement_request(fixture)
-                    candidate = request.constraints.candidates[0]
-                    request = replace(request, episode=name, constraints=replace(request.constraints,
-                        candidates=(replace(candidate, settings=placement.ExplicitProviderSettings(path)),)))
-                    _ = fixture.server.handle_request(request)
-                    keys.append(fixture.server.host_evidence_key(request, candidate.destination))
-                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                self.assertIs(fixture.server.host_readers[keys[0]].worker, fixture.server.host_readers[keys[1]].worker)
-                for key in keys:
-                    fixture.server.publish_host_evidence(placement.FreshHostEvidence(
-                        key, fixture.clock.now(), "", placement.AllowedHost()))
-                config = fixture.server.last_usable_configuration
-                assert isinstance(config, records.MemoryConfig)
-                fixture.clock.advance(config.waiting_pass_seconds + 2)
-                self.assertIsInstance(fixture.server.host_evidence(keys[0]), placement.FreshHostEvidence)
-                self.assertIsInstance(fixture.server.host_evidence(keys[1]), placement.StaleHostEvidence)
-            finally:
-                for worker in fixture.server.host_targets.values():
-                    worker.close()
-                release.set()
-                for worker in fixture.server.host_targets.values():
-                    worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def test_failed_execution_probes_start_the_provider_backoff(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import build_targets, target_config
-        from scripts.mac_test import claim_state, eligibility, mac_test
-
-        for failure in (OSError("ssh missing"), subprocess.TimeoutExpired("ssh", 1),
-                        subprocess.CompletedProcess(["ssh"], 255, "", "unreachable")):
-            with self.subTest(failure=failure), AdmissionFixture() as fixture:
-                settings = fixture.root / "linux.conf"
-                _ = write_config_fixture(settings, "probe_timeout_s=1\nunreachable_backoff_s=30\n", template="mac_test")
-                target = target_config.SshTarget("linux", "linux", settings)
-                request = placement_request(fixture)
-                destination = replace(request.constraints.candidates[0].destination,
-                                      provider="ssh", target="linux", host="private-linux")
-                request = replace(request, constraints=replace(request.constraints, candidates=(
-                    placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings)),)))
-                paths = claim_state.StatePaths(fixture.root / "claims", platform="linux")
-                record: claim_state.RemoteJobClaim = {"claim_id": "retained", "episode": "old", "attempt": "old-attempt",
-                    "submitting_session": "", "pid": request.owner.pid, "proc_start": request.owner.start_time,
-                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "private"}
-                held = claim_state.HeldClaim(destination.scope, paths.run, record)
-                with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
-                     mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.ExcludedTarget(target, "busy")), \
-                     mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                     mock.patch.object(claim_state, "read_claims", return_value=(held,)), \
-                     mock.patch.object(claim_state, "target_claim_scope", return_value=destination.scope), \
-                     mock.patch.object(mac_test, "run_is_live", return_value=False), \
-                     mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")), \
-                     mock.patch.object(subprocess, "run") as probe:
-                    if isinstance(failure, BaseException):
-                        probe.side_effect = failure
-                    else:
-                        probe.return_value = failure
-                    key = fixture.server.host_evidence_key(request, destination)
-                    fixture.server.host_requests[key] = request
-                    first = fixture.server.read_provider_evidence(key)
-                    second = fixture.server.read_provider_evidence(key)
-                    self.assertIsInstance(first, placement.FreshHostEvidence)
-                    self.assertIsInstance(second, placement.FreshHostEvidence)
-                    assert isinstance(second, placement.FreshHostEvidence)
-                    self.assertEqual(len(second.claims), 1)
-                    self.assertEqual(second.claims[0].reference.claim_id, "retained")
-                    self.assertIsInstance(second.executions[0][1], execution_identity.ExecutionEvidenceUnavailable)
-                    self.assertEqual(probe.call_count, 1)
-                    self.assertIsInstance(eligibility.read_backoff(time.time(), "linux"), eligibility.ActiveBackoff)
-
-    def test_execution_observer_reads_the_saved_mac_mirror_after_a_checkout_moves(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import build_targets, target_config
-        from scripts.mac_test import claim_state, eligibility, mac_test
-
-        with AdmissionFixture() as fixture:
-            settings = fixture.root / "mac_test.conf"
-            mirror_root = ".local/state/mac-test/test-mirror"
-            _ = write_config_fixture(settings, f"mirror_root=~/{mirror_root}\n", template="mac_test")
-            target = target_config.SshTarget("mac", "macos", settings)
-            request = placement_request(fixture)
-            repo_key = "https://fixture.invalid/team/hana"
-            candidate, = request.constraints.candidates
-            destination = replace(candidate.destination, scope=claim_state.RepositoryScope("new_checkout", repo_key))
-            request = replace(request, constraints=replace(request.constraints,
-                candidates=(replace(candidate, destination=destination),)))
-            paths = claim_state.StatePaths(fixture.root / "claims")
-            paths.claims.mkdir(parents=True)
-            saved_mirror = claim_state.CleanupOnlyMacRepository(repo_key, "old_checkout", "saved.json", "saved")
-            record: claim_state.RemoteJobClaim = {
-                "claim_id": "saved", "episode": request.episode, "attempt": "saved-attempt", "submitting_session": "",
-                "pid": request.owner.pid, "proc_start": request.owner.start_time, "remote_host": destination.host,
-                "what": "check", "worktree": str(fixture.root / "removed"), "since": "2026-11-17T11:00:00+00:00",
-                "repo_name": "old_checkout", "repo_key": repo_key, "mac_repository": saved_mirror.record(),
-            }
-            mac_test.write_json(paths.claims / saved_mirror.claim_file, record)
-            run = subprocess.run
-
-            def local_ssh(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-                self.assertEqual((command[0], command[-2]), ("ssh", destination.host))
-                shell, flag, script = shlex.split(command[-1])
-                fixture_commands = (
-                    "pgrep() { return 1; }\n"
-                    + f"lsof() {{ printf 'p41\\nn/home/fixture/{mirror_root}/old_checkout\\n"
-                    + f"p42\\nn/home/fixture/{mirror_root}/new_checkout\\n'; }}\n"
-                    + "ps() { printf 'fixture-start-%s\\n' \"$2\"; }\n"
-                )
-                return run([shell, flag, fixture_commands + script], capture_output=True, text=True, timeout=5)
-
-            with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
-                 mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.ExcludedTarget(target, "busy")), \
-                 mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                 mock.patch.object(eligibility, "repository_identity", side_effect=AssertionError("Use the saved Mac mirror")), \
-                 mock.patch.object(subprocess, "run", side_effect=local_ssh) as probe:
-                key = fixture.server.host_evidence_key(request, destination)
-                fixture.server.host_requests[key] = request
-                evidence = fixture.server.read_provider_evidence(key)
-                _ = record.pop("mac_repository")
-                mac_test.write_json(paths.claims / saved_mirror.claim_file, record)
-                legacy = fixture.server.read_provider_evidence(key)
-            self.assertEqual(probe.call_count, 1)
-            assert isinstance(evidence, placement.FreshHostEvidence)
-            adopted, = evidence.claims
-            self.assertEqual(evidence.executions, ((adopted.reference, execution_identity.ObservedExecution(
-                execution_identity.ProcessExecution(destination.host, "", 41, "fixture-start-41"))),))
-            assert isinstance(legacy, placement.FreshHostEvidence)
-            self.assertEqual(legacy.executions, ((adopted.reference, execution_identity.ExecutionEvidenceUnavailable(
-                "the claim has no saved Mac mirror", fixture.clock.now())),))
-
-    @contextmanager
-    def mac_backoff_fixture(self, *, backoff: bool = True, probe_timeout: int = 1) -> Generator[MacBackoffTestFixture]:
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import target_config
-        from scripts.mac_test import claim_state, eligibility, offload
-
-        with AdmissionFixture() as fixture:
-            settings = fixture.root / "mac_test.conf"
-            _ = write_config_fixture(settings,
-                f"offload=on\nhost=fixture-mac\nlinux_only.hana=\nprobe_timeout_s={probe_timeout}\nfree_floor_gib=60\n")
-            target = target_config.SshTarget("mac", "macos", settings)
-            request = placement_request(fixture)
+            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
             destination = request.constraints.candidates[0].destination
-            mirror = claim_state.ResolvedMacMirror("fixture-hana", "hana", "hana.json", "hana", request.constraints.repository)
-            probe = MacProbe()
-            with (mock.patch.object(target_config, "read_targets", return_value=(target,)),
-                  mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror),
-                  mock.patch.object(eligibility, "state_directory", return_value=fixture.root / "mac-state"),
-                  mock.patch.object(offload.ProcessController, "capture", probe.capture)):
-                if backoff:
-                    offload.write_backoff(time.time() + 300, target.name)
-                key = fixture.server.host_evidence_key(request, destination)
-                fixture.server.host_requests[key] = request
-                yield MacBackoffTestFixture(fixture, eligibility.backoff_path(target.name), key, probe)
-
-    @contextmanager
-    def mac_cycle_fixture(self, *, keys: int, probe_seconds: int = 0, blocked_key: bool = False,
-                          repositories: Sequence[str] = (),
-                          configure_probe: Callable[[MacBackoffTestFixture], Callable[[Sequence[str]], offload.CommandOutput]]
-                          = mac_cycle_probe_ok,
-                          ) -> Generator[tuple[MacBackoffTestFixture, tuple[placement.HostEvidenceKey, ...]]]:
-        from scripts.mac_test import claim_state, mac_test
-
-        start = threading.Event()
-        readings: Queue[placement.HostEvidence] = Queue()
-        guard = test_hang_guard.TEST_HANG_GUARD_SECS
-
-        class ObservedWorker(service.HostEvidenceWorker):
-            @override
-            def _read(self) -> None:
-                if not start.wait(guard):
-                    raise AssertionError("the test did not start the probe cycle")
-                super()._read()
-
-            @override
-            def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
-                running = super()._probe(key, subscription)
-                readings.put(self.evidence(key))
-                return running
-
-        with (self.mac_backoff_fixture(backoff=False, probe_timeout=15) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ObservedWorker)):
-            server = fixture.admission.server
-            server.host_probe = server.read_provider_evidence
-            if repositories:
-                _ = write_config_fixture(conf.path("mac_test"), "".join(f"linux_only.{name}=\n" for name in repositories))
-            probe = configure_probe(fixture)
-
-            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-                fixture.admission.clock.advance(probe_seconds)
-                return probe(arguments)
-
-            def mirror(root: str) -> claim_state.ResolvedMacMirror:
-                name = Path(root).name
-                return claim_state.ResolvedMacMirror("https://fixture.invalid/team/hana", name, f"{name}.json", name, root)
-
-            _ = fixture.admission.enter_context(mock.patch.object(
-                claim_state, "mac_repository_identity", side_effect=mirror))
-
-            fixture.probe.answer = capture
-            request = server.host_requests[fixture.key]
-            subscribed: list[placement.HostEvidenceKey] = []
-            read = cast(Callable[[placement.HostEvidenceKey, float], service.HostEvidenceReader],
-                        getattr(server, "_host_evidence_reader"))
-            try:
-                for index in range(keys):
-                    session = (OwningSession("blocked-session") if blocked_key and index == 0
-                               else fixture.key.session)
-                    root = fixture.admission.root / (repositories[index] if repositories else "hana")
-                    key = replace(fixture.key, repository=str(root), package=f"package-{index}", session=session)
-                    server.host_requests[key] = replace(request, constraints=replace(
-                        request.constraints, repository=key.repository, package=key.package, session=session))
-                    _ = read(key, guard)
-                    subscribed.append(key)
-                if blocked_key:
-                    paths = mac_test.state_paths(fixture.key.destination.target)
-                    paths.block.parent.mkdir(parents=True, exist_ok=True)
-                    since = datetime.now(UTC)
-                    mac_test.write_block(paths.block, claim_state.ActiveMacBlock(
-                        "nate", "release work", since, since + timedelta(hours=1),
-                        claim_state.RecordedSession("submitting-session", "nate"), mac_test.NO_SHOWRUNNER,
-                        "off_by_this_block", mac_test.FREE_MESSAGE_NOT_NEEDED))
-                start.set()
-                completed = {readings.get(timeout=guard).key for _ in subscribed}
-                self.assertEqual(completed, set(subscribed))
-                worker, = server.host_targets.values()
-                worker.close()
-                worker.thread.join(guard)
-                self.assertFalse(worker.thread.is_alive())
-                yield fixture, tuple(subscribed)
-            finally:
-                server.close()
-                start.set()
-                for worker in server.host_targets.values():
-                    worker.thread.join(guard)
-                    self.assertFalse(worker.thread.is_alive())
-
-    def test_mac_cycle_reads_the_host_once_for_many_policy_keys(self) -> None:
-        with self.mac_cycle_fixture(keys=5) as (fixture, _keys):
-            self.assertEqual(fixture.probe.call_count, 1)
-
-    def test_mac_cycle_keeps_sixteen_slow_readings_fresh_together(self) -> None:
-        with self.mac_cycle_fixture(keys=16, probe_seconds=12) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            for reading in evidence:
-                self.assertIsInstance(reading, placement.FreshHostEvidence)
-                assert isinstance(reading, placement.FreshHostEvidence)
-                self.assertEqual(reading.eligibility, placement.AllowedHost())
-            self.assertEqual(len({reading.observed_at for reading in evidence}), 1)
-
-    def test_mac_cycle_keeps_the_session_block_for_each_key(self) -> None:
-        with self.mac_cycle_fixture(keys=3, blocked_key=True) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            results = [reading.eligibility for reading in evidence if isinstance(reading, placement.FreshHostEvidence)]
-            self.assertEqual(results, [placement.TemporaryExclusion("blocked"), placement.AllowedHost(),
-                                       placement.AllowedHost()])
-            self.assertEqual(fixture.probe.call_count, 1)
-
-    def test_mac_cycle_includes_a_cleanup_claim_written_during_ssh(self) -> None:
-        from scripts.mac_test import claim_state, mac_test, offload
-
-        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-            paths = mac_test.state_paths(fixture.key.destination.target)
-            request = fixture.admission.server.host_requests[fixture.key]
-            paths.claims.mkdir(parents=True, exist_ok=True)
-            cleanup: claim_state.RemoteJobClaim = {
-                "claim_id": "cleanup", "episode": "previous", "attempt": "previous-attempt",
-                "submitting_session": "", "pid": request.owner.pid, "proc_start": "ended",
-                "remote_host": fixture.key.destination.host, "what": "check", "cleanup_pending": True,
-                "worktree": str(fixture.admission.root / "hana"), "since": "2026-11-17T11:00:00+00:00",
-            }
-            kept = cleanup.copy()
-            del kept["cleanup_pending"]
-            kept.update(claim_id="kept", repo_key="kept", repo_name="kept",
-                        mac_repository=claim_state.MacMirrorIdentity("kept", "kept", "kept.json", "kept").record())
-            mac_test.write_json(paths.claims / "kept.json", kept)
-            replaced = kept.copy()
-            replaced.update(claim_id="old", repo_key="replaced", repo_name="replaced",
-                            mac_repository=claim_state.MacMirrorIdentity(
-                                "replaced", "replaced", "replaced.json", "replaced").record())
-            mac_test.write_json(paths.claims / "replaced.json", replaced)
-
-            def capture(_arguments: Sequence[str]) -> offload.CommandOutput:
-                mac_test.write_json(paths.claims / "hana.json", cleanup)
-                mac_test.write_json(paths.claims / "replaced.json", {**replaced, "claim_id": "new"})
-                return offload.CommandOutput(0,
-                    "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n"
-                    + "mirror_process=0\t41\told-kept-start\nmirror_process=1\t42\told-replaced-start\n", "")
-
-            return capture
-
-        with self.mac_cycle_fixture(keys=2, configure_probe=configure_probe) as (fixture, keys):
-            server = fixture.admission.server
-            for key in keys:
-                evidence = server.host_evidence(key)
-                assert isinstance(evidence, placement.FreshHostEvidence)
-                self.assertEqual([claim.reference.claim_id for claim in evidence.cleanup_claims], ["cleanup"])
-                self.assertEqual(evidence.eligibility, placement.AllowedHost())
-                executions = {reference.claim_id: execution for reference, execution in evidence.executions}
-                self.assertEqual(executions["kept"], execution_identity.ObservedExecution(
-                    execution_identity.ProcessExecution(key.destination.host, "", 41, "old-kept-start")))
-                self.assertEqual(executions["new"], execution_identity.ExecutionEvidenceUnavailable(
-                    "remote execution remains unresolved", evidence.observed_at))
-                self.assertNotIn("old", executions)
-            request = server.host_requests[keys[0]]
-            reply, = server.handle_request(request)
-            assert isinstance(reply, wire.PlacementWait)
-            self.assertEqual(reply.eligibility, (placement.CandidateEligibility(
-                keys[0].destination, placement.TemporaryExclusion("busy")),))
-
-    def test_mac_cycle_applies_each_mirrors_setup_result(self) -> None:
-        from scripts.mac_test import floor_claims, offload
-
-        setup_reports: list[str] = []
-
-        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-            root = fixture.admission.root
-            ready = root / offload.mac_mirror_root().relative / "hana"
-            ready.mkdir(parents=True)
-            (ready / floor_claims.MIRROR_MARK).touch()
-            runner = root / ".claude/scripts/lib/py"
-            runner.parent.mkdir(parents=True)
-            _ = runner.write_text("#!/bin/sh\nexit 1\n")
-            runner.chmod(0o700)
-            commands = "df() { printf 'header\\nfs a b 60\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
-
-            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
-                                        text=True, timeout=5, check=False)
-                setup_reports.extend(line for line in result.stdout.splitlines() if line.startswith("mirror_setup="))
-                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-            return capture
-
-        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other"),
-                                    configure_probe=configure_probe) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            results = [reading.eligibility for reading in evidence if isinstance(reading, placement.FreshHostEvidence)]
-            self.assertEqual(results, [placement.AllowedHost(), placement.TemporaryExclusion("copy")])
-            self.assertEqual(fixture.probe.call_count, 1)
-            self.assertEqual(setup_reports, ["mirror_setup=0\tready", "mirror_setup=1\tfailed"])
-
-    @contextmanager
-    def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
-        from scripts.mac_test import offload
-
-        started, release, inline, disk_ready = (threading.Event() for _ in range(4))
-        readings: Queue[placement.HostEvidence] = Queue()
-        recoveries: list[threading.Thread] = []
-        guard = test_hang_guard.TEST_HANG_GUARD_SECS
-        caller = threading.current_thread()
-        start = threading.Thread.start
-
-        class ObservedWorker(service.HostEvidenceWorker):
-            @override
-            def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
-                running = super()._probe(key, subscription)
-                readings.put(self.evidence(key))
-                return running
-
-        def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-            if arguments[-1].endswith("--floor-only --host mac"):
-                started.set()
-                thread = threading.current_thread()
-                if thread is caller or thread.name.startswith("placement-evidence-"):
-                    inline.set()
-                elif not release.wait(guard):
-                    raise AssertionError("the test did not release the sweep")
-                disk_ready.set()
-                return offload.CommandOutput(0, "", "")
-            free = 60 if disk_ready.is_set() else 59
-            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
-
-        def start_thread(thread: threading.Thread) -> None:
-            start(thread)
-            if thread.name == "mac-disk-recovery":
-                recoveries.append(thread)
-
-        with (self.mac_backoff_fixture(backoff=False) as fixture,
-              mock.patch.object(service, "HostEvidenceWorker", ObservedWorker),
-              mock.patch.object(threading.Thread, "start", start_thread)):
-            fixture.probe.answer = capture
-            server = fixture.admission.server
-            server.host_probe = server.read_provider_evidence
-            try:
-                yield MacDiskSweepFixture(fixture.admission, fixture.key, started, release, inline, disk_ready, readings)
-            finally:
-                release.set()
-                server.close()
-                for worker in server.host_targets.values():
-                    worker.thread.join(guard)
-                for recovery in recoveries:
-                    recovery.join(guard)
-                self.assertFalse(any(worker.thread.is_alive() for worker in server.host_targets.values()))
-                self.assertFalse(any(recovery.is_alive() for recovery in recoveries))
-
-    def test_mac_disk_probe_returns_pending_before_the_sweep_ends(self) -> None:
-        from scripts.mac_test import offload
-
-        with self.mac_disk_sweep_fixture() as fixture:
-            evidence = fixture.admission.server.read_provider_evidence(fixture.key)
-            self.assertFalse(fixture.inline.is_set(), "the probe ran the sweep inline")
-            assert isinstance(evidence, service.MacDiskRecoveryPendingEvidence)
-            self.assertEqual(evidence.disk, offload.MacDiskShort(59, 60))
-            self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("disk"))
-            self.assertTrue(fixture.started.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-            self.assertFalse(fixture.release.is_set())
-
-    def test_another_mac_key_gets_fresh_disk_evidence_during_the_sweep(self) -> None:
-        with self.mac_disk_sweep_fixture() as fixture:
-            server = fixture.admission.server
-            guard = test_hang_guard.TEST_HANG_GUARD_SECS
-            first = fixture.subscribe(fixture.key)
-            self.assertEqual(fixture.readings.get(timeout=guard).key, fixture.key)
-            self.assertFalse(fixture.inline.is_set(), "the first probe ran the sweep inline")
-            self.assertTrue(fixture.started.wait(guard))
-            fixture.admission.clock.advance(1)
-            other = fixture.other_key()
-            second = fixture.subscribe(other)
-            self.assertIs(first.worker, second.worker)
-            evidence = fixture.readings.get(timeout=guard)
-            self.assertEqual(evidence.key, other)
-            self.assertIsInstance(evidence, service.MacDiskRecoveryPendingEvidence)
-            self.assertEqual(evidence.observed_at, fixture.admission.clock.now())
-            self.assertEqual(server.host_evidence(other), evidence)
-            self.assertFalse(fixture.release.is_set())
-
-    def test_mac_at_the_disk_floor_stays_excluded_until_the_sweep_ends(self) -> None:
-        from scripts.mac_test import offload
-
-        with self.mac_disk_sweep_fixture() as fixture:
-            server = fixture.admission.server
-            first = server.read_provider_evidence(fixture.key)
-            assert isinstance(first, service.MacDiskRecoveryPendingEvidence)
-            self.assertTrue(fixture.started.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-            fixture.disk_ready.set()
-            second = server.read_provider_evidence(fixture.other_key())
-            assert isinstance(second, placement.FreshHostEvidence)
-            self.assertEqual(second.eligibility, placement.TemporaryExclusion("disk"))
-            assert isinstance(second, service.MacDiskRecoveryPendingEvidence)
-            self.assertEqual(second.disk, offload.MacDiskShort(59, 60))
-            self.assertFalse(fixture.release.is_set())
-
-    def test_mac_disk_recovery_excludes_another_keys_cached_allowed_reading(self) -> None:
-        for during_pass in (False, True):
-            with self.subTest(during_pass=during_pass):
-                self.assert_mac_disk_recovery_blocks_cached_reading(during_pass)
-
-    def assert_mac_disk_recovery_blocks_cached_reading(self, during_pass: bool) -> None:
-        with self.mac_disk_sweep_fixture() as fixture:
-            server = fixture.admission.server
-            fixture.disk_ready.set()
-            cached = server.read_provider_evidence(fixture.key)
-            assert isinstance(cached, placement.FreshHostEvidence)
-            self.assertEqual(cached.eligibility, placement.AllowedHost())
-            server.publish_host_evidence(cached)
-
-            def start_recovery() -> None:
-                fixture.disk_ready.clear()
-                other = server.read_provider_evidence(fixture.other_key())
-                self.assertIsInstance(other, service.MacDiskRecoveryPendingEvidence)
-                self.assertTrue(fixture.started.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-
-            request = server.host_requests[fixture.key]
-            if during_pass:
-                read = server.host_evidence
-
-                def read_before_recovery(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    evidence = read(key)
-                    if key == fixture.key and not fixture.started.is_set():
-                        self.assertEqual(evidence, cached)
-                        start_recovery()
-                    return evidence
-
-                with mock.patch.object(server, "host_evidence", side_effect=read_before_recovery):
-                    reply, = server.handle_request(request)
-            else:
-                start_recovery()
-                reply, = server.handle_request(request)
-            self.assertIsInstance(reply, wire.PlacementWait)
-            assert isinstance(reply, wire.PlacementWait)
-            self.assertEqual(reply.eligibility, (placement.CandidateEligibility(
-                fixture.key.destination, placement.TemporaryExclusion("disk")),))
-            self.assertNotIn(request.episode, server.current_assignments)
-            self.assertEqual(server.host_observations[fixture.key], cached)
-
-    def test_mac_sweep_completion_refreshes_every_key_during_a_probe(self) -> None:
-        with self.mac_disk_sweep_fixture() as fixture:
-            server = fixture.admission.server
-            guard = test_hang_guard.TEST_HANG_GUARD_SECS
-            first_read, publish_first, refresh = (threading.Event() for _ in range(3))
-            read = server.host_probe
-
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                evidence = read(key)
-                if key == fixture.key and not first_read.is_set():
-                    first_read.set()
-                    if not publish_first.wait(guard):
-                        raise AssertionError("the test did not release the probe")
-                return evidence
-
-            server.host_probe = probe
-            reader = fixture.subscribe(fixture.key)
-            try:
-                self.assertTrue(first_read.wait(guard))
-                self.assertFalse(fixture.inline.is_set(), "the probe ran the sweep inline")
-                self.assertTrue(fixture.started.wait(guard))
-                other = fixture.other_key()
-                _ = fixture.subscribe(other)
-                request = reader.worker.requested.set
-
-                def notify() -> None:
-                    request()
-                    refresh.set()
-
-                with mock.patch.object(reader.worker.requested, "set", side_effect=notify):
-                    fixture.release.set()
-                    self.assertTrue(refresh.wait(guard))
-                publish_first.set()
-                self.assertIsInstance(fixture.readings.get(timeout=guard), service.MacDiskRecoveryPendingEvidence)
-                refreshed = [fixture.readings.get(timeout=guard) for _ in range(2)]
-                self.assertEqual({reading.key for reading in refreshed}, {fixture.key, other})
-                for evidence in refreshed:
-                    assert isinstance(evidence, placement.FreshHostEvidence)
-                    self.assertEqual(evidence.eligibility, placement.AllowedHost())
-            finally:
-                publish_first.set()
-
-    def test_good_mac_probe_ends_active_backoff(self) -> None:
-        from scripts.mac_test import offload
-
-        with self.mac_backoff_fixture() as fixture:
-            deadline = fixture.backoff.read_text()
-            fixture.probe.reply(offload.CommandOutput(255, "", "unreachable"))
-            self.assertEqual(fixture.eligibility(), placement.TemporaryExclusion("backoff"))
-            self.assertEqual(fixture.backoff.read_text(), deadline)
-
-            fixture.admission.clock.advance(60)
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
-            self.assertEqual(fixture.eligibility(), placement.AllowedHost())
-            self.assertFalse(fixture.backoff.exists())
-
-    def test_good_mac_probe_preserves_a_backoff_written_during_the_probe(self) -> None:
-        from scripts.mac_test import offload
-
-        with self.mac_backoff_fixture() as fixture:
-            newer_deadline = time.time() + 600
-
-            def answer(_arguments: Sequence[str]) -> offload.CommandOutput:
-                offload.write_backoff(newer_deadline)
-                return offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", "")
-
-            fixture.probe.answer = answer
-            self.assertEqual(fixture.eligibility(), placement.TemporaryExclusion("backoff"))
-            self.assertEqual(fixture.backoff.read_text().strip(), f"{newer_deadline:.6f}")
-
-    def test_mac_backoff_probes_each_target_once_across_policy_keys(self) -> None:
-        from scripts.mac_test import offload
-
-        with self.mac_backoff_fixture() as fixture:
-            server = fixture.admission.server
-            other = replace(fixture.key, package="another-package")
-            request = server.host_requests[fixture.key]
-            server.host_requests[other] = replace(request, constraints=replace(request.constraints, package=other.package))
-
-            def answer(arguments: Sequence[str]) -> offload.CommandOutput:
-                if arguments[-1] == "true":
-                    return offload.CommandOutput(0, "", "")
-                return offload.CommandOutput(255, "", "the full probe failed")
-
-            fixture.probe.answer = answer
-            _ = fixture.eligibility()
-            _ = server.read_provider_evidence(other)
-            self.assertEqual(fixture.probe.call_count, 1)
-            self.assertTrue(fixture.backoff.exists())
-            fixture.admission.clock.advance(60)
-            _ = server.read_provider_evidence(other)
-            self.assertEqual(fixture.probe.call_count, 2)
-
-    def test_mac_recovery_returns_when_the_probe_result_lock_is_busy(self) -> None:
-        from scripts.mac_test import claim_state, offload
-
-        with self.mac_backoff_fixture() as fixture:
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
-            deadline = fixture.backoff.read_text()
-            with claim_state.locked(fixture.backoff.parent / "probe-result.lock"):
-                self.assertEqual(fixture.eligibility(), placement.TemporaryExclusion("backoff"))
-            self.assertEqual(fixture.backoff.read_text(), deadline)
-
-    def test_busy_diagnostic_skips_an_older_kept_claim_and_names_the_live_holder(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import build_targets, target_config
-        from scripts.lib import process_start as process_identity
-        from scripts.mac_test import claim_state, mac_test
-
-        with AdmissionFixture() as fixture:
-            target = target_config.SshTarget("mac", "macos", fixture.root / "mac_test.conf")
-            request = placement_request(fixture)
-            candidate, = request.constraints.candidates
-            repo_key = "https://fixture.invalid/team/hana"
-            destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
-            request = replace(request, constraints=replace(request.constraints,
-                candidates=(replace(candidate, destination=destination),)))
-            paths = claim_state.StatePaths(fixture.root / "claims")
-            paths.claims.mkdir(parents=True)
-            kept: claim_state.RemoteJobClaim = {
-                "claim_id": "older-kept", "episode": "old", "attempt": "old-attempt",
-                "submitting_session": "old-session", "holder_session": "dead-holder",
-                "pid": request.owner.pid, "proc_start": "dead-start", "remote_host": destination.host,
-                "what": "dead check", "worktree": str(fixture.root), "since": "2026-11-17T10:00:00+00:00",
-                "cleanup_pending": True, "repo_name": "hana", "repo_key": repo_key}
-            live: claim_state.RemoteJobClaim = {
-                "claim_id": "newer-live", "episode": "new", "attempt": "new-attempt",
-                "submitting_session": "live-session", "holder_session": "live-holder",
-                "pid": request.owner.pid, "proc_start": request.owner.start_time, "remote_host": destination.host,
-                "what": "live check", "worktree": str(fixture.root / "removed"),
-                "since": "2026-11-17T11:00:00+00:00", "repo_name": "checkout", "repo_key": repo_key}
-            originals = {paths.claims / name: (json.dumps(record, indent=3) + "\n").encode()
-                         for name, record in (("older.json", kept), ("newer.json", live))}
-            for path, original in originals.items():
-                _ = path.write_bytes(original)
-            with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
-                 mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.EligibleTarget(target)), \
-                 mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                 mock.patch.object(claim_state, "target_claim_scope", side_effect=AssertionError("The key is saved")), \
-                 mock.patch.object(mac_test, "free_now", return_value="busy"), \
-                 mock.patch.object(process_identity, "process_start", return_value=process_identity.Started(request.owner.start_time)), \
-                 mock.patch.object(fixture.server, "_observe_provider_execution", return_value=execution_identity.ExecutionNotStarted()):
-                key = fixture.server.host_evidence_key(request, destination)
-                fixture.server.host_requests[key] = request
-                evidence = fixture.server.read_provider_evidence(key)
-                for path, original in originals.items():
-                    self.assertEqual(path.read_bytes(), original)
-                no_key = kept.copy()
-                _ = no_key.pop("repo_key")
-                mac_test.write_json(paths.claims / "older.json", no_key)
-                (paths.claims / "newer.json").unlink()
-                kept_evidence = fixture.server.read_provider_evidence(key)
-            assert isinstance(kept_evidence, placement.FreshHostEvidence)
-            self.assertEqual(kept_evidence.provider_diagnostic,
-                placement.BusyProviderDiagnostic(destination.target, "dead check (kept for cleanup)", kept["since"]))
-            assert isinstance(evidence, placement.FreshHostEvidence)
-            self.assertEqual(evidence.provider_diagnostic,
-                placement.BusyProviderDiagnostic(destination.target, live["what"], live["since"]))
-            self.assertEqual(evidence.holder, placement.ResourceHolderSession("live-holder"))
-            self.assertEqual([claim.reference.claim_id for claim in evidence.cleanup_claims], ["older-kept"])
-            self.assertEqual([claim.reference.claim_id for claim in evidence.claims], ["newer-live"])
-
-    def test_a_busy_mac_is_a_busy_exclusion_and_a_free_mac_is_allowed(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import build_targets, target_config
-        from scripts.mac_test import claim_state, mac_test
-
-        for answer, expected in (("busy", placement.TemporaryExclusion("busy")), ("free", placement.AllowedHost())):
-            with self.subTest(answer=answer), AdmissionFixture() as fixture:
-                target = target_config.SshTarget("mac", "macos", fixture.root / "mac_test.conf")
-                request = placement_request(fixture)
-                destination = request.constraints.candidates[0].destination
-                with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
-                     mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.EligibleTarget(target)), \
-                     mock.patch.object(claim_state, "state_paths", return_value=claim_state.StatePaths(fixture.root / "claims")), \
-                     mock.patch.object(claim_state, "read_claims", return_value=()), \
-                     mock.patch.object(mac_test, "free_now", return_value=answer) as free_now:
-                    key = fixture.server.host_evidence_key(request, destination)
-                    fixture.server.host_requests[key] = request
-                    evidence = fixture.server.read_provider_evidence(key)
-                assert isinstance(evidence, placement.FreshHostEvidence)
-                self.assertEqual(evidence.eligibility, expected)
-                self.assertEqual(free_now.call_args.args[1], target.settings)
-                self.assertEqual(free_now.call_args.kwargs["mac_scope"], destination.scope)
-
-    def test_a_mac_run_placed_before_a_mac_block_gets_no_mac_after_it(self) -> None:
-        from scripts.build_hold.owning_session import OwningSession
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
-        from scripts.build_targets import target_config
-        from scripts.mac_test import claim_state, mac_test
-
-        with AdmissionFixture() as fixture:
-            settings = fixture.root / "mac_test.conf"
-            _ = write_config_fixture(settings, "offload=on\n", template="mac_test")
-            target = target_config.SshTarget("mac", "macos", settings)
-            paths = claim_state.StatePaths(fixture.root / "claims")
-            paths.directory.mkdir()
-
-            def install(session: OwningSession) -> placement.HostEvidenceKey:
-                request = placement_request(fixture, session=session)
-                request = replace(request, constraints=replace(request.constraints, command_kind="install"))
-                key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-                fixture.server.host_requests[key] = request
-                return key
-
-            def eligibility(key: placement.HostEvidenceKey) -> placement.HostEligibility:
-                evidence = fixture.server.read_provider_evidence(key)
-                assert isinstance(evidence, placement.FreshHostEvidence)
-                return evidence.eligibility
-
-            with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
-                 mock.patch.object(claim_state, "state_paths", return_value=paths):
-                waiting = install(OwningSession("waiting-session"))
-                self.assertEqual(eligibility(waiting), placement.AllowedHost())
-                since = datetime.now(UTC)
-                mac_test.write_block(paths.block, claim_state.ActiveMacBlock(
-                    "nate", "release work", since, since + timedelta(hours=1),
-                    claim_state.RecordedSession("holder-session", "nate"), mac_test.NO_SHOWRUNNER,
-                    "off_by_this_block", mac_test.FREE_MESSAGE_NOT_NEEDED))
-                self.assertEqual(eligibility(waiting), placement.TemporaryExclusion("blocked"))
-                self.assertEqual(eligibility(install(OwningSession("holder-session"))), placement.AllowedHost())
-                _ = paths.block.write_text("{", encoding="utf-8")
-                self.assertEqual(eligibility(waiting), placement.TemporaryExclusion("state"))
-
-    def test_hanging_or_failing_target_readers_do_not_delay_a_view(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request, local_candidate
-
-        for fails in (False, True):
-            with self.subTest(fails=fails), AdmissionFixture() as fixture:
-                entered = {name: threading.Event() for name in ("mac", "natedev")}
-                release = threading.Event()
-                fixture.server.background_local_evidence = True
-
-                def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                    entered[key.destination.target].set()
-                    if fails:
-                        raise OSError("private provider unavailable")
-                    if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                        raise AssertionError("the test did not release the hanging probe")
-                    return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-
-                fixture.server.host_probe = probe
-                request = placement_request(fixture)
-                remote = request.constraints.candidates[0].destination
-                local = local_candidate(fixture).destination
-                request = replace(request, constraints=replace(request.constraints,
-                    candidates=(*request.constraints.candidates, placement.PlacementCandidate(local))))
-                second = replace(request, episode="second-placement",
-                    constraints=replace(request.constraints, command=("cargo", "check")))
-                try:
-                    for item in (request, second):
-                        reply, = fixture.server.handle_request(item)
-                        self.assertIsInstance(reply, wire.PlacementWait)
-                    for event in entered.values():
-                        self.assertTrue(event.wait(2))
-                    self.assertEqual(len(fixture.server.host_targets), 2)
-                    remote_keys = [key for key in fixture.server.host_readers if key.destination == remote]
-                    self.assertEqual(len(remote_keys), 2)
-                    self.assertIs(fixture.server.host_readers[remote_keys[0]].thread,
-                                  fixture.server.host_readers[remote_keys[1]].thread)
-                    with fixture.serving():
-                        reading = client.view()
-                        self.assertIsInstance(reading, records.QueueRead)
-                        self.assertFalse(release.is_set())
-                    if fails:
-                        key = fixture.server.host_evidence_key(request, remote)
-                        evidence = fixture.server.host_evidence(key)
-                        self.assertIsInstance(evidence, placement.HostEvidenceUnavailable)
-                finally:
-                    for worker in fixture.server.host_targets.values():
-                        worker.close()
-                    release.set()
-                    for worker in fixture.server.host_targets.values():
-                        worker.thread.join(timeout=5)
-                        self.assertFalse(worker.thread.is_alive())
+            worker = fixture.target_worker(destination.target)
+            self.assertEqual(fixture.server.handle_request(wire.CancelPlacement(
+                "cancel-placement", request.episode, request.owner, "done")), [wire.Ok()])
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.target_workers, {})
+            self.assertTrue(worker.stopped.is_set())
 
     def test_local_hold_evidence_uses_each_requesters_checked_lineage(self) -> None:
         from scripts.build_hold import build_hold
@@ -2634,7 +1577,6 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 write_process(fixture.proc.path, os.getpid(), start="1")
                 write_process(fixture.proc.path, 110, start="1100")
                 destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WholeMacScope())
-                fixture.server.host_probe = fixture.server.read_provider_evidence
                 with mock.patch.dict(os.environ, {"BUILD_HOLD_DIR": str(directory)}), \
                      mock.patch.object(build_hold, "PROC_ROOT", fixture.proc.path):
                     for index, (pid, start, admitted) in enumerate(callers):
@@ -2654,11 +1596,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                 local.profile, constraints, identity=local.identity,
                                 local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar,
                                     local.call, local.test_width, local.fresh_test), code_version=local.code_version)
-                            key = fixture.server.host_evidence_key(request, destination)
-                            self.assertIsInstance(fixture.server.host_evidence(key), placement.HostEvidenceUnavailable)
-                            evidence = fixture.server.read_provider_evidence(key)
-                            self.assertIsInstance(evidence, placement.FreshHostEvidence)
-                            assert isinstance(evidence, placement.FreshHostEvidence)
+                            evidence = fixture.server.check_target(request, destination)
+                            assert isinstance(evidence, service.CheckedTarget)
                             self.assertEqual(evidence.eligibility,
                                 placement.AllowedHost() if admitted else placement.TemporaryExclusion("blocked"))
                             fixture.allow_next_start()
@@ -2672,9 +1611,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                     self.assertEqual(fixture.server.handle_request(wire.CancelPlacement(
                                         "cancel-local", request.episode, request.owner, "the caller cancelled")), [wire.Ok()])
                                 if case in ("completed", "cancelled"):
-                                    for retained in (fixture.server.host_readers, fixture.server.host_requests,
-                                                     fixture.server.host_observations):
-                                        self.assertNotIn(request.owner, [item.local_hold_owner for item in retained])
+                                    self.assertEqual(fixture.server.target_workers, {})
                             else:
                                 self.assertIsInstance(reply, wire.PlacementWait)
                                 assert isinstance(reply, wire.PlacementWait)
@@ -2791,7 +1728,6 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 return original_bytes(path)
 
             destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WholeMacScope())
-            fixture.server.host_probe = fixture.server.read_provider_evidence
             with mock.patch.dict(os.environ, {"BUILD_HOLD_DIR": str(directory)}), \
                  mock.patch.object(build_hold, "PROC_ROOT", fixture.proc.path), \
                  mock.patch.object(Path, "stat", ci_stat), mock.patch.object(Path, "read_bytes", private_bytes):
@@ -3573,7 +2509,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                     def mutate() -> None:
                         if operation == "construction":
                             server = service.AdmissionServer(fixture.state_dir, fixture.clock, fixture.readings,
-                                fixture.proc, socket_path=fixture.socket_path, host_probe=fixture.read_provider)
+                                fixture.proc, socket_path=fixture.socket_path, target_probe=fixture.read_target)
                             try:
                                 self.assertIn(request.episode, server.reservations)
                             finally:
@@ -4877,14 +3813,14 @@ class PlacementRestartTests(unittest.TestCase):
             entered, succeeded = threading.Event(), threading.Event()
             release = threading.Event()
 
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            def probe(plan: service.TargetReadingPlan) -> service.TargetObservation:
                 entered.set()
                 if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
                     raise AssertionError("the test did not release the probe")
                 succeeded.set()
-                return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                return fixture.read_target(plan)
 
-            with mock.patch.object(fixture, "read_provider", side_effect=probe):
+            with mock.patch.object(fixture, "read_target", side_effect=probe):
                 fixture.server = fixture.new_server()
                 try:
                     self.assertEqual(len(fixture.server.placement_requests), 30)
@@ -4895,15 +3831,15 @@ class PlacementRestartTests(unittest.TestCase):
                         self.assertFalse(succeeded.is_set())
                         release.set()
                         self.assertTrue(succeeded.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                    with mock.patch.object(fixture.server, "host_evidence_key",
+                    with mock.patch.object(fixture.server, "target_reading_key",
                                            side_effect=AssertionError("a view must use cached evidence")):
                         reply, = fixture.server.handle_request(wire.ViewRequest())
                         self.assertIsInstance(reply, wire.ViewReply)
                 finally:
-                    for worker in fixture.server.host_targets.values():
+                    for worker in fixture.server.reading_groups.values():
                         worker.close()
                     release.set()
-                    for worker in fixture.server.host_targets.values():
+                    for worker in fixture.server.reading_groups.values():
                         worker.thread.join(timeout=5)
                         self.assertFalse(worker.thread.is_alive())
 
@@ -4994,7 +3930,7 @@ class CloudAdmissionTests(unittest.TestCase):
                     else:
                         self.assertNotIsInstance(reply, wire.Assignment)
                         self.assertNotIn(request.episode, fixture.server.current_assignments)
-                        candidate, = fixture.server.placement_eligibility[request.episode]
+                        candidate, = fixture.server.wait_candidates(request.episode)
                         self.assertNotIsInstance(candidate.eligibility, placement.AllowedHost)
                 self.assertEqual(book.path.read_bytes(), saved)
 
@@ -5018,7 +3954,7 @@ class CloudAdmissionTests(unittest.TestCase):
                 self.assertIsInstance(reply, wire.Assignment)
                 assert isinstance(reply, wire.Assignment)
                 self.assertNotIsInstance(fixture.server.handle_request(second)[0], wire.Assignment)
-                blocked, = fixture.server.placement_eligibility[second.episode]
+                blocked, = fixture.server.wait_candidates(second.episode)
                 self.assertEqual(blocked.eligibility, placement.TemporaryExclusion("daily_limit"))
 
                 assert isinstance(first.local, wire.LocalAdmissionContext)
@@ -10208,13 +9144,14 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(fixture.server.handle_request(consume_permission("mend-start", remote, claim)),
                              [wire.FirstAuthorization(remote, claim)])
 
-            key = fixture.server.host_evidence_key(mend, remote.destination)
-            evidence = fixture.provider_evidence[key]
-            assert isinstance(evidence, placement.FreshHostEvidence)
+            from scripts.build_targets import build_targets
+            key = fixture.server.target_reading_key(mend, remote.destination)
+            observation = fixture.server.fixture_targets[key]
+            evidence = observation.value
+            assert isinstance(evidence, build_targets.TargetReady), observation
             execution = execution_identity.ProcessExecution(remote.destination.host, evidence.generation, 700001, "start")
             observed = replace(evidence, executions=((claim, execution_identity.ObservedExecution(execution)),))
-            fixture.provider_evidence[key] = observed
-            fixture.server.publish_host_evidence(observed)
+            fixture.server.publish_target_observation(replace(observation, value=observed))
             _ = fixture.run_pass()
             self.assertNotIn(mend.owner.pid, fixture.queue_pids())
 

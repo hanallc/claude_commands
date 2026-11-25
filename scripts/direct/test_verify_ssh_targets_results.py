@@ -79,10 +79,10 @@ class VerifySshResultsTests(VerifySshTargetsFixture):
         guard = LauncherHangGuard("the pending Linux probe reply")
         received_pending_probe = False
 
-        def read_after_wait(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if key.destination.target == "linux":
+        def read_after_wait(plan: service.TargetReadingPlan) -> service.TargetObservation:
+            if plan.key.target == "linux":
                 guard.event(release_probe)
-            return read_provider(key)
+            return read_provider(plan)
 
         def observe(reply: wire.Reply) -> wire.Reply:
             nonlocal received_pending_probe

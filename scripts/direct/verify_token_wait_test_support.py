@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
+from scripts.build_queue.admission_test_support import PrivateTargetReading, caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from dataclasses import replace
 
@@ -87,7 +87,7 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         self.environment = self.fixture_environment.copy()
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
-        admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
+        admission.server.target_probe = lambda plan: private_caller_provider(admission, self.environment, plan)
         _ = caller_provider_controls(self, admission)
 
     def build_fixture(self) -> None:
@@ -446,7 +446,7 @@ esac
         released = self.root / "hold-release"
         held_episode = ""
         previous = admission.server.handle_request
-        original_provider = admission.server.host_probe
+        original_provider = admission.server.target_probe
         if wait_status == 75:
             _ = (self.root / "build_targets.conf").write_text(
                 "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
@@ -460,15 +460,11 @@ esac
             self.environment.update({"MAC_TEST_CONFIG": str(self.root / "mac-settings"),
                 "VERIFY_MAC_RUNNER": str(runner), "TEST_MAC_EVENTS": str(self.root / "mac-events")})
 
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            # In the Mac case the natedev hold stays, so only the freed Mac can take the step.
-            if released.exists() and wait_status != 75:
-                hold.unlink(missing_ok=True)
-            evidence = original_provider(key)
-            if key.destination.provider == "mac":
+        def provider(plan: service.TargetReadingPlan) -> service.TargetObservation:
+            evidence = original_provider(plan)
+            if plan.key.provider == "mac" and isinstance(reading := evidence.value, PrivateTargetReading):
                 eligibility = placement.AllowedHost() if released.exists() else placement.TemporaryExclusion("busy")
-                if isinstance(evidence, placement.FreshHostEvidence):
-                    evidence = replace(evidence, eligibility=eligibility)
+                return replace(evidence, value=replace(reading, eligibility=eligibility))
             return evidence
 
         def handle(request: wire.Request,
@@ -478,15 +474,13 @@ esac
                 if not held_episode:
                     held_episode = request.episode
                     _ = hold.write_text("private hold")
-                    for reader in admission.server.host_readers.values():
-                        if reader.key.destination.provider == "local" and isinstance(reader.latest, placement.FreshHostEvidence):
-                            admission.server.publish_host_evidence(replace(reader.latest,
-                                eligibility=placement.TemporaryExclusion("blocked")))
                 if held_episode == request.episode and hold.exists() and not (board / "locks/cargo.d").exists():
                     (self.root / "hold-waiting").touch()
+            if released.exists() and wait_status != 75:
+                hold.unlink(missing_ok=True)
             return previous(request, connection)
 
-        admission.server.host_probe = provider
+        admission.server.target_probe = provider
         _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=handle))
         # The provider ends the hold at the next host probe, which comes with the next routing pass.
         # A short pass interval keeps the waiter from sleeping the default 15 seconds before that probe.

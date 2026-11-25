@@ -113,7 +113,7 @@ Path(words[words.index("--result") + 1]).write_text("mac=passed\nseconds=0\n")
 class VerifyStepRouteTools(VerifyMacOffloadFixture):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.local_waits: list[placement.HostEvidenceKey] = []
+        self.local_waits: list[wire.PlacementRequest] = []
 
     @override
     def setUp(self) -> None:
@@ -138,7 +138,7 @@ class VerifyStepRouteTools(VerifyMacOffloadFixture):
                         if (candidate.destination.provider == "local"
                                 and isinstance(candidate.eligibility, placement.TemporaryExclusion)
                                 and candidate.eligibility.reason == "blocked"):
-                            self.local_waits.append(admission.server.host_evidence_key(request, candidate.destination))
+                            self.local_waits.append(request)
                             if self.environment.get("TEST_ASSERT_LOCAL_HELD") == "1":
                                 self.assertEqual(self.local_runs(), [])
                             for holder in Path(self.environment["BUILD_HOLD_DIR"]).iterdir():

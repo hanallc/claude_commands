@@ -8,7 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -827,12 +827,32 @@ class MacMirrorSetup(Enum):
 
 
 @dataclass(frozen=True)
+class BatteryUnread:
+    """The probe returned no battery reading."""
+
+
+@dataclass(frozen=True)
+class NoBattery:
+    """The machine has no battery."""
+
+
+@dataclass(frozen=True)
+class BatteryReading:
+    percent: int
+    mains: bool
+
+
+type HostBattery = BatteryReading | BatteryUnread | NoBattery
+
+
+@dataclass(frozen=True)
 class MacHostProbeSnapshot:
     """Disk space, mirror setup, and mirror processes from one SSH command."""
 
     disk: ProbeSnapshot
     processes: dict[str, MacMirrorProcess]
     setup: dict[eligibility.LegacyMirrorName, MacMirrorSetup]
+    battery: HostBattery = BatteryUnread()
 
 
 @dataclass(frozen=True)
@@ -1791,6 +1811,10 @@ def mac_mirror_root() -> MacMirrorRoot:
 def remote_mirror(repository: KnownRepository, target: str = "mac", slot: int = 1) -> str:
     if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         return f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
+    return linux_remote_mirror(repository, target, slot)
+
+
+def linux_remote_mirror(repository: KnownRepository, target: str, slot: int) -> str:
     if slot < 1:
         raise ValueError("slot must be positive")
     name = build_folders.repository_key_for(repository.policy_name, repository.key or repository.name)
@@ -2213,6 +2237,7 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
             script.extend((f"if ( {setup} ); then", f"printf 'mirror_setup={index}\\tready\\n'",
                            "else", f"printf 'mirror_setup={index}\\tfailed\\n'", "fi"))
     script.append(_MAC_DISK_PROBE)
+    script.append("pmset -g batt 2>/dev/null | sed 's/^/battery=/'")
     if mirrors:
         script.append('if mac_cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn); then')
         script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
@@ -2246,8 +2271,53 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         _ = processes.setdefault(mirrors[index], MacMirrorProcess(int(pid_text), start_time.strip()))
-            return MacHostProbeSnapshot(disk, processes, setups)
+            from scripts.buildlog.machine_facts import mac_battery
+
+            battery: HostBattery = BatteryUnread()
+            battery_lines = [line.removeprefix("battery=") for line in result.stdout.splitlines()
+                             if line.startswith("battery=")]
+            if battery_lines:
+                state = mac_battery("\n".join(battery_lines))
+                battery = NoBattery() if state == "no_battery" else BatteryReading(state["percent"], state["mains"])
+            return MacHostProbeSnapshot(disk, processes, setups, battery)
     return _record_probe_failure(target, _probe_failure_reason(result, config.probe_timeout_s))
+
+
+@dataclass(frozen=True)
+class SshPlacementProbe:
+    processes: dict[Path, MacMirrorProcess]
+
+
+def probe_linux_placement(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
+                          mirrors: Mapping[Path, claim_state.RepositoryScope]) -> SshPlacementProbe | UnreachableHost:
+    """Read reachability and saved mirror processes in one SSH command."""
+    from scripts.mac_test import linux_runner
+
+    if not mirrors:
+        reachability = probe_reachability(controller, config)
+        return reachability if isinstance(reachability, UnreachableHost) else SshPlacementProbe({})
+    paths = tuple(mirrors)
+    script: list[str] = []
+    for index, scope in enumerate(mirrors.values()):
+        repository = KnownRepository(scope.name, scope.key)
+        selector = linux_runner.mirror_selector_script(linux_remote_mirror(repository, target, scope.slot or 1),
+                                                       require_boot_identity=False)
+        script.extend(("(", selector, 'for pid in $(select_leftovers); do',
+                       'start=$(ps -p "$pid" -o lstart=) || continue',
+                       f"""printf '%s\\t%s\\t%s\\n' '{index}' "$pid" "$start" """, 'done', ')'))
+    result = controller.capture([*ssh_prefix(config), "sh -c " + shlex.quote("\n".join(script))],
+                                CommandTimeLimit(config.probe_timeout_s))
+    if not isinstance(result, CommandOutput) or result.status != 0:
+        return UnreachableHost(f"SSH probe failed for {config.host}")
+    processes: dict[Path, MacMirrorProcess] = {}
+    for line in result.stdout.splitlines():
+        index_text, _, payload = line.partition("\t")
+        pid, _, start = payload.partition("\t")
+        if index_text.isascii() and index_text.isdecimal() and pid.isascii() and pid.isdecimal() and start.strip():
+            index = int(index_text)
+            if index < len(paths) and int(pid) > 0:
+                _ = processes.setdefault(paths[index], MacMirrorProcess(int(pid), start.strip()))
+    return SshPlacementProbe(processes)
 
 
 def probe_mac(

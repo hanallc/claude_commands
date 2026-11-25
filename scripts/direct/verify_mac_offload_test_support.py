@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import (
-    PrivateHostEvidence, caller_admission, caller_provider_controls, private_provider_evidence,
+    PrivateTargetReading, TargetProbeRecord, caller_admission, caller_provider_controls, private_provider_evidence,
 )
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.mac_test import claim_state, eligibility
@@ -55,25 +55,19 @@ VERIFY = Path(__file__).with_name("verify.sh")
 _REACHABLE_SSH_STUB = b'#!/bin/sh\nprintf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"\n'
 
 
-def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement.ProviderClaimReference) -> None:
-    worker, key = reader.worker, reader.key
+def drop_released_mac_claim(worker: service.TargetReadingWorker, key: placement.TargetReadingKey, claim: placement.ProviderClaimReference) -> None:
     with worker.lock:
         cached = worker.observations.get(key)
-        if isinstance(cached, placement.FreshHostEvidence):
-            updated = replace(cached,
-                claims=tuple(held for held in cached.claims if held.reference != claim),
-                cleanup_claims=tuple(held for held in cached.cleanup_claims if held.reference != claim),
-                executions=tuple(execution for execution in cached.executions if execution[0] != claim))
-            if isinstance(updated, PrivateHostEvidence) and updated.holder_claim == claim:
+        if isinstance(cached, service.TargetObservation) and isinstance(reading := cached.value, PrivateTargetReading):
+            updated = replace(reading,
+                claims=tuple(held for held in reading.claims if held.reference != claim),
+                cleanup_claims=tuple(held for held in reading.cleanup_claims if held.reference != claim),
+                executions=tuple(execution for execution in reading.executions if execution[0] != claim))
+            if updated.holder_claim == claim:
                 updated = replace(updated, holder=placement.ResourceHolderUnknown(),
                     holder_claim=placement.NoProviderClaim(), provider_diagnostic=placement.NO_PROVIDER_DIAGNOSTIC)
-            if updated != cached:
-                worker.observations[key] = updated
-        if key in worker.subscriptions:
-            # Discard probes that started before the claim release.
-            worker.subscriptions[key] = object()
-            worker.due[key] = float("-inf")
-            worker.requested.set()
+            worker.observations[key] = replace(cached, value=updated)
+    worker.refresh()
 
 
 def invoke_mac_claim(arguments: list[str], environment: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -1016,7 +1010,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         self.environment: dict[str, str] = {}
         self.verify_script: Path = VERIFY
         self.placement_policy: dict[str, str] = {}
-        self.provider_observations: list[placement.HostEvidenceKey] = []
+        self.provider_observations: list[TargetProbeRecord] = []
 
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
@@ -1055,74 +1049,57 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.25)
 
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            self.provider_observations.append(key)
+        def provider(plan: service.TargetReadingPlan) -> service.TargetObservation:
+            destination = plan.key
+            self.provider_observations.append(TargetProbeRecord(destination, tuple(item.root for item in plan.repositories)))
             with (self.runner_state / "provider-observations").open("a") as output:
-                _ = output.write(key.destination.target + "\n")
-            destination = key.destination
+                _ = output.write(destination.target + "\n")
             eligibility: placement.HostEligibility = placement.AllowedHost()
-            if destination.provider == "local":
-                from scripts.build_targets import build_targets
-
+            provider_directory = (Path(self.environment["MAC_TEST_STATE_DIR"]) if destination.target == "mac" else
+                                  self.home / ".local/state/build-targets" / destination.target)
+            available = self.runner_state / "available-gib"
+            until = self.placement_policy.get("TEST_RUNNER_BUSY_UNTIL", "")
+            allow_runner_refusal = self.placement_policy.get("TEST_PROVIDER_ALLOW_RUNNER_REFUSALS") == "1"
+            refusal = self.runner_state / "placement-refusal.json"
+            outcome = self.runner_state / f"provider-outcome-{destination.target}.json"
+            if outcome.exists():
+                refusal = outcome
+            if self.placement_policy.get("TEST_PROVIDER_ROUTE_POLL_GATES") == "1" and refusal.exists():
+                recorded = cast(dict[str, object], json.loads(refusal.read_text()))
+                attempt = cast(int, recorded["attempt"])
+                gate = (f"continue-sleep-{attempt}" if self.placement_policy.get("TEST_STEP_ROUTING_SLEEP") == "1"
+                        else "continue-sleep")
                 directory = Path(self.environment["BUILD_HOLD_DIR"])
-                owner = key.local_hold_owner
-                lineage = (build_targets.read_caller_lineage(admission.proc.path, owner.pid, owner.start_time)
-                           if isinstance(owner, placement.SubmittingOwner)
-                           else build_targets.UnavailableCallerLineage("the local caller identity is unavailable"))
-                blocking = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
-                if not isinstance(blocking, build_targets.NoBlockingHold):
-                    eligibility = placement.TemporaryExclusion("blocked")
-            else:
-                provider_directory = (Path(self.environment["MAC_TEST_STATE_DIR"]) if destination.target == "mac" else
-                                      self.home / ".local/state/build-targets" / destination.target)
-                available = self.runner_state / "available-gib"
-                until = self.placement_policy.get("TEST_RUNNER_BUSY_UNTIL", "")
-                allow_runner_refusal = self.placement_policy.get("TEST_PROVIDER_ALLOW_RUNNER_REFUSALS") == "1"
-                refusal = self.runner_state / "placement-refusal.json"
-                outcome = self.runner_state / f"provider-outcome-{destination.target}.json"
-                if outcome.exists():
-                    refusal = outcome
-                if self.placement_policy.get("TEST_PROVIDER_ROUTE_POLL_GATES") == "1" and refusal.exists():
-                    from scripts.build_targets import build_targets
-
-                    recorded = cast(dict[str, object], json.loads(refusal.read_text()))
-                    attempt = cast(int, recorded["attempt"])
-                    gate = (f"continue-sleep-{attempt}" if self.placement_policy.get("TEST_STEP_ROUTING_SLEEP") == "1"
-                            else "continue-sleep")
-                    directory = Path(self.environment["BUILD_HOLD_DIR"])
-                    request = admission.server.host_requests[key]
-                    lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
-                    holding = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
-                    allow_runner_refusal = ((self.runner_state / gate).exists()
-                        and not isinstance(holding, build_targets.NoBlockingHold)
-                        and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
-                if self.placement_policy.get("TEST_FREE_NOW_ONCE"):
-                    allow_runner_refusal = len(self.runner_events()) < 2
-                if refusal.exists() and not allow_runner_refusal:
-                    recorded = cast(dict[str, object], json.loads(refusal.read_text()))
-                    if (recorded.get("target", "mac") == destination.target
-                            and (not until or recorded["reason"] != "busy")):
-                        eligibility = placement.TemporaryExclusion(cast(str, recorded["reason"]))
-                configured = dict(line.split("=", 1) for line in (self.root / "build_targets.conf").read_text().splitlines()
-                                  if "=" in line and not line.lstrip().startswith("#"))
-                settings = self.root / configured.get("settings." + destination.target, "mac_test.conf")
-                values = dict(line.split("=", 1) for line in settings.read_text().splitlines()
+                allow_runner_refusal = ((self.runner_state / gate).exists()
+                    and bool(build_hold.natedev_holds(directory).in_force)
+                    and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
+            if self.placement_policy.get("TEST_FREE_NOW_ONCE"):
+                allow_runner_refusal = len(self.runner_events()) < 2
+            if refusal.exists() and not allow_runner_refusal:
+                recorded = cast(dict[str, object], json.loads(refusal.read_text()))
+                if (recorded.get("target", "mac") == destination.target
+                        and (not until or recorded["reason"] != "busy")):
+                    eligibility = placement.TemporaryExclusion(cast(str, recorded["reason"]))
+            configured = dict(line.split("=", 1) for line in (self.root / "build_targets.conf").read_text().splitlines()
                               if "=" in line and not line.lstrip().startswith("#"))
-                if values.get("offload") == "off":
-                    eligibility = placement.TemporaryExclusion("off")
-                elif ((backoff := provider_directory / "unreachable_until").exists()
-                      and float(backoff.read_text()) > time.time()):
-                    eligibility = placement.TemporaryExclusion("backoff")
-                elif available.exists() and float(available.read_text()) == 0:
-                    eligibility = placement.TemporaryExclusion("disk")
-                elif (until and not Path(until).exists()
-                      and not allow_runner_refusal):
-                    reason_file = self.runner_state / "busy-reason"
-                    reason = (reason_file.read_text().strip() if reason_file.exists()
-                              else self.placement_policy.get("TEST_RUNNER_BUSY_REASON", "busy"))
-                    eligibility = placement.TemporaryExclusion(reason)
-                elif not self.ssh_probe_reaches(values.get("host", destination.host)):
-                    eligibility = placement.TemporaryExclusion("unreachable")
+            settings = self.root / configured.get("settings." + destination.target, "mac_test.conf")
+            values = dict(line.split("=", 1) for line in settings.read_text().splitlines()
+                          if "=" in line and not line.lstrip().startswith("#"))
+            if values.get("offload") == "off":
+                eligibility = placement.TemporaryExclusion("off")
+            elif ((backoff := provider_directory / "unreachable_until").exists()
+                  and float(backoff.read_text()) > time.time()):
+                eligibility = placement.TemporaryExclusion("backoff")
+            elif available.exists() and float(available.read_text()) == 0:
+                eligibility = placement.TemporaryExclusion("disk")
+            elif (until and not Path(until).exists()
+                  and not allow_runner_refusal):
+                reason_file = self.runner_state / "busy-reason"
+                reason = (reason_file.read_text().strip() if reason_file.exists()
+                          else self.placement_policy.get("TEST_RUNNER_BUSY_REASON", "busy"))
+                eligibility = placement.TemporaryExclusion(reason)
+            elif not self.ssh_probe_reaches(values.get("host", destination.host)):
+                eligibility = placement.TemporaryExclusion("unreachable")
             directory = (Path(self.environment["MAC_TEST_STATE_DIR"]) if destination.target == "mac" else
                          self.home / ".local/state/build-targets" / destination.target)
             controller = directory / "controller.json"
@@ -1132,9 +1109,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     eligibility = placement.TemporaryExclusion("starting")
             paths = claim_state.StatePaths(directory, destination.target,
                 platform="macos" if destination.provider == "mac" else "linux")
-            return private_provider_evidence(admission, key, paths, eligibility)
+            return private_provider_evidence(admission, plan, paths, eligibility)
 
-        admission.server.host_probe = provider
+        admission.server.target_probe = provider
         _ = caller_provider_controls(self, admission)
         handle_request = admission.server.handle_request
 
@@ -1149,10 +1126,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     and isinstance(request.path, placement.DispatchPathSettled)
                     and isinstance(request.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))):
                 assignment = request.assignment
-                key = admission.server.placement_host_keys.get((assignment.episode, assignment.destination))
-                reader = admission.server.host_readers.get(key) if key is not None else None
-                if reader is not None:
-                    drop_released_mac_claim(reader, request.claim)
+                submitted = admission.server.placement_requests.get(assignment.episode)
+                if submitted is not None:
+                    key = admission.server.target_reading_key(submitted, assignment.destination)
+                    worker = admission.server.target_workers.get(key)
+                    if worker is not None:
+                        drop_released_mac_claim(worker, key, request.claim)
             return replies
 
         admission.server.handle_request = refresh_after_release
@@ -1745,8 +1724,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                 for key in self.provider_observations if key.destination.provider != "local"]
 
     def free_now_roots(self) -> list[str]:
-        return ["--repo-root " + key.repository for key in self.provider_observations
-                if key.destination.provider != "local"]
+        return ["--repo-root " + str(repository) for reading in self.provider_observations
+                for repository in reading.repositories]
 
     def set_mac_answer(self, mode: str, reason: str, status: int) -> None:
         answer = self.runner_state / "runner-answer"
@@ -1857,7 +1836,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             self.wait_until(lambda: any(candidate.destination.provider == "local"
                     and isinstance(candidate.eligibility, placement.TemporaryExclusion)
                     and candidate.eligibility.reason == "blocked"
-                    for candidate in admission.server.placement_eligibility.get(episode, ())),
+                    for candidate in admission.server.wait_candidates(episode)),
                 "the same episode blocked by the local hold", (process,))
             self.assertIn(episode, admission.server.placement_requests)
             self.assertNotIn(episode, admission.server.current_assignments)

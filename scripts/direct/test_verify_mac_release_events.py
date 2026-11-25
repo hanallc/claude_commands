@@ -44,9 +44,7 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 with admission.loop_turn():
                     _ = admission.server.handle_request(request)
                     destination = request.constraints.candidates[0].destination
-                    admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                        admission.server.host_evidence_key(request, destination), admission.clock.now(), "",
-                        placement.AllowedHost()))
+                    _ = admission.server.publish_fixture_target(request, destination)
                     _ = admission.server.run_pass()
                     self.assertNotIn(request.episode, admission.server.current_assignments)
 
@@ -102,10 +100,8 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
         with self.subTest(assignment="consumed-remote"):
             request = placement_request(admission)
             destination = request.constraints.candidates[0].destination
-            key = admission.server.host_evidence_key(request, destination)
             with admission.loop_turn():
-                admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                    key, admission.clock.now(), "", placement.AllowedHost()))
+                _ = admission.server.publish_fixture_target(request, destination)
                 assigned, = admission.server.handle_request(request)
                 self.assertIsInstance(assigned, wire.Assignment)
                 assert isinstance(assigned, wire.Assignment)
@@ -113,9 +109,8 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 claim = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
                     "waiter-claim", original.episode, original.attempt)
                 holder = placement.ClaimHolderIdentity(original.owner.host, original.owner.pid, original.owner.start_time)
-                admission.server.publish_host_evidence(placement.FreshHostEvidence(key, admission.clock.now(), "",
-                    placement.AllowedHost(), (placement.AdoptedProviderClaim(claim, holder, original.session,
-                                                                            destination.host, ""),)))
+                _ = admission.server.publish_fixture_target(request, destination,
+                    claims=(placement.AdoptedProviderClaim(claim, holder, original.session, destination.host, ""),))
                 reply, = admission.server.handle_request(wire.ConsumePermission("waiter-consume", original, claim, holder))
                 self.assertIsInstance(reply, wire.FirstAuthorization)
             replay_waiting = threading.Event()
@@ -130,13 +125,11 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                         raise AssertionError("the consumed-assignment waiter did not start")
                     with admission.loop_turn():
                         admission.clock.advance(1)
-                        admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                            key, admission.clock.now(), "", placement.AllowedHost()))
+                        _ = admission.server.publish_fixture_target(request, destination)
                         _ = admission.server.handle_request(wire.ExecutionReport("waiter-settle", original, claim,
                             execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("busy"), placement.DispatchPathSettled()))
                         admission.clock.advance(1)
-                        admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                            key, admission.clock.now(), "", placement.AllowedHost()))
+                        _ = admission.server.publish_fixture_target(request, destination)
                         replacement, = admission.server.handle_request(request)
                         if not isinstance(replacement, wire.Assignment):
                             raise AssertionError(f"the replacement was not assigned: {replacement}")
@@ -198,8 +191,7 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 if request.owner.pid != process.pid:
                     continue
                 for candidate in request.constraints.candidates:
-                    key = admission.server.host_evidence_key(request, candidate.destination)
-                    admission.server.publish_host_evidence(admission.server.host_probe(key))
+                    admission.server.probe_target(request, candidate.destination)
             _ = admission.server.run_pass()
             _ = (self.runner_state / "continue-sleep").write_text("continue\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)

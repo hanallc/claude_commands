@@ -1862,10 +1862,13 @@ The command policy rejects repairs, builds, nextest, final steps, path overrides
 The queue checks the Hana image and capacity before it assigns work.
 A pinned request uses only its requested target.
 
-Provider evidence reads lifecycle and execution records through the existing background worker.
-The adapter checks the spending preview only for an idle, stopped box.
+The background target reader reads the lifecycle, image, claims, and execution records once for the Hana box.
+The run check applies the repository and command rules before it checks the saved box state.
+A session block applies to other sessions.
+A claim can permit its own episode to continue.
+The adapter checks the spending preview for an idle, stopped box.
 A ready box with a verified boot generation can pass placement without a spending preview.
-The admission process shares one stopped-box preview across placement probes.
+The admission process shares one stopped-box preview across target readings.
 The preview expires after `preview_max_age_s` seconds, which defaults to two.
 Changes to the ledger, launch history, lifecycle journal, bills, or spending configuration invalidate the preview.
 The cache skips previews that use configuration recovered from Git.

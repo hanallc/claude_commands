@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
-from scripts.lib import cancellation, test_phase
+from scripts.lib import conf, cancellation, test_phase
 
 from scripts.build_queue.queue_fixture import write_memory_config
 
@@ -41,9 +41,8 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
 from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
+from scripts.build_targets import build_targets, target_config
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
@@ -128,6 +127,9 @@ class ScopeEvents:
         return self.epoll.poll(timeout) + events
 
 
+PRIVATE_HOST_ALLOWED = placement.AllowedHost()
+
+
 class ObservedAdmissionServer(service.AdmissionServer):
     """Expose loop instrumentation only at the shared test fixture boundary."""
 
@@ -136,13 +138,83 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def __init__(self, state_dir: Path, clock: service.Clock, readings: service.Readings,
                  proc: service.Proc, *, fault: Callable[[str], None], socket_path: Path,
                  check_access: Callable[[str], None], before_admission: Callable[[], None],
-                 host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
+                 target_probe: Callable[[service.TargetReadingPlan], service.TargetObservation] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
-        super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
+        self.fixture_targets: dict[placement.TargetReadingKey, service.TargetObservation] = {}
+        super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, target_probe=target_probe,
                          job_start_reader=job_start_reader)
+
+    @staticmethod
+    @override
+    def _run_target_filter(reading: build_targets.TargetReady, destination: placement.PlacementDestination,
+                           request: wire.PlacementRequest) -> placement.HostEligibility:
+        if isinstance(reading, PrivateTargetReading):
+            if mac_test.claims_block_session(reading.block, request.constraints.session):
+                return placement.TemporaryExclusion("blocked")
+            return reading.eligibility
+        return service.AdmissionServer._run_target_filter(reading, destination, request)
+
+    def publish_fixture_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
+                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED,
+                               claims: tuple[placement.AdoptedProviderClaim, ...] = (), *, generation: str = ""
+                               ) -> service.TargetObservation:
+        from scripts.mac_test import offload
+
+        key = self.target_reading_key(request, destination)
+        now = self.clock.now()
+        entry = build_targets.PlacementRepository(Path(request.constraints.repository), destination.scope)
+        worker = self.target_workers.get(key)
+        repositories = next((plan.repositories for plan in worker.plans if plan.key == key), ()) if worker is not None else ()
+        plan = service.TargetReadingPlan(key, tuple(dict.fromkeys((*repositories, entry))))
+        paths = claim_state.StatePaths(self.state_dir / "fixture-claims" / key.target)
+        provider = build_targets.SshTargetReading(target_config.LocalTarget(key.target, paths.platform),
+            conf.read_or_repository("mac_test"), mac_test.ClaimSnapshot(paths, claim_state.NoMacBlock(), ()),
+            {}, mac_test.MacClaimKind.MIRROR, build_targets.DiskNotApplicable(), {}, offload.BatteryUnread())
+        places = {repo: build_targets.RepositoryPlaces(build_targets.CapacityPool(paths.directory, repo.scope), 1, 0)
+                  for repo in plan.repositories}
+        reading = PrivateTargetReading(now, key.host, places, provider, claims, generation=generation, eligibility=eligibility)
+        observation = service.TargetObservation(plan, now, reading)
+        self.fixture_targets[key] = observation
+        self._schedule_pass()
+        return observation
+
+    @override
+    def _target_observation(self, key: placement.TargetReadingKey) -> service.TargetObservation | service.MissingTargetReading:
+        if key in self.fixture_targets:
+            observed = self.fixture_targets[key]
+            worker = self.target_workers.get(key)
+            plan = next((plan for plan in worker.plans if plan.key == key), None) if worker is not None else None
+            if plan is not None and isinstance(reading := observed.value, PrivateTargetReading) and reading.places:
+                template = next(iter(reading.places.values()))
+                places = {entry: build_targets.RepositoryPlaces(
+                    replace(template.pool, scope=entry.scope), template.limit, template.occupied)
+                    for entry in plan.repositories}
+                return replace(observed, plan=plan, value=replace(reading, places=places))
+            return observed
+        return super()._target_observation(key)
+
+    def publish_target_observation(self, observation: service.TargetObservation) -> None:
+        self.fixture_targets[observation.plan.key] = observation
+        self._schedule_pass()
+
+    def check_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
+                     ) -> service.CheckedTarget | service.MissingTargetReading | service.TargetIsOff:
+        return self._checked_target(request, destination)
+
+    def wait_candidates(self, episode: str) -> tuple[placement.CandidateEligibility, ...]:
+        request = self.placement_requests.get(episode)
+        return self._placement_match(request).candidates if request is not None else ()
+
+    def probe_target(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> None:
+        if destination.provider == "local":
+            return
+        worker = self.target_workers.get(self.target_reading_key(request, destination))
+        if worker is not None:
+            _ = worker.probe_once()
+            self._schedule_pass()
 
     @override
     def close(self) -> None:
@@ -495,7 +567,7 @@ class AdmissionFixture(ExitStack):
     def new_server(self, *, start: bool = True) -> ObservedAdmissionServer:
         server = ObservedAdmissionServer(self.state_dir, self.clock, self.readings, self.proc,
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
-                                         before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
+                                         before_admission=self.advance_idle_spacing, target_probe=self.read_target,
                                          job_start_reader=self.read_job_start)
         if start:
             server.start()
@@ -504,8 +576,9 @@ class AdmissionFixture(ExitStack):
     def read_job_start(self, owner: wire.Owner) -> records.CiJobStart:
         return self.job_starts.get(owner.pid, records.NO_JOB_START)
 
-    def read_provider(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        return placement.HostEvidenceUnavailable(key, self.clock.now(), "the fixture has no provider transport")
+    def read_target(self, plan: service.TargetReadingPlan) -> service.TargetObservation:
+        return service.TargetObservation(plan, self.clock.now(),
+            service.MissingTargetReading("the fixture has no provider transport"))
 
     def restart(self) -> None:
         self.server.close()
@@ -1123,13 +1196,14 @@ def admitted_reply(reservation: str = "stem", need: int = GIB, source: str = "ne
 
 
 _caller_services: dict[str, AdmissionFixture] = {}
-PRIVATE_HOST_ALLOWED = placement.AllowedHost()
 
 
 @dataclass(frozen=True)
-class PrivateHostEvidence(placement.FreshHostEvidence):
-    """Identify the claim that supplies the holder, including a claim before adoption."""
+class PrivateTargetReading(build_targets.TargetReady):
+    """Keep fixture provider controls and the claim that supplies the holder."""
 
+    eligibility: placement.HostEligibility = placement.AllowedHost()
+    block: claim_state.MacBlockState = claim_state.NoMacBlock()
     holder_claim: placement.ProviderClaimReference | placement.NoProviderClaim = placement.NoProviderClaim()
 
 
@@ -1149,75 +1223,75 @@ def _register_real_ancestry(fixture: AdmissionFixture, pid: int) -> None:
         pid = parent
 
 
-def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvidenceKey,
+def private_provider_evidence(fixture: AdmissionFixture, plan: service.TargetReadingPlan,
                               paths: claim_state.StatePaths,
-                              eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
-    """Read only the fixture's provider records and checked local process identities."""
+                              eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> service.TargetObservation:
+    """Read claims from the fixture's provider directory."""
+    from scripts.mac_test import offload
+
+    key = plan.key
+    assert key.provider in ("mac", "ssh")
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
-        claims = claim_state.read_claims(paths)
+        snapshot = mac_test.read_claim_snapshot(paths)
     holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
     holder_claim: placement.ProviderClaimReference | placement.NoProviderClaim = placement.NoProviderClaim()
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
-    scope = None
-    if key.destination.provider == "local":
-        directory = fixture.root / "build-hold"
-        owner = key.local_hold_owner
-        lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)
-                   if isinstance(owner, placement.SubmittingOwner) and owner.host == fixture.server.host
-                   else build_targets.UnavailableCallerLineage("the local caller identity is unavailable"))
-        blocking = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
-        if not isinstance(blocking, build_targets.NoBlockingHold):
-            eligibility = placement.TemporaryExclusion("blocked")
-            try:
-                _ = uuid.UUID(blocking.key)
-            except ValueError:
-                holder = placement.ResourceHolderUnit(blocking.name)
-            else:
-                holder = placement.ResourceHolderSession(blocking.key)
-    else:
-        block = mac_test.blocking_claim_block(paths, key.session)
-        if not isinstance(block, mac_test.NoMacBlock):
-            eligibility = placement.TemporaryExclusion("blocked")
-        scope = claim_state.target_claim_scope(paths, key.repository)
     generation = ""
     controller = paths.directory / "controller.json"
     if controller.exists():
         document = cast(dict[str, object], json.loads(controller.read_text()))
         generation = str(document.get("generation", ""))
-    for held in claims:
+    for row in snapshot.claims:
+        held = row.claim
         record = held.record
-        supplies_holder = (scope is not None and isinstance(holder_claim, placement.NoProviderClaim)
-                           and mac_test.scopes_overlap(held.scope, scope) and mac_test.run_is_live(record))
+        supplies_holder = (isinstance(holder_claim, placement.NoProviderClaim) and row.live and any(
+            mac_test.scopes_overlap(held.scope, entry.scope, mac=key.provider == "mac") for entry in plan.repositories))
         if not supplies_holder and "remote_host" not in record:
             continue
-        reference = placement.ProviderClaimReference(key.destination.provider, key.destination.target,
+        reference = placement.ProviderClaimReference(key.provider, key.target,
             held.scope, record["claim_id"], record["episode"], record["attempt"])
         if supplies_holder:
             holder_claim = reference
-            if isinstance(eligibility, placement.AllowedHost) and not mac_test.run_is_kept(record):
+            if isinstance(eligibility, placement.AllowedHost) and row.holds_work and not row.gives_way:
                 eligibility = placement.TemporaryExclusion("busy")
-            if isinstance(eligibility, placement.TemporaryExclusion) and eligibility.reason == "busy":
-                diagnostic = placement.BusyProviderDiagnostic(key.destination.target, record["what"], record["since"])
+            if eligibility == placement.TemporaryExclusion("busy"):
+                diagnostic = placement.BusyProviderDiagnostic(key.target, record["what"], record["since"])
             if session_id := record.get("holder_session") or record["submitting_session"]:
                 holder = placement.ResourceHolderSession(session_id)
         if "remote_host" not in record:
             continue
+        session_id = record["submitting_session"]
+        session = OwningSession(session_id) if session_id else NoOwningSession()
         if record.get("cleanup_pending", False):
-            cleanup.append(placement.RetainedCleanupClaim(reference, "private cleanup remains unresolved"))
+            cleanup.append(placement.RetainedCleanupClaim(reference, "private cleanup remains unresolved", session))
             continue
         pid = record["pid"]
         start = records.process_start_time(pid)
         if start is not None and start == record["proc_start"]:
             _register_real_ancestry(fixture, pid)
-        session_id = record["submitting_session"]
         adopted.append(placement.AdoptedProviderClaim(reference,
             placement.ClaimHolderIdentity(fixture.server.host, pid, record["proc_start"]),
-            OwningSession(session_id) if session_id else NoOwningSession(),
-            record["remote_host"], record.get("instance_generation", "")))
-    return PrivateHostEvidence(key, fixture.clock.now(), generation, eligibility, tuple(adopted), tuple(cleanup),
-        holder=holder, provider_diagnostic=diagnostic, holder_claim=holder_claim)
+            session, record["remote_host"], record.get("instance_generation", "")))
+    places = {entry: build_targets.RepositoryPlaces(build_targets.CapacityPool(paths.directory,
+        replace(entry.scope, slot=0) if isinstance(entry.scope, claim_state.RepositoryScope) else entry.scope),
+        max(1, entry.scope.slot if isinstance(entry.scope, claim_state.RepositoryScope) else 1), 0)
+        for entry in plan.repositories}
+    provider = build_targets.SshTargetReading(target_config.LocalTarget(key.target, paths.platform),
+        conf.read(fixture.root / "mac_test.conf"), snapshot, {}, mac_test.MacClaimKind.MIRROR,
+        build_targets.DiskNotApplicable(), {}, offload.BatteryUnread())
+    now = fixture.clock.now()
+    reading = PrivateTargetReading(now, key.host, places, provider, tuple(adopted), tuple(cleanup),
+        generation=generation, holder=holder, provider_diagnostic=diagnostic, eligibility=eligibility,
+        block=snapshot.block, holder_claim=holder_claim)
+    return service.TargetObservation(plan, now, reading)
+
+
+@dataclass(frozen=True)
+class TargetProbeRecord:
+    destination: placement.TargetReadingKey
+    repositories: tuple[Path, ...]
 
 
 class CallerProviderControls:
@@ -1225,35 +1299,38 @@ class CallerProviderControls:
 
     def __init__(self, fixture: AdmissionFixture) -> None:
         self.fixture: AdmissionFixture = fixture
-        self.reader: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = fixture.server.host_probe
+        self.reader: Callable[[service.TargetReadingPlan], service.TargetObservation] = fixture.server.target_probe
+        self.local_reader: Callable[[wire.PlacementRequest], service.CheckedTarget] = fixture.server.check_local_target
         self.hosts: dict[str, placement.HostEligibility] = {}
         self.starting: dict[str, Path] = {}
-        self.observations: list[placement.HostEvidenceKey] = []
+        self.observations: list[TargetProbeRecord] = []
 
-    def read(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        self.observations.append(key)
-        evidence = self.reader(key)
-        supplied = isinstance(evidence, placement.FreshHostEvidence)
-        if not isinstance(evidence, placement.FreshHostEvidence):
-            if key.destination.target not in self.hosts:
-                return evidence
-            evidence = private_provider_evidence(self.fixture, key, self.claim_paths(key.destination.target),
-                                                self.hosts[key.destination.target])
-        elif key.destination.provider == "local":
-            evidence = private_provider_evidence(self.fixture, key, claim_state.StatePaths(self.fixture.root / "local-provider"),
-                                                evidence.eligibility)
-        eligibility = self.hosts.get(key.destination.target, evidence.eligibility) if supplied else evidence.eligibility
-        marker = self.starting.get(key.destination.target)
+    def read(self, plan: service.TargetReadingPlan) -> service.TargetObservation:
+        key = plan.key
+        self.observations.append(TargetProbeRecord(key, tuple(entry.root for entry in plan.repositories)))
+        observation = self.reader(plan)
+        evidence = observation.value
+        if not isinstance(evidence, PrivateTargetReading):
+            if key.target not in self.hosts:
+                return observation
+            return private_provider_evidence(self.fixture, plan, self.claim_paths(key.target), self.hosts[key.target])
+        eligibility = self.hosts.get(key.target, evidence.eligibility)
+        marker = self.starting.get(key.target)
         if marker is not None and marker.exists():
             eligibility = placement.TemporaryExclusion("starting")
-        return replace(evidence, eligibility=eligibility)
+        return replace(observation, value=replace(evidence, eligibility=eligibility))
+
+    def check_local(self, request: wire.PlacementRequest) -> service.CheckedTarget:
+        reading = self.local_reader(request)
+        return replace(reading, eligibility=self.hosts.get("natedev", reading.eligibility))
 
     def set_host(self, target: str, eligibility: placement.HostEligibility) -> None:
         with self.fixture.loop_turn():
             self.hosts[target] = eligibility
-            for reader in self.fixture.server.host_readers.values():
-                if reader.key.destination.target == target and isinstance(reader.latest, placement.FreshHostEvidence):
-                    self.fixture.server.publish_host_evidence(replace(reader.latest, eligibility=eligibility))
+            self.fixture.server.next_pass = self.fixture.clock.monotonic()
+            for key, worker in self.fixture.server.target_workers.items():
+                if key.target == target:
+                    worker.refresh()
 
     def advance(self, seconds: float) -> None:
         with self.fixture.loop_turn():
@@ -1280,10 +1357,11 @@ _caller_controls: dict[str, CallerProviderControls] = {}
 
 
 def private_caller_provider(fixture: AdmissionFixture, environment: dict[str, str],
-                            key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                            plan: service.TargetReadingPlan) -> service.TargetObservation:
     """Read provider controls from private caller files."""
+    key = plan.key
     eligibility: placement.HostEligibility = placement.AllowedHost()
-    if key.destination.provider != "local":
+    if key.provider != "local":
         busy = environment.get("TEST_RUNNER_BUSY_UNTIL", "")
         state = Path(environment.get("TEST_RUNNER_STATE", str(fixture.root / "runner-state")))
         available = state / "available-gib"
@@ -1297,12 +1375,12 @@ def private_caller_provider(fixture: AdmissionFixture, environment: dict[str, st
             eligibility = placement.TemporaryExclusion(environment.get("TEST_RUNNER_BUSY_REASON", "busy"))
         elif environment.get("TEST_RUNNER_MAC") == "declined" and not allow_refusal:
             eligibility = placement.TemporaryExclusion(environment.get("TEST_RUNNER_REASON") or "busy")
-    directory = (fixture.root / "local-provider" if key.destination.provider == "local" else
-                 Path(environment["MAC_TEST_STATE_DIR"]) if key.destination.provider == "mac" else
-                 Path(environment["HOME"]) / ".local/state/build-targets" / key.destination.target)
-    paths = claim_state.StatePaths(directory, key.destination.target,
-        platform="macos" if key.destination.provider == "mac" else "linux")
-    return private_provider_evidence(fixture, key, paths, eligibility)
+    directory = (fixture.root / "local-provider" if key.provider == "local" else
+                 Path(environment["MAC_TEST_STATE_DIR"]) if key.provider == "mac" else
+                 Path(environment["HOME"]) / ".local/state/build-targets" / key.target)
+    paths = claim_state.StatePaths(directory, key.target,
+        platform="macos" if key.provider == "mac" else "linux")
+    return private_provider_evidence(fixture, plan, paths, eligibility)
 
 
 def caller_provider_controls(test: unittest.TestCase, fixture: AdmissionFixture) -> CallerProviderControls:
@@ -1313,7 +1391,8 @@ def caller_provider_controls(test: unittest.TestCase, fixture: AdmissionFixture)
         controls = CallerProviderControls(fixture)
         _caller_controls[key] = controls
         test.addCleanup(_caller_controls.pop, key)
-        fixture.server.host_probe = controls.read
+        fixture.server.target_probe = controls.read
+        fixture.server.check_local_target = controls.check_local
     return controls
 
 
@@ -1331,13 +1410,6 @@ def caller_admission(test: unittest.TestCase, root: Path, environment: dict[str,
     _caller_services[str(fixture.socket_path)] = fixture
     test.addCleanup(_caller_services.pop, str(fixture.socket_path))
     fixture.clock.epoch = time.time()
-    def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        if key.destination.provider == "local":
-            return placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-        return placement.HostEvidenceUnavailable(
-            key, fixture.clock.now(), "the caller fixture has no provider transport")
-
-    fixture.server.host_probe = provider
     _ = environment.setdefault("LINT_CONFIG_READER", os.environ["LINT_CONFIG_READER"])
     if not records.owner_given(environment):
         # A child process with no owner says the fixture started it, so the queue never refuses it.

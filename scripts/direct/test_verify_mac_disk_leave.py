@@ -128,11 +128,7 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                     linux = placement.PlacementCandidate(placement.PlacementDestination(
                         "ssh", "disabled-linux", "fixture-linux", RepositoryScope("hana", "key", 1), 1))
                     candidates += (linux,)
-                    key = fixture.server.host_evidence_key(request, linux.destination)
-                    evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "linux-generation",
-                                                          placement.TemporaryExclusion("off"))
-                    fixture.provider_evidence[key] = evidence
-                    fixture.server.publish_host_evidence(evidence)
+                    _ = fixture.server.publish_fixture_target(request, linux.destination, placement.TemporaryExclusion("off"))
                 request = replace(request, constraints=replace(request.constraints, candidates=candidates))
                 _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
                 fixture.server.priority = records.QueuePriority(({"unit": "fixture", "why": "disk recovery",
@@ -224,19 +220,13 @@ class StepRetryPermissionTests(unittest.TestCase):
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":
                                 continue
-                            key = fixture.server.host_evidence_key(request, candidate.destination)
-                            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "",
+                            _ = fixture.server.publish_fixture_target(request, candidate.destination,
                                 placement.TemporaryExclusion(reasons[candidate.destination.target]))
-                            fixture.provider_evidence[key] = evidence
-                            fixture.server.publish_host_evidence(evidence)
                         self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
                         for candidate in constraints.candidates:
                             if reasons.get(candidate.destination.target) != "disk":
                                 continue
-                            key = fixture.server.host_evidence_key(request, candidate.destination)
-                            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-                            fixture.provider_evidence[key] = evidence
-                            fixture.server.publish_host_evidence(evidence)
+                            _ = fixture.server.publish_fixture_target(request, candidate.destination)
                         reply, = fixture.connect(request).replies()
                         expected = (local_only == "0" and writes_tree == "0" and kind != "final"
                                     and any(reason == "disk" for _, reason in rows))

@@ -36,6 +36,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
+from scripts.build_queue.admission_service import TargetObservation, TargetReadingPlan
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import claim_state
@@ -434,14 +435,14 @@ class OffloadCommandFixture(unittest.TestCase):
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.25)
 
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            directory = (self.state_directory if key.destination.provider == "mac" else
-                         Path(self.environment["HOME"]) / ".local/state/build-targets" / key.destination.target)
-            paths = claim_state.StatePaths(directory, key.destination.target,
-                platform="macos" if key.destination.provider == "mac" else "linux")
-            return private_provider_evidence(admission, key, paths)
+        def provider(plan: TargetReadingPlan) -> TargetObservation:
+            key = plan.key
+            directory = (self.state_directory if key.provider == "mac" else
+                         Path(self.environment["HOME"]) / ".local/state/build-targets" / key.target)
+            paths = claim_state.StatePaths(directory, key.target, platform="macos" if key.provider == "mac" else "linux")
+            return private_provider_evidence(admission, plan, paths)
 
-        admission.server.host_probe = provider
+        admission.server.target_probe = provider
 
     def assignment_options(self, repository: Path, verb: eligibility.MacVerb,
                            settings: Path | eligibility.DefaultMacSettings,

@@ -20,7 +20,7 @@ from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, admission_service as service, placement
 from scripts.build_queue.test_placement import (
-    PlacementFixture, ManualEvidenceWorker, placement_request, publish_candidate, assignment_for, adopt_assignment,
+    PlacementFixture, ManualTargetWorker, placement_request, publish_candidate, assignment_for, adopt_assignment,
     consume_permission, coordinator_holder, hana_policy_request, local_candidate,
 )
 from scripts.build_queue.admission_test_support import only_admitted
@@ -29,9 +29,9 @@ from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.ledger_test_support import install_cost_settings, install_hana_spending_settings, text_setting
 from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_lifecycle_image
 from scripts.aws_target.controller_lock import control_lock
-from scripts.build_targets import target_config
+from scripts.build_targets import build_targets, target_config
 from scripts.buildlog import store
-from scripts.lib import atomic_file, conf, process_start
+from scripts.lib import atomic_file, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -113,12 +113,11 @@ class HanaQueueTests(unittest.TestCase):
         # Keep the first worker reading in the cache until after launch permission.
         fixture.configure(waiting_pass_seconds=60)
         published = threading.Event()
-        probe = cast(Callable[[service.HostEvidenceWorker, placement.HostEvidenceKey, object], bool],
-            getattr(service.HostEvidenceWorker, '_probe'))
+        probe = service.TargetReadingWorker.probe_once
 
-        def notify(worker: service.HostEvidenceWorker, key: placement.HostEvidenceKey, subscription: object) -> bool:
-            running = probe(worker, key, subscription)
-            if isinstance(worker.evidence(key), placement.FreshHostEvidence):
+        def notify(worker: service.TargetReadingWorker) -> bool:
+            running = probe(worker)
+            if isinstance(reading := worker.latest(worker.key), service.TargetObservation) and isinstance(reading.value, build_targets.TargetReady):
                 published.set()
             return running
 
@@ -126,8 +125,8 @@ class HanaQueueTests(unittest.TestCase):
                 mock.patch.object(eligibility, 'repository_identity',
                     return_value=eligibility.KnownRepository(scope.name, scope.key)),
                 mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(fixture.root / 'targets')}),
-                mock.patch.object(service.HostEvidenceWorker, '_probe', notify)):
-            fixture.server.host_probe = fixture.read_host_evidence
+                mock.patch.object(service.TargetReadingWorker, 'probe_once', notify)):
+            fixture.server.target_probe = fixture.server.read_provider_target
             _ = fixture.run_pass()
             _ = fixture.connect(request).replies()
             self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
@@ -223,7 +222,7 @@ class HanaQueueTests(unittest.TestCase):
         for next_target, stale_absence, stale_image in (
                 ('natedev', False, False), ('mac', False, False), ('natedev', True, False), ('natedev', False, True)):
             with (self.subTest(next_target=next_target, stale_absence=stale_absence, stale_image=stale_image),
-                  PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker)):
+                  PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker)):
                 request = hana_fallback_request(fixture, include_mac=next_target == 'mac')
                 remote = request.constraints.candidates[0]
                 _ = publish_candidate(fixture, request)
@@ -268,7 +267,7 @@ class HanaQueueTests(unittest.TestCase):
                     self.assertEqual(assignment_for(fixture, other).destination, remote.destination)
 
     def test_dead_coordinator_releases_an_assignment_that_never_bound(self) -> None:
-        with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
+        with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
             target = hana_target(fixture)
             controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                 target.settings, hana_box.ProviderNotInstalled())
@@ -282,8 +281,8 @@ class HanaQueueTests(unittest.TestCase):
                 assignment = assignment_for(fixture, request)
                 fixture.end_owner(wire.Owner(assignment.owner.pid, assignment.owner.start_time))
                 _ = fixture.run_pass()
-                worker = fixture.server.host_targets[('ssh', target.name)]
-                assert isinstance(worker, ManualEvidenceWorker)
+                worker = fixture.target_worker(target.name)
+                assert isinstance(worker, ManualTargetWorker)
                 _ = worker.probe_next()
                 _ = fixture.run_pass()
                 saved = fixture.server.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]
@@ -295,7 +294,7 @@ class HanaQueueTests(unittest.TestCase):
     def test_dead_coordinator_keeps_a_bound_assignment_with_missing_or_unreadable_journal(self) -> None:
         for journal in ('missing', 'unreadable'):
             with (self.subTest(journal=journal), PlacementFixture() as fixture,
-                    mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker)):
+                    mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker)):
                 target = hana_target(fixture)
                 controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                     target.settings, hana_box.ProviderNotInstalled())
@@ -313,8 +312,8 @@ class HanaQueueTests(unittest.TestCase):
                         _ = hana_execution.execution_path(controller.directory, execution).write_text('{')
                     fixture.end_owner(wire.Owner(assignment.owner.pid, assignment.owner.start_time))
                     _ = fixture.run_pass()
-                    worker = fixture.server.host_targets[('ssh', target.name)]
-                    assert isinstance(worker, ManualEvidenceWorker)
+                    worker = fixture.target_worker(target.name)
+                    assert isinstance(worker, ManualTargetWorker)
                     _ = worker.probe_next()
                     _ = fixture.run_pass()
                     key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
@@ -330,7 +329,7 @@ class HanaQueueTests(unittest.TestCase):
                 self.check_dead_holder_replay(proof)
 
     def check_dead_holder_replay(self, proof: str) -> None:
-        with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
+        with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
             target = hana_target(fixture)
             controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                 target.settings, hana_box.ProviderNotInstalled())
@@ -515,8 +514,8 @@ class HanaQueueTests(unittest.TestCase):
 
     def probe_dead_holder(self, fixture: PlacementFixture, target: str) -> None:
         _ = fixture.run_pass()
-        worker = fixture.server.host_targets[('ssh', target)]
-        assert isinstance(worker, ManualEvidenceWorker)
+        worker = fixture.target_worker(target)
+        assert isinstance(worker, ManualTargetWorker)
         _ = worker.probe_next()
 
     def test_controller_lock_does_not_block_a_queue_pass_or_release_reply(self) -> None:
@@ -557,13 +556,13 @@ class HanaQueueTests(unittest.TestCase):
                         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
                         self.assertIsInstance(fixture.server.assignments[key].state, placement.CurrentAssignment)
                 finally:
-                    worker = fixture.server.host_targets.get(('ssh', target.name))
+                    worker = next((worker for key, worker in fixture.server.target_workers.items() if key.target == target.name), None)
                     if worker is not None:
                         worker.close()
                         LauncherHangGuard('Hana evidence worker cleanup').join(worker.thread)
 
     def test_cancel_before_permission_use_settles_and_frees_capacity_with_a_live_coordinator(self) -> None:
-        with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
+        with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
             target = hana_target(fixture)
             controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                 target.settings, hana_box.ProviderNotInstalled())
@@ -614,7 +613,7 @@ class HanaQueueTests(unittest.TestCase):
 
     def assert_cancelled_final_refusal(self, outcome: placement.PrelaunchRefused |
                                       execution_identity.HanaCommandAdmissionRefused) -> None:
-        with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
+        with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
             target = hana_target(fixture)
             install_hana_spending_settings(target.settings)
             repo_key = 'https://github.com/hanallc/hana'
@@ -646,10 +645,7 @@ class HanaQueueTests(unittest.TestCase):
             _ = fixture.enter_context(mock.patch.object(eligibility, 'repository_identity',
                 return_value=eligibility.KnownRepository('hana', repo_key)))
             _ = cast(object, fixture.enter_context(mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(fixture.root / 'targets')})))
-            transport = hana_placement.HanaControlTransport(target.settings, destination.host)
-            workload = conf.read(target.settings)
-            fixture.server.host_probe = lambda key: hana_placement.read_evidence(
-                key, request, transport=transport, workload=workload)
+            fixture.server.target_probe = fixture.server.read_provider_target
             _ = publish_candidate(fixture, request)
             assignment = assignment_for(fixture, request)
             reference = placement.assigned_claim_reference(assignment)
@@ -682,8 +678,8 @@ class HanaQueueTests(unittest.TestCase):
             self.assertEqual(len(claim_state.read_claims(paths)), 1)
 
             _ = fixture.run_pass()
-            worker = fixture.server.host_targets[('ssh', target.name)]
-            assert isinstance(worker, ManualEvidenceWorker)
+            worker = fixture.target_worker(target.name)
+            assert isinstance(worker, ManualTargetWorker)
             _ = worker.probe_next()
             self.assertTrue(hana_execution.claim_dispatch_pending(controller.directory, reference))
 
@@ -705,7 +701,7 @@ class HanaQueueTests(unittest.TestCase):
     def test_unbound_refusal_reaches_fallback_after_worker_evidence_with_a_live_coordinator(self) -> None:
         for reason in ('disabled', 'busy'):
             with self.subTest(reason=reason):
-                with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
+                with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
                     target = hana_target(fixture)
                     controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                         target.settings, hana_box.ProviderNotInstalled())
@@ -729,8 +725,8 @@ class HanaQueueTests(unittest.TestCase):
                         self.assertEqual(fixture.server.assignments[key].retry, pending.retry)
                         _ = publish_candidate(fixture, request, placement.TemporaryExclusion(reason))
                         _ = fixture.run_pass()
-                        worker = fixture.server.host_targets[('ssh', target.name)]
-                        assert isinstance(worker, ManualEvidenceWorker)
+                        worker = fixture.target_worker(target.name)
+                        assert isinstance(worker, ManualTargetWorker)
                         _ = worker.probe_next()
                         _ = fixture.run_pass()
                         self.assertIsInstance(fixture.server.assignments[key].state, placement.ClosedAssignment)
@@ -740,7 +736,7 @@ class HanaQueueTests(unittest.TestCase):
     def test_prelaunch_refusal_with_an_earlier_claim_settles_only_without_a_bound_dispatch(self) -> None:
         for bound in (False, True):
             with (self.subTest(bound=bound), PlacementFixture() as fixture,
-                    mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker)):
+                    mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker)):
                 target = hana_target(fixture)
                 controller = hana_box.HanaController(fixture.root / 'hana-state', fixture.root / 'account.conf',
                     target.settings, hana_box.ProviderNotInstalled())
@@ -768,8 +764,8 @@ class HanaQueueTests(unittest.TestCase):
                     self.assertIsInstance(pending.terminal_report.path, placement.DispatchPathPending)
                     _ = publish_candidate(fixture, request, placement.TemporaryExclusion('busy'))
                     _ = fixture.run_pass()
-                    worker = fixture.server.host_targets[('ssh', target.name)]
-                    assert isinstance(worker, ManualEvidenceWorker)
+                    worker = fixture.target_worker(target.name)
+                    assert isinstance(worker, ManualTargetWorker)
                     _ = worker.probe_next()
                     _ = fixture.run_pass()
                     saved = fixture.server.assignments[key]
@@ -797,8 +793,8 @@ class HanaQueueTests(unittest.TestCase):
                     for gib in order:
                         sized = replace(request, episode=f'{request.episode}-{gib}', profile=replace(request.profile,
                             peak=records.ExpectedPeak(gib * 1024 ** 3, 'fallback', 0)))
-                        self.assertEqual(fixture.server.host_evidence_key(sized,
-                            request.constraints.candidates[0].destination), shared.key)
+                        self.assertEqual(fixture.server.target_reading_key(sized,
+                            request.constraints.candidates[0].destination), shared.plan.key)
                         reply = fixture.connect(sized).replies()[-1]
                         if gib == 1:
                             self.assertIsInstance(reply, wire.Assignment)
@@ -807,17 +803,16 @@ class HanaQueueTests(unittest.TestCase):
                             assert isinstance(reply, wire.PlacementWait)
                             self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion('memory'))
                             self.assertNotIn(sized.episode, fixture.server.current_assignments)
-                        self.assertEqual(fixture.server.host_evidence(shared.key), shared)
+                        self.assertEqual(fixture.server.fixture_targets[shared.plan.key], shared)
 
     def test_hana_timeout_uses_the_aws_bound_without_ssh_keys(self) -> None:
         with PlacementFixture() as fixture:
             target = hana_target(fixture)
             request = placement_request(fixture)
             destination = replace(request.constraints.candidates[0].destination, provider='ssh', target=target.name)
-            key = placement.HostEvidenceKey(destination, request.constraints.session, ('cargo', 'check'), 'configuration')
             with mock.patch.object(target_config, 'read_targets', return_value=(target,)):
-                timeout = cast(Callable[[placement.HostEvidenceKey], float], getattr(fixture.server, '_host_probe_timeout'))
-                self.assertEqual(timeout(key), 7)
+                key = fixture.server.target_reading_key(request, destination)
+                self.assertEqual(fixture.server.target_probe_timeout(key), 7)
 
     def test_hana_read_bypasses_ssh_policy_and_process_probes(self) -> None:
         with PlacementFixture() as fixture:
@@ -826,34 +821,23 @@ class HanaQueueTests(unittest.TestCase):
             target = target_config.SshTarget('fixture-hana', 'linux', settings)
             request = placement_request(fixture)
             destination = replace(request.constraints.candidates[0].destination, provider='ssh', target=target.name)
-            key = placement.HostEvidenceKey(destination, request.constraints.session, ('cargo', 'check'), 'configuration')
-            fixture.server.host_requests[key] = request
-            answer = placement.FreshHostEvidence(key, fixture.clock.now(), 'boot', placement.AllowedHost())
+            answer = hana_placement.HanaTargetUnavailable(fixture.clock.now(), 'private Hana result')
             with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
-                    mock.patch.object(hana_placement, 'read_evidence', return_value=answer) as read):
-                self.assertEqual(fixture.server.read_provider_evidence(key), answer)
-                read.assert_called_once_with(key, request,
-                    transport=hana_placement.HanaControlTransport(settings, 'fixture-hana'),
-                    workload=conf.read(settings, load=conf.read_bytes))
+                  mock.patch.object(hana_placement, 'read_placement_target', return_value=answer) as read):
+                observation = fixture.read_target_for(request, destination)
+                self.assertIsInstance(observation.value, build_targets.TargetUnavailable)
+                read.assert_called_once()
 
-    def test_worker_evidence_marks_the_snapshot_stale_on_the_loop_thread(self) -> None:
+    def test_worker_read_wakes_the_queue_loop(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)
-            _ = publish_candidate(fixture, request)
-            _ = assignment_for(fixture, request)
-            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-            worker = service.HostEvidenceWorker(key, fixture.server.host_probe, fixture.clock,
-                fixture.server.reading_events, 1)
-            self.addCleanup(worker.close)
-            reader = service.HostEvidenceReader(key, worker, 1)
-            fixture.server.host_readers[key] = reader
-            updated = placement.FreshHostEvidence(key, fixture.clock.now(), 'new-boot', placement.TemporaryExclusion('starting'))
-            reader.publish(updated)
-            fixture.server.pass_stale = False
-            refresh = cast(Callable[[], None], getattr(fixture.server, '_refresh_host_observations'))
-            refresh()
-            self.assertTrue(fixture.server.pass_stale)
-            self.assertEqual(fixture.server.host_observations[key], updated)
+            self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
+            worker = fixture.target_worker(request.constraints.candidates[0].destination.target)
+            with fixture.loop_turn():
+                events = fixture.server.input_event_count
+                _ = worker.probe_once()
+                fixture.server.run_once(0)
+            self.assertGreater(fixture.server.input_event_count, events)
 
 
 class HanaGpuQueueTests(unittest.TestCase):
@@ -911,16 +895,8 @@ class HanaGpuQueueTests(unittest.TestCase):
                 _ = publish_candidate(fixture, request)
                 assignment = assignment_for(fixture, request)
                 self.assertEqual(assignment.destination.target, 'hana-gpu')
-                key = fixture.server.host_evidence_key(request, assignment.destination)
-
-                def publish_evidence(evidence: placement.HostEvidence) -> None:
-                    fixture.provider_evidence[key] = evidence
-                    fixture.server.publish_host_evidence(evidence)
-
-                def fresh_evidence() -> placement.FreshHostEvidence:
-                    evidence = fixture.read_host_evidence(key)
-                    assert isinstance(evidence, placement.FreshHostEvidence)
-                    return evidence
+                def fresh_evidence() -> service.TargetObservation:
+                    return fixture.read_target_for(request, assignment.destination)
 
                 evidence_expired = False
 
@@ -929,23 +905,26 @@ class HanaGpuQueueTests(unittest.TestCase):
                     if not evidence_expired:
                         evidence_expired = True
                         assert isinstance(message.holder, placement.ClaimHolderIdentity)
-                        ineligible = replace(fresh_evidence(), eligibility=placement.FixedExclusion('fixture policy'))
+                        observation = fresh_evidence()
+                        ready = observation.value
+                        assert isinstance(ready, build_targets.TargetReady), observation
+                        generation = build_targets.placement_run_generation(ready, request.constraints.command)
                         self.assertIn(placement.AdoptedProviderClaim(message.claim, message.holder,
-                            assignment.session, assignment.destination.host, ineligible.generation), ineligible.claims)
-                        publish_evidence(ineligible)
+                            assignment.session, assignment.destination.host, generation), ready.claims)
+                        _ = fixture.server.publish_fixture_target(request, assignment.destination,
+                            placement.FixedExclusion('fixture policy'), ready.claims, generation=generation)
                         denied = fixture.connect(replace(message, request_id='gpu-ineligible')).replies()[-1]
                         assert isinstance(denied, wire.DispatchStatus)
                         self.assertIsInstance(denied.permission, placement.PermissionAvailable)
                         self.assertEqual(denied.reason, 'The Hana GPU step is no longer eligible')
 
-                        stale = placement.StaleHostEvidence(key, fixture.clock.now(), 'provider evidence expired')
-                        publish_evidence(stale)
+                        fixture.server.publish_target_observation(replace(observation, observed_at=0))
                         refused = fixture.connect(message).replies()[-1]
                         assert isinstance(refused, wire.DispatchStatus)
                         self.assertIsInstance(refused.permission, placement.PermissionAvailable)
                         self.assertEqual(refused.reason, 'adoption evidence is unavailable or stale')
                         return refused
-                    publish_evidence(fresh_evidence())
+                    fixture.server.publish_target_observation(fresh_evidence())
                     answer = fixture.connect(message).replies()[-1]
                     self.assertIsInstance(answer, wire.FirstAuthorization)
                     assert isinstance(answer, wire.FirstAuthorization)
@@ -966,7 +945,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                     self.assertEqual(message.path, placement.DispatchPathSettled())
                     self.assertFalse(hana_placement_adapter.gpu_claim_pending('hana-gpu', message.claim.claim_id)
                                      if isinstance(message.claim, placement.ProviderClaimReference) else True)
-                    publish_evidence(fresh_evidence())
+                    fixture.server.publish_target_observation(fresh_evidence())
                     answer = fixture.connect(message).replies()[-1]
                     assert isinstance(answer, wire.DispatchStatus)
                     return answer

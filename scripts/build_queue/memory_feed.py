@@ -3713,7 +3713,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
         target_text = " or ".join(targets)
-        if isinstance(cause, admission_records.NatedevHeld):
+        pinned_off = next((state.reason for candidate in waiter.placement_candidates
+                           if candidate.eligibility == (state := placement.pinned_target_off(candidate.destination.target))), "")
+        if pinned_off:
+            reason = pinned_off
+        elif isinstance(cause, admission_records.NatedevHeld):
             reason = reason_phrase(waiter.reason, waiting)
         elif targets:
             reason = f"waiting for {target_text}"
@@ -3749,7 +3753,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiting_position += 1
         if isinstance(named, NoNamedStep):
             continue
-        notes: TargetNotes = {"runs_on": target_text, "targets": list(targets), "mac_text": ""} if targets else (
+        notes: TargetNotes = (NO_TARGET_NOTES if pinned_off else
+            {"runs_on": target_text, "targets": list(targets), "mac_text": ""} if targets else
             ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         **move_fields(move, members, zone),
@@ -3758,11 +3763,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
-                        "fits": not targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "fits": not pinned_off and not targets and not isinstance(cause, admission_records.NatedevHeld)
                                 and need <= captured.signed_room, "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "why": "target" if pinned_off or targets and not isinstance(cause, admission_records.NatedevHeld)
                                 else wait_why(waiter.reason),
                         **local_call_notes(waiter),
                         **notes,

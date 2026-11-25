@@ -105,7 +105,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                     self.assertTrue(admission.server.placement_requests)
                     for request in admission.server.placement_requests.values():
                         for candidate in request.constraints.candidates:
-                            _ = admission.server.host_evidence_key(request, candidate.destination)
+                            admission.server.probe_target(request, candidate.destination)
                     _ = admission.run_pass()
                 self.assertEqual(eligibility.read_connection_settings(self.config_path).leftover_timeout_s, 10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

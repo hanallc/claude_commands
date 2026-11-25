@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
+from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_records
 
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
@@ -19,6 +20,7 @@ import time
 from dataclasses import replace
 from typing import cast, override
 import unittest
+from unittest import mock
 from pathlib import Path
 from scripts.direct.verify_token_wait_test_support import VerifyTokenWaitFixture, VERIFY, BOARD
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -79,24 +81,18 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
         _ = clock.write_text("1000\n")
         environment = {**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl",
                        "BUILD_TARGETS_POLL_S": "0.5"}
-        original_probe = self.admission.server.host_probe
+        original_probe = self.admission.server.check_local_target
 
-        # The natedev probe reads the hold, as the real probe does.
-        def blocked_while_held(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            evidence = original_probe(key)
-            if (hold.exists() and key.destination.provider == "local"
-                    and isinstance(evidence, placement.FreshHostEvidence)):
-                return replace(evidence, eligibility=placement.TemporaryExclusion("blocked"))
-            return evidence
+        def blocked_while_held(request: wire.PlacementRequest) -> service.CheckedTarget:
+            reading = original_probe(request)
+            return replace(reading, eligibility=placement.TemporaryExclusion("blocked")) if hold.exists() else reading
 
-        def publish_local(eligibility: placement.HostEligibility) -> None:
+        def refresh_local() -> None:
             with self.admission.loop_turn():
-                for reader in self.admission.server.host_readers.values():
-                    if (reader.key.destination.provider == "local"
-                            and isinstance(reader.latest, placement.FreshHostEvidence)):
-                        self.admission.server.publish_host_evidence(replace(reader.latest, eligibility=eligibility))
+                _ = self.admission.server.run_pass()
 
-        self.admission.server.host_probe = blocked_while_held
+        _ = self.enterContext(mock.patch.object(self.admission.server, "check_local_target",
+                                               side_effect=blocked_while_held))
         output = self.root / "waiter.out"
         holder = subprocess.Popen(["bash", str(VERIFY), "check", "sample", "--no-cache"], cwd=self.root,
                                   env={**environment, "TEST_BLOCK": "1"},
@@ -113,7 +109,7 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
             self.started_groups.add(waiter.pid)
             self.wait_for_output(output, "waiting for the cargo token since", waiter)
             _ = clock.write_text("1020\n")
-            publish_local(placement.TemporaryExclusion("blocked"))
+            refresh_local()
             _ = hold.write_text("private hold")
             self.wait_for_output(output, "natedev hold started during the cargo token wait", waiter)
             # The waiter gave back its grant and its queue entry, and it holds no token.
@@ -123,7 +119,7 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
                               if entry.name.endswith(f".{waiter.pid}")], [])
             self.assertEqual((lock / "holder_pid").read_text(), str(holder.pid))
             hold.unlink()
-            publish_local(placement.AllowedHost())
+            refresh_local()
             _ = (self.root / "release").touch()
             self.assertEqual(holder.wait(timeout=TEST_HANG_GUARD_SECS), 0)
             self.assertEqual(waiter.wait(timeout=TEST_HANG_GUARD_SECS), 0, output.read_text())

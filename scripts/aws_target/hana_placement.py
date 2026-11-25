@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
 from scripts.build_targets.execution_transport import (
     ExecutionTransport as ExecutionTransport, SshCommandTransport as SshCommandTransport,
@@ -20,8 +21,9 @@ if TYPE_CHECKING:
     from scripts.aws_target.hana_box import (HanaLifecycleEvidence as HanaLifecycleEvidence,
         HanaUnprovisioned as HanaUnprovisioned, HanaLifecycleUnavailable as HanaLifecycleUnavailable,
         HanaResourcesHeld as HanaResourcesHeld)
-    from scripts.build_queue import admission_records as records, placement
+    from scripts.build_queue import admission_records as records, execution_identity, placement
     from scripts.build_targets.target_config import SshTarget
+    from scripts.mac_test import claim_state
     from scripts.lib import conf
 
 
@@ -101,17 +103,48 @@ class RemoteStepWaiter:
     reference: placement.ProviderClaimReference
 
 
-class HanaEvidenceRequest(Protocol):
-    """The request fields needed to read Hana placement evidence."""
+@dataclass(frozen=True)
+class HanaGpuRoute:
+    repository: str
+    selections: tuple[tuple[str, str, str], ...]
+    setup: tuple[str, ...] | HanaStepRefused
 
-    @property
-    def episode(self) -> str: ...
 
-    @property
-    def profile(self) -> records.StepProfile | records.ProgramProfile: ...
+@dataclass(frozen=True)
+class HanaMachineReading:
+    route: EnabledHanaRoute | HanaGpuRoute
+    block: claim_state.MacBlockState
+    before_block: placement.HostEligibility
+    claim_episodes: tuple[str, ...]
+    after_claims: placement.HostEligibility
 
-    @property
-    def constraints(self) -> placement.PlacementConstraints: ...
+
+@dataclass(frozen=True)
+class HanaTargetOff:
+    observed_at: float
+
+
+@dataclass(frozen=True)
+class HanaTargetUnavailable:
+    observed_at: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class HanaTargetReady:
+    observed_at: float
+    directory: Path
+    occupied: int
+    provider: HanaMachineReading
+    holder: placement.ResourceHolder
+    provider_diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic
+    claims: tuple[placement.AdoptedProviderClaim, ...] = ()
+    cleanup_claims: tuple[placement.RetainedCleanupClaim, ...] = ()
+    executions: tuple[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence], ...] = ()
+    generation: str = ""
+
+
+type HanaTargetReading = HanaTargetOff | HanaTargetUnavailable | HanaTargetReady
 
 
 class _PlacementAdapter(Protocol):
@@ -143,10 +176,14 @@ class _PlacementAdapter(Protocol):
     def fixed_policy(self, transport: HanaControlTransport, repository: str, kind: str) -> HanaStepRefused | EnabledHanaRoute:
         ...
 
-    def read_evidence(self, key: placement.HostEvidenceKey, request: HanaEvidenceRequest, *,
-                      transport: HanaControlTransport, workload: conf.ConfigRead) -> placement.HostEvidence:
+    def read_placement_target(self, target: SshTarget, transport: HanaControlTransport | HanaGpuNextestTransport,
+                              workload: conf.ConfigRead) -> HanaTargetReading:
         ...
 
+    def check_placement_run(self, reading: HanaMachineReading, destination: placement.PlacementDestination,
+                            constraints: placement.PlacementConstraints, *, episode: str, step: str
+                            ) -> placement.HostEligibility:
+        ...
 
     def gpu_setup(self, transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
         ...
@@ -218,10 +255,22 @@ def fixed_policy(transport: HanaControlTransport, repository: str, kind: str) ->
     return _adapter().fixed_policy(transport, repository, kind)
 
 
-def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, *,
-                  transport: HanaControlTransport, workload: conf.ConfigRead) -> placement.HostEvidence:
-    """Use the workload that selected the Hana transport to read evidence."""
-    return _adapter().read_evidence(key, request, transport=transport, workload=workload)
+def read_placement_target(target: SshTarget, transport: HanaControlTransport | HanaGpuNextestTransport,
+                          workload: conf.ConfigRead) -> HanaTargetReading:
+    """Read one Hana machine for the target and settings."""
+    return _adapter().read_placement_target(target, transport, workload)
+
+
+def gpu_command_generation(command: tuple[str, ...]) -> str:
+    """Bind the adopted claim to the queued command."""
+    return hashlib.sha256(json.dumps(command).encode()).hexdigest()
+
+
+def check_placement_run(reading: HanaMachineReading, destination: placement.PlacementDestination,
+                        constraints: placement.PlacementConstraints, *, episode: str, step: str
+                        ) -> placement.HostEligibility:
+    """Check the run against the saved Hana machine reading."""
+    return _adapter().check_placement_run(reading, destination, constraints, episode=episode, step=step)
 
 
 def gpu_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:

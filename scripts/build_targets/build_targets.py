@@ -15,10 +15,11 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -27,7 +28,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
-from scripts.build_queue import execution_identity
+from scripts.build_queue import execution_identity, placement
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -43,10 +44,10 @@ CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
 
 
 if TYPE_CHECKING:
+    from scripts.aws_target import hana_placement
     from scripts.mac_test import offload
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
-    from scripts.build_queue import placement
     from scripts.mac_test import eligibility, mac_test
     from scripts.message import roster
     from scripts.build_targets.targets import (
@@ -850,6 +851,367 @@ def mac_disk_recovery_eligibility(target: LocalTarget | SshTarget,
     if isinstance(recovery, MacDiskRecoveryActive):
         return MacDiskRecoveryPending(target, "disk", recovery.disk)
     return EligibleTarget(target) if isinstance(request, MacDiskRecoveryQuery) else ExcludedTarget(target, "disk")
+
+
+@dataclass(frozen=True)
+class PlacementRepository:
+    root: Path
+    scope: claim_state.ClaimScope
+
+
+@dataclass(frozen=True)
+class CapacityPool:
+    directory: Path
+    scope: claim_state.ClaimScope
+
+    def overlaps(self, other: CapacityPool) -> bool:
+        return self.directory == other.directory and claim_state.scopes_overlap(self.scope, other.scope)
+
+
+@dataclass(frozen=True)
+class RepositoryPlaces:
+    pool: CapacityPool
+    limit: int
+    occupied: int
+
+
+@dataclass(frozen=True)
+class TargetOff:
+    observed_at: float
+
+
+@dataclass(frozen=True)
+class TargetUnavailable:
+    observed_at: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class DiskNotApplicable:
+    """This target uses no Mac mirror disk floor."""
+
+
+@dataclass(frozen=True)
+class SshRepositoryReading:
+    claims: mac_test.RepositoryClaimReading
+    repository: eligibility.RepositoryIdentity
+
+
+@dataclass(frozen=True)
+class SshTargetReading:
+    target: LocalTarget | SshTarget
+    settings: conf.ConfigRead
+    snapshot: mac_test.ClaimSnapshot
+    repositories: Mapping[PlacementRepository, SshRepositoryReading]
+    kind: mac_test.MacClaimKind
+    disk: DiskNotApplicable | offload.MacDiskReady | offload.MacDiskShort
+    setup: Mapping[eligibility.LegacyMirrorName, offload.MacMirrorSetup]
+    battery: offload.HostBattery
+
+
+@dataclass(frozen=True)
+class TargetReady:
+    observed_at: float
+    host: str
+    places: Mapping[PlacementRepository, RepositoryPlaces]
+    provider: SshTargetReading | hana_placement.HanaMachineReading
+    claims: tuple[placement.AdoptedProviderClaim, ...] = ()
+    cleanup_claims: tuple[placement.RetainedCleanupClaim, ...] = ()
+    executions: tuple[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence], ...] = ()
+    generation: str = ""
+    holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
+    provider_diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
+
+
+type TargetReading = TargetOff | TargetUnavailable | TargetReady
+
+
+@dataclass(frozen=True)
+class ReadClaimSnapshot:
+    """The caller has no shared claim reading."""
+
+
+@dataclass(frozen=True)
+class ReadDiskWithoutSweep:
+    """Read the floor without requesting a disk sweep."""
+
+
+READ_CLAIM_SNAPSHOT = ReadClaimSnapshot()
+READ_DISK_WITHOUT_SWEEP = ReadDiskWithoutSweep()
+
+
+def read_placement_target(target: LocalTarget | SshTarget, host: str, settings: conf.ConfigRead,
+                          repositories: tuple[PlacementRepository, ...], *, registry: conf.ConfigRead,
+                          request_disk_recovery: RequestMacDiskRecovery | ReadDiskWithoutSweep = READ_DISK_WITHOUT_SWEEP,
+                          claim_snapshots: MutableMapping[Path, mac_test.ClaimSnapshot] | ReadClaimSnapshot = READ_CLAIM_SNAPSHOT,
+                          recover_mac_backoff: bool = False,
+                          ) -> TargetReading:
+    """Read one target and its repository places."""
+    from scripts.aws_target import hana_placement
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
+
+    now = time.time()
+    try:
+        if not registry.value(f"enabled.{target.name}", conf.on_off, default=True, recover_invalid=False):
+            return TargetOff(now)
+        guest = target.name == eligibility.MAC_LINUX_TARGET
+        if guest:
+            if not eligibility.mac_linux_enabled(registry):
+                return TargetOff(now)
+        elif isinstance(target, SshTarget):
+            transport = target_config.read_execution_transport(target, configuration=settings)
+            if isinstance(transport, (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
+                hana = hana_placement.read_placement_target(target, transport, settings)
+                if isinstance(hana, hana_placement.HanaTargetOff):
+                    return TargetOff(hana.observed_at)
+                if isinstance(hana, hana_placement.HanaTargetUnavailable):
+                    return TargetUnavailable(hana.observed_at, hana.reason)
+                pool = CapacityPool(hana.directory, claim_state.WHOLE_MAC)
+                places = dict.fromkeys(repositories, RepositoryPlaces(pool, 1, hana.occupied))
+                return TargetReady(hana.observed_at, host, places, hana.provider, hana.claims,
+                                   hana.cleanup_claims, hana.executions, hana.generation, hana.holder, hana.provider_diagnostic)
+        if not guest and not settings.value("offload", conf.on_off):
+            return TargetOff(now)
+        return _read_ssh_placement(target, host, settings, repositories, registry, now, guest=guest,
+                                   request_disk_recovery=request_disk_recovery, claim_snapshots=claim_snapshots,
+                                   recover_mac_backoff=recover_mac_backoff)
+    except (OSError, ValueError) as error:
+        return TargetUnavailable(now, f"state unreadable: {error}")
+
+
+def _read_ssh_placement(target: LocalTarget | SshTarget, host: str, settings: conf.ConfigRead,
+                        repositories: tuple[PlacementRepository, ...], registry: conf.ConfigRead, now: float, *,
+                        guest: bool, request_disk_recovery: RequestMacDiskRecovery | ReadDiskWithoutSweep,
+                        claim_snapshots: MutableMapping[Path, mac_test.ClaimSnapshot] | ReadClaimSnapshot,
+                        recover_mac_backoff: bool,
+                        ) -> TargetReady | TargetUnavailable:
+    from scripts.build_targets import mac_linux
+    from scripts.buildlog import repository, store
+    from scripts.build_queue import placement
+    from scripts.mac_test import eligibility, mac_test, offload
+
+    name = target.name
+    if guest or not recover_mac_backoff:
+        backoff = eligibility.read_backoff(now, name, strict=True,
+                                           directory=eligibility.ssh_target_state_directory(name))
+        if isinstance(backoff, eligibility.UnreadableBackoff):
+            return TargetUnavailable(now, backoff.reason)
+        if isinstance(backoff, eligibility.ActiveBackoff):
+            return TargetUnavailable(now, "backoff")
+
+    claim_target = eligibility.MAC_LINUX_CLAIM_TARGET if guest else name
+    platform = "macos" if guest else target.platform
+    paths = claim_state.StatePaths(eligibility.ssh_target_state_directory(claim_target), claim_target, platform=platform)
+    if isinstance(claim_snapshots, ReadClaimSnapshot):
+        snapshot = mac_test.read_claim_snapshot(paths)
+    else:
+        if paths.directory not in claim_snapshots:
+            claim_snapshots[paths.directory] = mac_test.read_claim_snapshot(paths)
+        snapshot = claim_snapshots[paths.directory]
+    kind = mac_test.MacClaimKind.GUEST if guest else mac_test.MacClaimKind.MIRROR
+    places: dict[PlacementRepository, RepositoryPlaces] = {}
+    readings: dict[PlacementRepository, SshRepositoryReading] = {}
+    capacities: dict[tuple[claim_state.ClaimScope, str], mac_test.RepositoryClaimReading] = {}
+    pools: dict[claim_state.ClaimScope, RepositoryPlaces] = {}
+    linux_repositories: dict[Path, tuple[eligibility.RepositoryIdentity, str]] = {}
+    setup_mirrors: set[eligibility.LegacyMirrorName] = set()
+    for entry in repositories:
+        scope = claim_state.target_claim_scope(paths, str(entry.root)) if guest else entry.scope
+        grouped_scope = replace(scope, slot=0) if isinstance(scope, claim_state.RepositoryScope) else scope
+        identity: eligibility.RepositoryIdentity
+        if platform == "macos":
+            identity = (eligibility.KnownRepository(scope.name, scope.key)
+                        if isinstance(scope, claim_state.RepositoryScope) else eligibility.UNKNOWN_REPOSITORY)
+            mirror_name = identity.name if isinstance(identity, eligibility.KnownRepository) else ""
+            if not guest and isinstance(identity, eligibility.KnownRepository):
+                setup_mirrors.add(identity.legacy_mirror_name)
+        else:
+            if entry.root not in linux_repositories:
+                linux_repositories[entry.root] = (eligibility.repository_identity(entry.root),
+                                                  repository.repo_name(str(entry.root)) or "")
+            identity, mirror_name = linux_repositories[entry.root]
+        key = (grouped_scope, mirror_name)
+        if key not in capacities:
+            capacities[key] = mac_test.read_repository_claims(paths, grouped_scope, mirror_name, target=name, now=now,
+                                                              configuration=settings, strict=True)
+        reading = replace(capacities[key], scope=scope)
+        readings[entry] = SshRepositoryReading(reading, identity)
+        if grouped_scope not in pools:
+            pool_scope = grouped_scope
+            if isinstance(pool_scope, claim_state.RepositoryScope) and platform == "macos":
+                pool_scope = replace(pool_scope, key=claim_state.mac_claim_key(pool_scope.key))
+            occupants = sum((row.live if platform == "macos" else row.holds_work)
+                            and claim_state.scopes_overlap(row.claim.scope, grouped_scope, mac=platform == "macos")
+                            for row in snapshot.claims)
+            pools[grouped_scope] = RepositoryPlaces(CapacityPool(paths.directory, pool_scope), reading.limit, occupants)
+        places[entry] = pools[grouped_scope]
+
+    disk: DiskNotApplicable | offload.MacDiskReady | offload.MacDiskShort = DiskNotApplicable()
+    battery: offload.HostBattery = offload.BatteryUnread()
+    setup: Mapping[eligibility.LegacyMirrorName, offload.MacMirrorSetup] = {}
+    processes: dict[str, offload.MacMirrorProcess] = {}
+    linux_processes: dict[Path, offload.MacMirrorProcess] = {}
+    if guest:
+        try:
+            _ = mac_linux.read_guest_main(mac_linux.read_settings(registry))
+        except (mac_linux.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError):
+            return TargetUnavailable(now, "Mac Linux guest probe has no answer")
+    else:
+        probe_settings = eligibility.probe_settings(settings, registry)
+        controller = offload.ProcessController()
+        if platform == "macos":
+            mirrors = sorted({saved.mirror_name for row in snapshot.claims
+                              if row.claim.record.get("remote_host") == host
+                              and not row.claim.record.get("cleanup_pending", False)
+                              and isinstance(saved := claim_state.saved_mac_repository(row.claim.record),
+                                             claim_state.MacMirrorIdentity)})
+            probe = offload.probe_mac_host(controller, probe_settings, name, mirrors, setup_mirrors=sorted(setup_mirrors))
+            if isinstance(probe, offload.UnavailableProbe):
+                offload.write_backoff(time.time() + settings.number("unreachable_backoff_s"), name,
+                                      wait=not recover_mac_backoff)
+                return TargetUnavailable(now, "unreachable")
+            disk = offload.check_mac_disk_floor(probe.disk, offload.mac_disk_floor(probe_settings))
+            processes = probe.processes
+            setup = probe.setup
+            battery = probe.battery
+            if not isinstance(request_disk_recovery, ReadDiskWithoutSweep):
+                disk_request: MacDiskRecoveryRequest = MacDiskRecoveryQuery()
+                if isinstance(disk, offload.MacDiskShort) and setup_mirrors:
+                    sweep_repository = eligibility.KnownRepository(min(setup_mirrors))
+                    disk_request = MacDiskSweep(disk, lambda: _sweep_mac_placement_disk(
+                        probe_settings, sweep_repository, probe.disk, name))
+                recovery = request_disk_recovery(host, disk_request)
+                if isinstance(recovery, MacDiskRecoveryActive):
+                    disk = recovery.disk
+        else:
+            linux_mirrors = {row.claim.path: row.claim.scope for row in snapshot.claims
+                             if row.claim.record.get("remote_host") == host
+                             and not row.claim.record.get("cleanup_pending", False)
+                             and isinstance(row.claim.scope, claim_state.RepositoryScope)}
+            linux_probe = offload.probe_linux_placement(controller, probe_settings, name, linux_mirrors)
+            if isinstance(linux_probe, offload.UnreachableHost):
+                return TargetUnavailable(now, "unreachable")
+            linux_processes = linux_probe.processes
+
+    adopted: list[placement.AdoptedProviderClaim] = []
+    cleanup: list[placement.RetainedCleanupClaim] = []
+    executions: list[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence]] = []
+    holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
+    diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
+    for row in snapshot.claims:
+        claim = row.claim
+        record = claim.record
+        if not row.live or (guest and mac_test.claim_kind(record) is not mac_test.MacClaimKind.GUEST):
+            continue
+        if isinstance(diagnostic, placement.NoProviderDiagnostic):
+            diagnostic = placement.BusyProviderDiagnostic(name, record["what"], record["since"])
+        sid = record.get("holder_session", "")
+        if sid and isinstance(holder, placement.ResourceHolderUnknown):
+            holder = placement.ResourceHolderSession(sid)
+        if "remote_host" not in record or "replaced_reservation" in record:
+            continue
+        reference = placement.ProviderClaimReference(
+            "mac" if platform == "macos" and not guest else "ssh", name, claim.scope,
+            record["claim_id"], record["episode"], record["attempt"])
+        owner_id = record["submitting_session"]
+        owner = OwningSession(owner_id) if owner_id else NoOwningSession()
+        if record.get("cleanup_pending", False):
+            cleanup.append(placement.RetainedCleanupClaim(reference, "provider cleanup remains unresolved", owner))
+        else:
+            adopted.append(placement.AdoptedProviderClaim(reference,
+                placement.ClaimHolderIdentity(store.host_name(), record["pid"], record["proc_start"]), owner,
+                record["remote_host"], record.get("instance_generation", "")))
+        execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionEvidenceUnavailable(
+            "remote execution remains unresolved", now)
+        mirror = claim_state.saved_mac_repository(record)
+        if (not record.get("cleanup_pending", False) and record["remote_host"] == host
+                and isinstance(mirror, claim_state.MacMirrorIdentity) and mirror.mirror_name in processes):
+            process = processes[mirror.mirror_name]
+            execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                host, record.get("instance_generation", ""), process.pid, process.start_time))
+        if claim.path in linux_processes:
+            process = linux_processes[claim.path]
+            execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                host, record.get("instance_generation", ""), process.pid, process.start_time))
+        executions.append((reference, execution))
+    provider = SshTargetReading(target, settings, snapshot, readings, kind, disk, setup, battery)
+    return TargetReady(now, host, places, provider, tuple(adopted), tuple(cleanup), tuple(executions),
+                       holder=holder, provider_diagnostic=diagnostic)
+
+
+def _sweep_mac_placement_disk(config: eligibility.SshProbeSettings, repository: eligibility.KnownRepository,
+                              probe: offload.ProbeSnapshot, name: str) -> None:
+    from scripts.mac_test import offload
+
+    _ = _sweep_mac_disk(offload.ProcessController(), config, repository, probe, name)
+
+
+def placement_run_generation(reading: TargetReady, command: tuple[str, ...]) -> str:
+    """Return the execution identity for this run."""
+    from scripts.aws_target import hana_placement
+
+    if isinstance(reading.provider, hana_placement.HanaMachineReading) and isinstance(
+            reading.provider.route, hana_placement.HanaGpuRoute):
+        return hana_placement.gpu_command_generation(command)
+    return reading.generation
+
+
+def check_placement_run(reading: TargetReading, destination: placement.PlacementDestination,
+                        constraints: placement.PlacementConstraints, *, episode: str, step: str,
+                        copy: bool = False) -> placement.HostEligibility:
+    """Apply one run to the machine reading without a provider probe."""
+    from scripts.aws_target import hana_placement
+    from scripts.build_queue import placement
+    from scripts.mac_test import eligibility, mac_test, offload
+
+    if isinstance(reading, TargetOff):
+        return placement.TemporaryExclusion("off")
+    if isinstance(reading, TargetUnavailable):
+        return placement.EvidenceNeeded(reading.reason)
+    if destination.host != reading.host:
+        return placement.FixedExclusion("target host differs from the reading")
+    pin = constraints.selection
+    if isinstance(pin, placement.PinnedHost) and pin.target != destination.target:
+        return placement.FixedExclusion("pinned target differs from the reading")
+    entry = PlacementRepository(Path(constraints.repository), destination.scope)
+    if entry not in reading.places:
+        return placement.EvidenceNeeded("repository place was not read")
+    if not isinstance(reading.provider, SshTargetReading):
+        return hana_placement.check_placement_run(reading.provider, destination, constraints, episode=episode, step=step)
+
+    provider = reading.provider
+    if provider.target.name != destination.target or entry not in provider.repositories:
+        return placement.EvidenceNeeded("repository place was not read")
+    facts = provider.repositories[entry]
+    bypass = False
+    if provider.kind is not mac_test.MacClaimKind.GUEST:
+        kind = constraints.command_kind
+        if isinstance(kind, placement.CommandKindNotSent):
+            kind = cast(CommandKind, eligibility.recorded_step_kind(step))
+        bypass = mac_run_bypasses_repository_policy(provider.target, kind)
+        if not bypass:
+            if kind not in placement.STEP_COMMAND_KINDS:
+                return placement.FixedExclusion("command")
+            for component in eligibility.remote_step_kinds(kind):
+                policy = eligibility.configured_step_policy(provider.settings, provider.target.platform,
+                    facts.repository, entry.root, constraints.package, component)
+                if isinstance(policy, eligibility.IneligibleMacStep):
+                    return placement.FixedExclusion(policy.reason)
+    answer = mac_test.claim_capacity(provider.snapshot, facts.claims, constraints.session,
+                                     kind=provider.kind, copy=copy, own_cleanup_only=True)
+    if answer == "blocked":
+        return placement.TemporaryExclusion(answer)
+    if (not bypass and provider.target.platform == "macos" and isinstance(facts.repository, eligibility.KnownRepository)
+            and provider.setup.get(facts.repository.legacy_mirror_name) is not offload.MacMirrorSetup.READY):
+        return placement.TemporaryExclusion("copy")
+    if not bypass and isinstance(provider.disk, offload.MacDiskShort):
+        return placement.TemporaryExclusion("disk")
+    if answer != "free":
+        return placement.TemporaryExclusion(answer)
+    if facts.claims.version_declined and provider.target.platform == "linux" and provider.kind is not mac_test.MacClaimKind.GUEST:
+        return placement.TemporaryExclusion("version")
+    return placement.AllowedHost()
 
 
 def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,

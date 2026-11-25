@@ -64,6 +64,14 @@ The queue checks the scaler on each placement pass.
 It counts unbooked AWS grants against the spending limit.
 A scaler assignment uses a cloud slot until the queue confirms settlement.
 
+### Target readings for placement
+
+`build_targets.read_placement_target` reads SSH, Mac, and Hana capacity once for each target with the same effective settings.
+It keeps off targets, unavailable readings, and ready readings distinct.
+A ready reading gives the repository pools, claim owners, and execution evidence.
+`build_targets.check_placement_run` applies the run's facts to that reading without another provider probe.
+The queue tracks its grants against the shared pool limit.
+
 ### Target state and eligibility: `scripts/build_targets/targets.py`
 
 - `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free(kept_claims) | Running(jobs: tuple[RunningJob, ...], kept_claims) | Held(holder, reason, since, end: HoldEnd, holder_session, kept_claims) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `KeptClaim(what, repository, since, holder_session)` (`kept_claims: tuple[KeptClaim, ...]`, default empty), `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.

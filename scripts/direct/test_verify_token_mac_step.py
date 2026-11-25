@@ -9,8 +9,8 @@ import unittest
 
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers
 
-from scripts.build_queue import admission_client, admission_protocol as wire, placement
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue.admission_test_support import PrivateTargetReading, caller_admission, caller_provider_controls
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.build_folders_test_support import tool_folders
 
@@ -188,17 +188,18 @@ exec bash "$TEST_REAL_BOARD" "$@"
         mac_test.write_block(state / "block.json", block)
         observed = self.runner_state / "block-probe"
         admission = caller_admission(self, self.root, self.environment)
-        provider = admission.server.host_probe
+        provider = admission.server.target_probe
 
-        def observe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            evidence = provider(key)
-            if key.destination.provider == "mac" and isinstance(evidence, placement.FreshHostEvidence):
+        def observe(plan: service.TargetReadingPlan) -> service.TargetObservation:
+            evidence = provider(plan)
+            if plan.key.provider == "mac" and isinstance(reading := evidence.value, PrivateTargetReading):
                 pending = observed.with_suffix(".pending")
-                _ = pending.write_text(str(int(not isinstance(evidence.eligibility, placement.AllowedHost))))
+                _ = pending.write_text(str(int(not isinstance(reading.block, mac_test.NoMacBlock)
+                                               or not isinstance(reading.eligibility, placement.AllowedHost))))
                 _ = pending.replace(observed)
             return evidence
 
-        admission.server.host_probe = observe
+        admission.server.target_probe = observe
         process = self.start_verify("lint", "--check", "--no-cache")
         self.addCleanup(self.stop_verify, process)
         self.wait_for_path(observed, (process,))

@@ -755,7 +755,7 @@ raise SystemExit(255)
         self.environment["BUILD_TARGETS_SCRIPT"] = str(Path(build_targets.__file__))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         admission = caller_admission(self, self.root, self.environment)
-        admission.server.host_probe = admission.server.read_provider_evidence
+        admission.server.target_probe = admission.server.read_provider_target
         result = self.verify("lint", "sample")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(any(args[:1] == ["clippy"] for args in self.cargo_calls()))

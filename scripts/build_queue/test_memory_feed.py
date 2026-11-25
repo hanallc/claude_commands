@@ -921,6 +921,14 @@ process.stdout.write($("leftover-rows").innerHTML);
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="wait:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("dim", "natedev"), ("dim", "mac-linux"), ("dim", "hana-aws")])
 
+    def test_a_waiter_pinned_to_an_off_target_shows_only_the_wait_reason(self) -> None:
+        candidates = tuple(candidate for candidate in gate_candidates(placement.pinned_target_off("mac-linux"))
+                           if candidate.destination.target == "mac-linux")
+        row, = self.placement_wait_page("/fixture/claude_commands", candidates)["waiters"]
+        self.assertEqual(row["reason"], "waits: pinned to mac-linux, which is off")
+        self.assertEqual(row.get("why"), "target")
+        self.assertEqual(row.get("targets"), [])
+
     def test_gate_wait_row_shows_the_recorded_mac_linux_exclusion(self) -> None:
         for guest in (placement.TemporaryExclusion("backoff until 15:30 EST"),
                       placement.EvidenceNeeded("unreadable record"),

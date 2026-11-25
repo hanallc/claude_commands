@@ -5,7 +5,7 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, caller_admission, caller_provider_controls, private_provider_evidence,
 )
-from scripts.build_queue import placement
+from scripts.build_queue import admission_service as service
 from scripts.mac_test import claim_state
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -191,14 +191,11 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.board = self.root / "board"
         self.admission = caller_admission(self, self.root, self.environment)
 
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if key.destination.provider == "local":
-                paths = claim_state.StatePaths(self.root / "local-provider", key.destination.target, platform="linux")
-            else:
-                paths = claim_state.StatePaths(self.root / "mac-state", key.destination.target, registry_selected=True)
-            return private_provider_evidence(self.admission, key, paths)
+        def provider(plan: service.TargetReadingPlan) -> service.TargetObservation:
+            paths = claim_state.StatePaths(self.root / "mac-state", plan.key.target, registry_selected=True)
+            return private_provider_evidence(self.admission, plan, paths)
 
-        self.admission.server.host_probe = provider
+        self.admission.server.target_probe = provider
         _ = caller_provider_controls(self, self.admission)
 
     def release_lint_rewrites(self, process: subprocess.Popen[str]) -> None:

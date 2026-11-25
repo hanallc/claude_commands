@@ -113,7 +113,7 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
                 return any(candidate.destination.provider == "local"
                     and isinstance(candidate.eligibility, placement.TemporaryExclusion)
                     and candidate.eligibility.reason == "blocked"
-                    for candidate in admission.server.placement_eligibility.get(episode, ()))
+                    for candidate in admission.server.wait_candidates(episode))
 
         # Memory frees while natedev is held: the step moves to the hold wait,
         # where the Mac is still busy.

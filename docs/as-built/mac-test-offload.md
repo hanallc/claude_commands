@@ -27,10 +27,13 @@ The live step record keeps diagnostic disk evidence.
 Standalone fixed local callers retain their existing local admission path.
 
 The queue checks waiters in order for each remote place.
-For Mac places only, a lower step's newer free reading clears a higher step's busy result for the same destination.
-The higher step can take the place in that pass.
-The queue keeps each step's other eligibility results.
-A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
+It uses one placement reading for the target, host, and effective settings.
+The reading includes the disk floor, battery, reachability, mirror setup, and claim records.
+Battery power permits tests.
+The queue checks each run's package, repository, pin, and session against the reading.
+The mirror timer uses the repository name for each target, including mac-linux.
+Native Mac and mac-linux share the repository claim limit.
+An assignment on either target reduces that limit for both during the pass.
 The remote claim checks the place again before the step starts.
 
 ## Mac Linux gate type checks

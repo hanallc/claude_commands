@@ -24,7 +24,8 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement, queue_place
 from scripts.build_queue import admission_service as service
 from scripts.build_queue.admission_client import OuterReservation
-from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.mac_test import claim_state
+from scripts.build_queue.admission_test_support import AdmissionFixture, private_provider_evidence
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.buildlog import treekey
@@ -127,11 +128,14 @@ class GateDefaultPlacementTests(unittest.TestCase):
         cases.append((('--tests-only',), 'mac-linux'))
         for arguments, target in cases:
             with self.subTest(arguments=arguments, target=target), AdmissionFixture() as fixture:
-                def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
-                    return placement.FreshHostEvidence(key, fixture.clock.now(),
-                        key.configuration_generation, placement.AllowedHost())
+                def available(plan: service.TargetReadingPlan) -> service.TargetObservation:
+                    if plan.key.provider == "scaler":
+                        return service.TargetObservation(plan, fixture.clock.now(),
+                            service.ScalerPlacementReading(placement.AllowedHost(), placement.AllowedHost()))
+                    return private_provider_evidence(fixture, plan,
+                        claim_state.StatePaths(fixture.root / "private-claims" / plan.key.target))
 
-                fixture.server.host_probe = available
+                fixture.server.target_probe = available
                 ready = fixture.root / 'gate-ready'
                 source = fixture.root / 'checkout'
                 source.mkdir()

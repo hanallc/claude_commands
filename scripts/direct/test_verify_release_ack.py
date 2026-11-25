@@ -214,7 +214,7 @@ class VerifyRoutingTests(unittest.TestCase):
         self.fixture.environment["BUILD_TARGETS_POLL_S"] = "0.01"
         self.fixture.environment["BUILD_TARGETS_NOW"] = ""
         admission = caller_admission(self.fixture, root, self.fixture.environment)
-        admission.server.host_probe = lambda key: private_caller_provider(admission, self.fixture.environment, key)
+        admission.server.target_probe = lambda plan: private_caller_provider(admission, self.fixture.environment, plan)
         _ = self.enterContext(mock.patch.object(build_hold, "start_recorder", side_effect=self.record_hold_event))
 
     def record_hold_event(self, command: list[str]) -> None:

@@ -8,8 +8,7 @@ from scripts.lib.checkout_test_support import fixture_shim_source
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
-from scripts.build_queue import placement
+from scripts.build_queue.admission_test_support import TargetProbeRecord, caller_admission, caller_provider_controls, private_caller_provider
 
 import json
 import os
@@ -289,10 +288,10 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         self.placement_policy: dict[str, str] = {}
-        admission.server.host_probe = lambda key: private_caller_provider(
-            admission, {**self.environment, **self.placement_policy}, key)
+        admission.server.target_probe = lambda plan: private_caller_provider(
+            admission, {**self.environment, **self.placement_policy}, plan)
         controls = caller_provider_controls(self, admission)
-        self.provider_observations: list[placement.HostEvidenceKey] = controls.observations
+        self.provider_observations: list[TargetProbeRecord] = controls.observations
 
     @override
     def stop_verify(self, process: subprocess.Popen[str]) -> None:

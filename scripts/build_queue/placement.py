@@ -256,6 +256,10 @@ class EvidenceNeeded:
 HostEligibility = AllowedHost | FixedExclusion | TemporaryExclusion | EvidenceNeeded
 
 
+def pinned_target_off(target: str) -> TemporaryExclusion:
+    return TemporaryExclusion(f"waits: pinned to {target}, which is off")
+
+
 @dataclass(frozen=True)
 class PlacementDestination:
     """The destination holds its provider, target, host, claim scope, and slot."""
@@ -278,6 +282,15 @@ class ExplicitProviderSettings:
 
 
 ProviderSettings = ConfiguredProviderSettings | ExplicitProviderSettings
+
+
+@dataclass(frozen=True)
+class TargetReadingKey:
+    provider: Literal["local", "mac", "ssh", "scaler"]
+    target: str
+    host: str
+    settings: ProviderSettings
+    configuration_generation: str
 
 
 @dataclass(frozen=True)
@@ -413,6 +426,7 @@ class RetainedCleanupClaim:
     """The claim remains retained for cleanup for this reason."""
     reference: ProviderClaimReference
     reason: str
+    session: SubmittingSession = NoOwningSession()
 
 
 @dataclass(frozen=True)
@@ -420,26 +434,6 @@ class ReservedHost:
     """The reserved host holds its placement assignment and adopted claim."""
     assignment: PlacementAssignment
     claim: AdoptedProviderClaim
-
-
-@dataclass(frozen=True)
-class NoLocalHoldOwner:
-    """Remote host evidence does not depend on a local caller lineage."""
-
-
-@dataclass(frozen=True)
-class HostEvidenceKey:
-    """The key identifies host evidence for a command, caller, destination, and configuration."""
-    destination: PlacementDestination
-    session: SubmittingSession
-    command: tuple[str, ...]
-    configuration_generation: str
-    repository: str = ""
-    package: str = ""
-    step: str = ""
-    settings: ProviderSettings = ConfiguredProviderSettings()
-    local_hold_owner: SubmittingOwner | NoLocalHoldOwner = NoLocalHoldOwner()
-    command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
 
 
 @dataclass(frozen=True)
@@ -484,39 +478,6 @@ class NoProviderDiagnostic:
 
 
 NO_PROVIDER_DIAGNOSTIC = NoProviderDiagnostic()
-
-
-@dataclass(frozen=True)
-class FreshHostEvidence:
-    """The current evidence holds eligibility, claims, executions, and resource diagnostics."""
-    key: HostEvidenceKey
-    observed_at: float
-    generation: str
-    eligibility: HostEligibility
-    claims: tuple[AdoptedProviderClaim, ...] = ()
-    cleanup_claims: tuple[RetainedCleanupClaim, ...] = ()
-    executions: tuple[tuple[ProviderClaimReference, execution_identity.ExecutionEvidence], ...] = ()
-    holder: ResourceHolder = ResourceHolderUnknown()
-    provider_diagnostic: BusyProviderDiagnostic | NoProviderDiagnostic = NO_PROVIDER_DIAGNOSTIC
-
-
-@dataclass(frozen=True)
-class StaleHostEvidence:
-    """The stale evidence holds its key, observation time, and reason."""
-    key: HostEvidenceKey
-    observed_at: float
-    reason: str
-
-
-@dataclass(frozen=True)
-class HostEvidenceUnavailable:
-    """The unavailable evidence holds its key, observation time, and reason."""
-    key: HostEvidenceKey
-    observed_at: float
-    reason: str
-
-
-HostEvidence = FreshHostEvidence | StaleHostEvidence | HostEvidenceUnavailable
 
 
 @dataclass(frozen=True)

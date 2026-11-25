@@ -19,7 +19,7 @@ from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY, VerifyTokenWaitFixture
 from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, recorded_holders, wait_for_verify_state, wait_rows
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB
-from scripts.build_queue.admission_test_support import PrivateHostEvidence, caller_admission, caller_provider_controls
+from scripts.build_queue.admission_test_support import PrivateTargetReading, caller_admission, caller_provider_controls
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.atomic_file import write_text_atomic
@@ -771,11 +771,12 @@ if "--assignment-file" in arguments:''', 1)
 
             def claim_observed() -> bool:
                 with admission.loop_turn():
-                    return any(isinstance(evidence := reader.latest, PrivateHostEvidence)
+                    return any(isinstance(observation := worker.latest(key), service.TargetObservation)
+                               and isinstance(evidence := observation.value, PrivateTargetReading)
                                and isinstance(evidence.holder_claim, placement.ProviderClaimReference)
                                and evidence.holder_claim.claim_id == owner["claim_id"]
-                               for key, reader in admission.server.host_readers.items()
-                               if key.destination.target == "linux-box")
+                               for key, worker in admission.server.target_workers.items()
+                               if key.target == "linux-box")
 
             wait_for_verify_state(claim_observed, admission.state_dir, process, "the provider reading for the new claim")
             (root / "reservation-observed").touch()
