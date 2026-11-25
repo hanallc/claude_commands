@@ -1154,6 +1154,85 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                     self.assertEqual(mac_test.free_now(paths, self.settings, self.root, copy,
                                                       session=session, mac_scope=scope), expected)
 
+    def test_shared_mac_read_preserves_a_block_with_an_unreadable_claim(self) -> None:
+        paths = mac_test.state_paths("mac")
+        self.write_block()
+        _ = paths.run.write_text("{")
+        scope = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana")
+        reading = mac_test.read_free_now_target(paths, self.settings, (scope.name,))
+        for session, expected in ((OwningSession("hana-session"), "state"),
+                                  (OwningSession("other-session"), "blocked")):
+            with self.subTest(session=session):
+                self.assertEqual(mac_test.free_now(paths, self.settings, self.root, session=session,
+                                                  mac_scope=scope), expected)
+                self.assertEqual(mac_test.check_free_now_run(reading, scope, scope.name, session), expected)
+
+    def test_busy_mirror_precedes_claim_process_and_probe_checks(self) -> None:
+        from time import time
+
+        paths = mac_test.state_paths("mac")
+        scope = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana")
+        self.write_claim()
+        _ = eligibility.mirror_busy_path(scope.name, paths.target).write_text(str(time() + 60))
+        reading = mac_test.read_free_now_target(paths, self.settings, (scope.name,))
+        with (mock.patch.object(process_identity, "process_start", side_effect=AssertionError("process read")),
+              mock.patch.object(eligibility, "read_failed_probe", side_effect=AssertionError("probe read"))):
+            answer = mac_test.free_now(paths, self.settings, self.root, session=NoOwningSession(),
+                                       mac_scope=scope)
+        self.assertEqual(answer, "busy")
+        self.assertEqual(mac_test.check_free_now_run(reading, scope, scope.name, NoOwningSession()), answer)
+
+    def test_shared_linux_read_checks_the_decline_after_the_claim_process(self) -> None:
+        _ = self.write_config(
+            "targets=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=mac_test.conf\n"
+            + UNREACHABLE_WAIT_FIXTURE)
+        repo = self.root / "hana"
+        (repo / ".git").mkdir(parents=True)
+        paths = mac_test.state_paths("linux")
+        paths.directory.mkdir(parents=True)
+        self.write_claim()
+        _ = paths.run.write_bytes((self.mac_state / "run.json").read_bytes())
+        mark = eligibility.linux_version_decline_path("linux", "hana")
+        scope = claim_state.RepositoryScope("hana")
+
+        def process_ends(_pid: int) -> process_identity.Gone:
+            _ = mark.write_text("0\n")
+            return process_identity.Gone()
+
+        with mock.patch.object(process_identity, "process_start", side_effect=process_ends):
+            reading = mac_test.read_free_now_target(paths, self.settings, (scope.name,))
+            split = mac_test.check_free_now_run(reading, scope, scope.name, NoOwningSession())
+            mark.unlink()
+            direct = mac_test.free_now(paths, self.settings, repo, session=NoOwningSession())
+        self.assertEqual(direct, "bad")
+        self.assertEqual(split, direct)
+
+    def test_shared_linux_read_resolves_each_registry_once(self) -> None:
+        from scripts.lib import conf
+
+        guest = eligibility.MAC_LINUX_TARGET
+        registry = self.write_config(
+            f"targets=linux,{guest}\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=mac_test.conf\n"
+            + f"kind.{guest}=ssh\nplatform.{guest}=linux\nsettings.{guest}=mac_test.conf\nenabled.{guest}=on\n"
+            + UNREACHABLE_WAIT_FIXTURE)
+        for target in ("linux", guest):
+            with self.subTest(target=target):
+                paths = mac_test.state_paths(target)
+                paths.directory.mkdir(parents=True)
+                _ = eligibility.linux_version_decline_path(target, "hana").write_text("0\n")
+                scopes = (claim_state.RepositoryScope("hana"), claim_state.RepositoryScope("widget"))
+                for scope in scopes:
+                    (self.root / scope.name / ".git").mkdir(parents=True, exist_ok=True)
+                with mock.patch.object(conf, "read", wraps=conf.read) as config_reads:
+                    reading = mac_test.read_free_now_target(paths, self.settings, (scope.name for scope in scopes))
+                for scope, expected in zip(scopes, ("bad", "free"), strict=True):
+                    direct = mac_test.free_now(paths, self.settings, self.root / scope.name, session=NoOwningSession())
+                    split = mac_test.check_free_now_run(reading, scope, scope.name, NoOwningSession())
+                    self.assertEqual(direct, expected)
+                    self.assertEqual(split, direct)
+                sources = [cast(str | Path, call.args[0]) for call in config_reads.call_args_list]
+                self.assertEqual(sum(source in (registry, "build_targets") for source in sources), 1)
+
     def test_explicit_session_keeps_the_block_exemption_out_of_the_environment(self) -> None:
         self.write_block()
         target = targets.SshTarget("mac", "macos", self.settings)

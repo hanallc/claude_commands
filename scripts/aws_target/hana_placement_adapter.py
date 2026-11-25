@@ -18,7 +18,7 @@ from scripts.aws_target.hana_placement import (
 )
 from scripts.build_queue import execution_identity
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from scripts.aws_target import hana_box as box
     from scripts.aws_target.hana_execution import HanaSettlement
     from scripts.aws_target.hana_placement import HanaEvidenceRequest
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from scripts.build_targets.target_config import SshTarget
     from scripts.lib import conf
     from scripts.mac_test import claim_state
+    from scripts.build_queue.placement import SubmittingSession
 
 def read_execution_transport(target: SshTarget) -> ExecutionTransport:
     """Select the configured transport before reading SSH settings."""
@@ -400,6 +401,11 @@ class HanaHeldCapacity:
 
 
 @dataclass(frozen=True)
+class HanaStartPreviewNeeded:
+    pass
+
+
+@dataclass(frozen=True)
 class HanaPreviewError:
     error: OSError | ValueError
 
@@ -411,7 +417,7 @@ class HanaCapacity:
     block: claim_state.MacBlockState
     image_current: bool
     claim_episodes: frozenset[str]
-    launch: placement.AllowedHost | placement.TemporaryExclusion | HanaPreviewError
+    launch: placement.AllowedHost | placement.TemporaryExclusion | HanaStartPreviewNeeded | HanaPreviewError
     adopted: tuple[placement.AdoptedProviderClaim, ...]
     cleanup: tuple[placement.RetainedCleanupClaim, ...]
     executions: tuple[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence], ...]
@@ -423,12 +429,14 @@ class HanaCapacity:
 class HanaTargetReading:
     route: EnabledHanaRoute
     started_at: float
-    capacity: HanaCapacity | HanaHeldCapacity | HanaUnprovisioned | HanaLifecycleUnavailable | HanaReadFailure
+    capacity: (HanaCapacity | HanaHeldCapacity | HanaUnprovisioned | HanaLifecycleUnavailable | HanaReadFailure
+               | OSError | claim_state.StateReadError)
 
 
 def read_hana_target(transport: HanaControlTransport, workload: conf.ConfigRead, route: EnabledHanaRoute,
-                     target_name: str, now: float) -> HanaTargetReading:
-    """Read the lifecycle, claims, and start limits for Hana."""
+                     target_name: str, now: float, *,
+                     runs: Iterable[tuple[placement.HostEvidenceKey, HanaEvidenceRequest, str]] = ()) -> HanaTargetReading:
+    """Read Hana capacity. Read start limits when a supplied run can use them."""
     from functools import partial
     from scripts.aws_target import hana_box as box
     from scripts.aws_target.hana_execution import (
@@ -439,13 +447,17 @@ def read_hana_target(transport: HanaControlTransport, workload: conf.ConfigRead,
     from scripts.build_hold.owning_session import NoOwningSession, OwningSession
     from scripts.buildlog import store
 
-    def reading(capacity: HanaCapacity | HanaHeldCapacity | HanaUnprovisioned | HanaLifecycleUnavailable | HanaReadFailure) -> HanaTargetReading:
+    def reading(capacity: HanaCapacity | HanaHeldCapacity | HanaUnprovisioned | HanaLifecycleUnavailable
+                | HanaReadFailure | OSError | claim_state.StateReadError) -> HanaTargetReading:
         return HanaTargetReading(route, now, capacity)
 
     controller = controller_for(transport, read_only=True)
     paths = claim_state.state_paths(target_name)
     with claim_state.locked(paths.lock):
-        block = mac_test.read_claim_block(paths)
+        try:
+            block = mac_test.read_claim_block(paths)
+        except (OSError, claim_state.StateReadError) as error:
+            return reading(error)
         snapshot = controller.inspect()
         resources_held = False
         if isinstance(snapshot, box.HanaResourcesHeld):
@@ -455,8 +467,12 @@ def read_hana_target(transport: HanaControlTransport, workload: conf.ConfigRead,
             resources_held = True
         if isinstance(snapshot, (HanaUnprovisioned, HanaLifecycleUnavailable)):
             return reading(snapshot)
+        try:
+            claims = claim_state.read_claims(paths)
+        except (OSError, claim_state.StateReadError) as error:
+            return reading(error)
         held: list[claim_state.HeldClaim] = []
-        for claim in claim_state.read_claims(paths):
+        for claim in claims:
             record = claim.record
             execution = record['claim_id']
             if ('remote_host' not in record or record['remote_host'] != transport.host
@@ -518,16 +534,20 @@ def read_hana_target(transport: HanaControlTransport, workload: conf.ConfigRead,
     if any(not any(row.record['claim_id'] == claim.execution for row in held) for claim in snapshot.claims):
         return reading(HanaLifecycleUnavailable('A lifecycle claim has no readable target claim', snapshot.observed_at))
     image_current = controller.image_is_current(snapshot.deployment, workload=workload)
-    launch = (_read_hana_launch(controller, snapshot, workload, generation)
-              if image_current else placement.AllowedHost())
+    episodes = frozenset(claim.record['episode'] for claim in held)
+    launch = _hana_launch_state(snapshot, generation)
+    if image_current and isinstance(launch, HanaStartPreviewNeeded) and any(
+            _hana_run_refusal(route, request, repository_key) is None
+            and _hana_claim_exclusion(block, episodes, key.session, request.episode) is None
+            for key, request, repository_key in runs):
+        launch = _read_hana_start_preview(controller, workload)
     return reading(HanaCapacity(snapshot.observed_at, generation, block, image_current,
-        frozenset(claim.record['episode'] for claim in held), launch, tuple(adopted), tuple(cleanup),
-        tuple(executions), holder, diagnostic))
+        episodes, launch, tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic))
 
 
-def _read_hana_launch(controller: box.HanaController, snapshot: box.HanaLifecycleEvidence, workload: conf.ConfigRead,
-                      generation: str) -> placement.AllowedHost | placement.TemporaryExclusion | HanaPreviewError:
-    from scripts.aws_target import hana_box as box, hana_spend, ledger
+def _hana_launch_state(snapshot: box.HanaLifecycleEvidence, generation: str
+                       ) -> placement.AllowedHost | placement.TemporaryExclusion | HanaStartPreviewNeeded:
+    from scripts.aws_target import hana_box as box
     from scripts.build_queue import placement
 
     if snapshot.state == box.Lifecycle.STARTING:
@@ -538,46 +558,75 @@ def _read_hana_launch(controller: box.HanaController, snapshot: box.HanaLifecycl
     if snapshot.state == box.Lifecycle.READY and not generation:
         return placement.TemporaryExclusion('starting')
     if snapshot.state == box.Lifecycle.IDLE_STOPPED:
-        try:
-            preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),
-                controller.settings_path, workload, controller.path)
-        except (OSError, ValueError) as error:
-            return HanaPreviewError(error)
-        if isinstance(preview, hana_spend.PermitRefused):
-            return placement.TemporaryExclusion(preview.reason)
+        return HanaStartPreviewNeeded()
     return placement.AllowedHost()
+
+
+def _read_hana_start_preview(controller: box.HanaController, workload: conf.ConfigRead
+                             ) -> placement.AllowedHost | placement.TemporaryExclusion | HanaPreviewError:
+    from scripts.aws_target import hana_spend, ledger
+    from scripts.build_queue import placement
+
+    try:
+        preview = hana_spend.preview_placement_start(ledger.CostLedger(controller.directory),
+            controller.settings_path, workload, controller.path)
+    except (OSError, ValueError) as error:
+        return HanaPreviewError(error)
+    if isinstance(preview, hana_spend.PermitRefused):
+        return placement.TemporaryExclusion(preview.reason)
+    return placement.AllowedHost()
+
+
+def _hana_run_refusal(route: EnabledHanaRoute, request: HanaEvidenceRequest, repository_key: str) -> HanaStepRefused | None:
+    kind = request.constraints.command_kind
+    policy = check_hana_route(route, repository_key, kind if isinstance(kind, str) else '')
+    if isinstance(policy, HanaStepRefused):
+        return policy
+    step = classify_step(request.profile, request.constraints)
+    return HanaStepRefused('command') if isinstance(step, HanaStepRefused) else None
+
+
+def _hana_claim_exclusion(block: claim_state.MacBlockState, episodes: frozenset[str],
+                          session: SubmittingSession, episode: str) -> placement.TemporaryExclusion | None:
+    from scripts.build_queue import placement
+    from scripts.mac_test import mac_test
+
+    if not isinstance(block, mac_test.NoMacBlock) and not mac_test.block_belongs_to(block, session):
+        return placement.TemporaryExclusion('blocked')
+    if episodes and episode not in episodes:
+        return placement.TemporaryExclusion('busy')
+    return None
 
 
 def check_hana_run(reading: HanaTargetReading, key: placement.HostEvidenceKey, request: HanaEvidenceRequest,
                    repository_key: str) -> placement.HostEvidence:
     """Check one request against the Hana reading."""
     from scripts.build_queue import placement
-    from scripts.mac_test import mac_test
+    from scripts.mac_test import claim_state
 
-    kind = request.constraints.command_kind
-    route = check_hana_route(reading.route, repository_key, kind if isinstance(kind, str) else '')
-    if isinstance(route, HanaStepRefused):
-        return placement.FreshHostEvidence(key, reading.started_at, '', placement.FixedExclusion(route.reason))
-    if isinstance(classify_step(request.profile, request.constraints), HanaStepRefused):
-        return placement.FreshHostEvidence(key, reading.started_at, '', placement.FixedExclusion('command'))
+    refusal = _hana_run_refusal(reading.route, request, repository_key)
+    if refusal is not None:
+        return placement.FreshHostEvidence(key, reading.started_at, '', placement.FixedExclusion(refusal.reason))
     capacity = reading.capacity
+    if isinstance(capacity, (OSError, claim_state.StateReadError)):
+        raise capacity
     if isinstance(capacity, (HanaLifecycleUnavailable, HanaReadFailure)):
         return placement.HostEvidenceUnavailable(key, capacity.observed_at, capacity.reason)
     if isinstance(capacity, HanaUnprovisioned):
         return placement.FreshHostEvidence(key, reading.started_at, '', placement.TemporaryExclusion('unprovisioned'))
-    blocked = not isinstance(capacity.block, mac_test.NoMacBlock) and not mac_test.block_belongs_to(capacity.block, key.session)
     if isinstance(capacity, HanaHeldCapacity):
-        return placement.FreshHostEvidence(key, reading.started_at, '',
-            placement.TemporaryExclusion('blocked' if blocked else 'busy'))
+        exclusion = _hana_claim_exclusion(capacity.block, frozenset(), key.session, request.episode)
+        return placement.FreshHostEvidence(key, reading.started_at, '', exclusion or placement.TemporaryExclusion('busy'))
+    exclusion = _hana_claim_exclusion(capacity.block, capacity.claim_episodes, key.session, request.episode)
     eligibility: placement.HostEligibility
     if not capacity.image_current:
         eligibility = placement.FixedExclusion(placement.HANA_IMAGE_STALE)
-    elif blocked:
-        eligibility = placement.TemporaryExclusion('blocked')
-    elif capacity.claim_episodes and request.episode not in capacity.claim_episodes:
-        eligibility = placement.TemporaryExclusion('busy')
+    elif exclusion is not None:
+        eligibility = exclusion
     elif isinstance(capacity.launch, HanaPreviewError):
         raise capacity.launch.error
+    elif isinstance(capacity.launch, HanaStartPreviewNeeded):
+        return placement.HostEvidenceUnavailable(key, capacity.observed_at, 'Hana start spending was not read')
     else:
         eligibility = capacity.launch
     return placement.FreshHostEvidence(key, capacity.observed_at, capacity.generation, eligibility,
@@ -597,14 +646,12 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
         return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('off'))
     identity = eligibility.repository_identity(Path(request.constraints.repository))
     repository_key = identity.key if isinstance(identity, eligibility.KnownRepository) else ''
-    kind = request.constraints.command_kind
-    route = check_hana_route(settings, repository_key, kind if isinstance(kind, str) else '')
-    if isinstance(route, HanaStepRefused):
-        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion(route.reason))
-    if isinstance(classify_step(request.profile, request.constraints), HanaStepRefused):
-        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion('command'))
-    return check_hana_run(read_hana_target(transport, workload, route, key.destination.target, now),
-                          key, request, repository_key)
+    refusal = _hana_run_refusal(settings, request, repository_key)
+    if refusal is not None:
+        return placement.FreshHostEvidence(key, now, '', placement.FixedExclusion(refusal.reason))
+    reading = read_hana_target(transport, workload, settings, key.destination.target, now,
+        runs=((key, request, repository_key),))
+    return check_hana_run(reading, key, request, repository_key)
 
 
 GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload merge-gates --approve-resources'
@@ -679,7 +726,7 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
 @dataclass(frozen=True)
 class HanaGpuCapacity:
     observed_at: float
-    block: claim_state.MacBlockState
+    block: claim_state.MacBlockState | OSError | claim_state.StateReadError
     adopted: tuple[placement.AdoptedProviderClaim, ...]
     cleanup: tuple[placement.RetainedCleanupClaim, ...]
 
@@ -687,8 +734,8 @@ class HanaGpuCapacity:
 @dataclass(frozen=True)
 class HanaGpuTargetReading:
     repository_key: str
-    selections: tuple[str, ...]
-    setup: tuple[str, ...] | HanaStepRefused
+    selections: tuple[str, ...] | conf.Unusable
+    setup: tuple[str, ...] | HanaStepRefused | OSError | ValueError
     capacity: HanaGpuCapacity
 
 
@@ -723,7 +770,10 @@ def _read_gpu_capacity(target_name: str, *, read_block: bool) -> HanaGpuCapacity
                     placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']),
                     OwningSession(sid) if sid else NoOwningSession(), record['remote_host'],
                     record.get('instance_generation', '')))
-    block = mac_test.read_claim_block(paths) if read_block else mac_test.NoMacBlock()
+    try:
+        block = mac_test.read_claim_block(paths) if read_block else mac_test.NoMacBlock()
+    except (OSError, claim_state.StateReadError) as error:
+        block = error
     return HanaGpuCapacity(time.time(), block, tuple(adopted), tuple(cleanup))
 
 
@@ -734,8 +784,18 @@ def read_hana_gpu_target(transport: HanaGpuNextestTransport, target_name: str, *
 
     settings = conf.read(transport.settings) if configuration is None else configuration
     repository_key = settings.text('hana_gpu_repository')
-    selections = settings.words('hana_gpu_selections')
-    setup = gpu_setup(transport, configuration=settings)
+    selections: tuple[str, ...] | conf.Unusable
+    setup: tuple[str, ...] | HanaStepRefused | OSError | ValueError
+    try:
+        selections = settings.words('hana_gpu_selections')
+    except conf.Unusable as error:
+        selections = error
+        setup = error
+    else:
+        try:
+            setup = gpu_setup(transport, configuration=settings)
+        except (OSError, ValueError) as error:
+            setup = error
     return HanaGpuTargetReading(repository_key, selections, setup, _read_gpu_capacity(target_name, read_block=True))
 
 
@@ -754,10 +814,12 @@ def _gpu_run_policy(policy: placement.AllowedHost | placement.FixedExclusion, ke
 def _check_gpu_capacity(capacity: HanaGpuCapacity, key: placement.HostEvidenceKey, request: HanaEvidenceRequest,
                         policy: placement.AllowedHost | placement.FixedExclusion) -> placement.FreshHostEvidence:
     from scripts.build_queue import placement
-    from scripts.mac_test import mac_test
+    from scripts.mac_test import claim_state, mac_test
 
     eligibility: placement.HostEligibility = policy
     if isinstance(policy, placement.AllowedHost):
+        if isinstance(capacity.block, (OSError, claim_state.StateReadError)):
+            raise capacity.block
         if not isinstance(capacity.block, mac_test.NoMacBlock) and not mac_test.block_belongs_to(
                 capacity.block, request.constraints.session):
             eligibility = placement.TemporaryExclusion('blocked')
@@ -771,13 +833,18 @@ def check_hana_gpu_run(reading: HanaGpuTargetReading, key: placement.HostEvidenc
                        repository_key: str) -> placement.FreshHostEvidence:
     """Check one GPU request against the target reading."""
     from scripts.build_queue import placement
+    from scripts.lib import conf
 
     kind = key.command_kind if isinstance(key.command_kind, str) else ''
     policy: placement.FixedExclusion | placement.AllowedHost
     if repository_key != reading.repository_key:
         policy = placement.FixedExclusion('This target requires the Hana repository')
+    elif isinstance(reading.selections, conf.Unusable):
+        raise reading.selections
     elif not gpu_selection_matches(reading.selections, key.package, kind, key.command):
         policy = placement.FixedExclusion(GPU_SELECTION_REQUIRED)
+    elif isinstance(reading.setup, (OSError, ValueError)):
+        raise reading.setup
     elif isinstance(reading.setup, HanaStepRefused):
         policy = placement.FixedExclusion(reading.setup.reason)
     else:

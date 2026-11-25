@@ -2744,19 +2744,30 @@ class FreeNowCapacity:
     probe_failed: bool
 
 
-type FreeNowReading = FreeNowCapacity | Literal["off", "backoff", "state"]
+@dataclass(frozen=True)
+class FreeNowUnreadableClaims:
+    paths: StatePaths
+    kind: MacClaimKind
+    block: MacBlockState
+
+
+type FreeNowReading = FreeNowCapacity | FreeNowUnreadableClaims | Literal["off", "backoff", "state"]
 
 
 def _free_now_switch(
     paths: StatePaths, settings: Path | eligibility.DefaultMacSettings,
     configuration: conf.ConfigRead | conf.UseConfiguredValue,
-    guest: bool, recover_mac_backoff: bool,
+    guest: bool, recover_mac_backoff: bool, *, shared_read: bool = False,
 ) -> Literal["on", "off", "backoff"]:
     from scripts.mac_test import eligibility
 
+    linux_read = shared_read and paths.platform == "linux"
     if paths.target == eligibility.MAC_LINUX_TARGET:
-        if not eligibility.mac_linux_enabled(conf.read("build_targets")):
+        registry = conf.read("build_targets")
+        if not eligibility.mac_linux_enabled(registry):
             return "off"
+        if linux_read:
+            _ = eligibility.mac_linux_target(registry)
     elif guest:
         return "on"
     else:
@@ -2765,17 +2776,31 @@ def _free_now_switch(
             configuration = conf.read(path)
         if not configuration.value("offload", conf.on_off):
             return "off"
-    if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
-                                               eligibility.ActiveBackoff):
-        return "backoff"
-    return "on"
+        if linux_read:
+            _ = eligibility.configured_ssh_target(paths.target)
+    if recover_mac_backoff:
+        return "on"
+    now = time.time()
+    backing_off = (_free_now_timer_active(paths.directory / "unreachable_until", now) if linux_read
+                   else isinstance(eligibility.read_backoff(now, paths.target), eligibility.ActiveBackoff))
+    return "backoff" if backing_off else "on"
+
+
+def _free_now_timer_active(path: Path, now: float) -> bool:
+    try:
+        until = float(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return math.isfinite(until) and until > now
 
 
 def _read_free_now_claim(claim: HeldClaim, *, guest: bool) -> FreeNowClaim:
     record = claim.record
     remote = "remote_host" in record
-    if remote and guest:
+    if remote and (guest or "replaced_reservation" in record):
         return FreeNowClaim(claim, live=True, running=False, recoverable=False, gives_way=False)
+    if not remote and "wait_released" in record:
+        return FreeNowClaim(claim, live=False, running=False, recoverable=False, gives_way=False)
     owner = process_identity.process_start(record["pid"])
     owner_live = owner == process_identity.Started(record["proc_start"])
     live = remote or ("wait_released" not in record and owner_live)
@@ -2792,15 +2817,23 @@ def _read_free_now_capacity(paths: StatePaths, kind: MacClaimKind, block: MacBlo
 
     guest = paths.platform == "macos" and kind is MacClaimKind.GUEST
     now = time.time()
-    repositories = {} if guest else {
-        name: FreeNowRepository(
-            isinstance(eligibility.read_mirror_busy(now, name, paths.target), eligibility.ActiveBackoff),
-            eligibility.linux_version_decline_path(paths.target, name).exists(),
-        )
-        for name in dict.fromkeys(repository_names)
+    linux = paths.platform == "linux"
+    names = () if guest else tuple(dict.fromkeys(repository_names))
+    busy = {
+        name: (_free_now_timer_active(paths.directory / f"mirror-busy-{quote(name, safe='')}.until", now)
+               if linux else isinstance(eligibility.read_mirror_busy(now, name, paths.target), eligibility.ActiveBackoff))
+        for name in names
     }
-    return FreeNowCapacity(paths, kind, block, tuple(_read_free_now_claim(claim, guest=guest) for claim in claims),
-        repositories, isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe))
+    claim_readings = tuple(_read_free_now_claim(claim, guest=guest) for claim in claims)
+    probe_failed = ((paths.directory / "failed_probe").exists() if linux else
+                    isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe))
+    repositories = {
+        name: FreeNowRepository(timer, not timer and not probe_failed and (
+            (paths.directory / f"version-decline-{name}").exists() if linux
+            else eligibility.linux_version_decline_path(paths.target, name).exists()))
+        for name, timer in busy.items()
+    }
+    return FreeNowCapacity(paths, kind, block, claim_readings, repositories, probe_failed)
 
 
 def read_free_now_target(
@@ -2810,14 +2843,18 @@ def read_free_now_target(
 ) -> FreeNowReading:
     """Read local capacity for the supplied repository names."""
     switch = _free_now_switch(paths, settings, configuration,
-                             paths.platform == "macos" and mac_kind is MacClaimKind.GUEST, recover_mac_backoff)
+                             paths.platform == "macos" and mac_kind is MacClaimKind.GUEST, recover_mac_backoff,
+                             shared_read=True)
     if switch != "on":
         return switch
     try:
         block = read_claim_block(paths)
-        claims = read_claims(paths)
     except (OSError, StateReadError):
         return "state"
+    try:
+        claims = read_claims(paths)
+    except (OSError, StateReadError):
+        return FreeNowUnreadableClaims(paths, mac_kind, block)
     return _read_free_now_capacity(paths, mac_kind, block, claims, repository_names)
 
 
@@ -2832,27 +2869,32 @@ def check_free_now_run(reading: FreeNowReading, scope: ClaimScope, repository_na
         return "state"
     if not isinstance(reading.block, NoMacBlock) and not block_belongs_to(reading.block, session):
         return "blocked"
+    if isinstance(reading, FreeNowUnreadableClaims):
+        return "state"
     repository = reading.repositories.get(repository_name) if repository_name is not None and not guest else None
     if repository_name is not None and not guest and repository is None:
         return "state"
     if repository is not None and repository.busy:
         return "busy"
-    if paths.platform == "macos" and isinstance(scope, RepositoryScope):
-        active = tuple(row.claim for row in reading.claims if row.live and (
-            guest or not ((row.recoverable and cleanup_claim_matches(paths, row.claim, scope))
-                          or (not copy and row.gives_way and claim_scope_matches(paths, row.claim, scope)))))
-        held = bool(mac_claim_holders(scope, active, kind=reading.kind, mirror_name=repository_name or ""))
-    elif paths.platform == "linux":
-        held = any(row.running and scopes_overlap(row.claim.scope, scope) and (copy or not row.gives_way)
-                   for row in reading.claims)
-    else:
-        held = any(row.live and not (row.recoverable and cleanup_claim_matches(paths, row.claim, scope))
-                   for row in reading.claims)
-    if held:
+    if _free_now_has_claim(paths, reading.kind, reading.claims, scope, repository_name, copy=copy):
         return "busy"
     if reading.probe_failed or (repository is not None and repository.version_declined):
         return "bad"
     return "free"
+
+
+def _free_now_has_claim(paths: StatePaths, kind: MacClaimKind, claims: Iterable[FreeNowClaim],
+                        scope: ClaimScope, repository_name: str | None, *, copy: bool) -> bool:
+    if paths.platform == "macos" and isinstance(scope, RepositoryScope):
+        active = tuple(row.claim for row in claims if row.live and (
+            kind is MacClaimKind.GUEST
+            or not ((row.recoverable and cleanup_claim_matches(paths, row.claim, scope))
+                    or (not copy and row.gives_way and claim_scope_matches(paths, row.claim, scope)))))
+        return bool(mac_claim_holders(scope, active, kind=kind, mirror_name=repository_name or ""))
+    if paths.platform == "linux":
+        return any(row.running and scopes_overlap(row.claim.scope, scope) and (copy or not row.gives_way)
+                   for row in claims)
+    return any(row.live and not (row.recoverable and cleanup_claim_matches(paths, row.claim, scope)) for row in claims)
 
 
 def free_now(
@@ -2867,6 +2909,7 @@ def free_now(
 ) -> FreeNowAnswer:
     """Check whether a claim for the repository can start now."""
     from scripts.buildlog import repository
+    from scripts.mac_test import eligibility
 
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
     switch = _free_now_switch(paths, settings, configuration, guest, recover_mac_backoff)
@@ -2893,9 +2936,18 @@ def free_now(
         return "state"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
                        else scope.name if isinstance(scope, RepositoryScope) else None)
-    names = () if repository_name is None else (repository_name,)
-    reading = _read_free_now_capacity(paths, mac_kind, block, claims, names)
-    return check_free_now_run(reading, scope, repository_name, session, copy=copy)
+    if repository_name is not None and isinstance(
+            eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
+        return "busy"
+    claim_readings = (_read_free_now_claim(claim, guest=guest) for claim in claims
+                      if paths.platform != "linux" or scopes_overlap(claim.scope, scope))
+    if _free_now_has_claim(paths, mac_kind, claim_readings, scope, repository_name, copy=copy):
+        return "busy"
+    if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe):
+        return "bad"
+    if repository_name is not None and eligibility.linux_version_decline_path(paths.target, repository_name).exists():
+        return "bad"
+    return "free"
 
 
 def command_free_now(args: CliArguments, paths: StatePaths) -> int:
