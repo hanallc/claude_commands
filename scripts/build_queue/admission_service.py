@@ -4606,7 +4606,7 @@ class AdmissionServer:
                     recover_mac_backoff=recover, claim_snapshots=plan.claim_snapshots, transport=transport)
                 if (plan.recovery is not None and isinstance(target, target_config.SshTarget)
                         and target.platform == "linux" and isinstance(transport, SshCommandTransport)):
-                    self._recover_linux_probe(target, plan.recovery, reading)
+                    self._recover_linux_probe(target, settings, plan.recovery, reading)
             finally:
                 if recover:
                     with self.mac_recovery_lock:
@@ -4801,19 +4801,26 @@ class AdmissionServer:
             return None
         return LinuxProbeRecovery(repository, request.constraints.package, kind)
 
-    def _recover_linux_probe(self, target: target_config.SshTarget, recovery: LinuxProbeRecovery,
-                             reading: build_targets.TargetReading) -> None:
+    def _recover_linux_probe(self, target: target_config.SshTarget, settings: conf.ConfigRead,
+                             recovery: LinuxProbeRecovery, reading: build_targets.TargetReading) -> None:
         from scripts.build_targets import build_targets
         from scripts.mac_test import eligibility
 
-        if not isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
-            if not isinstance(reading, build_targets.TargetReady) or not isinstance(reading.provider, build_targets.SshTargetReading):
-                return
+        facts = None
+        if isinstance(reading, build_targets.TargetReady) and isinstance(reading.provider, build_targets.SshTargetReading):
             provider = reading.provider
             key = provider.repository_keys.get(recovery.repository)
             facts = provider.repositories.get(key) if key is not None else None
-            if facts is None or not facts.claims.version_declined:
-                return
+        if (facts is None or not facts.claims.version_declined) and not isinstance(
+                eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
+            return
+        if not settings.value("offload", conf.on_off):
+            return
+        repository = facts.repository if facts is not None else eligibility.repository_identity(recovery.repository.root)
+        policy = eligibility.configured_step_policy(settings, target.platform, repository, recovery.repository.root,
+                                                    recovery.package, recovery.kind)
+        if isinstance(policy, eligibility.IneligibleMacStep):
+            return
         with self.mac_recovery_lock:
             now = self.clock.monotonic()
             if self.closed or now < self.probe_recovery_retry_at.get(target.name, 0):

@@ -1211,7 +1211,9 @@ class PlacementStatusTests(unittest.TestCase):
             _ = settings.write_text(settings.read_text() + "\n# private configuration generation\n")
             current_key = fixture.server.target_reading_key(request, assignment.destination)
             self.assertNotEqual(current_key, old_evidence.plan.key)
-            self.assertIsInstance(fixture.server.check_target(request, assignment.destination), service.MissingTargetReading)
+            self.assertEqual(fixture.server.fixture_targets[old_evidence.plan.key], old_evidence)
+            self.assertEqual(fixture.server.check_target(request, assignment.destination),
+                             service.MissingTargetReading("the target has no reading"))
             fixture.proc.kill(holder)
             status = self.read_only_status(fixture, assignment)
             assert isinstance(status, status_wire.KnownPlacementStatus)

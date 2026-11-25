@@ -4668,7 +4668,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             _ = settings.write_text(settings.read_text().replace("kinds=check", "kinds=broken"))
             candidates = [candidate for candidate in self.client_constraints(request).candidates
                           if candidate.destination.target == "fixture"]
-            self.assertEqual(len(candidates), 1)
+            self.assertEqual([candidate.destination.slot for candidate in candidates], [1])
             self.assertTrue(all(candidate.eligibility == ALLOWED_HOST for candidate in candidates))
             with mock.patch.object(offload.ProcessController, "capture", return_value=offload.CommandOutput(0, "", "")):
                 evidence = self.read_target(fixture, request)
@@ -4867,6 +4867,35 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 _ = fixture.run_pass()
                 self.assertEqual(assignment_for(fixture, request).destination, destination)
                 self.assertTrue(decline.exists())
+
+    def test_queued_linux_version_decline_uses_current_command_policy(self) -> None:
+        from scripts.mac_test import eligibility
+
+        with PlacementFixture() as fixture, fixture.loop_turn():
+            settings, request, destination = self.target_settings_fixture(fixture)
+            repository = eligibility.KnownRepository("hana")
+            decline = eligibility.linux_version_decline_path(destination.target, repository.name)
+            decline.parent.mkdir(parents=True, exist_ok=True)
+            _ = decline.write_text(str(time.time()))
+            fixture.server.target_probe = fixture.server.read_provider_target
+            with (mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker),
+                  mock.patch.object(eligibility, "repository_identity", return_value=repository),
+                  mock.patch.object(offload.ProcessController, "capture",
+                                    return_value=offload.CommandOutput(0, "", "")),
+                  mock.patch.object(build_targets, "start_probe_recovery") as start):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                original_key = fixture.server.target_reading_key(request, destination)
+                atomic_file.write_text_atomic(settings, settings.read_text().replace("kinds=check", "kinds=test"))
+                _ = fixture.run_pass()
+                current_key = fixture.server.target_reading_key(request, destination)
+                self.assertNotEqual(current_key.configuration_generation, original_key.configuration_generation)
+                worker = fixture.target_worker(destination.target)
+                assert isinstance(worker, ManualTargetWorker)
+                self.assertEqual(worker.probe_next(), current_key)
+                evidence = fixture.server.check_target(request, destination)
+                assert isinstance(evidence, service.CheckedTarget), evidence
+                self.assertEqual(evidence.eligibility, placement.FixedExclusion("target does not permit this command"))
+                start.assert_not_called()
 
     def test_admission_starts_probe_recovery_and_execution_keeps_the_host_override(self) -> None:
         from scripts.build_targets import build_targets
@@ -5202,7 +5231,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             first, = fixture.server.handle_request(consume_permission("consume", assignment, claim))
-            self.assertIsInstance(first, wire.FirstAuthorization)
+            self.assertEqual(first, wire.FirstAuthorization(assignment, claim))
+            local = only_admitted(fixture.server.handle_request(fixture.request()))
             fixture.server.fixture_targets.clear()
 
             def blocked_probe(plan: service.TargetReadingPlan) -> service.TargetObservation:
@@ -5218,9 +5248,14 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 LauncherHangGuard("the target probe starts").event(entered)
                 view, = fixture.connect(wire.ViewRequest()).replies()
                 self.assertIsInstance(view, wire.ViewReply)
+                fixture.allow_next_start()
+                released, = fixture.connect(wire.ReleaseRequest("release-local", local.reservation, 0)).replies()
+                self.assertIsInstance(released, wire.Ok)
+                _ = only_admitted(fixture.connect(fixture.request()).replies())
                 saved = fixture.server.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]
                 self.assertEqual(saved.provider, claim)
-                self.assertIsInstance(saved.state, placement.CurrentAssignment)
+                self.assertEqual(saved.state, placement.CurrentAssignment())
+                self.assertEqual(saved.assignment, assignment)
             finally:
                 finish.set()
                 for worker in workers:

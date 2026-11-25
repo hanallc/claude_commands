@@ -31,7 +31,7 @@ from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_life
 from scripts.aws_target.controller_lock import control_lock
 from scripts.build_targets import build_targets, target_config
 from scripts.buildlog import store
-from scripts.lib import atomic_file, process_start
+from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -825,19 +825,30 @@ class HanaQueueTests(unittest.TestCase):
             with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
                   mock.patch.object(hana_placement, 'read_placement_target', return_value=answer) as read):
                 observation = fixture.read_target_for(request, destination)
-                self.assertIsInstance(observation.value, build_targets.TargetUnavailable)
-                read.assert_called_once()
+                self.assertEqual(observation.value, build_targets.TargetUnavailable(answer.observed_at, answer.reason))
+                read.assert_called_once_with(target,
+                    hana_placement.HanaControlTransport(settings, 'fixture-hana'), conf.read(settings, load=conf.read_bytes))
 
     def test_worker_read_wakes_the_queue_loop(self) -> None:
-        with PlacementFixture() as fixture:
+        with PlacementFixture() as fixture, mock.patch.object(service, 'TargetReadingWorker', ManualTargetWorker):
             request = placement_request(fixture)
+            destination = request.constraints.candidates[0].destination
+            key = fixture.server.target_reading_key(request, destination)
+
+            def probe(plan: service.TargetReadingPlan) -> service.TargetObservation:
+                return service.TargetObservation(plan, fixture.clock.now(),
+                    build_targets.TargetUnavailable(fixture.clock.now(), 'private Hana result'))
+
+            fixture.server.target_probe = probe
             self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
-            worker = fixture.target_worker(request.constraints.candidates[0].destination.target)
-            with fixture.loop_turn():
-                events = fixture.server.input_event_count
-                _ = worker.probe_once()
+            worker = fixture.target_worker(destination.target)
+            plan, = worker.plans
+            with fixture.loop_turn(), mock.patch.object(fixture.server, '_pass_gap_open', return_value=False):
+                fixture.server.pass_stale = False
+                self.assertTrue(worker.probe_once())
                 fixture.server.run_once(0)
-            self.assertGreater(fixture.server.input_event_count, events)
+                self.assertTrue(fixture.server.pass_stale)
+                self.assertEqual(worker.latest(key), probe(plan))
 
 
 class HanaGpuQueueTests(unittest.TestCase):

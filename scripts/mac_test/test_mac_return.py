@@ -95,8 +95,11 @@ class MacReturnTests(OffloadCommandFixture):
         self.assertEqual(kept["submitting_session"], "fixture-mac-return")
         self.reboot_fixture_mac()
         admission = caller_admission(self, self.root, self.environment)
-        write_shell(self.stub_directory / "selectors" / "df",
+        selectors = self.stub_directory / "selectors"
+        write_shell(selectors / "df",
                     "printf 'Filesystem 1G-blocks Used Available\\nfixture 140 20 120\\n'\n")
+        write_shell(selectors / "hostname", "printf 'fixture-mac\\n'\n")
+        write_shell(selectors / "pmset", "exit 0\n")
         mirror = Path(self.environment["HOME"]) / FIXTURE_MIRROR_ROOT / "hana"
         mirror.mkdir(parents=True, exist_ok=True)
         (mirror / floor_claims.MIRROR_MARK).touch()
@@ -114,13 +117,11 @@ class MacReturnTests(OffloadCommandFixture):
 
         assert isinstance(checked, admission_service.CheckedTarget), checked
         (reference, observation), = checked.executions
-        selector_answer = (self.stub_directory / "selector-answer").read_text()
-        self.assertIn("free_gib=120", selector_answer)
-        self.assertNotIn("mirror_process=", selector_answer)
         self.assertEqual({
             "eligibility": checked.eligibility,
             "observed claim": reference.claim_id,
             "observation": type(observation),
+            "selector answer": (self.stub_directory / "selector-answer").read_text(),
             "rsync calls": self.events_for("rsync"),
             "free": free,
             "kept claims": [claim.record["claim_id"] for claim in remaining],
@@ -130,6 +131,7 @@ class MacReturnTests(OffloadCommandFixture):
             "eligibility": placement.AllowedHost(),
             "observed claim": kept["claim_id"],
             "observation": execution_identity.ExecutionEvidenceUnavailable,
+            "selector answer": "mirror_setup=0\tready\nfree_gib=120\nhost=fixture-mac\nrc=0\n",
             "rsync calls": [],
             "free": "free",
             "kept claims": [kept["claim_id"]],
