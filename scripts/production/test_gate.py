@@ -378,11 +378,32 @@ class MergeGateCheckpointTests(MergeGateFixture):
         with scratch.busy_path(checkout).open("a") as contender:
             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_checkpoint_ignores_an_inherited_showrunner_without_its_unit(self) -> None:
+        production = staff.local_snapshot().by_path("quiet")
+        assert production is not None
+        other = staff.local_snapshot().by_path("unrelated")
+        assert other is not None
+        _ = fixture_member("unit", name="handler", parent=production.id)
+        _ = fixture_member("unit", name="handler", parent=other.id)
+        for unit, expected in (("", "quiet"), ("tools", "quiet"), ("handler", "unrelated")):
+            with self.subTest(unit=unit), mock.patch.dict(os.environ, {
+                admission_records.BUILDLOG_UNIT: unit,
+                admission_records.BUILDLOG_SHOWRUNNER: "unrelated",
+            }):
+                self.assertEqual(gate.checkpoint_showrunner("handler", self.quiet_production), expected)
+
     def test_checkpoint_names_its_unit_before_admission_and_suites(self) -> None:
-        observed: list[str] = []
+        production = staff.local_snapshot().by_path("quiet")
+        assert production is not None
+        other = staff.local_snapshot().by_path("unrelated")
+        assert other is not None
+        _ = fixture_member("unit", name="fixture", parent=production.id)
+        _ = fixture_member("unit", name="fixture", parent=other.id)
+        observed: list[tuple[str, str]] = []
 
         def suites(_repo: Path, *_arguments: object, **_keywords: object) -> gate.GateRun:
-            observed.append(os.environ[admission_records.BUILDLOG_UNIT])
+            observed.append((os.environ[admission_records.BUILDLOG_UNIT],
+                             os.environ[admission_records.BUILDLOG_SHOWRUNNER]))
             return gate.GateRun((), 0, 0, tests_reused=True)
 
         @contextmanager
@@ -391,6 +412,7 @@ class MergeGateCheckpointTests(MergeGateFixture):
             self.assertEqual(source, self.checkout)
             self.assertEqual(targets, ("natedev",))
             self.assertEqual(os.environ[admission_records.BUILDLOG_UNIT], "fixture")
+            self.assertEqual(os.environ[admission_records.BUILDLOG_SHOWRUNNER], "quiet")
             self.assertEqual(self.git(source, 'rev-parse', 'HEAD^2'), self.checkpoint)
             yield mock.Mock(spec=first_step.FirstStepAdmission, grant=first_step.InheritedGatePlacement(assignment))
 
@@ -402,7 +424,7 @@ class MergeGateCheckpointTests(MergeGateFixture):
             result = self.run_gate()
         admitted.assert_called_once()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(observed, ["fixture"])
+        self.assertEqual(observed, [("fixture", "quiet")])
 
     def test_the_merge_gate_and_a_tests_only_run_name_an_owner_with_no_session(self) -> None:
         # A gate under systemd, or with no session, still names who started its queue requests.
@@ -465,17 +487,21 @@ class MergeGateCheckpointTests(MergeGateFixture):
 
     def test_checkpoint_restores_the_unit_after_success_and_failure(self) -> None:
         checkpoint = gate.merge_checkpoint
-        for previous in (None, "previous"):
+        for previous, showrunner, expected in ((None, None, ""), ("previous", "previous-runner", ""),
+                                               ("fixture", "caller-runner", "caller-runner")):
             for outcome in ("pass", "red", "exception"):
-                with self.subTest(previous=previous, outcome=outcome):
-                    if previous is None:
-                        _ = self.environment.pop(admission_records.BUILDLOG_UNIT, None)
-                    else:
-                        self.environment[admission_records.BUILDLOG_UNIT] = previous
-                    restored: list[str | None] = []
+                with self.subTest(previous=previous, showrunner=showrunner, outcome=outcome):
+                    for name, value in ((admission_records.BUILDLOG_UNIT, previous),
+                                        (admission_records.BUILDLOG_SHOWRUNNER, showrunner)):
+                        if value is None:
+                            _ = self.environment.pop(name, None)
+                        else:
+                            self.environment[name] = value
+                    restored: list[tuple[str | None, str | None]] = []
 
                     def suites(_repo: Path, *_arguments: object, **_keywords: object) -> gate.GateRun:
                         self.assertEqual(os.environ.get(admission_records.BUILDLOG_UNIT), "fixture")
+                        self.assertEqual(os.environ.get(admission_records.BUILDLOG_SHOWRUNNER), expected)
                         if outcome == "exception":
                             raise GateRefused("injected suite failure")
                         return gate.GateRun(
@@ -487,13 +513,14 @@ class MergeGateCheckpointTests(MergeGateFixture):
                         try:
                             return checkpoint(arguments, target)
                         finally:
-                            restored.append(os.environ.get(admission_records.BUILDLOG_UNIT))
+                            restored.append((os.environ.get(admission_records.BUILDLOG_UNIT),
+                                             os.environ.get(admission_records.BUILDLOG_SHOWRUNNER)))
 
                     with mock.patch.object(gate, "run_suites", side_effect=suites), \
                          mock.patch.object(gate, "merge_checkpoint", side_effect=merge):
                         result = self.run_gate()
                     self.assertEqual(result.returncode == 0, outcome == "pass", result.stdout + result.stderr)
-                    self.assertEqual(restored, [previous])
+                    self.assertEqual(restored, [(previous, showrunner)])
 
     def test_checkpoint_uses_default_sigterm_for_recovery(self) -> None:
         def run(_args: gate.GateArguments, _target: gate.GateTarget) -> int:

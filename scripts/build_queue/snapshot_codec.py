@@ -91,6 +91,16 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             source = ({"kind": "SourceKeyKnown", "key": source} if source else
                       {"kind": "SourceKeyUnavailable", "reason": "older request has no source key"})
         return {**record, "source_key": source}
+    if writing and record.get("showrunner") == "":
+        del record["showrunner"]
+    if writing and record.get("showrunner_explicit") is False:
+        del record["showrunner_explicit"]
+    if writing:
+        for name in ("owner_worktree", "owner_staff_id"):
+            if record.get(name) == "":
+                del record[name]
+        if "owner_unit" in record and record["owner_unit"] is None:
+            del record["owner_unit"]
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
     if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
@@ -111,6 +121,8 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             record = recover_slot_callers(record)
         elif not writing and schema.__name__ == "BetweenStepsSlot":
             record = {**record, "identity": ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))}
+        elif writing and schema.__name__ == "EndedStepFacts" and record.get("unit") == "":
+            del record["unit"]
     if schema.__module__ == "scripts.build_queue.admission_records" and "running" in record:
         if writing:
             running = record["running"]

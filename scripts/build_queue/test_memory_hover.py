@@ -3,6 +3,7 @@ from __future__ import annotations
 from scripts.build_queue import admission_records
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -275,6 +276,26 @@ class MemoryHoverTests(unittest.TestCase):
         rows = self.mac_starter_hover({"showrunner": "builds"})
         self.assertEqual([row for row in rows if row[0] == "Started by"], [("Started by", "builds")])
         self.assertEqual([row for row in rows if row[1] == "builds"], [("Started by", "builds")])
+
+    def test_placed_mac_tooltip_shows_unit_showrunner_and_worker(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        base = test_memory_feed.captured_reading()
+        step, build = test_memory_feed.handler_mac_run(base.explanation.now)
+        active = test_memory_feed.mac_placement_page(base, replace(step, showrunner="cargo-liner"), build)
+        for page, role in ((active, "Worker"), (fixture.handler_mac_page(), "Caller")):
+            with self.subTest(role=role):
+                reading = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                tooltip = str(self.page_expression("tooltipHtml('row:' + data.walk.find(row => row.pid === 61670).key, data)",
+                                                   reading, walk=True))
+                fields = ElementTree.fromstring(tooltip)
+                text = ["".join(field.itertext()) for field in fields]
+                self.assertEqual(text[0], "handler · Phase 56c pass 2 stage CPU")
+                self.assertEqual(text[text.index("Showrunner") + 1], "cargo-liner")
+                self.assertEqual(text[text.index(role) + 1], "impl2")
+                self.assertEqual(text.count("impl2"), 1)
+                self.assertNotIn("unregistered session", tooltip)
 
     def test_queue_rows_show_unit_showrunner_step_and_one_running_target(self) -> None:
         # nate, 2026-11-21 and 2026-11-23: the unit starts the row, the showrunner is the small text under it,

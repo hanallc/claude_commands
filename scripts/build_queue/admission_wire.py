@@ -189,11 +189,12 @@ class RunPlace:
     move_id: str = ""
     repository: str = ""
     unit_place: UnitPlace | OutsideUnitRules = field(default=OUTSIDE_UNIT_RULES, kw_only=True)
+    showrunner: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
 class Identity:
-    """The caller identity holds its session, step, folder, and unit, and the caller's own text for the work."""
+    """Record the caller, its production, and the work it submits."""
     session_id: str
     name: str
     step: str
@@ -202,6 +203,12 @@ class Identity:
     verify: VerifyStep = field(default=NotVerifyCall(), kw_only=True)
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
+    showrunner: str = field(default="", kw_only=True)
+    showrunner_explicit: bool = field(default=False, kw_only=True)
+    owner_worktree: str = field(default="", kw_only=True)
+    owner_staff_id: str = field(default="", kw_only=True)
+    # None identifies a legacy request. An empty string records an unset BUILDLOG_UNIT.
+    owner_unit: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)

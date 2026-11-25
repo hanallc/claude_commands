@@ -978,6 +978,8 @@ class FeedStaff:
             {member.current_session for member in members.rows}, members)
 
     def labels_for(self, reference: str, machine: str, folder: Path) -> unit_labels.UnitLabels | None:
+        if folder.is_absolute() and not machine:
+            raise ValueError("A staff worktree lookup needs a machine.")
         member = self.members.by_member_reference(reference) if reference else None
         if member is None and folder.is_absolute():
             member = self.worktree_owner(machine, folder)
@@ -1439,6 +1441,8 @@ def row_progress(steps: Sequence[admission_records.RunningStep], token_stage: st
 
 def step_runner(step: admission_records.RunningStep | admission_records.WaitingStep,
                 runners: frozenset[str]) -> str:
+    if public_queue_text(step.showrunner):
+        return ""
     return step.ci_runner or (step.unit if not step.session_id and step.unit in runners else "")
 
 
@@ -1463,6 +1467,7 @@ class StepPageOwner:
     labels: unit_labels.UnitLabels
     caller: str = ""
     unit: UnitCell = ""
+    title_owner: unit_labels.UnitLabels | None = None
 
     def fields(self, *, ci_label: str = "") -> PageOwnerLabels:
         return page_owner_labels(self.labels, ci_label=ci_label, unit=self.unit, caller=self.caller)
@@ -1481,23 +1486,65 @@ def local_step_name(step: admission_records.RunningStep | admission_records.Wait
                     names: StepNames, labels: Mapping[str, unit_labels.UnitLabels], ci_label: str, job: StepJobReading
                     ) -> LocalStepName | NoNamedStep:
     what = row_what(step.what, "")
+    who = (owner_name(owner.labels, "", step.session_name, step.project) if public_queue_text(step.showrunner)
+           else step_owner_name(step, labels))
     if step.step in GATE_STEPS and not isinstance(job, StepJob) and not what:
         # A gate job that the feed cannot read shows only its owner.
-        neutral = QueueRowName.owned(ci_label or step_owner_name(step, labels), "")
+        neutral = QueueRowName.owned(ci_label or who, "")
         return LocalStepName(neutral, neutral, staff_names.text_parts(neutral))
     title = (build_row_step(step.step, step.package, step.project, step.folder, names, kind=QueueKind.CI, what=what)
              if ci_label else build_row_step(step.step, step.package, step.project, step.folder, names, what=what))
     if isinstance(title, NoNamedStep):
         return title
-    who = QueueKind.CI.value if ci_label else step_owner_name(step, labels)
+    who = QueueKind.CI.value if ci_label else who
     return LocalStepName(title, QueueRowName.owned(who, title), staff_names.row_parts(who, title, owner.labels.unit))
 
 
-def step_page_owner(step: admission_records.RunningStep | admission_records.WaitingStep,
+def step_page_owner(step: admission_records.RunningStep | admission_records.WaitingStep
+                    | admission_records.EndedStepFacts | wire.Identity | None,
                     labels: Mapping[str, unit_labels.UnitLabels], runners: frozenset[str],
                     members: FeedStaff, local_host: str, *,
-                    ci_label: str, reservation_caller: str = "") -> StepPageOwner:
-    """Use the caller name and current staff labels."""
+                    ci_label: str = "", reservation_caller: str = "", mac_build: queue_view.MacBuild | None = None,
+                    mac_claim: unit_labels.UnitLabels | None = None) -> StepPageOwner:
+    """Use the saved pair when a showrunner exists, even when the unit is empty.
+
+    For legacy rows, use the baseline staff, CI, and Mac claim lookups.
+    """
+    reference = "" if isinstance(step, admission_records.EndedStepFacts) or step is None else step.session_id
+    saved_showrunner = public_queue_text(step.showrunner) if step is not None else ""
+    if step is not None and saved_showrunner:
+        member = (members.ended_step_labels(step) if isinstance(step, admission_records.EndedStepFacts)
+                  else members.labels_for(reference, local_host, Path()) or labels.get(reference))
+        identity = replace(member or unit_labels.UnitLabels(""), showrunner=saved_showrunner,
+                           unit=public_queue_text(step.unit))
+        stored = (step.caller_name if isinstance(step, admission_records.EndedStepFacts)
+                  else step.name if isinstance(step, wire.Identity) else step.session_name)
+        caller = codec.select_queue_name(public_owner_name(stored, reference) if isinstance(stored, str) else "",
+                                         reservation_caller,
+                                         identity.session, identity.unit)
+        return StepPageOwner(identity, caller, staff_unit(identity, missing="—"), identity)
+    if mac_build is not None:
+        current = members.labels_for(mac_build.session, local_host, Path(mac_build.folder))
+        identity = current if current is not None and public_owner_name(current.owner_text, mac_build.session) else (
+            mac_claim or current or unit_labels.UnitLabels(""))
+        caller = "" if public_queue_text(identity.owner_text) else codec.select_queue_name(
+            public_owner_name(identity.session, mac_build.session))
+        return StepPageOwner(identity, caller, staff_unit(identity, missing="—"))
+    if isinstance(step, admission_records.EndedStepFacts):
+        identity = members.ended_step_labels(step)
+        caller = codec.resolve_queue_caller(stored_caller=step.caller_name, staff_caller=identity.session)
+        return StepPageOwner(identity, caller, staff_unit(identity))
+    if isinstance(step, wire.Identity):
+        member = members.labels_for(step.session_id, local_host, Path(step.folder))
+        current = next((label for label in (member, labels.get(step.session_id))
+                        if label is not None and public_owner_name(label.owner_text, step.session_id)), None)
+        unit = staff_unit(current, missing="—") if current is not None else ""
+        identity = current if current is not None else unit_labels.UnitLabels(
+            recorded_caller_name(step.session_id, step.name))
+        caller = codec.resolve_queue_caller(stored_caller=public_owner_name(step.name, step.session_id),
+                                            staff_caller=member.session if member is not None else "")
+        return StepPageOwner(identity, caller, unit, current)
+    assert step is not None
     if ci_label:
         identity = feed_step_labels(step, labels, runners)
         return StepPageOwner(replace(identity, showrunner="", unit=""), ci_label)
@@ -1619,11 +1666,13 @@ def mac_launcher_name(build: queue_view.MacBuild, members: FeedStaff) -> str:
 
 
 def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading,
-                 identity: unit_labels.UnitLabels, *, names: StepNames,
+                 owner: StepPageOwner, *, names: StepNames,
                  slot_roots: Mapping[str, str], slot_machine: str,
                  placed_step: admission_records.RunningStep | None = None, launcher: str = "") -> MacBuildRow:
     """Keep Mac memory and its stage separate from natedev admission values."""
-    label = ci_step_label(build.ci_runner, build.ci_job) if build.origin is queue_view.MacBuildOrigin.CI else ""
+    saved_owner = placed_step is not None and bool(public_queue_text(placed_step.showrunner))
+    ci = build.origin is queue_view.MacBuildOrigin.CI and not saved_owner
+    label = ci_step_label(build.ci_runner, build.ci_job) if ci else ""
     gate = queue_view.gate_label_text(build)
     # A placed run is the normal case, so its name leaves out the placement id; the other labels mark an exception.
     shown_gate = "" if build.gate_label == queue_view.MacGateLabel.PLACEMENT else gate
@@ -1632,12 +1681,10 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
     title_step = build_row_step(verb, package, build.repository, build.folder, RECORDED_STEP_NAMES,
                                 kind=QueueKind.MAC, what=what)
     shown_step = title_step if what else recorded_step(verb, names)
-    ci = build.origin is queue_view.MacBuildOrigin.CI
-    unit = staff_unit(identity, missing="—")
-    caller = "" if label or public_queue_text(identity.owner_text) else codec.select_queue_name(
-        public_owner_name(identity.session, build.session))
-    # A placed run keeps the owner that its queue request stored.
-    stored_unit, stored_name = (placed_step.unit, placed_step.session_name) if placed_step is not None else ("", "")
+    identity, unit = owner.labels, owner.unit
+    caller = "" if label else owner.caller
+    stored_unit = placed_step.unit if placed_step is not None else ""
+    stored_name = placed_step.session_name if placed_step is not None and not saved_owner else ""
     who = QueueKind.CI.value if ci else owner_name(identity, stored_unit, stored_name, caller, launcher,
                                                    package or build.repository)
     name = QueueRowName.owned(who, shown_step) if isinstance(shown_step, QueueRowName) else title_step
@@ -1653,11 +1700,14 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             call = build_command_call(shlex.split(build.command))
         except ValueError:
             pass
+    fields = page_owner_labels(identity, ci_label=label, unit=unit, caller=caller)
+    if saved_owner and caller and fields["worker"] == caller:
+        _ = fields.pop("caller")
     row: MacBuildRow = {"kind": "mac-build", **queue_row_labels(title_step, display_name, unit=unit, ci_label=label, caller=caller),
             **call_notes(verify, placed_step.step if placed_step is not None else verb, call),
             **job_notes(NotGateStep(), names, step=verb, verify=verify, ci=ci),
             "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
-            **page_owner_labels(identity, ci_label=label, unit=unit, caller=caller), "gate_label": gate, "repository": build.repository,
+            **fields, "gate_label": gate, "repository": build.repository,
             "pid": build.pid, "machine": "mac", "started_at": build.started_at, "read_at": reading.read_at,
             "used": gib(build.resident_bytes) if isinstance(build.resident_bytes, int) else build.resident_bytes,
             "stage": build.stage, "vcpus": queue_view.mac_command_jobs(build.command),
@@ -3023,14 +3073,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 continue
             if isinstance(slot.identity.job, StepJob):
                 job = slot.identity.job
-            labels_for_slot = members.ended_step_labels(slot.identity)
             title_step = ended_step_name(slot.identity, names)
             if isinstance(title_step, NoNamedStep):
                 continue
-            caller = codec.resolve_queue_caller(stored_caller=slot.identity.caller_name,
-                                                staff_caller=labels_for_slot.session)
-            owner = StepPageOwner(labels_for_slot, caller,
-                                  unit=staff_unit(labels_for_slot))
+            owner = step_page_owner(slot.identity, labels, ci_runners, members, machine)
             display_name = title_step
             parts: list[staff_names.NamePart] = []
             move = None
@@ -3098,9 +3144,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
             if guest_gate:
-                guest_labels = replace(identity, unit=step.unit or identity.unit)
-                owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
-                shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
+                if not public_queue_text(step.showrunner):
+                    guest_labels = replace(identity, unit=step.unit or identity.unit)
+                    owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
+                shown_step = replace(shown_step, step=job_step(job, step.step), unit=owner.labels.unit)
             named = local_step_name(shown_step, owner, names, labels, "", job if guest_gate else NotGateStep())
             if isinstance(named, NoNamedStep):
                 continue
@@ -3310,20 +3357,19 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             "read_at": mac_reading.read_at, "used": queue_view.MacMemoryUnavailable(),
             "stage": queue_view.MacStageUnavailable(), "vcpus": queue_view.MacJobsUnavailable(), "status": mac_status})
     else:
+        mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         with staff.supplied_snapshot(staff_display.members):
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
-        mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         for build in mac_reading.builds:
-            if build.gate_label is queue_view.MacGateLabel.PLACEMENT and build.gate_placement in guest_placements:
-                continue
-            current = members.labels_for(build.session, mac_machine, Path(build.folder))
-            claim = mac_units.get(build.pid)
-            identity = current if current is not None and public_owner_name(current.owner_text, build.session) else (
-                claim or current or unit_labels.UnitLabels(""))
-            placed = mac_steps.get(build.gate_placement) if build.gate_label is queue_view.MacGateLabel.PLACEMENT else None
-            mac_row: MacBuildRow = mac_work_row(build, mac_reading, identity, names=names, slot_roots=slot_roots,
-                                   slot_machine=mac_machine, placed_step=placed,
-                                   launcher=mac_launcher_name(build, members))
+            placed = None
+            if build.gate_label is queue_view.MacGateLabel.PLACEMENT:
+                if build.gate_placement in guest_placements:
+                    continue
+                placed = mac_steps.get(build.gate_placement)
+            owner = step_page_owner(placed, labels, ci_runners, members, mac_machine, mac_build=build,
+                                    mac_claim=mac_units.get(build.pid))
+            mac_row: MacBuildRow = mac_work_row(build, mac_reading, owner, names=names, slot_roots=slot_roots,
+                slot_machine=mac_machine, placed_step=placed, launcher=mac_launcher_name(build, members))
             if placed is not None:
                 mac_row = {**mac_row, **move_fields(moves.get(placed.mac_placement.partition("/")[0]), members, zone)}
             work_rows.append(mac_row)
@@ -3343,21 +3389,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         interval = queue_view.cloud_push_interval()
         for cloud in rows:
             information = queue_view.cloud_work(cloud, explanation.now, parsed.cloud_gate_stale_pushes, interval)
-            recorded = cloud.identity
-            member = members.labels_for(recorded.session_id, machine, Path(recorded.folder))
-            current = next((label for label in (
-                member, cloud_labels.get(recorded.session_id)
-            ) if label is not None and public_owner_name(label.owner_text, recorded.session_id)), None)
-            unit = staff_unit(current, missing="—") if current is not None else ""
-            identity = current if current is not None else unit_labels.UnitLabels(
-                recorded_caller_name(recorded.session_id, recorded.name))
-            caller = codec.resolve_queue_caller(
-                stored_caller=public_owner_name(recorded.name, recorded.session_id),
-                staff_caller=member.session if member is not None else "")
+            owner = step_page_owner(cloud.identity, cloud_labels, ci_runners, members, machine)
+            caller = owner.caller
             job = cloud.identity.job if isinstance(cloud.identity.job, StepJob) else step_job(
                 cloud.identity.step, cloud.owner.pid, PROC, start_time=cloud.owner.start_time)
             step = job_step(job, cloud.identity.step)
-            who = owner_name(current, "", caller)
+            who = owner_name(owner.title_owner, "", caller)
             title_step = build_row_step(step, "", "", "", names, kind=QueueKind.AWS)
             if title_step == QueueKind.AWS.value and isinstance(program := QueueRowName.recorded_program(step), QueueRowName):
                 title_step = program
@@ -3366,14 +3403,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 title_step = display_name = QueueRowName.owned(who, "")
             else:
                 display_name = QueueRowName.owned(who, title_step)
-            parts = staff_names.row_parts(who, title_step, unit)
-            values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
+            parts = staff_names.row_parts(who, title_step, owner.unit)
+            values: CloudWorkRow = {"kind": "cloud",
+                **queue_row_labels(title_step, display_name, unit=owner.unit, caller=caller),
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
-                **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
+                **owner.fields(), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
                              "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
                              else recorded_process_call(cloud.owner.pid, cloud.owner.start_time)),
-                "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
+                "detail": owner.labels.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": plain([queue_view.cloud_page_status(cloud, information)]),
                 "activity": (cloud.progress.stage if isinstance(cloud.progress, cloud_progress.CloudProgress) and cloud.progress.stage

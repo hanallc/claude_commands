@@ -493,7 +493,7 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
     if isinstance(reply, LeftQueue):
         raise _QueueLeft()
     if isinstance(reply, wire.Refused):
-        if (line := replaced_line(reply.reason, request.identity.unit)) is not None:
+        if (line := replaced_line(reply.reason, request.identity)) is not None:
             raise RunReplaced(line)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
@@ -510,7 +510,8 @@ def acquire_placement(request: wire.PlacementRequest
         return LeftQueue()
 
 
-def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", report_refusal: bool = True) -> wire.Ok:
+def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str | wire.Identity = "",
+                        report_refusal: bool = True) -> wire.Ok:
     reply = _call(request, lambda _wait: None, report_refusal=report_refusal)
     if isinstance(reply, LeftQueue):
         raise _QueueLeft()
@@ -524,7 +525,7 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
 
 
-def cancel_placement(request: wire.CancelPlacement, *, unit: str = "") -> wire.Ok:
+def cancel_placement(request: wire.CancelPlacement, *, unit: str | wire.Identity = "") -> wire.Ok:
     try:
         reply = _query(request)
     except wire.AdmissionUnavailable as error:
@@ -809,10 +810,15 @@ class RunReplaced(wire.AdmissionUnavailable):
     """A newer run of the unit took the place of this run."""
 
 
-def replaced_line(reason: str, unit: str) -> str | None:
+def replaced_line(reason: str, owner: str | wire.Identity) -> str | None:
     """Give the line for a refusal that ends a replaced run, or None for another refusal."""
     if reason != REPLACED_REASON:
         return None
+    unit = owner if isinstance(owner, str) else owner.unit
+    if isinstance(owner, wire.Identity) and not unit and (owner.session_id or owner.owner_staff_id):
+        from scripts.build_queue import admission_records as records
+
+        unit = records.queue_caller(owner.session_id, owner.owner_staff_id, "", "", members=records.queue_staff()).unit
     return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
 
 
@@ -1941,8 +1947,12 @@ def owned_identity(step: str, worktree: str, owner: records.QueueCaller | record
     from scripts.build_queue import admission_records as records
 
     identity = records.waiter_identity(step, worktree, owner)
+    unit = snapshot_codec.public_queue_text(os.environ.get(records.BUILDLOG_UNIT, ""))
+    showrunner = records.explicit_showrunner(unit)
     return wire.Identity(identity["session_id"], identity["session_name"], identity["step"],
-                         identity["folder"], identity.get("unit", ""))
+                         identity["folder"], identity.get("unit", ""), showrunner=showrunner,
+                         showrunner_explicit=bool(showrunner), owner_unit=unit,
+                         owner_staff_id=owner.staff_reference if isinstance(owner, records.QueueCaller) else "")
 
 
 OWNER_REFUSAL = ("build queue refused the step: it does not say who started it ({program}). "
@@ -1981,7 +1991,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
                  *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
                  ) -> wire.AdmitRequest:
     from scripts.build_queue import step_estimator, admission_records as records
-    from scripts.buildlog import store
+    from scripts.buildlog import record, repository, store, treekey
 
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
@@ -1996,14 +2006,23 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     width_value_typed: records.TestWidth = (records.RequestedTestWidth(width_value) if width_value else
         records.UnspecifiedTestWidth() if estimate.profile.step == "nextest" else records.NoTestWidth())
     call = os.environ.get("BUILDLOG_CALL_ID", "")
-    caller = records.request_owner(estimate.profile.worktree or os.getcwd())
+    estimated = estimate.profile
+    checkout = estimated.worktree if Path(estimated.worktree).is_absolute() else ""
+    if isinstance(estimated, records.StepProfile) and estimated.worktree and not checkout:
+        directory = record.git_directory(argv, cwd)
+        checkout = treekey.worktree(directory) or ""
+        if (not checkout and isinstance(estimated.repository, records.RepositoryIdentity)
+                and estimated.repository.key.startswith(repository.MANIFEST_IDENTITY_PREFIX)):
+            checkout = str(Path(directory).resolve())
+    caller = records.request_owner(estimated.worktree or os.getcwd(), owner_checkout=checkout)
     refuse_unowned(caller)
-    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller), verify=verify_call())
-    if isinstance(estimate.profile, records.ProgramProfile):
-        identity = replace(identity, folder=estimate.profile.worktree)
+    identity = replace(owned_identity(estimated.step, estimated.worktree, caller), verify=verify_call(),
+                       owner_worktree=checkout)
+    if isinstance(estimated, records.ProgramProfile):
+        identity = replace(identity, folder=estimated.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
         identity,
-        records.CallRecord(call) if call else records.NoCallRecord(), width_value_typed, estimate.profile,
+        records.CallRecord(call) if call else records.NoCallRecord(), width_value_typed, estimated,
         isinstance(estimate.cache, records.FreshTest), float(os.environ.get("BUILDLOG_MEM_TOKEN_BACK_AT", "0")), run,
         route=records.direct_cargo_route(), session=owning_session.owning_session())
 
@@ -2258,20 +2277,20 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         report_refusal = not args.pinned_refusals
         if already_queued:
             _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                    unit=identity.unit, report_refusal=report_refusal)
+                                    unit=identity, report_refusal=report_refusal)
         while True:
             answer = request_placement(request, report_refusal=report_refusal)
             output.placement_notices(answer, placement_events=args.wait_events)
             if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
                 _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                        unit=identity.unit, report_refusal=report_refusal)
+                                        unit=identity, report_refusal=report_refusal)
                 answer = request_placement(request, report_refusal=report_refusal)
                 output.placement_notices(answer, placement_events=args.wait_events)
             if not isinstance(answer, wire.PlacementWait):
                 break
             if _leave_queue():
                 _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
-                    "the caller left before placement"), unit=identity.unit)
+                    "the caller left before placement"), unit=identity)
                 raise _QueueLeft()
             # The first pass only lets a free remote target take the step; it is no memory wait.
             token_check = (isinstance(prerequisite, placement.TokenRequired)

@@ -23,7 +23,7 @@ from scripts.build_queue import placement
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
-from scripts.build_queue.snapshot_codec import select_queue_name
+from scripts.build_queue.snapshot_codec import public_queue_text, select_queue_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
 
@@ -359,6 +359,7 @@ class QueueLifeIdentity(TypedDict):
     step: str
     folder: str
     unit: NotRequired[str]
+    showrunner: NotRequired[str]
 
 
 class FinalizationIntent(TypedDict):
@@ -439,6 +440,7 @@ class Reservation(TypedDict):
     session_name: NotRequired[str]
     folder: NotRequired[str]
     unit: NotRequired[str]
+    showrunner: NotRequired[str]
     test_phase_need: NotRequired[dict[str, object]]
     test_phase_charge_use: NotRequired[TestPhaseChargeUse]
     build_run: NotRequired[LiveBuildRun | NoLiveBuildRun]
@@ -744,6 +746,7 @@ class Waiter(TypedDict):
     route: NotRequired[StepRoute]
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
+    showrunner: NotRequired[str]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
 
@@ -857,7 +860,7 @@ class EndedStepFactNotRecorded:
 
 @dataclass(frozen=True)
 class EndedStepFacts:
-    """The reservation's caller, work, and staff facts survive until the hold ends."""
+    """Keep the reservation's caller, work, and owner until the hold ends."""
 
     step: str | EndedStepFactNotRecorded
     package: str | PackageNotRecorded
@@ -866,6 +869,8 @@ class EndedStepFacts:
     staff_id: StaffId | NoEndedStepStaff
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     caller_name: str | EndedStepFactNotRecorded = field(default_factory=EndedStepFactNotRecorded, kw_only=True)
+    unit: str = field(default="", kw_only=True)
+    showrunner: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1219,6 +1224,7 @@ class WaitingStep:
     # "failed" or "waiting": the run took the place of an older run of its unit (rules 13 and 20).
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    showrunner: str = field(default="", kw_only=True)
 
 
 class ConfirmedGuestRun(TypedDict):
@@ -1255,6 +1261,7 @@ class RunningStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    showrunner: str = field(default="", kw_only=True)
 
 
 def execution_host(step: RunningStep, local_host: str) -> str:
@@ -1907,6 +1914,14 @@ class FreshTest:
     """A matching completed test build proves that the test targets are fresh."""
 
 BUILDLOG_UNIT = "BUILDLOG_UNIT"
+BUILDLOG_SHOWRUNNER = "BUILDLOG_SHOWRUNNER"
+
+
+def explicit_showrunner(unit: str) -> str:
+    """Read the exported showrunner when the exported unit matches."""
+    if public_queue_text(os.environ.get(BUILDLOG_UNIT, "")) == unit:
+        return public_queue_text(os.environ.get(BUILDLOG_SHOWRUNNER, ""))
+    return ""
 
 
 @dataclass(frozen=True)
@@ -1914,6 +1929,8 @@ class QueueCaller:
     session_id: str
     name: str
     unit: str
+    showrunner: str = ""
+    staff_reference: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1932,19 +1949,69 @@ def queue_staff() -> QueueStaff:
         return error
 
 
-def queue_caller(session_id: str, staff_id: str, exported_name: str, session_folder: str,
-                 *, members: QueueStaff = NO_STAFF_LOOKUP, unit: str = "") -> QueueCaller:
-    """Resolve the caller name and its unit for queue priority."""
-    reference = session_id or staff_id
+def unique_staff_unit(unit: str, members: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find a unit only when its name selects one staff row."""
+    matches = [member for member in members.find(kind="unit") if member.name == unit]
+    return matches[0] if len(matches) == 1 else None
+
+
+def base_queue_caller(session_id: str, reference: str, exported_name: str, session_folder: str, *,
+                      members: QueueStaff, unit: str, showrunner: str) -> QueueCaller:
+    """Compute the caller fields that older services read."""
     staff_name = ""
-    if isinstance(members, staff.StaffSnapshot) and reference and (member := members.by_member_reference(reference)):
+    lookup = session_id or reference
+    if isinstance(members, staff.StaffSnapshot) and lookup and (member := members.by_member_reference(lookup)):
         if not unit:
             owner = members.parent_of(member) if member.kind == "worker" else member
             unit = owner.name if owner is not None and owner.kind == "unit" else ""
         session_id = session_id or member.current_session
         staff_name = member.name
     name = select_queue_name(staff_name, exported_name, Path(session_folder).name)
-    return QueueCaller(session_id, name, unit)
+    return QueueCaller(session_id, name, unit, showrunner, staff_reference=reference)
+
+
+def queue_caller(session_id: str, staff_id: str, exported_name: str, session_folder: str,
+                 *, members: QueueStaff = NO_STAFF_LOOKUP, unit: str = "", showrunner: str = "",
+                 worktree: tuple[str, Path] | None = None) -> QueueCaller:
+    """Resolve the caller and use the first staff evidence that matches the submitted unit."""
+    from scripts.message import unit_labels
+
+    staff_name = ""
+    fixed_reference = ""
+    if isinstance(members, staff.StaffSnapshot):
+        def owner_labels(member: staff.StaffRow | None) -> unit_labels.UnitLabels:
+            if member is not None:
+                session = member.current_session
+                labels = unit_labels.recorded_owner_labels({session}, members).get(session)
+                if labels is not None:
+                    return labels
+            return unit_labels.UnitLabels("")
+
+        member = members.by_member_reference(staff_id) if staff_id else None
+        if member is not None:
+            session_id = member.current_session
+            fixed_reference = staff_id
+        elif session_id:
+            member = members.by_member_reference(session_id)
+        if member is not None:
+            staff_name = member.name
+        if not showrunner:
+            labels = owner_labels(member)
+            own_unit = public_queue_text(labels.unit)
+            unit = unit or own_unit
+            if own_unit == unit:
+                showrunner = public_queue_text(labels.showrunner)
+            if unit and not showrunner and worktree is not None and worktree[1].is_absolute():
+                machine, folder = worktree
+                matching = staff.StaffSnapshot(tuple(row for row in members.rows
+                    if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine
+                    and public_queue_text(owner_labels(row).unit) == unit))
+                holder = owner_labels(matching.by_worktree(machine, folder))
+                showrunner = public_queue_text(holder.showrunner)
+            if unit and not showrunner:
+                showrunner = public_queue_text(owner_labels(unique_staff_unit(unit, members)).showrunner)
+    name = select_queue_name(staff_name, exported_name, Path(session_folder).name)
+    return QueueCaller(session_id, name, unit, showrunner, staff_reference=fixed_reference)
 
 
 SCRIPT_SUFFIXES = frozenset({".py", ".sh", ".zsh", ".bash"})
@@ -1992,8 +2059,9 @@ class StaffOwner:
 
 @dataclass(frozen=True)
 class StateSessionOwner:
-    """A script under the state root of an id that no staff member has; the name is the short id."""
+    """A client could only read the script owner's ID from its state folder."""
     name: str
+    staff_reference: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2001,6 +2069,7 @@ class OwnerNotGiven:
     """The request does not say who started it; the program names the work that asks."""
     program: str
     unit: str = ""
+    showrunner: str = ""
 
 
 type FamilyOwner = TerminalOwner | StaffOwner | StateSessionOwner | OwnerNotGiven
@@ -2072,7 +2141,8 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
         if script.is_relative_to(state) and len(parts := script.relative_to(state).parts) > 1:
             members = queue_staff()
             member = members.by_member_reference(parts[0]) if isinstance(members, staff.StaffSnapshot) else None
-            return StaffOwner(member.id, member.name) if member else StateSessionOwner(parts[0][:8])
+            return (StaffOwner(member.id, member.name) if member else
+                    StateSessionOwner(parts[0][:8], staff_reference=parts[0]))
     if not under_agent and any(process.tty for process in family):
         return TERMINAL_OWNER
     # A timer or another service can start a scope; a service anywhere in the family means no person started it.
@@ -2088,28 +2158,34 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
     return OwnerNotGiven(f"script · {Path(family[0].argv[0]).name if family[0].argv else 'unknown program'}")
 
 
-def request_owner(worktree: str) -> QueueCaller | OwnerNotGiven:
+def request_owner(worktree: str, *, owner_checkout: str = "") -> QueueCaller | OwnerNotGiven:
     """Find who started a request, in this order: a session, a staff reference, a session name,
     a state-root script or a terminal, and last the recorded owner of the worktree."""
     session = staff.caller_identity()
     reference = os.environ.get("BUILDLOG_OWNER_STAFF_ID", "")
     exported = os.environ.get("CLAUDE_SESSION_NAME", "")
     unit = os.environ.get(BUILDLOG_UNIT, "")
+    showrunner = explicit_showrunner(public_queue_text(unit))
     if session or reference or exported:
-        return queue_caller(session, reference, exported, os.environ.get("CLAUDE_SESSION_FOLDER", ""),
-            members=queue_staff() if session or reference else NO_STAFF_LOOKUP, unit=unit)
+        return base_queue_caller(session, reference, exported, os.environ.get("CLAUDE_SESSION_FOLDER", ""),
+            members=queue_staff() if session or reference else NO_STAFF_LOOKUP, unit=unit, showrunner=showrunner)
     family = family_owner(os.getpid(), PROC_ROOT)
     if isinstance(family, StaffOwner):
-        return queue_caller("", family.member_id, family.name, "", members=queue_staff(), unit=unit)
-    if isinstance(family, (TerminalOwner, StateSessionOwner)):
-        return QueueCaller("", family.name, unit)
+        return base_queue_caller("", family.member_id, family.name, "", members=queue_staff(),
+                                 unit=unit, showrunner=showrunner)
+    if isinstance(family, StateSessionOwner):
+        return QueueCaller("", family.name, unit, showrunner, staff_reference=family.staff_reference)
+    if isinstance(family, TerminalOwner):
+        return QueueCaller("", family.name, unit, showrunner)
     owner = folder_owner(Path(worktree)) if worktree and Path(worktree).is_absolute() else ""
+    if not owner and owner_checkout and not Path(worktree).is_absolute():
+        owner = folder_owner(Path(owner_checkout))
     if not owner:
-        return replace(family, unit=unit)
+        return replace(family, unit=unit, showrunner=showrunner)
     members = queue_staff()
     if isinstance(members, staff.StaffSnapshot) and members.by_member_reference(owner):
-        return queue_caller("", owner, "", "", members=members, unit=unit)
-    return QueueCaller("", owner, unit)
+        return base_queue_caller("", owner, "", "", members=members, unit=unit, showrunner=showrunner)
+    return QueueCaller("", owner, unit, showrunner, staff_reference=owner)
 
 
 def folder_owner(worktree: Path) -> str:
@@ -2142,7 +2218,8 @@ def owner_environment() -> dict[str, str]:
 
     A caller with no owner variable passes the owner that its process family gives.
     A staff member goes in BUILDLOG_OWNER_STAFF_ID, so the staff link stays."""
-    given = {name: os.environ[name] for name in (*OWNER_VARIABLES, BUILDLOG_UNIT) if os.environ.get(name)}
+    given = {name: os.environ[name] for name in (*OWNER_VARIABLES, BUILDLOG_UNIT, BUILDLOG_SHOWRUNNER)
+             if os.environ.get(name)}
     if owner_given(given):
         return given
     family = family_owner(os.getpid(), PROC_ROOT)
@@ -2155,18 +2232,29 @@ def owner_environment() -> dict[str, str]:
 def default_owner(reference: str) -> Generator[None]:
     """Name this owner for the queue requests of this process and its children when the caller names none.
 
-    The name goes in CLAUDE_SESSION_NAME, and a staff unit also goes in BUILDLOG_UNIT when it is not set.
-    The owner never goes in BUILDLOG_OWNER_STAFF_ID: a hold sends its restart notice to that staff member,
-    and this owner did not start the run."""
+    Set the caller name and any missing owner fields from the staff row.
+    Leave BUILDLOG_OWNER_STAFF_ID unset so a hold does not send a restart notice to this owner.
+    """
     if not reference or owner_given(os.environ):
         yield
         return
     members = queue_staff()
-    caller = (queue_caller("", reference, reference, "", members=members)
-              if isinstance(members, staff.StaffSnapshot) else QueueCaller("", reference, ""))
+    member = (members.by_member_reference(reference) or members.by_path(reference) or unique_staff_unit(reference, members)
+              if isinstance(members, staff.StaffSnapshot) else None)
+    caller = queue_caller("", member.id, reference, "", members=members) if member else QueueCaller("", reference, "")
     names = {"CLAUDE_SESSION_NAME": caller.name}
-    if caller.unit and not os.environ.get(BUILDLOG_UNIT):
-        names[BUILDLOG_UNIT] = caller.unit
+    unit = os.environ.get(BUILDLOG_UNIT, "")
+    if member is not None and not os.environ.get(BUILDLOG_SHOWRUNNER) and (not unit or unit == caller.unit):
+        if caller.unit and not unit:
+            names[BUILDLOG_UNIT] = caller.unit
+        names[BUILDLOG_SHOWRUNNER] = caller.showrunner
+    with scoped_owner_environment(names):
+        yield
+
+
+@contextmanager
+def scoped_owner_environment(names: Mapping[str, str]) -> Generator[None]:
+    """Set owner variables for a command and restore their previous values."""
     previous = {name: os.environ.get(name) for name in names}
     os.environ.update(names)
     try:
@@ -2181,16 +2269,19 @@ def default_owner(reference: str) -> Generator[None]:
 
 def waiter_identity(step: str, worktree: str, owner: QueueCaller | OwnerNotGiven) -> WaiterIdentity:
     """The stored parts of a request: who started it, and the step that says what it does."""
-    caller = owner if isinstance(owner, QueueCaller) else QueueCaller("", owner.program, owner.unit)
+    caller = owner if isinstance(owner, QueueCaller) else QueueCaller("", owner.program, owner.unit, owner.showrunner)
     identity: WaiterIdentity = {"session_id": caller.session_id, "session_name": caller.name,
         "step": step, "folder": os.getcwd() if worktree else ""}
     if caller.unit:
         identity["unit"] = caller.unit
+    if caller.showrunner:
+        identity["showrunner"] = caller.showrunner
     return identity
 
 
 class WaiterIdentity(TypedDict):
     unit: NotRequired[str]
+    showrunner: NotRequired[str]
     session_id: str
     session_name: str
     step: str

@@ -479,6 +479,20 @@ class SnapshotCodecTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _ = codec.parse_snapshot_value(value, schema)
 
+    def test_showrunner_is_optional_in_the_wire_and_the_current_reader_keeps_it(self) -> None:
+        identity = wire.Identity("session", "impl2", "build", "/worktree", "handler")
+        older = cast(dict[str, object], codec.snapshot_value(identity))
+        self.assertNotIn("showrunner", older)
+        self.assertNotIn("showrunner_explicit", older)
+        self.assertNotIn("owner_worktree", older)
+        self.assertNotIn("owner_staff_id", older)
+        self.assertNotIn("owner_unit", older)
+        self.assertEqual(codec.parse_snapshot_value(older, wire.Identity), identity)
+        saved = replace(identity, showrunner="builds")
+        sent = replace(saved, showrunner_explicit=True, owner_worktree="/private/handler", owner_staff_id="owner-id")
+        for current in (saved, replace(sent, owner_unit=""), replace(sent, owner_unit="handler")):
+            self.assertEqual(codec.parse_snapshot_value(codec.snapshot_value(current), wire.Identity), current)
+
     def test_nested_union_records_keep_tags_and_optional_fields(self) -> None:
         for record in (Ready(3), Unavailable("not read")):
             raw = {"state": "waiting", "value": codec.snapshot_value(record)}

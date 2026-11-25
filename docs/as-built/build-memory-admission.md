@@ -1174,11 +1174,46 @@ These callers always give an owner, also under systemd or with no session:
 `verify.sh` and the cargo wrapper give no owner variable of their own.
 Their requests take the owner from the caller variables, the process family, or the worktree owner record.
 `default_owner(reference)` sets `CLAUDE_SESSION_NAME` to the staff name of the reference, or else to the reference.
-When the reference is a staff unit or a worker of a unit, it also sets `BUILDLOG_UNIT` to that unit if `BUILDLOG_UNIT` is empty.
-It never sets `BUILDLOG_OWNER_STAFF_ID`. `hold_enforcer.restart_entry` reads that variable for a run with no session.
+It sets missing `BUILDLOG_UNIT` and `BUILDLOG_SHOWRUNNER` values from the same staff row when they agree with the existing owner.
+A worker who reports directly to a showrunner can have an empty `BUILDLOG_UNIT`.
+The default owner does not set `BUILDLOG_OWNER_STAFF_ID`. `hold_enforcer.restart_entry` reads that variable for a run with no session.
 A hold that stops the run sends a restart notice to that staff member when the hold ends.
 The default owner did not start the run, so it must not get that notice.
-It does nothing when an owner variable is already set, and it puts back the earlier values at the end.
+`default_owner` leaves existing caller variables in place and restores the environment when it ends.
+The checkpoint gate uses an inherited showrunner when `BUILDLOG_UNIT` equals `--unit`.
+Otherwise it uses the checkpoint production or the staff evidence for the unit.
+The bump gate uses the checkpoint owner staff ID as its production evidence.
+These gates restore both variables after the tests.
+`owner_environment()` includes both variables when it passes the caller to a detached process.
+
+The client keeps the base values for older services.
+It sends the fixed staff ID from the environment, the script state folder, or the checkout record.
+The service tries the fixed staff ID before the caller session ID.
+The client sends the explicit unit and showrunner in separate fields.
+It marks the showrunner as explicit on the wire.
+The admission service uses its current staff snapshot to resolve the owner.
+It uses the first available showrunner from this evidence:
+
+1. The explicit `BUILDLOG_SHOWRUNNER` with a `BUILDLOG_UNIT` that matches the submitted unit.
+   A unitless submission can specify a showrunner with an empty unit.
+2. The caller's staff row with the same unit.
+3. The deepest staff worktree with the same unit that contains the build worktree on its machine.
+4. A staff unit with a unique name that matches the submitted unit.
+
+The client sends the absolute checkout path as owner evidence.
+Cargo profiles keep the checkout basename for estimates, history, queue keys, and Limits attribution.
+The service uses the caller's absolute folder when the request has no absolute checkout path.
+If the unit has no showrunner evidence, admission saves the unit alone.
+The service logs this warning once per episode while it runs, including when a client resubmits after a disconnect.
+If a disconnect removes the saved owner, the service uses the evidence from the new submission.
+Admission keeps the first saved showrunner and its unit, including an empty unit.
+A saved unit with an empty showrunner accepts the first explicit showrunner on a later request for that same unit.
+Reload keeps both fields. Between-step holds carry the saved pair.
+
+The Builds page uses the saved pair when a showrunner exists, even when the unit matches a CI runner name.
+Rows with an empty saved showrunner use the original staff, CI, and Mac claim lookups.
+A matching native Mac placement can still supply the legacy row title.
+
 `snapshot_codec.wait_line_name` names a waiting step for the client wait line, the service head label, and the Builds page "behind" text.
 `owner_name`, `row_what` and `wait_line_name` are in `snapshot_codec`, because the admission client loads it at start and the AWS guest ships it.
 It takes the owner from `owner_name`, with the staff labels when the caller has them, so a wait line and a row show the same owner.

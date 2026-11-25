@@ -16,6 +16,7 @@
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
+// Use --handler-tip after the output folder to check and capture the handler tooltip.
 // Use --standing-orders as the third argument for nate's standing orders on real-shape rows; a fourth argument names a rendered page to check.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
@@ -66,8 +67,9 @@ const buildToolsProof = previousPage === '--build-tools';
 const queueDragProof = previousPage === '--queue-drag';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const handlerTipProof = previousPage === '--handler-tip';
 const standingProof = previousPage === '--standing-orders';
-const focusedProof = verifyCallProof || buildToolsProof || queueDragProof || queueRowsProof || guestTipProof || standingProof;
+const focusedProof = verifyCallProof || buildToolsProof || queueDragProof || queueRowsProof || guestTipProof || handlerTipProof || standingProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -206,6 +208,37 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       for (const machine of machines)
         assert.match(row.hover, word(machine), `Orders 3 and 5: the hover of ${where} does not name ${machine}.`);
     }
+  }
+}
+
+async function checkHandlerTooltip(navigate, evaluate, call, shotPath) {
+  await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
+  await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+  await navigate('memory_live.html');
+  const point = await evaluate(`(() => {
+    const key = latest.walk.find(row => row.pid === 61670).key;
+    const cell = document.querySelector('tr[data-tip="row:' + CSS.escape(key) + '"] .step');
+    cell.scrollIntoView({block:'center', inline:'nearest'});
+    const box = cell.getBoundingClientRect();
+    return {x:box.left+box.width/2, y:box.top+box.height/2};
+  })()`);
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+  const tip = await evaluate(`(() => {
+    const tip = document.querySelector('#tip.on > .tip');
+    const box = tip.getBoundingClientRect();
+    return {text:tip.innerText, title:tip.querySelector('dt').textContent, width:innerWidth,
+      dark:matchMedia('(prefers-color-scheme: dark)').matches && getComputedStyle(document.documentElement).colorScheme === 'dark',
+      fields:[...tip.querySelectorAll('dt')].map(label => [label.textContent, label.nextElementSibling?.textContent]),
+      clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
+  })()`);
+  assert.deepEqual([tip.dark, tip.width], [true, 1440]);
+  assert.equal(tip.title, 'handler · Phase 56c pass 2 stage CPU');
+  assert.deepEqual(tip.fields.filter(([label]) => ['Showrunner', 'Caller', 'Worker'].includes(label)),
+    [['Showrunner','cargo-liner'], ['Caller','impl2']]);
+  assert.doesNotMatch(tip.text, /unregistered session/);
+  if (shotPath) {
+    const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:tip.clip});
+    await writeFile(shotPath, Buffer.from(shot.data,'base64'));
   }
 }
 
@@ -1128,18 +1161,26 @@ try {
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});
         }
-        if (standingProof || !focusedProof) {
+        if (standingProof || handlerTipProof || !focusedProof) {
           const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
-          servedReading = {...structuredClone(readings.good), staff_names:real.staff_names, walk:real.walk, waiters:real.waiters,
+          const handler = readings.handler_mac;
+          const handlerRow = handler.walk.find(row => row.kind === 'mac-build' && row.pid === 61670);
+          assert.ok(handlerRow, 'The feed did not publish the handler Mac build.');
+          servedReading = {...structuredClone(readings.good), staff_names:{...real.staff_names, ...handler.staff_names},
+            walk:[...real.walk, handlerRow], waiters:real.waiters,
             queued_priority_units:real.queued_priority_units, move_revision:real.move_revision};
           servedReading.ram = {...servedReading.ram, build_tools_bytes:real.build_tools_bytes};
           // The queue-move stub gives the page a token, so the reorder handles draw.
           queueFixture = servedReading;
-          await checkStandingOrders(navigate, evaluate, call, standingProof && beforePage ? 'before.html' : 'memory_live.html',
-            standingProof ? folder : '');
+          if (!handlerTipProof) {
+            await checkStandingOrders(navigate, evaluate, call, standingProof && beforePage ? 'before.html' : 'memory_live.html',
+              standingProof ? folder : '');
+          }
           queueFixture = null;
-          if (standingProof) {
-            console.log(JSON.stringify({pass:true}));
+          const handlerShot = handlerTipProof ? join(folder, 'handler-tooltip-dark.png') : undefined;
+          if (handlerTipProof || !focusedProof) await checkHandlerTooltip(navigate, evaluate, call, handlerShot);
+          if (standingProof || handlerTipProof) {
+            console.log(JSON.stringify({pass:true,shot:handlerShot}));
             break browserProof;
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});

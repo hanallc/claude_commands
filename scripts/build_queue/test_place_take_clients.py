@@ -21,9 +21,11 @@ from scripts.build_queue.test_placement import local_candidate, placement_reques
 from scripts.lib import build_folders
 from scripts.lib.build_slots import SlotQueuePosition
 from scripts.message.session_send_test_support import forbid_real_sender
+from scripts.production import staff
 
 UNIT_LINE = "Replaced: a newer run of queue took the place of this run."
 NO_UNIT_LINE = "Replaced: a newer run of this unit took the place of this run."
+HANDLER_LINE = "Replaced: a newer run of handler took the place of this run."
 OTHER_REASON = "fixture refusal"
 
 
@@ -39,24 +41,23 @@ def answer_with(fixture: AdmissionFixture, *exchanges: Exchange) -> None:
     _ = fixture.enter_context(mock.patch.object(client, "DefaultSelector", side_effect=transport.selector))
 
 
-def queue_request(fixture: AdmissionFixture) -> wire.AdmitRequest:
-    request = fixture.request()
-    return replace(request, identity=replace(request.identity, unit="queue"))
-
-
 class ReplacedClientTests(unittest.TestCase):
     def test_verify_client_prints_the_replaced_line_once_and_exits_with_its_refusal_status(self) -> None:
+        caller = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.StaffRoot(),
+                                current_session=staff.StaffId("handler-session"))
         for reason, shown, gate_reason in (
-                (REPLACED_REASON, UNIT_LINE, f"'{UNIT_LINE}'"),
+                (REPLACED_REASON, HANDLER_LINE, f"'{HANDLER_LINE}'"),
                 (OTHER_REASON, f"memory admission check failed ({OTHER_REASON}); step refused", "''")):
             with self.subTest(reason=reason), AdmissionFixture() as fixture:
-                request = queue_request(fixture)
+                owner = fixture.proc.spawn()
                 shell_state = fixture.root / "grant.sh"
                 answer_with(fixture, Exchange(reply_bytes(wire.Refused(reason))))
-                with mock.patch.object(client, "step_request", return_value=request), \
-                     mock.patch.object(records, "process_start_time", return_value=request.owner.start_time), \
-                     redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
-                    status = queue_place.main(["admit", "--pid", str(request.owner.pid),
+                with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((caller,))),
+                      mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session,
+                                                   "BUILDLOG_UNIT": "", "BUILDLOG_SHOWRUNNER": ""}),
+                      mock.patch.object(records, "process_start_time", return_value=owner.start_time),
+                      redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+                    status = queue_place.main(["admit", "--pid", str(owner.pid),
                                                "--shell-state", str(shell_state), "--", "cargo", "check"])
                 self.assertEqual(status, 2)
                 self.assertEqual(errors.getvalue(), shown + "\n")
@@ -64,6 +65,26 @@ class ReplacedClientTests(unittest.TestCase):
                 self.assertIn("BUILDLOG_MEM_OUTCOME=Refused", shell_state.read_text())
                 # The gate records this line as the reason the step did not run.
                 self.assertIn(f"BUILDLOG_MEM_REPLACED={gate_reason}\n", shell_state.read_text())
+
+    def test_placement_replacement_uses_the_unit_of_the_caller(self) -> None:
+        unit = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.StaffRoot(),
+                              current_session=staff.StaffId("handler-session"))
+        caller = staff.StaffRow(staff.StaffId("impl2"), "worker", "impl2", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("worker-session"))
+        with (AdmissionFixture() as fixture,
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, caller)))):
+            seed = fixture.request()
+            answer_with(fixture, Exchange(reply_bytes(wire.Refused(REPLACED_REASON))))
+            with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "BUILDLOG_UNIT": "",
+                                               "BUILDLOG_SHOWRUNNER": ""}),
+                  mock.patch.object(records, "queue_staff", return_value=staff.StaffSnapshot(()))):
+                local = client.step_request(list(seed.argv), seed.cwd, seed.owner, seed.since, seed.sidecar,
+                                            seed.episode, seed.profile)
+            self.assertEqual(local.identity.unit, "")
+            placed = replace(placement_request(fixture), identity=local.identity)
+            with self.assertRaises(client.RunReplaced) as refused:
+                _ = client.request_placement(placed)
+            self.assertEqual(refused.exception.reason, HANDLER_LINE)
 
     def test_gate_copy_client_refuses_with_the_replaced_line_and_makes_no_copy(self) -> None:
         for reason, shown, printed in ((REPLACED_REASON, UNIT_LINE, ""), (OTHER_REASON, OTHER_REASON, OTHER_REASON + "\n")):
@@ -113,16 +134,22 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), output_text)
 
     def test_step_job_client_refuses_with_the_replaced_line_not_the_failure_text(self) -> None:
-        for reason, shown, printed in ((REPLACED_REASON, UNIT_LINE, ""),
+        caller = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.StaffRoot(),
+                                current_session=staff.StaffId("handler-session"))
+        for reason, shown, printed in ((REPLACED_REASON, HANDLER_LINE, ""),
                                        (OTHER_REASON, OTHER_REASON,
                                         f"memory admission check failed ({OTHER_REASON}); step refused\n")):
             with self.subTest(reason=reason), AdmissionFixture() as fixture:
-                request = queue_request(fixture)
-                configuration = replace(records.read_memory_config(), program_first_peaks={"gate": GIB})
+                request = fixture.request()
+                configuration = records.read_memory_config()
+                configuration = replace(configuration, program_first_peaks={**configuration.program_first_peaks, "gate": GIB})
                 answer_with(fixture, Exchange(reply_bytes(wire.Refused(reason))))
-                with mock.patch.object(client, "step_request", return_value=request), \
-                     mock.patch.object(records, "read_memory_config", return_value=configuration), \
-                     redirect_stderr(io.StringIO()) as errors:
+                with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session,
+                                                   "BUILDLOG_UNIT": "", "BUILDLOG_SHOWRUNNER": ""}),
+                      mock.patch.object(records, "queue_staff", side_effect=(
+                          staff.StaffSnapshot(()), staff.StaffSnapshot((caller,)))),
+                      mock.patch.object(records, "read_memory_config", return_value=configuration),
+                      redirect_stderr(io.StringIO()) as errors):
                     with self.assertRaises(first_step.FirstStepRefused) as refused:
                         _ = first_step._program_grant(  # pyright: ignore[reportPrivateUsage]
                             ["python3", "gate.py", "--tests-only"], fixture.root, request.owner,

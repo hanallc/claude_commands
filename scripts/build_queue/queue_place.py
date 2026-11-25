@@ -729,12 +729,12 @@ def shell_wait(args: ShellArguments) -> int:
         since = args.since or admission_client.CLOCK.now()
         run = admission_client.parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
-        unit = ""
+        caller: str | wire.Identity = ""
 
         def refresh() -> wire.AdmitRequest:
-            nonlocal unit
+            nonlocal caller
             request = admission_client.step_request(step_argv, os.getcwd(), owner, since, args.sidecar, episode, run=run)
-            unit = request.identity.unit
+            caller = request.identity
             return request
 
         def refresh_launch() -> wire.LaunchRequest:
@@ -751,7 +751,7 @@ def shell_wait(args: ShellArguments) -> int:
             return 75
         if isinstance(grant, wire.Refused):
             output.deadline_reached = launching and grant.reason == admission_client.LAUNCH_WAIT_LIMIT_REASON
-            if (line := admission_client.replaced_line(grant.reason, unit)) is not None:
+            if (line := admission_client.replaced_line(grant.reason, caller)) is not None:
                 replaced = line
                 print(line, file=sys.stderr)
             return 2

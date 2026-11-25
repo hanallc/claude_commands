@@ -50,7 +50,7 @@ from scripts.buildlog import record as buildlog_record
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, copy_record, scratch
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
@@ -4771,6 +4771,59 @@ class CloudAdmissionTests(unittest.TestCase):
         return [row.owner for row in reading.cloud if isinstance(row.wait, wire.CloudSlotWait)
                 and isinstance(row.wait.state, status_wire.WaitingForCloudSlot)]
 
+    def test_aws_retry_keeps_the_first_queued_owner_in_views_and_reservations(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1)
+            blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            request = self.cloud_request(fixture)
+            request = replace(request, identity=replace(request.identity, unit="release", showrunner="builds",
+                                                        showrunner_explicit=True))
+            _ = fixture.server.handle_request(request)
+            retry = replace(request, identity=replace(request.identity, unit="tools", showrunner="infra"))
+            _ = fixture.server.handle_request(retry)
+            waiting = fixture.server.waiters[request.episode]
+            with mock.patch.object(waiting, "request", retry):
+                _ = fixture.run_pass()
+                reading = self.reading(fixture)
+            assert isinstance(reading, wire.CloudQueueRead)
+            row, = [row for row in reading.cloud if row.owner == request.owner]
+            self.assertEqual((row.identity.unit, row.identity.showrunner), ("release", "builds"))
+            saved = fixture.server.waiters[request.episode].row
+            self.assertEqual((saved.get("unit"), saved.get("showrunner")), ("release", "builds"))
+            fixture.release(blocker)
+            _ = fixture.run_pass()
+            saved = fixture.server.reservations[request.episode].queue_waiter
+            self.assertEqual((saved.get("unit"), saved.get("showrunner")), ("release", "builds"))
+            reading = self.reading(fixture)
+            assert isinstance(reading, wire.CloudQueueRead)
+            row, = [row for row in reading.cloud if row.owner == request.owner]
+            self.assertEqual((row.identity.unit, row.identity.showrunner), ("release", "builds"))
+
+    def test_aws_wait_view_uses_the_saved_pair_for_a_same_named_unit(self) -> None:
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        release = staff.StaffRow(staff.StaffId("release-a"), "unit", "release", staff.ReportsTo(builds.id),
+                                 current_session=staff.StaffId("release-a-session"))
+        other = replace(release, id=staff.StaffId("release-b"), parent=staff.ReportsTo(infra.id),
+                        current_session=staff.StaffId("release-b-session"))
+        members = staff.StaffSnapshot((builds, infra, release, other))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot", return_value=members):
+            fixture.configure(cloud_gate_slots=1)
+            _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            request = self.cloud_request(fixture)
+            request = replace(request, identity=replace(request.identity, session_id=release.current_session))
+            _ = fixture.server.handle_request(request)
+            waiting = fixture.server.waiters[request.episode]
+            retry = replace(request, identity=replace(request.identity, session_id=other.current_session,
+                                                      unit=other.name, showrunner=infra.name))
+            with mock.patch.object(waiting, "request", retry):
+                _ = fixture.run_pass()
+                reading = self.reading(fixture)
+            assert isinstance(reading, wire.CloudQueueRead)
+            row, = [row for row in reading.cloud if row.owner == request.owner]
+            self.assertEqual((row.identity.unit, row.identity.showrunner), ("release", "builds"))
+
     def test_cloud_grants_a_later_ranked_unit_before_an_earlier_unranked_unit(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(cloud_gate_slots=1)
@@ -5492,12 +5545,14 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_release_records_ended_step_identity(self) -> None:
         with AdmissionFixture() as fixture:
-            member = staff.StaffRow(staff.StaffId("fixed-director"), "unit", "startup", staff.StaffRoot(),
+            runner = staff.StaffRow(staff.StaffId("fixed-showrunner"), "showrunner", "builds", staff.StaffRoot(),
+                                    current_session=staff.StaffId("showrunner-session"))
+            member = staff.StaffRow(staff.StaffId("fixed-director"), "unit", "startup", staff.ReportsTo(runner.id),
                                     current_session=staff.StaffId("old-session"))
             first = fixture.request(run=fixture.run_owner(), step="nextest")
             first = replace(first, argv=("cargo", "nextest", "run", "-E", "package(hana)"),
                             identity=replace(first.identity, session_id=member.current_session))
-            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))):
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((runner, member))):
                 grant = only_admitted(fixture.server.handle_request(first))
             fixture.restart()
             fixture.release(grant)
@@ -5505,7 +5560,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(cast(dict[str, object], codec.snapshot_value(slot)).get("identity"),
                              {"kind": "EndedStepFacts", "step": "nextest", "package": "hana",
                               "project": "fixture", "folder": str(fixture.root), "staff_id": "fixed-director",
-                              "caller_name": "fixture"})
+                              "caller_name": "fixture", "unit": "startup", "showrunner": "builds"})
             _ = fixture.run_pass()
             saved = queue_snapshot.read_queue_snapshot(fixture.state_dir)
             assert isinstance(saved, queue_snapshot.QueueSnapshot)
@@ -6284,6 +6339,545 @@ class ServiceTests(unittest.TestCase):
             read_staff.assert_called_once_with()
             self.assertEqual([record.queue_waiter.get("session_name") for record in fixture.server.reservations.values()],
                              ["fixture unit", "fixture unit"])
+
+    def test_submit_records_the_callers_showrunner_in_placement_and_reservation(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("runner-session"))
+        unit = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("unit-session"))
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl2", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("worker-session"))
+        members = staff.StaffSnapshot((runner, unit, worker))
+        with AdmissionFixture() as fixture:
+            seed = fixture.request(need=GIB)
+            remote = placement_request(fixture)
+            empty_staff = staff.StaffSnapshot(())
+            with mock.patch.object(staff, "local_snapshot", return_value=empty_staff), mock.patch.dict(os.environ, {
+                "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": worker.current_session,
+                "CLAUDE_SESSION_NAME": "", "CLAUDE_SESSION_FOLDER": "", "BUILDLOG_UNIT": "", "BUILDLOG_SHOWRUNNER": "",
+            }):
+                local = client.step_request(list(seed.argv), seed.cwd, seed.owner, seed.since, seed.sidecar,
+                                            seed.episode, seed.profile)
+            self.assertEqual((local.identity.session_id, local.identity.unit, local.identity.showrunner),
+                             (worker.current_session, "", ""))
+            remote = replace(remote, identity=local.identity)
+            with mock.patch.object(staff, "local_snapshot", return_value=members):
+                _ = only_admitted(fixture.connect(local).replies())
+                _ = fixture.server.handle_request(wire.parse_request(wire.encode_request(remote)))
+            with mock.patch.object(staff, "local_snapshot", return_value=empty_staff):
+                fixture.restart()
+                view, = fixture.connect(wire.ViewRequest()).replies()
+            persisted = service.read_state(fixture.state_dir)
+            self.assertEqual(persisted.reservations[local.episode].queue_waiter.get("showrunner"), "builds")
+            self.assertEqual(persisted.placement_requests[remote.episode].identity.showrunner, "builds")
+            assert isinstance(view, wire.ViewReply)
+            running, = [step for step in view.reading.view.running if step.pid == local.owner.pid]
+            self.assertEqual((running.session_name, running.unit, running.showrunner), ("impl2", "handler", "builds"))
+            waiting, = [step for step in view.reading.view.waiting if step.pid == remote.owner.pid]
+            self.assertEqual((waiting.session_name, waiting.unit, waiting.showrunner), ("impl2", "handler", "builds"))
+
+    def test_legacy_placement_reload_does_not_record_the_current_showrunner(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        runner = staff.StaffRow(staff.StaffId("infra"), "showrunner", "infra", staff.StaffRoot(),
+                                current_session=staff.StaffId("runner-session"))
+        unit = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("unit-session"))
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            request = replace(request, identity=replace(request.identity, session_id=unit.current_session, unit="handler"))
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
+                _ = fixture.server.handle_request(request)
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((runner, unit))):
+                fixture.restart()
+                saved = service.read_state(fixture.state_dir).placement_requests[request.episode]
+                self.assertEqual(saved.identity.showrunner, "")
+                _ = fixture.server.handle_request(request)
+                saved = service.read_state(fixture.state_dir).placement_requests[request.episode]
+                self.assertEqual(saved.identity.showrunner, "")
+                wrong_unit = replace(request, identity=replace(request.identity, unit="tools", showrunner="infra",
+                                                               showrunner_explicit=True))
+                _ = fixture.server.handle_request(wrong_unit)
+                saved = service.read_state(fixture.state_dir).placement_requests[request.episode]
+                self.assertEqual((saved.identity.unit, saved.identity.showrunner), ("handler", ""))
+                retry = replace(request, identity=replace(request.identity, showrunner="builds", showrunner_explicit=True))
+                _ = fixture.server.handle_request(retry)
+                changed = replace(retry, identity=replace(retry.identity, unit="tools", showrunner="infra"))
+                _ = fixture.server.handle_request(changed)
+            saved = service.read_state(fixture.state_dir).placement_requests[request.episode]
+            self.assertEqual((saved.identity.unit, saved.identity.showrunner), ("handler", "builds"))
+
+    def test_submission_uses_the_matching_worktree_under_a_different_nested_owner(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        with AdmissionFixture() as fixture:
+            source = fixture.root / "source"
+            nested = source / "infra" / "tools"
+            unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                current_session=staff.StaffId("handler-a-session"),
+                worktree=staff.PresentWorktree(fixture.server.host, source))
+            other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                current_session=staff.StaffId("handler-b-session"), worktree=staff.PresentWorktree("other-host", source))
+            tools = replace(other, id=staff.StaffId("tools"), name="tools", current_session=staff.StaffId("tools-session"),
+                worktree=staff.WorktreeUnfilled())
+            caller = staff.StaffRow(staff.StaffId("caller"), "worker", "caller", staff.ReportsTo(tools.id),
+                current_session=staff.StaffId("caller-session"),
+                worktree=staff.PresentWorktree(fixture.server.host, nested))
+            members = staff.StaffSnapshot((builds, infra, unit, other, tools, caller))
+            fixture.free(0)
+            fixture.hold_starts()
+            inner = replace(other, worktree=staff.PresentWorktree(fixture.server.host, nested.parent))
+            both_match = staff.StaffSnapshot((builds, infra, unit, inner, tools, caller))
+            environment = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": caller.current_session,
+                           records.BUILDLOG_UNIT: unit.name, records.BUILDLOG_SHOWRUNNER: ""}
+            for snapshot, showrunner in ((members, "builds"), (both_match, "infra")):
+                with (self.subTest(showrunner=showrunner), mock.patch.dict(os.environ, environment),
+                      mock.patch.object(client, "CLOCK", fixture.clock)):
+                    seed = fixture.request()
+                    profile = replace(seed.profile, worktree=str(nested / "crate"))
+                    with mock.patch.object(staff, "local_snapshot", return_value=snapshot):
+                        local = client.step_request(list(seed.argv), seed.cwd, seed.owner, seed.since, seed.sidecar,
+                                                    seed.episode, profile)
+                        self.assertEqual(local.identity.showrunner, "")
+                        placed = replace(placement_request(fixture), profile=local.profile, identity=local.identity)
+                        with redirect_stderr(io.StringIO()) as journal:
+                            _ = fixture.connect(local).replies()
+                            _ = fixture.connect(placed).replies()
+                    saved = service.read_state(fixture.state_dir)
+                    row = fixture.server.waiters[local.episode].row
+                    self.assertEqual((row.get("unit"), row.get("showrunner")), ("handler", showrunner))
+                    placement_identity = saved.placement_requests[placed.episode].identity
+                    self.assertEqual((placement_identity.unit, placement_identity.showrunner), ("handler", showrunner))
+                    self.assertNotIn("warning: no showrunner", journal.getvalue())
+
+    def test_cargo_submission_uses_the_build_worktree_before_the_callers_folder(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        with AdmissionFixture() as fixture:
+            checkout = fixture.root / "builds" / "handler"
+            current = fixture.root / "infra" / "handler"
+            checkout.mkdir(parents=True)
+            current.mkdir(parents=True)
+            _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=5)
+            manifest = checkout / "Cargo.toml"
+            _ = manifest.write_text("[package]\nname = 'handler'\nversion = '0.1.0'\n")
+            unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                current_session=staff.StaffId("handler-a-session"),
+                worktree=staff.PresentWorktree(fixture.server.host, checkout))
+            other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                current_session=staff.StaffId("handler-b-session"), worktree=staff.PresentWorktree(fixture.server.host, current))
+            members = staff.StaffSnapshot((builds, infra, unit, other))
+            fixture.free(0)
+            fixture.hold_starts()
+            seed = fixture.request()
+            argv = ["cargo", "nextest", "run", "--manifest-path", str(manifest)]
+            with (mock.patch.dict(os.environ, {
+                    "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "caller-session", "CLAUDE_SESSION_NAME": "caller",
+                    records.BUILDLOG_UNIT: unit.name, records.BUILDLOG_SHOWRUNNER: "",
+                  }), mock.patch.object(os, "getcwd", return_value=str(current)),
+                  mock.patch.object(staff, "local_snapshot", return_value=members)):
+                local = client.step_request(argv, str(current), seed.owner, seed.since, seed.sidecar, seed.episode)
+                self.assertEqual((local.identity.folder, local.identity.owner_worktree, local.profile.worktree),
+                                 (str(current), str(checkout), checkout.name))
+                placed = replace(placement_request(fixture), profile=local.profile, identity=local.identity)
+                legacy_identity = replace(local.identity, owner_worktree="", owner_unit=None, folder=str(checkout))
+                legacy_local = replace(fixture.request(), profile=local.profile, identity=legacy_identity)
+                legacy_placed = replace(placement_request(fixture), profile=local.profile, identity=legacy_identity)
+                for request in (local, placed, legacy_local, legacy_placed):
+                    _ = fixture.connect(request).replies()
+                shutil.rmtree(checkout / ".git")
+                step_estimator.clear_git_identity_cache()
+                manifest_seed = fixture.request()
+                manifest_request = client.step_request(argv, str(current), manifest_seed.owner, manifest_seed.since,
+                    manifest_seed.sidecar, manifest_seed.episode)
+                self.assertEqual((manifest_request.identity.owner_worktree, manifest_request.profile.worktree),
+                                 (str(checkout), checkout.name))
+                _ = fixture.connect(manifest_request).replies()
+            for admission in (local, legacy_local, manifest_request):
+                local_owner = fixture.server.waiters[admission.episode].row
+                self.assertEqual((local_owner.get("unit"), local_owner.get("showrunner")), ("handler", "builds"))
+            saved = service.read_state(fixture.state_dir).placement_requests
+            for placement_step in (placed, legacy_placed):
+                identity = saved[placement_step.episode].identity
+                self.assertEqual((identity.unit, identity.showrunner), ("handler", "builds"))
+
+    def test_cargo_submission_uses_current_service_staff_and_marks_explicit_owner(self) -> None:
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        with AdmissionFixture() as fixture:
+            checkout = fixture.root / "source"
+            _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=5)
+            manifest = checkout / "Cargo.toml"
+            _ = manifest.write_text("[package]\nname = 'handler'\nversion = '0.1.0'\n")
+            unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                current_session=staff.StaffId("handler-a-session"),
+                worktree=staff.PresentWorktree(fixture.server.host, checkout))
+            other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                current_session=staff.StaffId("handler-b-session"), worktree=staff.WorktreeUnfilled())
+            caller = replace(other, id=staff.StaffId("tools"), name="tools", current_session=staff.StaffId("tools-session"))
+            stale = staff.StaffSnapshot((infra, other, caller))
+            current = staff.StaffSnapshot((builds, infra, unit, other, caller))
+            fixture.free(0)
+            fixture.hold_starts()
+            for exported, unmarked, saved in (("", "", "builds"), ("", "infra", "builds"), ("infra", "", "infra")):
+                with self.subTest(exported=exported, unmarked=unmarked):
+                    seed = fixture.request()
+                    with (mock.patch.object(staff, "local_snapshot", return_value=stale),
+                          mock.patch.object(client, "CLOCK", fixture.clock),
+                          mock.patch.dict(os.environ, {
+                              "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": caller.current_session,
+                              records.BUILDLOG_UNIT: unit.name, records.BUILDLOG_SHOWRUNNER: exported,
+                          })):
+                        argv = ["cargo", "nextest", "run", "--manifest-path", str(manifest)]
+                        request = client.step_request(argv, seed.cwd, seed.owner, seed.since, seed.sidecar,
+                            seed.episode, replace(seed.profile, worktree=checkout.name))
+                    self.assertEqual((request.profile.worktree, request.identity.owner_worktree),
+                                     (checkout.name, str(checkout)))
+                    self.assertEqual((request.identity.session_id, request.identity.showrunner,
+                                      request.identity.showrunner_explicit), (caller.current_session, exported, bool(exported)))
+                    if unmarked:
+                        request = replace(request, identity=replace(request.identity, showrunner=unmarked))
+                    with mock.patch.object(staff, "local_snapshot", return_value=current):
+                        _ = fixture.connect(request).replies()
+                    row = fixture.server.waiters[request.episode].row
+                    self.assertEqual((row.get("unit"), row.get("showrunner")), ("handler", saved))
+
+    def test_fixed_staff_id_resolves_with_current_service_staff(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        unit = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId("handler-session"))
+        caller = staff.StaffRow(staff.StaffId("impl2"), "worker", "impl2", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("current-session"))
+        old_session = staff.StaffId("old-session")
+        stale = staff.StaffSnapshot((builds, unit, replace(caller, current_session=old_session)))
+        other = replace(unit, id=staff.StaffId("tools"), name="tools", current_session=staff.StaffId("tools-session"))
+        current = staff.StaffSnapshot((builds, unit, caller, other))
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for client_staff, session, base_session, base_unit in (
+                (stale, "", old_session, "handler"),
+                (staff.StaffSnapshot(()), old_session, old_session, ""),
+                (current, other.current_session, other.current_session, "tools"),
+            ):
+                with self.subTest(session=session, base_unit=base_unit):
+                    seed = fixture.request()
+                    with (mock.patch.object(staff, "local_snapshot", return_value=client_staff),
+                          mock.patch.dict(os.environ, {
+                              "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session, "CLAUDE_SESSION_NAME": "",
+                              "CLAUDE_SESSION_FOLDER": "", "BUILDLOG_OWNER_STAFF_ID": caller.id,
+                              "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "", "PLAN_DELEGATE_BOARD_DIR": "",
+                              "PLAN_DELEGATE_SESSION_DIR": "",
+                              records.BUILDLOG_UNIT: "", records.BUILDLOG_SHOWRUNNER: "",
+                          })):
+                        local = client.step_request(list(seed.argv), seed.cwd, seed.owner, seed.since, seed.sidecar,
+                                                    seed.episode, seed.profile)
+                    self.assertEqual((local.identity.session_id, local.identity.owner_staff_id, local.identity.unit,
+                                      local.identity.owner_unit), (base_session, caller.id, base_unit, ""))
+                    placed = replace(placement_request(fixture, session=OwningSession(old_session)),
+                                     identity=local.identity)
+                    with mock.patch.object(staff, "local_snapshot", return_value=current):
+                        _ = fixture.connect(local).replies()
+                        _ = fixture.connect(placed).replies()
+                    row = fixture.server.waiters[local.episode].row
+                    self.assertEqual((row.get("session_id"), row.get("session_name"), row.get("unit"), row.get("showrunner")),
+                                     (caller.current_session, caller.name, "handler", "builds"))
+                    identity = service.read_state(fixture.state_dir).placement_requests[placed.episode].identity
+                    self.assertEqual((identity.session_id, identity.name, identity.unit, identity.showrunner),
+                                     (caller.current_session, caller.name, "handler", "builds"))
+
+    def test_checkout_and_state_root_submissions_keep_the_fixed_staff_id(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        unit = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId("handler-session"))
+        caller = staff.StaffRow(staff.StaffId("fixed-impl2"), "worker", "impl2", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("impl2-session"))
+        old_session = staff.StaffId("expired-session")
+        current = staff.StaffSnapshot((builds, unit, caller))
+        stale = staff.StaffSnapshot((builds, unit, replace(caller, current_session=old_session)))
+        with AdmissionFixture() as fixture:
+            checkout = fixture.root / "handler"
+            _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=5)
+            state = fixture.root / "showrunner"
+            fixture.free(0)
+            fixture.hold_starts()
+            pid = os.getpid()
+            proc = fixture.proc.path
+            write_process(proc, pid, parent=0)
+            registered = copy_record.Registered("run:handler", {"owner_unit": caller.id})
+            for script, members, base_session, worktree in (
+                (Path("/service/run.sh"), stale, old_session, str(checkout)),
+                (Path("/service/run.sh"), stale, old_session, checkout.name),
+                (state / caller.id / "run.sh", stale, old_session, str(checkout)),
+                (state / caller.id / "run.sh", staff.StaffSnapshot(()), "", str(checkout)),
+            ):
+                with self.subTest(script=script, base_session=base_session, worktree=worktree):
+                    _ = (proc / str(pid) / "cmdline").write_bytes(f"zsh\0{script}\0".encode())
+                    seed = fixture.request()
+                    profile = replace(seed.profile, worktree=worktree)
+                    with (mock.patch.object(staff, "local_snapshot", return_value=members),
+                          mock.patch.object(records, "PROC_ROOT", proc),
+                          mock.patch.object(records, "state_root", return_value=state),
+                          mock.patch.object(scratch, "task_of", return_value=registered),
+                          mock.patch.object(client, "CLOCK", fixture.clock),
+                          mock.patch.dict(os.environ, {
+                              "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_NAME": "",
+                              "CLAUDE_SESSION_FOLDER": "", "BUILDLOG_OWNER_STAFF_ID": "",
+                              records.BUILDLOG_UNIT: "", records.BUILDLOG_SHOWRUNNER: "",
+                          })):
+                        local = client.step_request(list(seed.argv), str(checkout), seed.owner, seed.since,
+                                                    seed.sidecar, seed.episode, profile)
+                    self.assertEqual((local.identity.session_id, local.identity.owner_staff_id),
+                                     (base_session, caller.id))
+                    placed = replace(placement_request(fixture), profile=local.profile, identity=local.identity)
+                    with mock.patch.object(staff, "local_snapshot", return_value=current):
+                        _ = fixture.connect(local).replies()
+                        _ = fixture.connect(placed).replies()
+                    row = fixture.server.waiters[local.episode].row
+                    self.assertEqual((row.get("session_name"), row.get("unit"), row.get("showrunner")),
+                                     (caller.name, "handler", "builds"))
+                    identity = service.read_state(fixture.state_dir).placement_requests[placed.episode].identity
+                    self.assertEqual((identity.name, identity.unit, identity.showrunner),
+                                     (caller.name, "handler", "builds"))
+
+    def test_base_client_and_decoder_keep_the_detached_caller_fields(self) -> None:
+        repository = Path(__file__).resolve().parents[2]
+        check = """
+import sys
+from unittest import mock
+import scripts.build_queue
+scripts.build_queue.__path__ = [sys.argv[1], *scripts.build_queue.__path__]
+from scripts.build_queue import admission_client, admission_wire
+from scripts.message import unit_labels
+from scripts.production import staff
+
+builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                       current_session=staff.StaffId("builds-session"))
+handler = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(builds.id),
+                        current_session=staff.StaffId("handler-session"))
+caller = staff.StaffRow(staff.StaffId("impl2"), "worker", "impl2", staff.ReportsTo(handler.id),
+                       current_session=staff.StaffId("impl2-session"))
+members = staff.StaffSnapshot((builds, handler, caller))
+received = admission_wire.parse_request(sys.stdin.readline())
+assert isinstance(received, admission_wire.AdmitRequest)
+with (mock.patch.object(staff, "local_snapshot", return_value=members),
+      mock.patch("os.getcwd", return_value=sys.argv[2]),
+      mock.patch.object(admission_client.CLOCK, "now", return_value=received.since)):
+    base = admission_client.step_request(list(received.argv), received.cwd, received.owner, received.since,
+                                         received.sidecar, received.episode, received.profile)
+assert base == received, (base, received)
+labels = unit_labels.recorded_owner_labels({received.identity.session_id}, members)[received.identity.session_id]
+assert (received.identity.unit, labels.showrunner, received.identity.name) == ("handler", "builds", "impl2")
+"""
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        handler = staff.StaffRow(staff.StaffId("handler"), "unit", "handler", staff.ReportsTo(builds.id),
+                                current_session=staff.StaffId("handler-session"))
+        caller = staff.StaffRow(staff.StaffId("impl2"), "worker", "impl2", staff.ReportsTo(handler.id),
+                                current_session=staff.StaffId("impl2-session"))
+        with AdmissionFixture() as fixture:
+            baseline = fixture.root / "baseline"
+            baseline.mkdir()
+            for name in ("admission_client.py", "admission_wire.py", "admission_protocol.py", "admission_records.py",
+                         "snapshot_codec.py", "step_estimator.py"):
+                source = subprocess.check_output(
+                    ("git", "-C", str(repository), "show", f"e75528b945:scripts/build_queue/{name}"), timeout=5)
+                _ = (baseline / name).write_bytes(source)
+            seed = fixture.request()
+            cwd = str(fixture.root / "infra" / "handler")
+            Path(cwd).mkdir(parents=True)
+            with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((builds, handler, caller))),
+                  mock.patch.object(os, "getcwd", return_value=cwd), mock.patch.object(client, "CLOCK", fixture.clock),
+                  mock.patch.dict(os.environ, {
+                      "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_NAME": "",
+                      "BUILDLOG_OWNER_STAFF_ID": caller.id, records.BUILDLOG_UNIT: "", records.BUILDLOG_SHOWRUNNER: "",
+                  })):
+                request = client.step_request(list(seed.argv), cwd, seed.owner, seed.since, seed.sidecar,
+                                              seed.episode, seed.profile)
+                result = subprocess.run((sys.executable, "-c", check, str(baseline), cwd), cwd=repository,
+                    input=wire.encode_request(request), capture_output=True, text=True, check=False, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_placement_waits_for_coordinator_evidence_before_warning_once(self) -> None:
+        from scripts.build_queue.test_placement import placement_request
+
+        unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.StaffRoot(),
+                              current_session=staff.StaffId("handler-a-session"))
+        other = replace(unit, id=staff.StaffId("handler-b"), current_session=staff.StaffId("handler-b-session"))
+        members = staff.StaffSnapshot((unit, other))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot", return_value=members):
+            initial = placement_request(fixture)
+            request = replace(initial, identity=replace(initial.identity, session_id="", name="tools", unit="handler"))
+            reader = mock.Mock(spec=service.SystemReader)
+            request_read = mock.Mock()
+            reader.request_read = request_read
+            reader.latest = types.SimpleNamespace(started_monotonic=fixture.clock.monotonic() - 1)
+            with (mock.patch.object(fixture.server, "system_reader", reader),
+                  mock.patch.object(fixture.server, "_placement_owner_live", return_value=False),
+                  redirect_stderr(io.StringIO()) as journal):
+                for _ in range(2):
+                    reply, = fixture.server.handle_request(request)
+                    self.assertIsInstance(reply, wire.PlacementWait)
+                request_read.assert_called_once()
+                self.assertNotIn(request.episode, fixture.server.placement_requests)
+            with redirect_stderr(journal):
+                for _ in range(2):
+                    _ = fixture.server.handle_request(request)
+            warnings = [line for line in journal.getvalue().splitlines() if "warning: no showrunner" in line]
+            self.assertEqual(warnings, ["warning: no showrunner for ambiguous unit 'handler' from caller 'tools'"])
+
+    def test_ambiguous_episode_warns_once_across_disconnects_and_resolves_owner_again(self) -> None:
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId("handler-a-session"))
+        other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                        current_session=staff.StaffId("handler-b-session"))
+        tools = replace(other, id=staff.StaffId("tools"), name="tools", current_session=staff.StaffId("tools-session"))
+        caller = staff.StaffRow(staff.StaffId("caller"), "worker", "caller", staff.ReportsTo(tools.id),
+                                current_session=staff.StaffId("caller-session"))
+        with AdmissionFixture() as fixture, redirect_stderr(io.StringIO()) as journal:
+            fixture.free(0)
+            fixture.hold_starts()
+            pending = fixture.request()
+            request = replace(pending, identity=replace(pending.identity, session_id=caller.current_session,
+                                                        name=caller.name, unit=unit.name))
+            for parent, expected in ((tools, ""), (unit, "builds"), (other, "infra"), (tools, "")):
+                members = staff.StaffSnapshot((builds, infra, unit, other, tools,
+                    replace(caller, parent=staff.ReportsTo(parent.id))))
+                with self.subTest(parent=parent.id), mock.patch.object(staff, "local_snapshot", return_value=members):
+                    peer = fixture.connect(request)
+                    self.assertIsInstance(peer.replies()[0], wire.Wait)
+                    row = fixture.server.waiters[request.episode].row
+                    self.assertEqual((row.get("unit"), row.get("showrunner", "")), ("handler", expected))
+                    peer.close()
+                    fixture.server.run_once(0)
+                    self.assertNotIn(request.episode, fixture.server.waiters)
+                    self.assertFalse(any(place.episode == request.episode for place in fixture.server.places.values()))
+            warnings = [line for line in journal.getvalue().splitlines() if "warning: no showrunner" in line]
+            self.assertEqual(warnings, ["warning: no showrunner for ambiguous unit 'handler' from caller 'caller'"])
+
+    def test_ambiguous_unit_warns_once_and_accepts_the_first_explicit_showrunner(self) -> None:
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId("handler-a-session"))
+        other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                        current_session=staff.StaffId("handler-b-session"))
+        caller = replace(other, id=staff.StaffId("tools"), name="tools", current_session=staff.StaffId("tools-session"))
+        members = staff.StaffSnapshot((builds, infra, unit, other, caller))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot", return_value=members):
+            fixture.free(0)
+            fixture.hold_starts()
+            pending = fixture.request(run=fixture.run_owner())
+            request = replace(pending, identity=replace(pending.identity, session_id=caller.current_session,
+                                                        name=caller.name, unit=unit.name))
+            with redirect_stderr(io.StringIO()) as journal:
+                for runner, expected in (("", ""), ("", ""), ("builds", "builds"), ("infra", "builds")):
+                    retry = replace(request, identity=replace(request.identity, showrunner=runner,
+                                                              showrunner_explicit=bool(runner)))
+                    _ = fixture.server.handle_request(retry)
+                    self.assertEqual(fixture.server.waiters[request.episode].row.get("showrunner", ""), expected)
+                    state = service.read_state(fixture.state_dir)
+                    place, = [item for item in state.places.values() if item.episode == request.episode]
+                    run, = state.run_places.values()
+                    self.assertEqual((place.queue_identity.get("unit"), place.queue_identity.get("showrunner", "")),
+                                     ("handler", expected))
+                    self.assertEqual((run.unit, run.showrunner), ("handler", expected))
+            warnings = [line for line in journal.getvalue().splitlines() if "ambiguous unit" in line]
+            self.assertEqual(warnings, ["warning: no showrunner for ambiguous unit 'handler' from caller 'tools'"])
+
+    def test_reload_keeps_saved_ownership_after_the_caller_moves_to_a_unit(self) -> None:
+        from scripts.build_queue.test_memory_feed import private_page
+        from scripts.build_queue.test_placement import placement_request
+
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        caller = staff.StaffRow(staff.StaffId("caller"), "worker", "caller", staff.ReportsTo(builds.id),
+                                current_session=staff.StaffId("caller-session"))
+        unit = staff.StaffRow(staff.StaffId("handler-a"), "unit", "handler", staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId("handler-a-session"))
+        other = replace(unit, id=staff.StaffId("handler-b"), parent=staff.ReportsTo(infra.id),
+                        current_session=staff.StaffId("handler-b-session"))
+        before = staff.StaffSnapshot((builds, infra, caller, unit, other))
+        after = staff.StaffSnapshot((builds, infra, replace(caller, parent=staff.ReportsTo(other.id)), unit, other))
+        with AdmissionFixture() as fixture:
+            local = fixture.request(need=GIB)
+            remote = placement_request(fixture)
+            identity = replace(local.identity, session_id=caller.current_session, unit="", showrunner=builds.name,
+                               showrunner_explicit=True)
+            local = replace(local, identity=identity)
+            remote = replace(remote, identity=identity)
+            with mock.patch.object(staff, "local_snapshot", return_value=before):
+                _ = only_admitted(fixture.connect(local).replies())
+                fixture.free(0)
+                fixture.hold_starts()
+                waiting = replace(fixture.request(), identity=identity)
+                _ = fixture.server.handle_request(waiting)
+            legacy = replace(remote, identity=replace(identity, showrunner="", showrunner_explicit=False))
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
+                _ = fixture.server.handle_request(legacy)
+            for members in (before, after):
+                with self.subTest(reload=members is after):
+                    if members is after:
+                        with mock.patch.object(staff, "local_snapshot", return_value=members):
+                            fixture.restart()
+                    saved = service.read_state(fixture.state_dir)
+                    reservation = saved.reservations[local.episode].queue_waiter
+                    place, = [place.queue_identity for place in saved.places.values() if place.episode == waiting.episode]
+                    loaded = saved.placement_requests[legacy.episode].identity
+                    self.assertEqual(
+                        ((reservation.get("unit", ""), reservation.get("showrunner", "")),
+                         (place.get("unit", ""), place.get("showrunner", "")),
+                         (loaded.unit, loaded.showrunner)), (("", "builds"), ("", "builds"), ("", "")))
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply)
+                    page = private_page(view.reading, members)
+                    row, = [row for row in page["walk"] if row["pid"] == local.owner.pid]
+                    self.assertEqual((row["unit"], row.get("showrunner")), ("—", "builds"))
+
+    def test_first_submit_keeps_an_explicit_showrunner_without_a_unit(self) -> None:
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra = replace(builds, id=staff.StaffId("infra"), name="infra", current_session=staff.StaffId("infra-session"))
+        unit = staff.StaffRow(staff.StaffId("tools"), "unit", "tools", staff.ReportsTo(infra.id),
+                              current_session=staff.StaffId("tools-session"))
+        caller = staff.StaffRow(staff.StaffId("caller"), "worker", "caller", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("caller-session"))
+        members = staff.StaffSnapshot((builds, infra, unit, caller))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot", return_value=members):
+            fixture.free(0)
+            fixture.hold_starts()
+            request = fixture.request()
+            identity = replace(request.identity, session_id=caller.current_session, unit="", showrunner="builds",
+                               showrunner_explicit=True)
+            request = replace(request, identity=identity)
+            _ = fixture.server.handle_request(request)
+            retry = replace(request, identity=replace(identity, unit="tools", showrunner="infra"))
+            _ = fixture.server.handle_request(retry)
+            saved = fixture.server.waiters[request.episode].row
+            self.assertEqual((saved.get("unit", ""), saved.get("showrunner", "")), ("", "builds"))
+            place, = service.read_state(fixture.state_dir).places.values()
+            self.assertEqual((place.queue_identity.get("unit", ""), place.queue_identity.get("showrunner", "")),
+                             ("", "builds"))
 
     def test_service_names_placement_without_an_identity(self) -> None:
         from scripts.build_queue.test_placement import placement_request
@@ -9879,6 +10473,28 @@ assert not hasattr(place, 'repository')
                                      str(fixture.state_dir), str(run.pid)),
                                     capture_output=True, text=True, check=False, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_between_steps_run_keeps_its_saved_unitless_owner(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("infra"), "showrunner", "infra", staff.StaffRoot(),
+                                current_session=staff.StaffId("infra-session"))
+        caller = staff.StaffRow(staff.StaffId("tools"), "unit", "tools", staff.ReportsTo(runner.id),
+                                current_session=staff.StaffId("tools-session"))
+        members = staff.StaffSnapshot((runner, caller))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot", return_value=members):
+            run = fixture.run_owner()
+            request = fixture.request(run=run)
+            request = replace(request, identity=replace(request.identity, session_id=caller.current_session,
+                                                        unit="", showrunner="builds", showrunner_explicit=True))
+            _ = fixture.finish_step(request)
+            place, = service.read_state(fixture.state_dir).run_places.values()
+            _ = (fixture.proc.path / str(run.pid) / "environ").write_bytes(
+                f"CLAUDE_CODE_SESSION_ID={caller.current_session}\0".encode())
+            config = fixture.server.last_usable_configuration
+            assert isinstance(config, records.MemoryConfig)
+            reading = service.read_system(service.SystemReadingPlan(config, (), (place,), False),
+                                          fixture.readings, fixture.proc, fixture.clock)
+            step, = reading.between
+            self.assertEqual((step.session_id, step.unit, step.showrunner), (caller.current_session, "", "builds"))
 
     def test_run_exit_between_steps_removes_the_idle_watch_and_saved_place(self) -> None:
         with AdmissionFixture() as fixture:

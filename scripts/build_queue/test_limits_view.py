@@ -19,7 +19,7 @@ from unittest import mock
 from xml.etree import ElementTree
 
 from scripts.aws_target import hana_box, hana_placement
-from scripts.build_queue import admission_protocol as wire, admission_records as records, limits_view, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, limits_view, queue_view
 from scripts.build_queue import snapshot_codec, test_memory_hover
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -59,6 +59,33 @@ class BuildLimitsTests(unittest.TestCase):
         saved = limits_view.Background(frozenset({self.hana_origin}), limits_view.Metric("money", None, None))
         shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
         return next(row.natedev for row in shown.repositories if row.name == "hana")
+
+    def test_cargo_owner_checkout_preserves_limits_attribution_for_a_local_mirror(self) -> None:
+        with AdmissionFixture() as fixture:
+            origin = fixture.root / "mirror"
+            checkout = fixture.root / "handler"
+            environment = fixture_git_environment(fixture.root)
+            upstream = "https://example.invalid/team/handler"
+            for folder, remote in ((origin, upstream), (checkout, str(origin))):
+                _ = subprocess.run(["git", "init", "-q", str(folder)], env=environment, check=True, timeout=5)
+                _ = subprocess.run(["git", "-C", str(folder), "remote", "add", "origin", remote],
+                                   env=environment, check=True, timeout=5)
+            seed = fixture.request()
+            request = admission_client.step_request(["cargo", "check"], str(checkout), seed.owner,
+                                                    seed.since, seed.sidecar, seed.episode)
+            self.assertEqual((request.profile.worktree, request.identity.owner_worktree),
+                             (checkout.name, str(checkout)))
+            _ = only_admitted(fixture.connect(request).replies())
+            reply, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(reply, wire.ViewReply)
+            checkouts = limits_view.active_checkouts(reply.reading)
+            self.assertEqual({use.folder for use in checkouts}, {checkout.name})
+            origins = limits_view.refresh_queue_origins(limits_view.Origins(), checkouts)
+            self.assertEqual(limits_view.Origins().refresh((str(checkout),)).resolve("", str(checkout)), upstream)
+            saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), origins=origins)
+            shown = limits_view.build_limits(reply.reading, (), (), {}, {}, saved, UTC)
+            self.assertEqual(shown.natedev.unattributed, 1)
+            self.assertFalse(any(row.name == "handler" for row in shown.repositories))
 
     def test_counts_include_starts_granted_in_the_published_pass(self) -> None:
         with AdmissionFixture() as fixture:

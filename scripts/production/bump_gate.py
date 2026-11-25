@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
 
+from scripts.build_queue import admission_records
 from scripts.copies import copies
 
 from scripts.production.checkpoint_gate import (
@@ -20,6 +21,7 @@ from scripts.production.checkpoint_gate import (
     run_checkpoint_test_steps, save_record, test_steps,
 )
 from scripts.production.production_doc import ProductionDocument
+from scripts.production import staff
 from scripts.message import sessions
 
 
@@ -52,11 +54,20 @@ def run_gate(path: Path) -> int:
             with copies.command_tree(record["owner_id"], source, copies.CommittedSource("HEAD"),
                                      command, step="integrate") as clone:
                 production = replace(production, checkout=clone)
-                os.environ["BUILDLOG_UNIT"] = record["unit"]
-                detail = run_checkpoint_test_steps(
-                    production, tuple(record["paths"]), tuple(tuple(command) for command in record["merge_tests"]),
-                    frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
-                )
+                unit = record["unit"]
+                showrunner = admission_records.explicit_showrunner(unit)
+                if not showrunner:
+                    members = admission_records.queue_staff()
+                    if isinstance(members, staff.StaffSnapshot):
+                        owner = members.by_id(staff.StaffId(record["owner_id"]))
+                        if owner is not None and owner.kind == "showrunner":
+                            showrunner = owner.name
+                environment = {admission_records.BUILDLOG_UNIT: unit, admission_records.BUILDLOG_SHOWRUNNER: showrunner}
+                with admission_records.scoped_owner_environment(environment):
+                    detail = run_checkpoint_test_steps(
+                        production, tuple(record["paths"]), tuple(tuple(command) for command in record["merge_tests"]),
+                        frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
+                    )
         complete_gate(path, record, "green", detail)
         return 0
     except (Stop, copies.CopyError, OSError, ValueError, KeyError, TypeError) as error:

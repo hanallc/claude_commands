@@ -1144,8 +1144,10 @@ def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: 
         caller = scope_caller(evidence, place.unit)
         memory = records.UnownedSliceMemory(used, swap_bytes=swap,
             pid=run.pid, activity=replace(evidence, run=live_run, session_name=caller.name))
+        unit = place.unit if place.showrunner else caller.unit
         between.append(records.RunningStep(caller.session_id, caller.name, "between steps",
-            evidence.folder, 0, memory, live_run, live_run.started_at, pid=run.pid, unit=caller.unit))
+            evidence.folder, 0, memory, live_run, live_run.started_at, pid=run.pid, unit=unit,
+            showrunner=place.showrunner))
     host = readings.host()
     # Retain all pressure values so a pending policy can use the same reading.
     pressure_policy = replace(plan.config.policy,
@@ -1958,6 +1960,7 @@ class AdmissionServer:
         self.fault: Callable[[str], None] = fault
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
+        self.owner_warning_episodes: set[str] = set()
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
         self.pending_cloud_groups: dict[str, PendingCloudGroup] = {}
         self.queue_pins: QueuePins = ()
@@ -2105,15 +2108,14 @@ class AdmissionServer:
                 if not row.get("ci_runner"):
                     caller = self._stored_caller(row.get("session_id", ""), row.get("session_name", ""),
                                                  row.get("unit", ""), members=members)
-                    record = replace(record, queue_waiter={**row, "session_name": caller.name, "unit": caller.unit})
+                    record = replace(record, queue_waiter={**row, "session_name": caller.name})
                     state.reservations[episode] = record
                 self.writes.register(record)
             for key, place in state.places.items():
                 identity = place.queue_identity
                 caller = self._stored_caller(identity["session_id"], identity["session_name"],
                                              identity.get("unit", ""), members=members)
-                state.places[key] = replace(place, queue_identity={
-                    **identity, "session_name": caller.name, "unit": caller.unit})
+                state.places[key] = replace(place, queue_identity={**identity, "session_name": caller.name})
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
             self.ledger = ReplayLedger(state.ledger)
@@ -2126,9 +2128,12 @@ class AdmissionServer:
             self.verify_run_slots = saved_verify_run_slots(state)
             self.lifecycle_outbox = state.lifecycle_outbox
             self.caller_versions = state.caller_versions
-            self.placement_requests = {
-                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
-                for key, request in state.placement_requests.items()}
+            self.placement_requests = {}
+            for key, request in state.placement_requests.items():
+                identity = self._placement_identity(request)
+                caller = self._stored_caller(identity.session_id, identity.name, identity.unit, members=members)
+                self.placement_requests[key] = replace(request,
+                    identity=replace(identity, name=caller.name, folder=identity.folder or request.profile.worktree))
             self.assignments = state.assignments
             self.current_assignments = state.current_assignments
             self.pending_cloud_groups = state.pending_cloud_groups
@@ -2687,12 +2692,18 @@ class AdmissionServer:
         key = records.run_owner(run.pid, run.start_time)
         current = self.run_places.get(key)
         if current is not None:
+            identity = request.identity
+            if (current.first_owner == request.owner and current.unit and current.unit == identity.unit
+                    and not current.showrunner and identity.showrunner_explicit and identity.showrunner):
+                current = replace(current, showrunner=identity.showrunner)
+                self.run_places[key] = current
             line = current.unit_place
             if isinstance(line, status_wire.UnitPlace) and not set(machines) <= set(line.machines):
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
                 self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
         elif self._run_alive(run):
-            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit)
+            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit,
+                                showrunner=request.identity.showrunner)
             job = records.run_job_name(request.identity.job, request.identity.verify)
             self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines)
 
@@ -2968,6 +2979,8 @@ class AdmissionServer:
         }
         if isinstance(place, WaiterPlace) and place.episode == request.episode and place.move_id:
             row["move_id"] = place.move_id
+        if identity.showrunner:
+            row["showrunner"] = identity.showrunner
         if identity.what:
             row["what"] = identity.what
         if isinstance(identity.verify, records.VerifyCall):
@@ -3225,8 +3238,8 @@ class AdmissionServer:
                 continue
             row, step, use = next(attributed)
             waiter = row.get("queue_waiter")
-            if waiter is not None and "verify" in waiter:
-                step = replace(step, verify=waiter["verify"])
+            if waiter is not None:
+                step = replace(step, verify=waiter.get("verify", step.verify))
             if row["step"] not in gate.PROGRESS_STEPS:
                 running.append(step)
                 continue
@@ -3676,7 +3689,7 @@ class AdmissionServer:
             waiter = record.queue_waiter
             identity = wire.Identity(waiter.get("session_id", ""), waiter.get("session_name", ""),
                 record.step, record.worktree, waiter.get("unit", ""), job=record.gate_job,
-                verify=waiter.get("verify", records.NotVerifyCall()))
+                verify=waiter.get("verify", records.NotVerifyCall()), showrunner=waiter.get("showrunner", ""))
             sidecar = Path(record.sidecar)
             started_at = step_estimator.epoch(record.admitted_at)
             current = cloud_progress.read(sidecar) if record.sidecar else cloud_progress.NoCloudProgress()
@@ -3700,7 +3713,9 @@ class AdmissionServer:
             request = waiting.request
             assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
             sidecar = Path(request.sidecar)
-            rows.append(wire.CloudRow(request.owner, request.identity, request.place, waiting.row["since"], 0.0,
+            waiter = waiting.row
+            identity = replace(request.identity, unit=waiter.get("unit", ""), showrunner=waiter.get("showrunner", ""))
+            rows.append(wire.CloudRow(request.owner, identity, request.place, waiter["since"], 0.0,
                 cloud_progress.read(sidecar) if request.sidecar else cloud_progress.NoCloudProgress(),
                 progress.read_counter(sidecar) if request.sidecar else progress.NoCounter(), wire.CloudSlotWait(used, slots)))
         if not rows:
@@ -3799,7 +3814,7 @@ class AdmissionServer:
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
-                what=identity.what))
+                what=identity.what, showrunner=identity.showrunner))
         if not remote:
             return reading
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
@@ -3834,7 +3849,7 @@ class AdmissionServer:
         ordered = self._published_queue_order(ordered, hidden)
         reading = replace(gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result),
                           diagnostics=self.last_diagnostics)
-        local = {path: replace(step, verify=row.get("verify", step.verify))
+        local = {path: replace(step, verify=row.get("verify", step.verify), showrunner=row.get("showrunner", ""))
                  for (path, row), step in zip(reading.ordered, reading.view.waiting, strict=True)}
         held_reasons = {records.waiter_owner(self.waiters[episode].row): reason
                         for episode, reason in self.local_holds.items() if episode in self.waiters}
@@ -3859,7 +3874,7 @@ class AdmissionServer:
                     records.MachineChoiceWait(), row.get("unit", ""),
                     project=gate.step_project(row.get("repository_name", "")), run=row.get("build_run", NoLiveBuildRun()),
                     route=records.waiter_route(row), verify=row.get("verify", records.NotVerifyCall()),
-                    job=row.get("job", GATE_JOB_NOT_RECORDED), what=row.get("what", "")))
+                    job=row.get("job", GATE_JOB_NOT_RECORDED), what=row.get("what", ""), showrunner=row.get("showrunner", "")))
                 continue
             request = routed.get(row_id)
             candidates = self.placement_eligibility.get(request.episode, ()) if request is not None else ()
@@ -3876,7 +3891,7 @@ class AdmissionServer:
                 ci_job_start=records.waiter_job_start(row),
                 verify=row.get("verify", records.NotVerifyCall()), placement_targets=targets,
                 speculative_copy=request is not None and isinstance(request.purpose, placement.SpeculativeCopy),
-                took_place=took_place, what=row.get("what", "")))
+                took_place=took_place, what=row.get("what", ""), showrunner=row.get("showrunner", "")))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
         reading = self._placement_reading(reading)
         move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden)
@@ -3966,7 +3981,11 @@ class AdmissionServer:
         place = waiter_place(row, request.episode, run=run)
         if previous is not None:
             if previous.episode == request.episode:
-                place = replace(place, queue_identity=previous.queue_identity)
+                identity = previous.queue_identity
+                if (not identity.get("showrunner") and identity.get("unit")
+                        and identity.get("unit") == row.get("unit") and (showrunner := row.get("showrunner"))):
+                    identity = {**identity, "showrunner": showrunner}
+                place = replace(place, queue_identity=identity)
             elif previous.move_id:
                 self._depart_queue_id(previous.move_id)
         if not place.move_id:
@@ -6283,9 +6302,6 @@ done
             if self._replaced(request.run):
                 return [wire.Refused(status_wire.REPLACED_REASON)]
             previous = self.placement_requests.get(request.episode)
-            identity = self._placement_identity(request)
-            members = records.queue_staff() if identity.session_id else records.NO_STAFF_LOOKUP
-            request = replace(request, identity=self._named_identity(identity, members=members))
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
                     pending = self.pending_coordinators.get(request.owner)
@@ -6312,6 +6328,10 @@ done
                 except (OSError, ValueError) as error:
                     return [wire.Refused(f"cannot resolve the Cargo folder: {error}")]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            identity = self._placement_identity(request)
+            recorded = (previous.identity.unit, previous.identity.showrunner) if previous is not None else None
+            identity = self._named_identity(identity, episode=request.episode, machine=request.owner.host, recorded=recorded)
+            request = replace(request, identity=replace(identity, folder=identity.folder or request.profile.worktree))
             self._recover_abandoned_attempt(request)
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
@@ -6542,13 +6562,40 @@ done
 
     @staticmethod
     def _stored_caller(session: str, name: str, unit: str, *,
-                       members: records.QueueStaff) -> records.QueueCaller:
-        caller = records.queue_caller(session, "", "", "", members=members, unit=unit)
+                       members: records.QueueStaff, showrunner: str = "", staff_id: str = "",
+                       worktree: tuple[str, Path] | None = None) -> records.QueueCaller:
+        caller = records.queue_caller(session, staff_id, "", "", members=members, unit=unit, showrunner=showrunner,
+                                      worktree=worktree)
+        if caller.staff_reference:
+            return replace(caller, name=codec.resolve_queue_caller(stored_caller=caller.name, staff_caller=name))
         return replace(caller, name=codec.resolve_queue_caller(stored_caller=name, staff_caller=caller.name))
 
-    def _named_identity(self, identity: wire.Identity, *, members: records.QueueStaff) -> wire.Identity:
-        caller = self._stored_caller(identity.session_id, identity.name, identity.unit, members=members)
-        return replace(identity, name=caller.name, unit=caller.unit)
+    def _named_identity(self, identity: wire.Identity, *, episode: str, machine: str,
+                        recorded: tuple[str, str] | None = None) -> wire.Identity:
+        submitted_unit = identity.unit if identity.owner_unit is None else identity.owner_unit
+        members = (records.queue_staff() if identity.session_id or identity.owner_staff_id or submitted_unit
+                   else records.NO_STAFF_LOOKUP)
+        explicit = identity.showrunner if identity.showrunner_explicit else ""
+        checkout = Path(identity.owner_worktree)
+        if not checkout.is_absolute():
+            checkout = Path(identity.folder)
+        caller = self._stored_caller(identity.session_id, identity.name, submitted_unit, members=members,
+                                     showrunner=explicit, staff_id=identity.owner_staff_id, worktree=(machine, checkout))
+        if recorded is not None:
+            unit, showrunner = recorded
+            if unit and unit == submitted_unit and not showrunner:
+                showrunner = explicit
+        else:
+            unit, showrunner = caller.unit, caller.showrunner
+            if unit and not showrunner and episode not in self.owner_warning_episodes:
+                self.owner_warning_episodes.add(episode)
+                ambiguous = isinstance(members, staff.StaffSnapshot) and (
+                    sum(member.name == unit for member in members.find(kind="unit")) > 1)
+                kind = "ambiguous unit" if ambiguous else "unit"
+                print(f"warning: no showrunner for {kind} {unit!r} from caller {caller.name!r}",
+                      file=sys.stderr, flush=True)
+        return replace(identity, session_id=caller.session_id, name=caller.name, unit=unit, showrunner=showrunner,
+                       showrunner_explicit=bool(explicit and (unit, showrunner) == (submitted_unit, explicit)))
 
     @staticmethod
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
@@ -6556,7 +6603,7 @@ done
         session = request.constraints.session
         return replace(identity, session_id=identity.session_id or (
             session.session_id if isinstance(session, OwningSession) else ""),
-            step=identity.step or request.profile.step, folder=identity.folder or request.profile.worktree)
+            step=identity.step or request.profile.step)
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
@@ -6670,19 +6717,24 @@ done
                 return self._mutation_reply(key, wire.Refused("owner already has an admission episode"))
             if isinstance(request, wire.AdmitRequest) and self._replaced(request.run):
                 return self._mutation_reply(key, wire.Refused(status_wire.REPLACED_REASON))
+            place_key = _place_key(request.owner, request.since)
+            saved_place = self.places.get(place_key, records.NoWaiter())
+            previous = self.waiters.get(key)
             if not isinstance(request, ServiceEstimatedAdmission):
-                members = records.queue_staff() if request.identity.session_id else records.NO_STAFF_LOOKUP
-                request = replace(request, identity=self._named_identity(request.identity, members=members))
+                identity = request.identity
+                saved = previous.row if previous is not None else (
+                    saved_place.queue_identity if isinstance(saved_place, WaiterPlace) and saved_place.episode == key else None)
+                recorded = (saved.get("unit", ""), saved.get("showrunner", "")) if saved is not None else None
+                request = replace(request, identity=self._named_identity(
+                    identity, episode=key, machine=self.host, recorded=recorded))
             if (isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
                     and isinstance(group := request.place.group, status_wire.CloudGroup)):
                 if (refused := self._register_cloud_group(request.place, group, request.identity)) is not None:
                     return self._mutation_reply(key, refused)
             self._pending_replies[key] = []
-            place_key = _place_key(request.owner, request.since)
-            row = self._row(request, self.places.get(place_key, records.NoWaiter()))
+            row = self._row(request, saved_place)
             place = waiter_place(row, key)
             self._run_place(request, place, (self.host,))
-            previous = self.waiters.get(key)
             claim = previous.continuation_claim if previous is not None else NoContinuationClaim()
             if previous is not None and previous.connection is not connection:
                 self._remove_waiter(previous, claim_disposition=WaiterClaimDisposition.TRANSFER)

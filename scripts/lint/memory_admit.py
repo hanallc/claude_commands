@@ -1869,7 +1869,8 @@ def ended_step_slot(row: Reservation, ended_at: float,
         row.get("package") or waiter.get("package") or PackageNotRecorded(),
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
-        caller_name=identity["session_name"] or absent)
+        caller_name=identity["session_name"] or absent,
+        unit=identity.get("unit", ""), showrunner=identity.get("showrunner", ""))
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
                             ended_at + policy.timing.slot_gap_seconds, facts)
 
@@ -2478,6 +2479,8 @@ class RecordedQueueIdentities:
             "step": str(row.get("step", "")), "folder": str(row.get("folder", ""))}
         if row.get("unit"):
             identity["unit"] = str(row["unit"])
+        if row.get("showrunner"):
+            identity["showrunner"] = str(row["showrunner"])
         return identity
 
 
@@ -2869,7 +2872,7 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
         running.append(RunningStep(identity["session_id"], identity["session_name"],
                                    identity["step"], identity["folder"], row["need"], memory,
                                    run=row.get("build_run", NoLiveBuildRun()), started_at=step_estimator.epoch(row["admitted_at"]),
-                                   unit=identity.get("unit", ""), pid=row["pid"],
+                                   unit=identity.get("unit", ""), showrunner=identity.get("showrunner", ""), pid=row["pid"],
                                    project=step_project(row.get("queue_waiter", {}).get("repository_name", ""), row["repo"]),
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),

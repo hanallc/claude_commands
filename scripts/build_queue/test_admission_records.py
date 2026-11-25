@@ -29,13 +29,52 @@ class QueueCallerTests(unittest.TestCase):
         caller = records.queue_caller("", "", "", "")
         self.assertEqual(caller.name, "unregistered session")
 
+    def test_delegated_submission_records_the_named_units_showrunner(self) -> None:
+        infra = staff.StaffRow(staff.StaffId("infra"), "showrunner", "infra", staff.StaffRoot(),
+                               current_session=staff.StaffId("infra-session"))
+        builds = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("builds-session"))
+        infra_unit = staff.StaffRow(staff.StaffId("tools"), "unit", "tools", staff.ReportsTo(infra.id),
+                                    current_session=staff.StaffId("tools-session"))
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl2", staff.ReportsTo(infra_unit.id),
+                                current_session=staff.StaffId("worker-session"))
+        release = staff.StaffRow(staff.StaffId("release"), "unit", "release", staff.ReportsTo(builds.id),
+                                  current_session=staff.StaffId("release-session"))
+        other_release = staff.StaffRow(staff.StaffId("infra-release"), "unit", "release", staff.ReportsTo(infra.id),
+                                        current_session=staff.StaffId("infra-release-session"))
+        rows = (infra, infra_unit, worker, builds, release)
+        for unit, members, expected in (
+            ("", rows, "infra"),
+            ("tools", rows, "infra"),
+            ("release", rows, "builds"),
+            ("release", (*rows, other_release), ""),
+            ("missing", rows, ""),
+        ):
+            with self.subTest(unit=unit, expected=expected):
+                caller = records.queue_caller(worker.current_session, "", "", "", unit=unit,
+                                              members=staff.StaffSnapshot(members))
+                self.assertEqual((caller.unit, caller.showrunner), (unit or "tools", expected))
+
+        caller = records.queue_caller("", "", "terminal", "", unit="release", members=staff.StaffSnapshot(rows))
+        self.assertEqual((caller.unit, caller.showrunner), ("release", "builds"))
+
+        with patch.dict(os.environ, {**NO_CALLER, "CLAUDE_CODE_SESSION_ID": worker.current_session,
+                                     records.BUILDLOG_UNIT: "release", records.BUILDLOG_SHOWRUNNER: "builds"}), \
+                patch.object(records, "queue_staff", return_value=staff.StaffSnapshot((*rows, other_release))):
+            caller = records.request_owner("")
+            assert isinstance(caller, records.QueueCaller)
+            self.assertEqual((caller.name, caller.unit, caller.showrunner), ("impl2", "release", "builds"))
+            detached = records.owner_environment()
+            self.assertEqual((detached[records.BUILDLOG_UNIT], detached[records.BUILDLOG_SHOWRUNNER]),
+                             ("release", "builds"))
 
 SESSION = "4dbdb78e-a83b-4248-b8f9-ff278dcbc60c"
 SERVICE = "/user.slice/user-1000.slice/user@1000.service/app.slice/cargo-liner-install7.service"
 RUN_SERVICE = "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1-i2.service"
 SCOPE = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-agents.slice/run-p1-i2.scope"
 NO_CALLER = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_NAME": "",
-             "CLAUDE_SESSION_FOLDER": "", "BUILDLOG_OWNER_STAFF_ID": "", "BUILDLOG_UNIT": ""}
+             "CLAUDE_SESSION_FOLDER": "", "BUILDLOG_OWNER_STAFF_ID": "",
+             records.BUILDLOG_UNIT: "", records.BUILDLOG_SHOWRUNNER: ""}
 CARGO_LINER = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "cargo-liner", staff.StaffRoot(),
                              current_session=staff.StaffId("cargo-liner-session"))
 
@@ -256,17 +295,22 @@ class DefaultOwnerTests(unittest.TestCase):
     def test_a_default_owner_names_a_staff_member_or_a_session_name_and_then_leaves(self) -> None:
         # The default owner never goes in BUILDLOG_OWNER_STAFF_ID: a hold sends its restart notice to that member.
         for reference, expected in (
-            ("impl-id", {"CLAUDE_SESSION_NAME": "impl"}),
-            ("unit-id", {"CLAUDE_SESSION_NAME": "navigation", records.BUILDLOG_UNIT: "navigation"}),
+            ("impl-id", {"CLAUDE_SESSION_NAME": "impl", records.BUILDLOG_SHOWRUNNER: "impl"}),
+            ("unit-id", {"CLAUDE_SESSION_NAME": "navigation", records.BUILDLOG_UNIT: "navigation",
+                         records.BUILDLOG_SHOWRUNNER: "impl"}),
+            ("navigation", {"CLAUDE_SESSION_NAME": "navigation", records.BUILDLOG_UNIT: "navigation",
+                            records.BUILDLOG_SHOWRUNNER: "impl"}),
             ("nightly", {"CLAUDE_SESSION_NAME": "nightly"}),
         ):
             with self.subTest(reference=reference), patch.dict(os.environ, NO_CALLER), \
                     patch.object(records, "queue_staff", return_value=staff.StaffSnapshot((IMPL, UNIT))):
                 with records.default_owner(reference):
-                    self.assertEqual({name: os.environ[name] for name in (*records.OWNER_VARIABLES, records.BUILDLOG_UNIT)
+                    self.assertEqual({name: os.environ[name] for name in
+                                      (*records.OWNER_VARIABLES, records.BUILDLOG_UNIT, records.BUILDLOG_SHOWRUNNER)
                                       if os.environ.get(name)}, expected)
                 self.assertFalse(records.owner_given(os.environ))
                 self.assertEqual(os.environ[records.BUILDLOG_UNIT], "")
+                self.assertEqual(os.environ[records.BUILDLOG_SHOWRUNNER], "")
 
     def test_a_given_owner_stays(self) -> None:
         with patch.dict(os.environ, {**NO_CALLER, "CLAUDE_CODE_SESSION_ID": "impl-session"}):

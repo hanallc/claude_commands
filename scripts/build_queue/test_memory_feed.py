@@ -219,6 +219,44 @@ def fixture_published_view(reading: admission_records.QueueRead) -> queue_snapsh
     return queue_snapshot.PublishedView(reading.explanation.now, reading.explanation.now, reading)
 
 
+def handler_mac_run(now: float, *, showrunner: str = "cargo-liner") -> tuple[admission_records.RunningStep, queue_view.MacBuild]:
+    runner = fixture_member("showrunner", name=showrunner)
+    unit = fixture_member("unit", name="handler", parent=runner.id)
+    worker = fixture_member("worker", name="impl2", parent=unit.id)
+    step = admission_records.RunningStep(worker.current_session, worker.name, "run", "/natedev/source", 0,
+        admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+        pid=admission_records.PidNotRecorded(), unit=unit.name, project=runner.name, assignment_host="mac",
+        mac_placement="episode/attempt", what="Phase 56c pass 2 stage CPU")
+    build = queue_view.MacBuild(61670, "/private/tmp/scratch/source", now - 80,
+        "cargo build --locked --release -p cargo-berth", "cargo-liner", queue_view.MacBuilding(),
+        resident_bytes=round(1.4 * admission_records.GIB), counter=progress_profile.ProgressCounter("build:1", 285, 286),
+        gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=step.mac_placement)
+    return step, build
+
+
+def mac_placement_page(base: admission_records.QueueRead, step: admission_records.RunningStep,
+                       build: queue_view.MacBuild) -> memory_feed.MemoryPage:
+    reading = replace(base, view=replace(base.view, running=(step,)))
+    reply = wire.parse_reply(wire.encode_reply(wire.ViewReply(reading)))
+    assert isinstance(reply, wire.ViewReply)
+    mac = queue_view.MacBuildReading(base.explanation.now - 5, (build,))
+    with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)),
+          mock.patch.object(queue_view, "read_mac_builds", return_value=mac)):
+        return memory_feed.reading()
+
+
+def private_page(reading: admission_records.QueueRead, members: staff.StaffSnapshot) -> memory_feed.MemoryPage:
+    """Render a published reading with private feed inputs."""
+    fixture = MemoryFeedTests()
+    try:
+        fixture.setUp()
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+            return memory_feed.reading()
+    finally:
+        _ = fixture.doCleanups()
+
+
 class MemoryFeedTests(unittest.TestCase):
     root: Path = Path()
     output: Path = Path()
@@ -1332,25 +1370,312 @@ process.stdout.write(JSON.stringify({
 
     def test_mac_work_uses_the_caller_after_an_unknown_owner(self) -> None:
         build = queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana")
-        identity = unit_labels.UnitLabels("mac caller", "unregistered session")
-        row = memory_feed.mac_work_row(build, queue_view.MacBuildReading(1, (build,)), identity,
+        owner = memory_feed.step_page_owner(None, {}, frozenset(), memory_feed.FeedStaff(staff.StaffSnapshot(())),
+            "private-mac-host", mac_build=build, mac_claim=unit_labels.UnitLabels("mac caller", "unregistered session"))
+        row = memory_feed.mac_work_row(build, queue_view.MacBuildReading(1, (build,)), owner,
                                       names=read_step_names(), slot_roots={}, slot_machine="private-mac-host")
         self.assertEqual((row.get("caller"), row.get("owner_text")), ("mac caller", "mac caller"))
         self.assertEqual(row["name"], "mac caller: nextest")
 
+    def handler_mac_page(self) -> memory_feed.MemoryPage:
+        from scripts.build_queue.test_placement import PlacementFixture, assignment_for, placement_request, publish_candidate
+
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
+        submitter_staff = staff.local_snapshot()
+        empty_staff = staff.StaffSnapshot(())
+        with PlacementFixture() as fixture:
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+            remote = placement_request(fixture)
+            assert isinstance(remote.profile, admission_records.StepProfile)
+            profile = replace(remote.profile, step=step.step, worktree=step.folder)
+            owner = wire.Owner(remote.owner.pid, remote.owner.start_time)
+            with (mock.patch.object(staff, "local_snapshot", return_value=empty_staff),
+                  mock.patch.object(admission_client, "CLOCK", fixture.clock), mock.patch.dict(os.environ, {
+                "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": step.session_id, "CLAUDE_SESSION_NAME": "",
+                "BUILDLOG_OWNER_STAFF_ID": "", "BUILDLOG_UNIT": "", "BUILDLOG_SHOWRUNNER": "",
+            })):
+                local = admission_client.step_request(["cargo", "nextest", "run"], step.folder, owner,
+                    remote.since, "", remote.episode, profile)
+            request = replace(remote, profile=local.profile,
+                              identity=replace(local.identity, folder=step.folder, what=step.what))
+            _ = publish_candidate(fixture, request)
+            with mock.patch.object(staff, "local_snapshot", return_value=submitter_staff):
+                assignment = assignment_for(fixture, request)
+            with mock.patch.object(staff, "local_snapshot", return_value=empty_staff):
+                fixture.restart()
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            key = f"{assignment.episode}/{assignment.attempt}"
+            saved, = [row for row in reply.reading.view.running if row.mac_placement == key]
+        with staff.supplied_snapshot(empty_staff):
+            return mac_placement_page(base, saved, replace(build, gate_placement=key))
+
     def test_a_placed_mac_run_keeps_its_stored_owner_and_what(self) -> None:
-        build = queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana",
-            gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement="episode/attempt")
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
         for unit, name in (("cargo-liner", ""), ("", "cargo-liner")):
             with self.subTest(unit=unit, name=name):
-                placed = admission_records.RunningStep("", name, "run", "/private/hana", 0,
-                    admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
-                    pid=admission_records.PidNotRecorded(), unit=unit, mac_placement="episode/attempt",
-                    what="run 6 installs")
-                row = memory_feed.mac_work_row(build, queue_view.MacBuildReading(1, (build,)),
-                                              unit_labels.UnitLabels(""), names=read_step_names(),
-                                              slot_roots={}, slot_machine="private-mac-host", placed_step=placed)
+                stored = replace(step, session_id="", session_name=name, unit=unit, what="run 6 installs")
+                page = mac_placement_page(base, stored, build)
+                row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
                 self.assertEqual(row["name"], "cargo-liner: run 6 installs")
+
+    def test_placed_mac_worker_owns_a_markerless_build_and_a_shared_mirror(self) -> None:
+        from scripts.copies import copies
+        from scripts.mac_test import claim_state
+
+        mirror_runner = fixture_member("showrunner", name="mirror-runner")
+        mirror = fixture_member("unit", name="mirror-unit", parent=mirror_runner.id)
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
+        mirror_build = replace(build, folder="/Users/nate/mirror/source", session=mirror.current_session)
+        claim_record: claim_state.ProcessBoundClaim = {"claim_id": "mirror", "episode": "episode", "attempt": "attempt",
+            "submitting_session": mirror.current_session, "pid": mirror_build.pid, "proc_start": "start", "what": "test",
+            "worktree": mirror_build.folder, "since": "2026-11-12T18:00:00+00:00"}
+        claim = claim_state.HeldClaim(claim_state.RepositoryScope(build.repository), self.root / "claim.json", claim_record)
+        labels = {mirror.current_session: unit_labels.UnitLabels(mirror.name, mirror_runner.name, mirror.name)}
+        saved = replace(step, showrunner="cargo-liner")
+        for submitted, activity, caller, worker in (
+            (saved, build, None, "impl2"),
+            (saved, mirror_build, None, "impl2"),
+            (replace(saved, session_id="older-session"), mirror_build, "impl2", ""),
+            (replace(saved, session_id="", session_name=""), build, "handler", ""),
+        ):
+            with (self.subTest(session=submitted.session_id, folder=activity.folder),
+                  mock.patch.object(target_availability, "mac_claims", return_value=(claim,)),
+                  mock.patch.object(copies, "held_remote_mirrors", return_value=()),
+                  mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
+                page = mac_placement_page(base, submitted, activity)
+                row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+                self.assertEqual((row["unit"], row.get("showrunner"), row.get("caller")),
+                                 ("handler", "cargo-liner", caller))
+                self.assertEqual(row["title"], {"unit": "handler", "step": "Phase 56c pass 2 stage CPU"})
+                self.assertEqual(row["name"], "handler: Phase 56c pass 2 stage CPU")
+                self.assertEqual(row.get("worker"), worker)
+
+        unrelated = replace(mirror_build, gate_placement="episode/other-attempt")
+        page = mac_placement_page(base, saved, unrelated)
+        row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+        self.assertEqual((row["unit"], row.get("showrunner")), ("mirror-unit", "mirror-runner"))
+
+    def test_legacy_mac_placement_keeps_its_claim_owner_with_a_live_or_expired_caller(self) -> None:
+        from scripts.copies import copies
+        from scripts.mac_test import claim_state
+
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now, showrunner="builds")
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=infra.id)
+        tools = fixture_member("unit", name="tools", parent=infra.id)
+        caller = fixture_member("worker", name="caller", parent=tools.id)
+        record: claim_state.ProcessBoundClaim = {"claim_id": "handler", "episode": "episode", "attempt": "attempt",
+            "submitting_session": step.session_id, "pid": build.pid, "proc_start": "start", "what": "test",
+            "worktree": build.folder, "since": "2026-11-12T18:00:00+00:00"}
+        claim = claim_state.HeldClaim(claim_state.RepositoryScope(build.repository), self.root / "claim.json", record)
+        with (mock.patch.object(target_availability, "mac_claims", return_value=(claim,)),
+              mock.patch.object(copies, "held_remote_mirrors", return_value=()),
+              mock.patch.object(unit_labels, "unit_labels_for", return_value={
+                  step.session_id: unit_labels.UnitLabels(step.session_name, "builds", "handler"),
+              })):
+            for session in (caller.current_session, "older-session"):
+                with self.subTest(session=session):
+                    legacy = replace(step, session_id=session, session_name=caller.name)
+                    page = mac_placement_page(base, legacy, build)
+                    row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+                    self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "builds"))
+                    self.assertNotIn("caller", row)
+
+    def test_placed_mac_keeps_the_recorded_showrunner_for_same_named_units(self) -> None:
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=infra.id)
+        for session in (step.session_id, "older-session"):
+            with self.subTest(session=session):
+                submitted = replace(step, session_id=session, showrunner="cargo-liner", project=infra.name)
+                page = mac_placement_page(base, submitted, build)
+                row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+                self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "cargo-liner"))
+
+    def test_old_placed_mac_row_ignores_a_reused_worker_name(self) -> None:
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
+        builds = staff.local_snapshot().by_member_reference(step.session_id)
+        assert builds is not None
+        infra = fixture_member("showrunner", name="infra")
+        unit = fixture_member("unit", name="handler", parent=infra.id)
+        _ = fixture_member("worker", name="impl2", parent=unit.id)
+        members = staff.StaffSnapshot(tuple(member for member in staff.local_snapshot().rows if member.id != builds.id))
+        with staff.supplied_snapshot(members):
+            page = mac_placement_page(base, replace(step, session_id="older-session", project=infra.name), build)
+        row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+        self.assertEqual((row["unit"], row.get("showrunner"), row.get("worker")), ("—", "", ""))
+
+    def test_legacy_mac_uses_the_scanned_worktree_for_a_same_named_unit(self) -> None:
+        base = captured_reading()
+        step, build = handler_mac_run(base.explanation.now)
+        mac = "fixture-mac"
+        _ = (self.root / "machines.conf").write_text(f"mac.hosts={mac}\n")
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=infra.id,
+                           worktree=staff.PresentWorktree(mac, Path(build.folder)))
+        page = mac_placement_page(base, step, build)
+        row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+        self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "infra"))
+
+    def test_old_local_row_uses_its_worktree_with_a_recorded_unit(self) -> None:
+        folder = self.root / "handler"
+        builds = fixture_member("showrunner", name="builds")
+        _ = fixture_member("unit", name="handler", parent=builds.id, worktree=staff.PresentWorktree(FIXTURE_MACHINE, folder))
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=infra.id)
+        base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
+        waiting = replace(base.view.waiting[0], session_id="older-session", session_name="impl2",
+                          unit="handler", folder=str(folder))
+        reading = replace(base, view=replace(base.view, waiting=(waiting,)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            row, = memory_feed.reading()["waiters"]
+        self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "builds"))
+
+    def test_a_delegated_build_keeps_its_recorded_unit_on_every_machine(self) -> None:
+        from scripts.build_queue.test_placement import (
+            PlacementFixture, assignment_for, mac_linux_and_natedev_request, placement_request, publish_candidate,
+        )
+
+        builds = fixture_member("showrunner", name="builds")
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=builds.id)
+        _ = fixture_member("unit", name="handler", parent=infra.id)
+        caller = fixture_member("unit", name="tools", parent=infra.id)
+        members = staff.local_snapshot()
+        with (PlacementFixture() as fixture,
+              mock.patch.object(staff, "local_snapshot", return_value=members),
+              mock.patch.dict(os.environ, {
+                  "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": caller.current_session,
+                  admission_records.BUILDLOG_UNIT: "handler", admission_records.BUILDLOG_SHOWRUNNER: "builds",
+              })):
+            identity = admission_client.step_identity("nextest", str(fixture.root))
+            self.assertEqual((identity.unit, identity.showrunner), ("handler", "builds"))
+            guest = replace(mac_linux_and_natedev_request(fixture, natedev=False), identity=identity)
+            registry = fixture.root / "build_targets.conf"
+            _ = registry.write_text(registry.read_text().replace("targets=mac-linux,natedev", "targets=mac-linux,natedev,mac")
+                                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+            native = replace(placement_request(fixture), identity=identity)
+            for request in (guest, native):
+                _ = publish_candidate(fixture, request)
+            _ = assignment_for(fixture, guest)
+            assigned = assignment_for(fixture, native)
+            key = f"{assigned.episode}/{assigned.attempt}"
+            fixture.configure(cloud_gate_slots=1)
+            for _ in range(2):
+                cloud = replace(fixture.request(), identity=identity, place=wire.CloudPlace("aws"))
+                _ = fixture.server.handle_request(cloud)
+            fixture.hold_starts()
+            local = replace(fixture.request(), identity=identity)
+            _ = fixture.server.handle_request(local)
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+        reading = reply.reading
+        build = queue_view.MacBuild(61670, "/private/tmp/source", reading.explanation.now - 20,
+            "cargo nextest run", "fixture", queue_view.MacBuilding(), admission_records.GIB,
+            gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=key)
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
+                  reading.explanation.now, (build,)))):
+            page = memory_feed.reading()
+        rows = [row for row in (*page["walk"], *page["waiters"])
+                if row.get("kind") in ("mac-build", "cloud") or row.get("machine") == "fixture-guest"
+                or row["pid"] == local.owner.pid]
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            with self.subTest(pid=row["pid"], machine=row.get("machine")):
+                self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "builds"))
+                self.assertEqual(row["name"].partition(":")[0], "handler")
+
+    def test_old_placed_mac_row_uses_the_scan_folder_for_its_recorded_unit(self) -> None:
+        builds = fixture_member("showrunner", name="builds")
+        infra = fixture_member("showrunner", name="infra")
+        source = Path("/Users/nate/worktree")
+        mac = "fixture-mac"
+        _ = (self.root / "machines.conf").write_text(f"mac.hosts={mac}\n")
+        _ = fixture_member("unit", name="handler", parent=builds.id, worktree=staff.PresentWorktree(mac, source))
+        _ = fixture_member("unit", name="handler", parent=infra.id)
+        base = captured_reading()
+        step = admission_records.RunningStep("older-session", "impl2", "nextest", "/natedev/source", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), unit="handler", assignment_host=mac, mac_placement="episode/attempt")
+        build = queue_view.MacBuild(61670, str(source / "crate"), base.explanation.now - 20,
+            "cargo nextest run", "fixture", queue_view.MacBuilding(), admission_records.GIB,
+            gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=step.mac_placement)
+        page = mac_placement_page(base, step, build)
+        row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+        self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "builds"))
+
+    def test_legacy_local_row_keeps_its_worktree_owner_after_a_unit_rename(self) -> None:
+        folder = self.root / "handler"
+        builds = fixture_member("showrunner", name="builds")
+        renamed = fixture_member("unit", name="release", parent=builds.id,
+                                 worktree=staff.PresentWorktree(FIXTURE_MACHINE, folder))
+        worker = fixture_member("worker", name="impl2", parent=renamed.id)
+        infra = fixture_member("showrunner", name="infra")
+        _ = fixture_member("unit", name="handler", parent=infra.id,
+                           worktree=staff.PresentWorktree("another-machine", folder))
+        base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
+        for session in (worker.current_session, "older-session"):
+            with self.subTest(session=session):
+                waiting = replace(base.view.waiting[0], session_id=session, session_name=worker.name,
+                                  unit="handler", folder=str(folder))
+                reading = replace(base, view=replace(base.view, waiting=(waiting,)))
+                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+                    row, = memory_feed.reading()["waiters"]
+                self.assertEqual((row["unit"], row.get("showrunner")), ("release", "builds"))
+
+    def test_placed_mac_keeps_the_launcher_and_repository_without_a_unit(self) -> None:
+        base = captured_reading()
+        now = base.explanation.now
+        step = admission_records.RunningStep("", "", "run", "/natedev/source", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), assignment_host="mac", mac_placement="episode/attempt", what="build crate")
+        build = queue_view.MacBuild(61670, "/private/tmp/source", now - 60, "cargo build -p crate", "example",
+            gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=step.mac_placement, launcher=queue_view.MacLauncher.TERMINAL)
+        for name, starter in (("", "terminal"), ("recorded caller", "recorded caller")):
+            with self.subTest(caller=name):
+                page = mac_placement_page(base, replace(step, session_name=name), build)
+                row, = [row for row in page["walk"] if row.get("kind") == "mac-build"]
+                self.assertEqual(row["name"], f"{starter}: build crate")
+                self.assertEqual(row.get("started_by"), {"name": starter, "step": "build crate"})
+                self.assertEqual(row.get("repository"), "example")
+
+    def test_staff_worktree_requires_a_machine(self) -> None:
+        members = memory_feed.FeedStaff(staff.StaffSnapshot(()))
+        with self.assertRaisesRegex(ValueError, "needs a machine"):
+            _ = members.labels_for("", "", Path("/worktree"))
+
+    def test_saved_owner_wins_when_its_unit_matches_a_ci_runner_name(self) -> None:
+        base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
+        runner = "hana-linux-1"
+        cgroup = self.root / "ci"
+        (cgroup / f"github-runner-{runner}.service").mkdir(parents=True)
+        memory = admission_records.UnownedSliceMemory(admission_records.GIB // 8,
+            cgroup=str(cgroup), owner="hana-ci.slice", pid=701, job_state=IdleService())
+        service = admission_records.RunningStep("", "hana-ci.slice", "service", "/ci", 0, memory, pid=701)
+        inputs = base.explanation.decided_from
+        running = replace(inputs.running[0], unit=runner, session_id="", session_name="tools", showrunner="builds")
+        reading = gate.queue_read_from(replace(inputs, running=(running, service)), admission_policy_fixture())
+        waiting = replace(base.view.waiting[0], unit=runner, session_id="", session_name="tools", showrunner="builds")
+        reading = replace(reading, view=replace(reading.view, waiting=(waiting,)))
+        runner_reading: memory_feed.CIRunner = {"unit": f"github-runner-{runner}.service", "name": runner,
+            "state": "idle", "used": 0.0625, "pid": 701}
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(memory_feed, "read_ci_runner", return_value=runner_reading)):
+            page = memory_feed.reading()
+        run = next(row for row in page["walk"] if row.get("queued"))
+        for row in (run, page["waiters"][0]):
+            self.assertEqual((row["unit"], row.get("showrunner"), row.get("ci_label")), (runner, "builds", ""))
+        ci = next(row for row in page["walk"] if row.get("ci"))
+        self.assertTrue(ci.get("ci_label"))
 
     def test_ci_runner_records_name_the_owner_in_running_and_waiting(self) -> None:
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
@@ -2357,6 +2682,28 @@ const refresh = createPageRefresh(tick);
         self.assertEqual({row["pid"]: row["name"] for row in page["walk"]},
                          {101: "test hana", 102: "check", 103: "check_rows.py", 104: "widget build"})
         self.assertTrue(all(row.get("detail") == "between steps" for row in page["walk"]))
+
+    def test_between_steps_hold_keeps_its_saved_owner(self) -> None:
+        inputs = captured_reading().explanation.decided_from
+        policy = admission_policy_fixture()
+        infra = fixture_member("showrunner", name="infra")
+        tools = fixture_member("unit", name="tools", parent=infra.id)
+        caller = fixture_member("worker", name="impl2", parent=tools.id)
+        run = LiveBuildRun(101, "101", inputs.now - 15)
+        reservation = memory_tests.ProgressKeepAsideTests.reservation("check", need=admission_records.GIB)
+        reservation.update(run_origin=admission_records.CallerRun(run), slot_staff=caller.id,
+                           session_name=caller.name, unit="handler", showrunner="builds")
+        held = gate.ended_step_slot(reservation, inputs.now, policy)
+        assert isinstance(held, admission_records.BetweenStepsSlot)
+        reading = gate.queue_read_from(replace(inputs, slots=(held,)), policy)
+        reply = wire.parse_reply(wire.encode_reply(wire.ViewReply(reading)))
+        assert isinstance(reply, wire.ViewReply)
+        for members in (staff.local_snapshot(), staff.StaffSnapshot(())):
+            with self.subTest(caller_present=bool(members.rows)), staff.supplied_snapshot(members), mock.patch.object(
+                    queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
+                row, = memory_feed.reading()["walk"]
+                self.assertEqual((row["unit"], row.get("showrunner"), row.get("caller")),
+                                 ("handler", "builds", "impl2"))
 
     def test_older_gap_remains_in_ram_without_an_unnamed_row(self) -> None:
         inputs = captured_reading().explanation.decided_from
@@ -3688,11 +4035,11 @@ const refresh = createPageRefresh(tick);
         local = replace(initial.view.waiting[0], session_name="recorded local", step="gate")
         members = staff.StaffSnapshot((worker,))
         reservations = inputs.reservations
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "fixture showrunner", staff.StaffRoot(),
+                                current_session=staff.StaffId("runner-session"))
+        director = staff.StaffRow(staff.StaffId("director"), "unit", "fixture unit", staff.ReportsTo(runner.id),
+                                  current_session=staff.StaffId("director-session"))
         if stored_caller is not None:
-            runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "fixture showrunner", staff.StaffRoot(),
-                                    current_session=staff.StaffId("runner-session"))
-            director = staff.StaffRow(staff.StaffId("director"), "unit", "fixture unit", staff.ReportsTo(runner.id),
-                                      current_session=staff.StaffId("director-session"))
             worker = replace(worker, name="staff member", parent=staff.ReportsTo(director.id))
             members = staff.StaffSnapshot((runner, director, worker))
             local = replace(local, session_id=worker.current_session, session_name=stored_caller)
@@ -3708,7 +4055,8 @@ const refresh = createPageRefresh(tick);
                              identity=wire.Identity("slot-session", "recorded slot", "gate", "/private/widget"))
         if stored_caller is not None:
             cloud = replace(cloud, cloud=tuple(replace(row, identity=replace(
-                row.identity, session_id=worker.current_session, name=stored_caller, step="nextest")) for row in cloud.cloud))
+                row.identity, session_id=worker.current_session, name=stored_caller, step="nextest",
+                unit=director.name, showrunner=runner.name)) for row in cloud.cloud))
             extra_wait = replace(extra_wait, identity=replace(
                 extra_wait.identity, session_id=worker.current_session, name=stored_caller, step="nextest"))
             running_cloud, waiting_cloud = cloud.cloud
@@ -3744,8 +4092,9 @@ const refresh = createPageRefresh(tick);
             with self.subTest(runner=runner, job=job):
                 build = queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana",
                     origin=queue_view.MacBuildOrigin.CI, ci_runner=runner, ci_job=job)
-                row = memory_feed.mac_work_row(build, queue_view.MacBuildReading(1, (build,)),
-                                              unit_labels.UnitLabels("unknown"), names=read_step_names(),
+                owner = memory_feed.step_page_owner(None, {}, frozenset(), memory_feed.FeedStaff(staff.StaffSnapshot(())),
+                    "private-mac-host", mac_build=build, mac_claim=unit_labels.UnitLabels("unknown"))
+                row = memory_feed.mac_work_row(build, queue_view.MacBuildReading(1, (build,)), owner, names=read_step_names(),
                                               slot_roots={}, slot_machine="private-mac-host")
                 self.assertEqual(row["name"], "hana CI: nextest")
                 self.assertEqual(row.get("ci_label"), label)
@@ -3772,7 +4121,9 @@ const refresh = createPageRefresh(tick);
             ("unit", replace(build, launcher=queue_view.MacLauncher.TERMINAL), owned, ""),
         ):
             with self.subTest(case=case):
-                row = memory_feed.mac_work_row(launched, queue_view.MacBuildReading(1, (launched,)), identity,
+                owner = memory_feed.step_page_owner(None, {}, frozenset(), members, "private-mac-host",
+                                                   mac_build=launched, mac_claim=identity)
+                row = memory_feed.mac_work_row(launched, queue_view.MacBuildReading(1, (launched,)), owner,
                     names=read_step_names(), slot_roots={}, slot_machine="private-mac-host",
                     launcher=memory_feed.mac_launcher_name(launched, members))
                 if expected:
@@ -3872,12 +4223,16 @@ const refresh = createPageRefresh(tick);
             ("test-affected", unit_labels.UnitLabels("panes", "sdlc", "—", unit_labels.OwnerRole.UNIT), "sdlc"),
             ("gate", unit_labels.UnitLabels("panes", "sdlc", "—", unit_labels.OwnerRole.UNIT), "sdlc"),
         ):
-            with self.subTest(step=step, owner=owner):
-                page = self.cloud_owner_page(step, owner)
-                running = [row for row in page["walk"] if row.get("kind") == "cloud"]
-                waiting = [row for row in page["waiters"] if row.get("kind") == "cloud"]
-                self.assertEqual([row["name"] for row in running], [expected])
-                self.assertEqual([row["name"] for row in waiting], [expected])
+            for saved in (True, False):
+                with self.subTest(step=step, owner=owner, saved=saved):
+                    identity = wire.Identity("staff-cloud", "", step, "",
+                        codec.public_queue_text(owner.unit) if saved else "",
+                        showrunner=codec.public_queue_text(owner.showrunner) if saved else "")
+                    page = self.cloud_owner_page(step, owner, identity=identity)
+                    running = [row for row in page["walk"] if row.get("kind") == "cloud"]
+                    waiting = [row for row in page["waiters"] if row.get("kind") == "cloud"]
+                    self.assertEqual([row["name"] for row in running], [expected])
+                    self.assertEqual([row["name"] for row in waiting], [expected])
 
         step = "test-affected"
         for owner, expected in ((director, "panes"), (None, "unregistered session")):
@@ -3936,7 +4291,7 @@ const refresh = createPageRefresh(tick);
             ):
                 with (self.subTest(source=source), mock.patch.dict(os.environ, {
                     "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_NAME": "",
-                    "BUILDLOG_UNIT": "", "BUILDLOG_OWNER_STAFF_ID": str(member.id),
+                    "BUILDLOG_UNIT": "", "BUILDLOG_SHOWRUNNER": "", "BUILDLOG_OWNER_STAFF_ID": str(member.id),
                 }), mock.patch.object(unit_labels, "unit_labels_for", new=UNIT_LABELS_FOR),
                       mock.patch.object(unit_labels, "newest_sessions", return_value=[])):
                     identity = admission_client.step_identity("test-affected", "/private/tree")
@@ -3952,7 +4307,8 @@ const refresh = createPageRefresh(tick);
                                    ("panes", unit_labels.Runner.UNIT_DIRECTOR, "")):
             with self.subTest(role=role):
                 owner = unit_labels.UnitLabels(name, "sdlc", "panes", unit_labels.OwnerRole.UNIT, role)
-                page = self.cloud_owner_page("test-affected", owner)
+                identity = wire.Identity("staff-cloud", "", "test-affected", "", owner.unit, showrunner=owner.showrunner)
+                page = self.cloud_owner_page("test-affected", owner, identity=identity)
                 rows = [cast(memory_feed.CloudWorkRow, row) for row in (*page["walk"], *page["waiters"])
                         if row.get("kind") == "cloud"]
                 self.assertEqual([(row["showrunner"], row["unit"], row.get("runner"), row.get("worker")) for row in rows],
@@ -3975,6 +4331,36 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(rows[pid]["name"], name)
                 self.assertEqual(rows[pid].get("caller") or rows[pid].get("showrunner"), name)
         self.assertEqual(queue_evidence.step_labels(waiter, labels).owner_text, waiter.session_name)
+
+    def test_cloud_rows_keep_the_recorded_showrunner_after_staff_changes(self) -> None:
+        runner = fixture_member("showrunner", name="infra")
+        unit = fixture_member("unit", name="handler", parent=runner.id)
+        worker = fixture_member("worker", name="impl2", parent=unit.id)
+        identity = wire.Identity(worker.current_session, worker.name, "build", "/scratch/handler",
+                                 "handler", showrunner="builds")
+        page = self.cloud_owner_page("build", identity=identity)
+        for table in (page["walk"], page["waiters"]):
+            row, = [row for row in table if row.get("kind") == "cloud"]
+            self.assertEqual((row["unit"], row.get("showrunner")), ("handler", "builds"))
+
+    def test_cloud_rows_without_a_recorded_unit_use_the_caller_in_the_title(self) -> None:
+        identity = wire.Identity("older-session", "impl2", "build", "")
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            page = self.cloud_owner_page("build", identity=identity)
+        for table in (page["walk"], page["waiters"]):
+            row, = [row for row in table if row.get("kind") == "cloud"]
+            self.assertEqual((row["unit"], row.get("caller")), ("", "impl2"))
+            self.assertEqual(row["title"], {"unit": "", "step": "impl2: build"})
+
+    def test_cloud_rows_with_a_recorded_owner_use_the_unit_when_the_caller_is_absent(self) -> None:
+        identity = wire.Identity("older-session", "", "build", "", "handler", showrunner="builds")
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            page = self.cloud_owner_page("build", identity=identity)
+        for table in (page["walk"], page["waiters"]):
+            row, = [row for row in table if row.get("kind") == "cloud"]
+            self.assertEqual((row["name"], row["unit"], row.get("showrunner"), row.get("caller")),
+                             ("handler: build", "handler", "builds", "handler"))
+            self.assertEqual(row["title"]["unit"], "handler")
 
     def test_cloud_without_staff_does_not_publish_the_stored_unit(self) -> None:
         base = cloud_reading(captured_reading())
@@ -5471,6 +5857,7 @@ def write_browser_fixture(folder: Path) -> None:
               mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
                   base.explanation.now, (placed,)))):
             pages["macroute_running"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        pages["handler_mac"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))
         # The proof serves each reading's report as report.json and shows it with its reading.
         default_report = memory_feed.report_file(memory_feed.report_reading(configuration.history_days))
         for name, page in pages.items():

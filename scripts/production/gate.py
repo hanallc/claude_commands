@@ -2419,6 +2419,27 @@ def check_local_doc_commits(repo: Path, origin: str) -> None:
         print(f"Local doc commit goes out with this merge: {hashes.split()[0][:12]} {subject}", flush=True)
 
 
+def checkpoint_showrunner(unit: str, production: Path, *, checkout: Path | None = None) -> str:
+    """Find the showrunner for the checkpoint unit."""
+    if inherited := admission_records.explicit_showrunner(unit):
+        return inherited
+    members = admission_records.queue_staff()
+    if not isinstance(members, staff.StaffSnapshot):
+        return ""
+    try:
+        owner = unit_lookup.doc_owner(production, members)
+    except staff.StaffUnreadable:
+        pass
+    else:
+        matches = [row for row in members.find(kind="unit", parent=owner.id) if row.name == unit]
+        if len(matches) == 1:
+            return owner.name
+    reference = os.environ.get("BUILDLOG_OWNER_STAFF_ID", "")
+    worktree = (remote.local_machine(), checkout) if checkout is not None else None
+    return admission_records.queue_caller(staff.caller_identity(), reference, "", "", members=members,
+        unit=unit, worktree=worktree).showrunner
+
+
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     hold = BuildHoldWait()
     hold.wait_until_free()
@@ -2477,17 +2498,12 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         if merged != baseline:
             write_push_record(push_record_path(repo, "checkpoint", origin + ":" + checkpoint),
                               RecordedPush(baseline, merged, checkpoint))
-        previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
-        os.environ[admission_records.BUILDLOG_UNIT] = args.unit
-        try:
-            with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
-                suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
-                                         source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned)
-        finally:
-            if previous_unit is None:
-                _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
-            else:
-                os.environ[admission_records.BUILDLOG_UNIT] = previous_unit
+        owner_environment = {admission_records.BUILDLOG_UNIT: args.unit,
+                             admission_records.BUILDLOG_SHOWRUNNER: checkpoint_showrunner(args.unit, production, checkout=repo)}
+        with (admission_records.scoped_owner_environment(owner_environment),
+              admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned):
+            suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
+                                     source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned)
         if not suites.passed:
             if suites.time_limit_report:
                 tell_time_limit(args.unit, repo, suites)

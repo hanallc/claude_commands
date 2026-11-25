@@ -10,6 +10,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
@@ -35,15 +36,28 @@ class BumpGateTests(unittest.TestCase):
             root = Path(temporary)
             record_path = root / "bump-gate.json"
             record = bump_record(root)
+            owner = staff.StaffRow(staff.StaffId(record["owner_id"]), "showrunner", "builds", staff.StaffRoot(),
+                                   current_session=staff.StaffId("builds-session"))
+            members = staff.StaffSnapshot((owner,))
+            previous = {admission_records.BUILDLOG_UNIT: "previous",
+                        admission_records.BUILDLOG_SHOWRUNNER: "previous-runner"}
+
+            def run_steps(*_args: object) -> str:
+                self.assertEqual(os.environ[admission_records.BUILDLOG_UNIT], "unit")
+                self.assertEqual(os.environ[admission_records.BUILDLOG_SHOWRUNNER], "builds")
+                return "passed"
+
             for names, preparation in (("natedev,mac-linux", []), ("", GATE)):
                 with (self.subTest(names=names),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": names}),
+                      mock.patch.dict(os.environ, {**previous, "BUILDLOG_GATE_TARGETS": names}),
+                      mock.patch.object(admission_records, "queue_staff", return_value=members),
                       mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                       mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
-                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed") as test_steps,
+                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", side_effect=run_steps) as test_steps,
                       mock.patch.object(bump_gate, "complete_gate") as complete):
                     checkpoint_gate.save_record(record_path, record)
                     self.assertEqual(bump_gate.run_gate(record_path), 0)
+                    self.assertEqual({name: os.environ[name] for name in previous}, previous)
                     tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"),
                         preparation, step="integrate")
                     test_steps.assert_called_once()

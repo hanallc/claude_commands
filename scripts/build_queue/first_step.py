@@ -219,16 +219,16 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: SlotQueuePosition, run: wire.RunIdentity) -> wire.Admitted:
     program = _program_request(command, source, owner, position, run)
-    unit = ''
+    caller: str | wire.Identity = ''
     def refresh() -> wire.AdmitRequest:
-        nonlocal unit
+        nonlocal caller
         request = program.refresh()
-        unit = request.identity.unit
+        caller = request.identity
         return request
     output = client.WaitOutput()
     answer = queue_place.request_place(queue_place.RefreshedRequest(refresh), output)
     if isinstance(answer, wire.Refused):
-        raise FirstStepRefused(client.replaced_line(answer.reason, unit) or answer.reason)
+        raise FirstStepRefused(client.replaced_line(answer.reason, caller) or answer.reason)
     if not isinstance(answer, wire.Admitted):
         raise FirstStepRefused('the caller left before first-step admission', 75)
     output.finished()
