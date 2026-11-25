@@ -448,12 +448,12 @@ class CopyWatchProcessTests(unittest.TestCase):
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
 
-        def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        def provider(plan: admission_service.TargetReadingPlan) -> admission_service.TargetObservation:
             paths = claim_state.StatePaths(self.state)
             allowed = placement.TemporaryExclusion("busy") if mac_test.live_claims(paths) else placement.AllowedHost()
-            return private_provider_evidence(admission, key, paths, allowed)
+            return private_provider_evidence(admission, plan, paths, allowed)
 
-        admission.server.host_probe = provider
+        admission.server.target_probe = provider
         self.step = None
         self.watcher = None
 

@@ -1274,10 +1274,8 @@ def private_provider_evidence(fixture: AdmissionFixture, plan: service.TargetRea
         adopted.append(placement.AdoptedProviderClaim(reference,
             placement.ClaimHolderIdentity(fixture.server.host, pid, record["proc_start"]),
             session, record["remote_host"], record.get("instance_generation", "")))
-    places = {entry: build_targets.RepositoryPlaces(build_targets.CapacityPool(paths.directory,
-        replace(entry.scope, slot=0) if isinstance(entry.scope, claim_state.RepositoryScope) else entry.scope),
-        max(1, entry.scope.slot if isinstance(entry.scope, claim_state.RepositoryScope) else 1), 0)
-        for entry in plan.repositories}
+    places = {entry: build_targets.RepositoryPlaces(build_targets.CapacityPool(paths.directory, entry.scope), 1, 0)
+              for entry in plan.repositories}
     provider = build_targets.SshTargetReading(target_config.LocalTarget(key.target, paths.platform),
         conf.read(fixture.root / "mac_test.conf"), snapshot, {}, mac_test.MacClaimKind.MIRROR,
         build_targets.DiskNotApplicable(), {}, offload.BatteryUnread())

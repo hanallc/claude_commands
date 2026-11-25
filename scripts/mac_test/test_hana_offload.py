@@ -1114,7 +1114,7 @@ route_test
     def assert_terminal_guest_refusal(self, code: CommandAdmissionRefusalCode, reason: str, *,
                                       refusal_in_fence_ack: bool, release_succeeds: bool) -> None:
         queue = self.enterContext(queue_fixtures.PlacementFixture())
-        _ = self.enterContext(mock.patch.object(admission_service, 'HostEvidenceWorker', queue_fixtures.ManualEvidenceWorker))
+        _ = self.enterContext(mock.patch.object(admission_service, 'TargetReadingWorker', queue_fixtures.ManualTargetWorker))
         target = target_config.SshTarget(self.request.target, 'linux', self.transport.settings)
         _ = self.enterContext(mock.patch.object(target_config, 'read_targets', return_value=(target,)))
         submitted = queue_fixtures.placement_request(queue)

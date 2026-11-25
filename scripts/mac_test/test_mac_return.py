@@ -5,20 +5,28 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 import os
+from pathlib import Path
 import shlex
 import shutil
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire, execution_identity, placement
-from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_queue import admission_protocol as wire, admission_service, execution_identity, placement
+from scripts.build_queue.admission_test_support import ObservedAdmissionServer, caller_admission
 from scripts.build_queue.test_placement import local_candidate, placement_request
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.build_targets import build_targets
+from scripts.mac_test import claim_state, eligibility, floor_claims, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
-from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord
+from scripts.mac_test.offload_test_support import FIXTURE_MIRROR_ROOT, OffloadCommandFixture, RemoteClaimRecord
 
 
 class MacReturnTests(OffloadCommandFixture):
+    def read_mac_target(self, server: ObservedAdmissionServer, request: wire.PlacementRequest,
+                        destination: placement.PlacementDestination) -> admission_service.TargetObservation:
+        key = server.target_reading_key(request, destination)
+        repository = build_targets.PlacementRepository(self.repository, destination.scope)
+        return server.read_provider_target(admission_service.TargetReadingPlan(key, (repository,)))
+
     def lose_mac_run(self) -> RemoteClaimRecord:
         _ = (self.stub_directory / "boot_id").write_text("first-boot\n")
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "running tests before the outage"}]
@@ -78,31 +86,39 @@ class MacReturnTests(OffloadCommandFixture):
         self.assert_wire("passed", "")
 
     # The probe finds no process and keeps the claim for the next run (F1a).
-    # A kept claim holds no work, so the Mac stays free and allowed.
+    # The Mac stays available to the session that owns the kept claim.
     def test_service_observation_after_reboot_keeps_the_claim_and_leaves_the_mac_free(self) -> None:
+        self.environment["CLAUDE_CODE_SESSION_ID"] = "fixture-mac-return"
         kept = self.lose_mac_run()
+        self.assertEqual(kept["submitting_session"], "fixture-mac-return")
         self.reboot_fixture_mac()
         admission = caller_admission(self, self.root, self.environment)
+        write_shell(self.stub_directory / "selectors" / "df",
+                    "printf 'Filesystem 1G-blocks Used Available\\nfixture 140 20 120\\n'\n")
+        mirror = Path(self.environment["HOME"]) / FIXTURE_MIRROR_ROOT / "hana"
+        mirror.mkdir(parents=True, exist_ok=True)
+        (mirror / floor_claims.MIRROR_MARK).touch()
 
         with admission.loop_turn(), mock.patch.dict(os.environ, self.environment, clear=True):
             request = admission.server.placement_requests[kept["episode"]]
             destination = request.constraints.candidates[0].destination
-            key = admission.server.host_evidence_key(request, destination)
-            admission.server.host_requests[key] = request
-            evidence = admission.server.read_provider_evidence(key)
-            admission.server.publish_host_evidence(evidence)
+            observed = self.read_mac_target(admission.server, request, destination)
+            admission.server.publish_target_observation(observed)
+            checked = admission.server.check_target(request, destination)
             _ = admission.run_pass()
             paths = claim_state.state_paths("mac")
             remaining = claim_state.read_claims(paths)
             free = mac_test.free_now(paths, self.config_path, self.repository)
 
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        (reference, observation), = evidence.executions
+        assert isinstance(checked, admission_service.CheckedTarget), checked
+        (reference, observation), = checked.executions
+        selector_answer = (self.stub_directory / "selector-answer").read_text()
+        self.assertIn("free_gib=120", selector_answer)
+        self.assertNotIn("mirror_process=", selector_answer)
         self.assertEqual({
-            "eligibility": evidence.eligibility,
+            "eligibility": checked.eligibility,
             "observed claim": reference.claim_id,
             "observation": type(observation),
-            "selector answer": (self.stub_directory / "selector-answer").read_text(),
             "rsync calls": self.events_for("rsync"),
             "free": free,
             "kept claims": [claim.record["claim_id"] for claim in remaining],
@@ -112,7 +128,6 @@ class MacReturnTests(OffloadCommandFixture):
             "eligibility": placement.AllowedHost(),
             "observed claim": kept["claim_id"],
             "observation": execution_identity.ExecutionEvidenceUnavailable,
-            "selector answer": "",
             "rsync calls": [],
             "free": "free",
             "kept claims": [kept["claim_id"]],
@@ -130,15 +145,10 @@ class MacReturnTests(OffloadCommandFixture):
             local = local_candidate(admission)
             request = replace(request, constraints=replace(request.constraints,
                 repository=str(self.repository), candidates=(mac, local)))
-            for candidate in request.constraints.candidates:
-                key = admission.server.host_evidence_key(request, candidate.destination)
-                admission.server.host_requests[key] = request
-                evidence = admission.server.read_provider_evidence(key)
-                if candidate == mac:
-                    self.assertIsInstance(evidence, placement.FreshHostEvidence)
-                    assert isinstance(evidence, placement.FreshHostEvidence)
-                    self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("unreachable"))
-                admission.server.publish_host_evidence(evidence)
+            observed = self.read_mac_target(admission.server, request, mac.destination)
+            assert isinstance(observed.value, build_targets.TargetUnavailable), observed
+            self.assertEqual(observed.value.reason, "unreachable")
+            admission.server.publish_target_observation(observed)
             reply, = admission.server.handle_request(request)
 
         self.assertIsInstance(reply, wire.LocalPlacementGranted)

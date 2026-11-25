@@ -1337,21 +1337,8 @@ class TargetObservation:
 
 
 @dataclass(frozen=True)
-class OpenRemotePlace:
-    destination: placement.PlacementDestination
-    capacity: build_targets.RepositoryPlaces
-
-
-@dataclass(frozen=True)
 class RemotePlaceUnavailable:
     reason: str
-
-
-@dataclass(frozen=True)
-class RemotePlaceUse:
-    destination: placement.PlacementDestination
-    capacity: build_targets.RepositoryPlaces
-    counted_by_provider: bool
 
 
 @dataclass(frozen=True)
@@ -1528,14 +1515,6 @@ class TargetReadingWorker:
         with self.lock:
             self.stopped.set()
         self.requested.set()
-
-
-def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
-    """Return whether two remote destinations share one target and an overlapping scope."""
-    from scripts.mac_test.mac_test import scopes_overlap
-
-    return (first.provider == second.provider and first.target == second.target and first.host == second.host
-            and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
 @dataclass(frozen=True)
@@ -4493,6 +4472,7 @@ class AdmissionServer:
 
         active = self.current_assignments.keys()
         plans: dict[placement.TargetReadingKey, set[PlacementRepository]] = {}
+        snapshots = _PASS_PLACEMENT.get().readings
         for request in self.placement_requests.values():
             if request.episode not in active and not self._placement_waiting(request):
                 continue
@@ -4507,8 +4487,15 @@ class AdmissionServer:
                     key = self.target_reading_key(request, destination)
                 except (OSError, ValueError):
                     continue
+                if key in snapshots:
+                    continue
+                if key not in plans:
+                    try:
+                        _ = self.target_probe_timeout(key)
+                    except (OSError, ValueError) as error:
+                        snapshots[key] = MissingTargetReading(str(error))
+                        continue
                 plans.setdefault(key, set()).add(PlacementRepository(Path(request.constraints.repository), destination.scope))
-        snapshots = _PASS_PLACEMENT.get().readings
         grouped: dict[TargetReadingWorker, list[TargetReadingPlan]] = {}
         for key, repositories in plans.items():
             plan = TargetReadingPlan(key, tuple(sorted(repositories, key=repr)))
@@ -5631,7 +5618,7 @@ class AdmissionServer:
                      for candidate in candidates)
 
     def _remote_place(self, request: wire.PlacementRequest,
-                      destination: placement.PlacementDestination) -> OpenRemotePlace | RemotePlaceUnavailable:
+                      destination: placement.PlacementDestination) -> build_targets.CapacityPool | RemotePlaceUnavailable:
         from scripts.build_targets import build_targets
 
         reading = self._target_observation(self.target_reading_key(request, destination))
@@ -5641,10 +5628,10 @@ class AdmissionServer:
         capacity = reading.value.places.get(repository)
         if capacity is None:
             return RemotePlaceUnavailable("repository place was not read")
-        return OpenRemotePlace(destination, capacity)
+        return capacity.pool
 
-    def _used_remote_places(self) -> list[RemotePlaceUse]:
-        uses: list[RemotePlaceUse] = []
+    def _used_remote_places(self) -> list[build_targets.CapacityPool]:
+        uses: list[build_targets.CapacityPool] = []
         to_count = set(self.current_assignments.values())
         to_count.update(key for key, saved in self.assignments.items() if _holds_consumed_guest_slot(saved))
         for key in to_count:
@@ -5653,12 +5640,14 @@ class AdmissionServer:
             request = self.placement_requests.get(assignment.episode)
             if request is None or assignment.destination.provider in ("local", "scaler"):
                 continue
-            if not isinstance(place := self._remote_place(request, assignment.destination), OpenRemotePlace):
+            place = self._remote_place(request, assignment.destination)
+            if isinstance(place, RemotePlaceUnavailable):
                 continue
             reading = self._checked_target(request, assignment.destination)
             counted = isinstance(reading, CheckedTarget) and any(claim.reference == saved.provider
                 for claim in (*reading.claims, *reading.cleanup_claims))
-            uses.append(RemotePlaceUse(place.destination, place.capacity, counted))
+            if not counted:
+                uses.append(place)
         return uses
 
     def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
@@ -5727,7 +5716,7 @@ class AdmissionServer:
                     if owner in local_starts:
                         break
                     continue
-                place: OpenRemotePlace | RemotePlaceUnavailable = RemotePlaceUnavailable("a scaler uses its configured slots")
+                place: build_targets.CapacityPool | RemotePlaceUnavailable = RemotePlaceUnavailable("a scaler uses its configured slots")
                 if destination.provider == "scaler":
                     if self._cloud_slots_full():
                         continue
@@ -5740,14 +5729,8 @@ class AdmissionServer:
                     if isinstance(place, RemotePlaceUnavailable):
                         self._exclude_pass_destination(request, destination, placement.EvidenceNeeded(place.reason))
                         continue
-                    pool = place.capacity.pool
-                    overlapping = [other for other in taken if pool.overlaps(other.capacity.pool)]
-                    pending = sum(not other.counted_by_provider for other in overlapping)
-                    # A run that can reclaim a full pool has one place before new assignments.
-                    occupied = min(place.capacity.occupied, place.capacity.limit - 1)
-                    if (occupied + pending >= place.capacity.limit
-                            or any(not other.counted_by_provider and same_remote_resource(other.destination, destination)
-                                   for other in overlapping)):
+                    # The provider checks claims. Count assignments that it cannot see yet.
+                    if any(place.overlaps(other) for other in taken):
                         self._exclude_pass_destination(request, destination, placement.TemporaryExclusion("busy"))
                         continue
                 mac = destination.provider == "mac"
@@ -5757,8 +5740,8 @@ class AdmissionServer:
                         self._exclude_pass_destination(request, destination, placement.TemporaryExclusion("disk"))
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
-                if destination.provider != "scaler" and isinstance(place, OpenRemotePlace):
-                    taken.append(RemotePlaceUse(destination, place.capacity, False))
+                if not isinstance(place, RemotePlaceUnavailable):
+                    taken.append(place)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
                 saved = self.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]
@@ -5819,9 +5802,6 @@ class AdmissionServer:
         from scripts.aws_target import hana_placement
         from scripts.build_queue import mac_run
         from scripts.build_targets import mac_linux
-        from scripts.mac_test.claim_state import RepositoryScope
-        if isinstance(destination.scope, RepositoryScope) and destination.scope.slot != destination.slot and destination.provider == "ssh":
-            return self._placement_status(assignment, "assigned scope and slot disagree")
         transport: ExecutionTransport | None = None
         if destination.provider == "ssh":
             with conf.report_key_changes():

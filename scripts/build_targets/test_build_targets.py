@@ -899,7 +899,6 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
             {eligibility.LegacyMirrorName("hana"): offload.MacMirrorSetup.READY},
             offload.BatteryReading(80, False))
         with (mock.patch.object(mac_test, "read_claim_block", return_value=block) as read_block,
-              mock.patch.object(mac_test, "slot_capacity", return_value=1),
               mock.patch.object(offload, "probe_mac_host", return_value=probe) as probe_host):
             reading = build_targets.read_placement_target(target, destination.host, conf.read(self.settings), (place,),
                                                            registry=conf.read("build_targets"))
@@ -916,13 +915,13 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         read_block.assert_called_once()
         probe_host.assert_called_once()
 
-    def test_one_linux_read_counts_the_claim_across_both_slots(self) -> None:
+    def test_one_linux_read_checks_the_claim_for_each_repository(self) -> None:
         linux_settings = self.root / "linux_target.conf"
         _ = write_config_fixture(linux_settings, "offload=on\nhost=test-linux\nkinds=check,test\n", template="mac_test")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / "targets")})))
         target = target_config.SshTarget("linux", "linux", linux_settings)
-        occupied = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana", 1)
-        free = replace(occupied, slot=2)
+        occupied = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana")
+        free = claim_state.RepositoryScope("other", "https://fixture.invalid/other")
         first = build_targets.PlacementRepository(self.root, occupied)
         second = build_targets.PlacementRepository(self.root, free)
         start = process_identity.process_start(os.getpid())
@@ -933,16 +932,14 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
             "since": SINCE.isoformat(),
         })
         with (mock.patch.object(mac_test, "read_claims", return_value=(claim,)) as claims,
-              mock.patch.object(mac_test, "slot_capacity", return_value=2) as capacity,
               mock.patch.object(offload, "probe_linux_placement", return_value=offload.SshPlacementProbe({})) as probe):
             reading = build_targets.read_placement_target(target, "test-linux", conf.read(linux_settings),
                                                            (first, second), registry=conf.read("build_targets"))
-        capacity.assert_called_once()
         claims.assert_called_once()
         probe.assert_called_once()
         assert isinstance(reading, build_targets.TargetReady), reading
-        self.assertEqual(reading.places[first], reading.places[second])
-        self.assertEqual(reading.places[first].occupied, 1)
+        self.assertEqual((reading.places[first].limit, reading.places[first].occupied), (1, 1))
+        self.assertEqual((reading.places[second].limit, reading.places[second].occupied), (1, 0))
 
         destination = placement.PlacementDestination("ssh", "linux", "test-linux", occupied, 1)
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("fixture"),
@@ -950,7 +947,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         check = build_targets.check_placement_run
         self.assertEqual(check(reading, destination, constraints, episode="first", step="check"),
                          placement.TemporaryExclusion("busy"))
-        self.assertEqual(check(reading, replace(destination, scope=free, slot=2), constraints,
+        self.assertEqual(check(reading, replace(destination, scope=free), constraints,
                                episode="second", step="check"), placement.AllowedHost())
 
     def test_guest_and_native_mac_share_capacity_and_use_repository_timers(self) -> None:
@@ -963,7 +960,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         other.mkdir()
         key = "https://fixture.invalid/hana"
         scope = claim_state.RepositoryScope("hana", key)
-        guest_scope = claim_state.RepositoryScope("claude", slot=1)
+        guest_scope = claim_state.RepositoryScope("claude")
         first = build_targets.PlacementRepository(self.root, guest_scope)
         second = build_targets.PlacementRepository(other, guest_scope)
         native_place = build_targets.PlacementRepository(self.root, scope)
@@ -980,7 +977,6 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         mirrors = {str(self.root): fixture_mac_mirror(self.root, "hana", key),
                    str(other): fixture_mac_mirror(other, "other", key)}
         with (mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__),
-              mock.patch.object(mac_test, "slot_capacity", return_value=1),
               mock.patch.object(mac_test, "read_claims", wraps=mac_test.read_claims) as claims,
               mock.patch.object(offload, "probe_mac_host", return_value=native_probe),
               mock.patch.object(mac_linux, "read_settings"),
