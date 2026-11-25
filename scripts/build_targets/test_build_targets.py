@@ -883,6 +883,38 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
 
         _ = self.enterContext(mock.patch.object(claim_state, "mac_repository_identity", side_effect=mac_repository))
 
+    def test_shared_mac_read_sweeps_an_interrupted_replacement(self) -> None:
+        paths = claim_state.StatePaths(eligibility.ssh_target_state_directory("mac"))
+        paths.claims.mkdir(parents=True, exist_ok=True)
+        start = process_identity.process_start(os.getpid())
+        assert isinstance(start, process_identity.Started)
+        old: claim_state.ProcessBoundClaim = {
+            "claim_id": "reservation", "episode": "queued", "attempt": "wait", "submitting_session": "",
+            "pid": os.getpid(), "proc_start": start.start, "what": "nextest hana", "worktree": str(self.root),
+            "since": datetime.now(timezone.utc).isoformat(),
+        }
+        _ = paths.run.write_text(json.dumps(old))
+        key = "https://fixture.invalid/hana"
+        mirror = fixture_mac_mirror(self.root, "hana", key).for_remote_claim()
+        interrupted = paths.claims / mirror.claim_file
+        _ = interrupted.write_text(json.dumps({**old, "claim_id": "incomplete-claim", "remote_host": "test-mac",
+            "repo_name": "hana", "repo_key": key, "mac_repository": {**mirror.record(), "history_key": key},
+            "replaced_reservation": claim_state.replaced_reservation(old, paths.run, paths)}))
+        scope = claim_state.RepositoryScope("hana", key)
+        place = build_targets.PlacementRepository(self.root, scope)
+        target = target_config.SshTarget("mac", "macos", self.settings)
+        probe = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(120, "test-mac"), {},
+            {eligibility.LegacyMirrorName("hana"): offload.MacMirrorSetup.READY})
+        with mock.patch.object(offload, "probe_mac_host", return_value=probe):
+            reading = build_targets.read_placement_target(target, "test-mac", conf.read(self.settings), (place,),
+                                                           registry=conf.read("build_targets"))
+        assert isinstance(reading, build_targets.TargetReady), reading
+        capacity = build_targets.placement_place(reading, place)
+        assert capacity is not None
+        self.assertEqual(capacity.occupied, 0)
+        self.assertFalse(interrupted.exists())
+        self.assertFalse(paths.run.exists())
+
     def test_one_mac_read_filters_sessions_and_packages(self) -> None:
         target = target_config.SshTarget("mac", "macos", self.settings)
         scope = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana")
@@ -938,8 +970,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         claims.assert_called_once()
         probe.assert_called_once()
         assert isinstance(reading, build_targets.TargetReady), reading
-        self.assertEqual((reading.places[first].limit, reading.places[first].occupied), (1, 1))
-        self.assertEqual((reading.places[second].limit, reading.places[second].occupied), (1, 0))
+        first_place = build_targets.placement_place(reading, first)
+        second_place = build_targets.placement_place(reading, second)
+        assert first_place is not None and second_place is not None
+        self.assertEqual((first_place.limit, first_place.occupied), (1, 1))
+        self.assertEqual((second_place.limit, second_place.occupied), (1, 0))
 
         destination = placement.PlacementDestination("ssh", "linux", "test-linux", occupied, 1)
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("fixture"),
@@ -989,19 +1024,24 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         probe_guest.assert_called_once()
         assert isinstance(mac, build_targets.TargetReady), mac
         assert isinstance(linux, build_targets.TargetReady), linux
-        self.assertEqual(mac.places[native_place], linux.places[first])
-        self.assertTrue(linux.places[first].pool.overlaps(linux.places[second].pool))
-        self.assertEqual(linux.places[first].limit, 1)
+        with mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__):
+            first_place = build_targets.placement_place(linux, first)
+            second_place = build_targets.placement_place(linux, second)
+        assert first_place is not None and second_place is not None
+        self.assertEqual(build_targets.placement_place(mac, native_place), first_place)
+        self.assertTrue(first_place.pool.overlaps(second_place.pool))
+        self.assertEqual(first_place.limit, 1)
 
         destination = placement.PlacementDestination("ssh", "mac-linux", "test-guest", guest_scope, 1)
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("fixture"),
             ("cargo", "nextest", "run"), str(self.root), "portable", NoOwningSession(),
             (placement.PlacementCandidate(destination),), command_kind="test")
         check = build_targets.check_placement_run
-        self.assertEqual(check(linux, destination, constraints, episode="first", step="nextest"),
-                         placement.TemporaryExclusion("busy"))
-        self.assertEqual(check(linux, destination, replace(constraints, repository=str(other)),
-                               episode="second", step="nextest"), placement.AllowedHost())
+        with mock.patch.object(claim_state, "mac_repository_identity", side_effect=mirrors.__getitem__):
+            self.assertEqual(check(linux, destination, constraints, episode="first", step="nextest"),
+                             placement.TemporaryExclusion("busy"))
+            self.assertEqual(check(linux, destination, replace(constraints, repository=str(other)),
+                                   episode="second", step="nextest"), placement.AllowedHost())
 
     def kind_output(self, kind: str, package: str = "", free_gib: float = 60) -> str:
         output = io.StringIO()

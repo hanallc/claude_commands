@@ -759,6 +759,23 @@ def read_aws_gate_evidence(fixture: PlacementFixture, request: wire.PlacementReq
 
 
 class AwsGatePlacementTests(unittest.TestCase):
+    def test_disabled_scaler_publishes_off_without_reading_availability(self) -> None:
+        for switch in ("registry", "provider"):
+            with self.subTest(switch=switch), PlacementFixture() as fixture:
+                request = aws_gate_request(fixture, enabled=switch != "registry")
+                if switch == "provider":
+                    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+                request = replace(request, constraints=replace(request.constraints,
+                    selection=placement.PinnedHost("claude-aws")))
+                destination = request.constraints.candidates[0].destination
+                with mock.patch.object(service, "scaler_availability", return_value=ALLOWED_HOST) as availability:
+                    self.assertEqual(fixture.observe_target(request, destination), service.TargetIsOff())
+                    reply, = fixture.server.handle_request(request)
+                availability.assert_not_called()
+                assert isinstance(reply, wire.PlacementWait), reply
+                self.assertEqual(reply.eligibility, (placement.CandidateEligibility(destination,
+                    placement.pinned_target_off("claude-aws")),))
+
     def test_absent_scaler_grants_no_aws_place_and_makes_no_aws_call(self) -> None:
         with PlacementFixture() as fixture:
             request = aws_gate_request(fixture)
@@ -862,6 +879,34 @@ class AwsGatePlacementTests(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_legacy_mac_claim_adopts_the_matching_assignment_scope(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            reference = placement.assigned_claim_reference(assignment)
+            holder = coordinator_holder(assignment)
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": reference.claim_id, "episode": reference.episode, "attempt": reference.attempt,
+                "pid": holder.pid, "proc_start": holder.start_time, "submitting_session": SUBMITTING_SESSION.session_id,
+                "what": "nextest hana", "worktree": str(fixture.root), "since": datetime.now(UTC).isoformat(),
+                "remote_host": assignment.destination.host, "repo_name": "hana", "repo_key": HANA_REPOSITORY,
+            }
+            probe = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(120, "fixture-mac"), {},
+                {eligibility.LegacyMirrorName("hana"): offload.MacMirrorSetup.READY})
+            for name in ("other", "hana"):
+                record["repo_name"] = name
+                claim = claim_state.HeldClaim(RepositoryScope(name, HANA_REPOSITORY), fixture.root / "claim", record)
+                with (mock.patch.object(mac_test, "read_claims", return_value=(claim,)),
+                      mock.patch.object(offload, "probe_mac_host", return_value=probe)):
+                    _ = fixture.observe_target(request, assignment.destination)
+                reply, = fixture.connect(consume_permission(f"consume-{name}", assignment, reference)).replies()
+                if name == "other":
+                    assert isinstance(reply, wire.DispatchStatus), reply
+                    self.assertEqual(reply.permission, placement.PermissionAvailable())
+                else:
+                    self.assertEqual(reply, wire.FirstAuthorization(assignment, reference))
+
     def test_invalid_guest_index_keeps_the_guest_and_scaler_busy(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
               mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker),
@@ -5174,18 +5219,18 @@ class OpenPlacesTests(unittest.TestCase):
             return service.TargetObservation(plan, now, state)
         if state is None:
             return service.TargetObservation(plan, now, service.MissingTargetReading("the target has no reading"))
-        pool = build_targets.CapacityPool(self.fixture.root / "mac-claims", RepositoryScope("claude"))
-        paths = claim_state.StatePaths(pool.directory)
-        repositories = {entry: build_targets.SshRepositoryReading(
-            mac_test.RepositoryClaimReading(entry.scope,
-                eligibility.ActiveBackoff() if entry.root in self.busy_mirrors else eligibility.NO_BACKOFF, False),
-            eligibility.KnownRepository(entry.root.name)) for entry in plan.repositories}
+        paths = claim_state.StatePaths(self.fixture.root / "mac-claims")
+        repositories: dict[build_targets.SshRepositoryKey, build_targets.SshRepositoryReading] = {}
+        for entry in plan.repositories:
+            key, identity = build_targets.ssh_repository_facts(paths, mac_test.MacClaimKind.MIRROR, entry)
+            repositories[key] = build_targets.SshRepositoryReading(
+                mac_test.RepositoryClaimReading(entry.scope,
+                    eligibility.ActiveBackoff() if entry.root in self.busy_mirrors else eligibility.NO_BACKOFF, False),
+                identity, build_targets.RepositoryPlaces(build_targets.CapacityPool(paths.directory, entry.scope), 1, 0))
         provider = build_targets.SshTargetReading(target_config.SshTarget(plan.key.target, "macos", self.fixture.root / "mac_test.conf"),
             conf.read(self.fixture.root / "mac_test.conf"), mac_test.ClaimSnapshot(paths, claim_state.NoMacBlock(), ()),
             repositories, mac_test.MacClaimKind.MIRROR, build_targets.DiskNotApplicable(), {}, offload.BatteryUnread())
-        places = {repository: build_targets.RepositoryPlaces(pool, 1, 0 if state else 1)
-                  for repository in plan.repositories}
-        reading: build_targets.TargetReading = build_targets.TargetReady(now, plan.key.host, places, provider, cleanup_claims=self.cleanup)
+        reading: build_targets.TargetReading = build_targets.TargetReady(now, plan.key.host, {}, provider, cleanup_claims=self.cleanup)
         if not state:
             reading = build_targets.TargetUnavailable(now, "busy")
         return service.TargetObservation(plan, now, reading)
@@ -5262,6 +5307,47 @@ class OpenPlacesTests(unittest.TestCase):
         self.assertEqual(assignment_for(self.fixture, guest).destination.target, "mac-linux")
         self.assertNotIn(native.episode, self.fixture.server.current_assignments)
 
+    def test_the_guest_has_one_place_across_repositories(self) -> None:
+        guest = mac_linux_candidate()
+        first = self.request(guest, age=60)
+        other_scope = RepositoryScope("other", "https://fixture.invalid/other")
+        other_guest = replace(guest, destination=replace(guest.destination, scope=other_scope))
+        second = self.request(other_guest, age=45)
+        native = replace(self.native(), destination=replace(self.native().destination, scope=other_scope))
+        third = self.request(native, age=30)
+        for request in (first, second, third):
+            _ = self.queue(request)
+        self.probes.update({"mac-linux": True, "mac": True})
+        self.read_places()
+        self.assertEqual(assignment_for(self.fixture, first).destination, guest.destination)
+        self.assertNotIn(second.episode, self.fixture.server.current_assignments)
+        self.assertEqual(assignment_for(self.fixture, third).destination, native.destination)
+
+    def test_an_older_checkout_uses_the_existing_repository_reading(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "build_targets.conf",
+            "targets=mac,mac-linux,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+        native = placement.PlacementCandidate(placement.PlacementDestination(
+            "mac", "mac", "fixture-mac", RepositoryScope("hana", HANA_REPOSITORY)))
+        younger = self.request(native, age=30)
+        _ = self.queue(younger)
+        worker = self.fixture.server.target_workers[self.fixture.server.target_reading_key(younger, native.destination)]
+        assert isinstance(worker, ManualTargetWorker)
+        self.apply_mirror_filter = True
+        self.fixture.server.target_probe = self.fixture.server.read_provider_target
+        probe = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(120, "fixture-mac"), {},
+            {eligibility.LegacyMirrorName("hana"): offload.MacMirrorSetup.READY})
+        with mock.patch.object(offload, "probe_mac_host", return_value=probe):
+            _ = worker.probe_next()
+        observation = worker.latest(worker.key)
+        assert isinstance(observation, service.TargetObservation), observation
+        self.assertIsInstance(observation.value, build_targets.TargetReady)
+        checkout = self.fixture.root / "older-checkout"
+        checkout.mkdir()
+        older = self.request(native, age=60)
+        older = replace(older, constraints=replace(older.constraints, repository=str(checkout)))
+        self.assertEqual(assignment_for(self.fixture, older).destination, native.destination)
+        self.assertNotIn(younger.episode, self.fixture.server.current_assignments)
+
     def test_a_pin_to_an_off_target_waits_without_holding_another_target(self) -> None:
         _ = mac_linux_fixture(self.fixture, enabled="off")
         pinned = self.request(mac_linux_candidate(), age=60)
@@ -5317,7 +5403,10 @@ class OpenPlacesTests(unittest.TestCase):
 
     def test_a_mirror_timer_filters_only_its_checkout_name(self) -> None:
         native = self.native()
-        older, younger = self.request(native, age=60), self.request(native, age=30)
+        key = "https://fixture.invalid/claude"
+        busy = replace(native, destination=replace(native.destination, scope=RepositoryScope("busy", key)))
+        idle = replace(native, destination=replace(native.destination, scope=RepositoryScope("idle", key)))
+        older, younger = self.request(busy, age=60), self.request(idle, age=30)
         busy_root = self.fixture.root / "busy"
         idle_root = self.fixture.root / "idle"
         older = replace(older, constraints=replace(older.constraints, repository=str(busy_root), command_kind="probe"))

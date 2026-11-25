@@ -21,6 +21,10 @@ class NoEnabledTarget:
     reason: str = "No enabled build target can run this Claude gate. Check enabled.* in build_targets.conf."
 
 
+class ScalerNotRegistered(conf.Unusable):
+    """The registry has no scaler with the requested name."""
+
+
 def uses_parent_reservation(command: tuple[str, ...]) -> bool:
     """Keep a nested named module under its parent reservation."""
     job = command_job(command)
@@ -47,7 +51,7 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
             purpose=target_config.RegistryRead.PLACEMENT, configuration=registry):
         if isinstance(target, target_config.ScalerTarget):
             return scaler_candidate(registry, target)
-    raise conf.Unusable(f"The scaler {name} is absent from the target registry")
+    raise ScalerNotRegistered(f"The scaler {name} is absent from the target registry")
 
 
 def natedev_only_flag(command: tuple[str, ...]) -> str | None:

@@ -1333,7 +1333,7 @@ class TargetIsOff:
 class TargetObservation:
     plan: TargetReadingPlan
     observed_at: float
-    value: build_targets.TargetReading | ScalerPlacementReading | MissingTargetReading
+    value: build_targets.TargetReading | ScalerPlacementReading | MissingTargetReading | placement.FixedExclusion
 
 
 @dataclass(frozen=True)
@@ -1555,11 +1555,26 @@ class NoLocalPlacementReading:
     pass
 
 
+@dataclass(frozen=True)
+class UnreadPlacementFact:
+    pass
+
+
+@dataclass(frozen=True)
+class ScalerSpendingReading:
+    ledger: aws_ledger.CostLedger
+    evidence: aws_ledger.LedgerEvidence
+    offered: aws_ledger.GateReservation
+    account_settings: Path
+
+
 @dataclass
 class PlacementPass:
     readings: dict[placement.TargetReadingKey, TargetObservation | MissingTargetReading] = field(default_factory=dict)
     matches: dict[str, PlacementMatch] = field(default_factory=dict)
     local: LocalPlacementReading | NoLocalPlacementReading = NoLocalPlacementReading()
+    guest_backoff: MacLinuxReadyForProbe | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
+    scaler_spending: ScalerSpendingReading | placement.TemporaryExclusion | UnreadPlacementFact = UnreadPlacementFact()
 
 
 _PASS_PLACEMENT: ContextVar[PlacementPass] = ContextVar("pass_placement")
@@ -4535,6 +4550,14 @@ class AdmissionServer:
             configuration = ProviderConfiguration()
             registry = configuration.read("build_targets")
             if key.provider == "scaler":
+                from scripts.build_targets.gate_targets import ScalerNotRegistered, configured_scaler_gate
+
+                try:
+                    candidate = configured_scaler_gate(registry, key.target)
+                except ScalerNotRegistered as error:
+                    return TargetObservation(plan, started, placement.FixedExclusion(str(error)))
+                if candidate.eligibility == placement.FixedExclusion("off"):
+                    return TargetObservation(plan, started, build_targets.TargetOff(started))
                 reading = ScalerPlacementReading(scaler_availability(SuiteMode.GATE), scaler_availability(SuiteMode.TARGETED))
                 return TargetObservation(plan, started, reading)
             target = configuration.target(key.target, key.settings)
@@ -4604,7 +4627,13 @@ class AdmissionServer:
             key = self.target_reading_key(request, destination)
             guest_failed_at = float("-inf")
             if is_mac_linux_guest(destination):
-                backoff = mac_linux_backoff(self.clock.now())
+                current_pass = _PASS_PLACEMENT.get(None)
+                if current_pass is None:
+                    backoff = mac_linux_backoff(self.clock.now())
+                else:
+                    if isinstance(current_pass.guest_backoff, UnreadPlacementFact):
+                        current_pass.guest_backoff = mac_linux_backoff(self.clock.now())
+                    backoff = current_pass.guest_backoff
                 if isinstance(backoff, placement.TemporaryExclusion):
                     if backoff.reason == "mac_linux_off":
                         return TargetIsOff()
@@ -4619,10 +4648,15 @@ class AdmissionServer:
             observed = observation.observed_at
             if self.clock.now() - observed > self._waiting_pass_interval() + self.target_probe_timeout(key):
                 return MissingTargetReading("provider evidence expired")
+            if isinstance(value, placement.FixedExclusion):
+                return CheckedTarget(observed, value)
             if isinstance(value, ScalerPlacementReading):
-                from scripts.build_targets.gate_targets import configured_scaler_gate
+                from scripts.build_targets.gate_targets import ScalerNotRegistered, configured_scaler_gate
 
-                candidate = configured_scaler_gate(_provider_configuration().read("build_targets"), key.target)
+                try:
+                    candidate = configured_scaler_gate(_provider_configuration().read("build_targets"), key.target)
+                except ScalerNotRegistered as error:
+                    return CheckedTarget(observed, placement.FixedExclusion(str(error)))
                 if (destination, key.settings) != (candidate.destination, candidate.settings):
                     return CheckedTarget(observed, placement.FixedExclusion("The scaler differs from the configured target"))
                 selected = placement.AllowedHost()
@@ -4630,7 +4664,7 @@ class AdmissionServer:
                 if isinstance(policy, placement.AllowedHost):
                     selected = value.targeted if SuiteMode.step(request.profile.step) == SuiteMode.TARGETED.value else value.gate
                     return CheckedTarget(observed, selected)
-                return CheckedTarget(observed, policy)
+                return TargetIsOff() if policy == placement.FixedExclusion("off") else CheckedTarget(observed, policy)
             if isinstance(value, build_targets.TargetOff):
                 return TargetIsOff()
             if is_mac_linux_guest(destination):
@@ -4657,10 +4691,41 @@ class AdmissionServer:
             permitted = self._run_target_filter(value, destination, request)
             if permitted == placement.TemporaryExclusion("off") or permitted == placement.FixedExclusion("off"):
                 return TargetIsOff()
+            if destination.provider == "mac" and isinstance(value.provider, build_targets.SshTargetReading):
+                value = self._project_mac_claim_scopes(value, value.provider)
             return CheckedTarget(observed, permitted, build_targets.placement_run_generation(value, request.constraints.command), value.claims, value.cleanup_claims,
                 value.executions, value.holder, value.provider_diagnostic)
         except (OSError, ValueError) as error:
             return MissingTargetReading(str(error))
+
+    def _project_mac_claim_scopes(self, reading: build_targets.TargetReady,
+                                  provider: build_targets.SshTargetReading) -> build_targets.TargetReady:
+        from scripts.mac_test import claim_state
+
+        scopes: dict[claim_state.ClaimIdentity, claim_state.ClaimScope] = {}
+        for row in provider.snapshot.claims:
+            record = row.claim.record
+            if "remote_host" not in record:
+                continue
+            identity = claim_state.claim_identity(record)
+            saved = self.assignments.get(execution_identity.attempt_key(identity.episode, identity.attempt))
+            if saved is None:
+                continue
+            destination = saved.assignment.destination
+            if (destination.provider == "mac" and destination.target == provider.target.name
+                    and destination.host == record["remote_host"] and row.claim.matches_mac_assignment_scope(destination.scope)):
+                scopes[identity] = destination.scope
+        if not scopes:
+            return reading
+
+        def project(reference: placement.ProviderClaimReference) -> placement.ProviderClaimReference:
+            identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+            return replace(reference, scope=scopes.get(identity, reference.scope))
+
+        return replace(reading,
+            claims=tuple(replace(claim, reference=project(claim.reference)) for claim in reading.claims),
+            cleanup_claims=tuple(replace(claim, reference=project(claim.reference)) for claim in reading.cleanup_claims),
+            executions=tuple((project(reference), evidence) for reference, evidence in reading.executions))
 
     @staticmethod
     def _run_target_filter(reading: build_targets.TargetReady, destination: placement.PlacementDestination,
@@ -5337,8 +5402,8 @@ class AdmissionServer:
         self.current_assignments[request.episode] = key
         return assignment
 
-    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion:
-        """Include grants that the worker has yet to book."""
+    def _read_scaler_spending(self) -> ScalerSpendingReading | placement.TemporaryExclusion:
+        """Read the ledger and include grants that the worker has yet to book."""
         from scripts.aws_target import ledger as aws_ledger
         from scripts.aws_target.config import account_settings_path
 
@@ -5366,7 +5431,21 @@ class AdmissionServer:
                     if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                         continue
                 evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-            reason = book.gate_booking_refusal(evidence, account_settings_path(), offered)
+            return ScalerSpendingReading(book, evidence, offered, account_settings_path())
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
+
+    def _aws_gate_spending(self, episode: str) -> placement.AllowedHost | placement.TemporaryExclusion:
+        """Debit the pass ledger when the next scaler grant fits the account limit."""
+        current_pass = _PASS_PLACEMENT.get()
+        if isinstance(current_pass.scaler_spending, UnreadPlacementFact):
+            current_pass.scaler_spending = self._read_scaler_spending()
+        reading = current_pass.scaler_spending
+        if isinstance(reading, placement.TemporaryExclusion):
+            return reading
+        try:
+            reason = reading.ledger.gate_booking_refusal(reading.evidence, reading.account_settings,
+                replace(reading.offered, attempt=episode))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
         return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
@@ -5625,7 +5704,7 @@ class AdmissionServer:
         if not isinstance(reading, TargetObservation) or not isinstance(reading.value, build_targets.TargetReady):
             return RemotePlaceUnavailable("the target has no open place reading")
         repository = build_targets.PlacementRepository(Path(request.constraints.repository), destination.scope)
-        capacity = reading.value.places.get(repository)
+        capacity = build_targets.placement_place(reading.value, repository)
         if capacity is None:
             return RemotePlaceUnavailable("repository place was not read")
         return capacity.pool
@@ -5684,6 +5763,8 @@ class AdmissionServer:
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
         taken = self._used_remote_places()
+        guest_taken = any(is_mac_linux_guest(self.assignments[key].assignment.destination)
+                          for key in self.current_assignments.values())
         for _, row in ordered:
             owner = records.waiter_owner(row)
             request = owners.get(owner)
@@ -5720,11 +5801,14 @@ class AdmissionServer:
                 if destination.provider == "scaler":
                     if self._cloud_slots_full():
                         continue
-                    spending = self._aws_gate_spending()
+                    spending = self._aws_gate_spending(request.episode)
                     if isinstance(spending, placement.TemporaryExclusion):
                         self._exclude_pass_destination(request, destination, spending)
                         continue
                 else:
+                    if guest_taken and is_mac_linux_guest(destination):
+                        self._exclude_pass_destination(request, destination, placement.TemporaryExclusion("busy"))
+                        continue
                     place = self._remote_place(request, destination)
                     if isinstance(place, RemotePlaceUnavailable):
                         self._exclude_pass_destination(request, destination, placement.EvidenceNeeded(place.reason))
@@ -5742,6 +5826,7 @@ class AdmissionServer:
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
                 if not isinstance(place, RemotePlaceUnavailable):
                     taken.append(place)
+                guest_taken = guest_taken or is_mac_linux_guest(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
                 saved = self.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]

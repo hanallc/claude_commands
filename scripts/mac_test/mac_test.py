@@ -2737,9 +2737,22 @@ class ClaimSnapshot:
 
 def read_claim_snapshot(paths: StatePaths) -> ClaimSnapshot:
     """Read block ownership, claims, and holder liveness once."""
+    return _claim_snapshot(paths, read_claims(paths))
+
+
+def read_claim_snapshot_for_placement(paths: StatePaths) -> ClaimSnapshot:
+    """Sweep interrupted Mac replacements before reading placement claims."""
+    if paths.platform != "macos":
+        return read_claim_snapshot(paths)
+    with claim_state.locked(paths.lock):
+        claims, _ = claim_state.sweep_mac_replacements(paths, read_claims(paths))
+        return _claim_snapshot(paths, claims)
+
+
+def _claim_snapshot(paths: StatePaths, held: tuple[HeldClaim, ...]) -> ClaimSnapshot:
     block = read_claim_block(paths)
     claims: list[ClaimOccupancy] = []
-    for claim in read_claims(paths):
+    for claim in held:
         record = claim.record
         owner = process_identity.process_start(record["pid"])
         running = owner == process_identity.Started(record["proc_start"])

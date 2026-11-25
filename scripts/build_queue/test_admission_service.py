@@ -3902,6 +3902,45 @@ class PlacementRestartTests(unittest.TestCase):
 
 
 class CloudAdmissionTests(unittest.TestCase):
+    def test_one_pass_reads_guest_backoff_and_scaler_spending_once(self) -> None:
+        from scripts.aws_target import ledger
+        from scripts.aws_target.ledger_test_support import override_fixture_settings
+        from scripts.build_queue.test_placement import (
+            ManualTargetWorker, PlacementFixture, aws_gate_request, mac_linux_candidate, mac_linux_fixture,
+            placement_request, register_scaler, read_aws_gate_evidence,
+        )
+        from scripts.mac_test import eligibility
+
+        with (PlacementFixture() as fixture,
+              mock.patch.object(service, "TargetReadingWorker", ManualTargetWorker)):
+            fixture.configure(cloud_gate_slots=2)
+            first = aws_gate_request(fixture)
+            second = aws_gate_request(fixture)
+            _ = mac_linux_fixture(fixture)
+            _ = register_scaler(fixture)
+            override_fixture_settings(fixture.root / "cloud_gate.conf", "# range: 0..\nattempt_allowance_usd=20\n")
+            guest = mac_linux_candidate()
+            for _index in range(2):
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints, candidates=(guest,)))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+            for request in (first, second):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                _ = read_aws_gate_evidence(fixture, first)
+                read_snapshot = ledger.CostLedger.read_snapshot
+                with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
+                      mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True,
+                                        side_effect=read_snapshot) as spending):
+                    _ = fixture.run_pass()
+            backoff.assert_called_once()
+            spending.assert_called_once()
+            self.assertIn(first.episode, fixture.server.current_assignments)
+            self.assertNotIn(second.episode, fixture.server.current_assignments)
+            candidate, = fixture.server.wait_candidates(second.episode)
+            self.assertEqual(candidate.eligibility, placement.TemporaryExclusion("daily_limit"))
+
     def test_aws_grant_requires_a_registered_enabled_scaler_with_slots_and_daily_room(self) -> None:
         from scripts.aws_target import ledger
         from scripts.build_queue.test_placement import PlacementFixture, aws_gate_request, read_aws_gate_evidence
@@ -3920,7 +3959,11 @@ class CloudAdmissionTests(unittest.TestCase):
                 saved = book.path.read_bytes()
                 with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(directory),
                                                   "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
-                    _ = read_aws_gate_evidence(fixture, request)
+                    if cause == "off":
+                        destination = request.constraints.candidates[0].destination
+                        self.assertEqual(fixture.observe_target(request, destination), service.TargetIsOff())
+                    else:
+                        _ = read_aws_gate_evidence(fixture, request)
                     reply, = fixture.server.handle_request(request)
                     if cause == "ready":
                         assert isinstance(reply, wire.Assignment)
@@ -3930,8 +3973,17 @@ class CloudAdmissionTests(unittest.TestCase):
                     else:
                         self.assertNotIsInstance(reply, wire.Assignment)
                         self.assertNotIn(request.episode, fixture.server.current_assignments)
-                        candidate, = fixture.server.wait_candidates(request.episode)
-                        self.assertNotIsInstance(candidate.eligibility, placement.AllowedHost)
+                        candidates = fixture.server.wait_candidates(request.episode)
+                        if cause == "off":
+                            self.assertEqual(candidates, ())
+                        elif cause == "absent":
+                            assert isinstance(reply, wire.DispatchStatus), reply
+                            self.assertEqual(reply.state, placement.ClosedAssignment(
+                                "The scaler claude-aws is absent from the target registry"))
+                            self.assertEqual(candidates, ())
+                        else:
+                            candidate, = candidates
+                            self.assertNotIsInstance(candidate.eligibility, placement.AllowedHost)
                 self.assertEqual(book.path.read_bytes(), saved)
 
     def test_aws_grants_count_against_daily_room_until_the_worker_books(self) -> None:
