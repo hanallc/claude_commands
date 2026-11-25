@@ -120,6 +120,44 @@ class HanaPlacementTests(CostFixture):
         assert isinstance(evidence, placement.FreshHostEvidence)
         return evidence.eligibility
 
+    def test_one_lifecycle_read_checks_commands_and_claim_ownership(self) -> None:
+        adopted = self.ready()
+        destination = self.assignment.destination
+        workload = conf.read(self.target.settings, load=conf.read_bytes)
+        transport = target_config.read_execution_transport(self.target, configuration=workload)
+        assert isinstance(transport, hana.HanaControlTransport)
+        route = hana.read_settings(workload)
+        assert isinstance(route, hana.EnabledHanaRoute)
+        own = self.request()
+        other = replace(own, episode='another-episode')
+        invalid = self.request(command=('cargo', 'check', '--target-dir', 'other'))
+        with (mock.patch('time.time', self.clock), mock.patch('time.monotonic', self.clock),
+              mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspected):
+            reading = adapter.read_hana_target(transport, workload, route, destination.target, self.clock.now)
+        inspected.assert_called_once_with()
+        for request, repository_key, expected in (
+            (own, KEY, placement.AllowedHost()),
+            (other, KEY, placement.TemporaryExclusion('busy')),
+            (invalid, KEY, placement.FixedExclusion('command')),
+            (own, 'another-repository', placement.FixedExclusion('repo')),
+        ):
+            key = placement.HostEvidenceKey(destination, request.constraints.session, request.constraints.command,
+                'fixture-config', str(self.root), 'hana', request.profile.step, command_kind='check')
+            with (self.subTest(episode=request.episode, command=key.command, repository=repository_key),
+                  mock.patch.object(adapter, 'controller_for', side_effect=AssertionError('controller read')),
+                  mock.patch.object(claim_state, 'read_claims', side_effect=AssertionError('claim read')),
+                  mock.patch.object(eligibility, 'repository_identity', side_effect=AssertionError('repository read')),
+                  mock.patch.object(conf, 'read', side_effect=AssertionError('settings read'))):
+                result = adapter.check_hana_run(reading, key, request, repository_key)
+            assert isinstance(result, placement.FreshHostEvidence)
+            self.assertEqual(result.eligibility, expected)
+            if repository_key == KEY:
+                self.assertEqual(result, self.evidence(request))
+            if isinstance(expected, placement.AllowedHost):
+                self.assertEqual(result.generation, hana.generation_text(adopted.generation))
+                self.assertEqual(tuple(claim.reference for claim in result.claims),
+                                 (adopted.reserved.claim.reference,))
+
     def test_missing_image_digest_excludes_the_box_before_assignment(self) -> None:
         (self.state / 'hana/setup.json').unlink()
         self.assertEqual(self.eligibility(), placement.FixedExclusion(placement.HANA_IMAGE_STALE))
@@ -699,6 +737,42 @@ class HanaGpuPlacementTests(CostFixture):
             self.root, self.package, 'test', command, self.assignment.session, self.assignment.source_key,
             selection=Pinned('hana-gpu'))
         return next(candidate for candidate in constraints.candidates if candidate.destination.target == 'hana-gpu')
+
+    def test_one_gpu_read_checks_the_pin_and_exact_command(self) -> None:
+        from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+
+        destination = self.assignment.destination
+        transport = target_config.read_execution_transport(target_config.configured_ssh_target(destination.target))
+        assert isinstance(transport, HanaGpuNextestTransport)
+        key = placement.HostEvidenceKey(destination, self.assignment.session, self.command, 'fixture',
+            package=self.package, command_kind='test')
+        constraints = placement.PlacementConstraints(self.assignment.source_key, self.command, str(self.root),
+            self.package, self.assignment.session, (self.candidate(),), placement.PinnedHost(destination.target),
+            command_kind='test')
+        profile = records.StepProfile(self.package, 'nextest', 'source', records.ExpectedPeak(1024, 'fallback', 0))
+        request = wire.PlacementRequest(self.assignment.episode, self.assignment.owner, 0, profile, constraints)
+        with (mock.patch('time.time', return_value=1),
+              mock.patch.object(adapter, 'gpu_setup', wraps=adapter.gpu_setup) as setup,
+              mock.patch.object(claim_state, 'read_claims', wraps=claim_state.read_claims) as claims):
+            reading = adapter.read_hana_gpu_target(transport, destination.target)
+        setup.assert_called_once()
+        claims.assert_called_once()
+        with (mock.patch.object(adapter, 'gpu_setup', side_effect=AssertionError('setup read')),
+              mock.patch.object(claim_state, 'read_claims', side_effect=AssertionError('claim read')),
+              mock.patch.object(conf, 'read', side_effect=AssertionError('settings read'))):
+            allowed = adapter.check_hana_gpu_run(reading, key, request, KEY)
+            bad_key = replace(key, command=(*self.command, '--no-tests=pass'))
+            bad_request = replace(request, constraints=replace(constraints, command=bad_key.command))
+            refused = adapter.check_hana_gpu_run(reading, bad_key, bad_request, KEY)
+            routed = replace(request, constraints=replace(constraints, selection=placement.ConfiguredOrder()))
+            unpinned = adapter.check_hana_gpu_run(reading, key, routed, KEY)
+        with mock.patch('time.time', return_value=1):
+            self.assertEqual(allowed, adapter.read_gpu_evidence(transport, key, request))
+            self.assertEqual(refused, adapter.read_gpu_evidence(transport, bad_key, bad_request))
+            self.assertEqual(unpinned, adapter.read_gpu_evidence(transport, key, routed))
+        self.assertEqual(allowed.eligibility, placement.AllowedHost())
+        self.assertEqual(refused.eligibility, placement.FixedExclusion(adapter.GPU_SELECTION_REQUIRED))
+        self.assertEqual(unpinned.eligibility, placement.FixedExclusion('This target requires --target hana-gpu'))
 
     def test_admits_only_the_pinned_configured_test_in_one_slot(self) -> None:
         candidate = self.candidate()

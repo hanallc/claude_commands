@@ -1116,6 +1116,44 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         _ = (self.root / "Cargo.toml").write_text("[")
         self.assertEqual(self.kind_answer("doc"), "any_target\n")
 
+    def test_one_capacity_read_serves_two_repositories_and_block_owners(self) -> None:
+        paths = mac_test.state_paths("mac")
+        self.write_block()
+        hana = claim_state.RepositoryScope("hana", "https://fixture.invalid/hana")
+        widget = claim_state.RepositoryScope("widget", "https://fixture.invalid/widget")
+        owner = OwningSession("hana-session")
+        self.write_claim("claims/hana.json")
+        claim_path = paths.claims / "hana.json"
+        record = cast(dict[str, object], json.loads(claim_path.read_text()))
+        record.update(repo_name=hana.name, repo_key=hana.key, copy=True)
+        _ = claim_path.write_text(json.dumps(record))
+        with mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("test-run-start")):
+            with (mock.patch.object(mac_test, "read_claim_block", wraps=mac_test.read_claim_block) as block,
+                  mock.patch.object(mac_test, "read_claims", wraps=mac_test.read_claims) as claims,
+                  mock.patch.object(eligibility, "read_mirror_busy", wraps=eligibility.read_mirror_busy) as timers):
+                reading = mac_test.read_free_now_target(paths, self.settings, (hana.name, widget.name, hana.name))
+            block.assert_called_once_with(paths)
+            claims.assert_called_once_with(paths)
+            self.assertEqual(timers.call_count, 2)
+            timers.assert_has_calls([mock.call(mock.ANY, hana.name, paths.target),
+                                     mock.call(mock.ANY, widget.name, paths.target)])
+            for scope, session, copy, expected in (
+                (hana, owner, False, "free"),
+                (hana, owner, True, "busy"),
+                (widget, owner, True, "free"),
+                (widget, NoOwningSession(), False, "blocked"),
+            ):
+                with self.subTest(scope=scope, session=session, copy=copy):
+                    with (mock.patch.object(mac_test, "read_claim_block", side_effect=AssertionError("block read")),
+                          mock.patch.object(mac_test, "read_claims", side_effect=AssertionError("claim read")),
+                          mock.patch.object(process_identity, "process_start", side_effect=AssertionError("process read")),
+                          mock.patch.object(eligibility, "read_mirror_busy", side_effect=AssertionError("timer read")),
+                          mock.patch.object(eligibility, "read_failed_probe", side_effect=AssertionError("probe read"))):
+                        self.assertEqual(mac_test.check_free_now_run(reading, scope, scope.name, session, copy=copy),
+                                         expected)
+                    self.assertEqual(mac_test.free_now(paths, self.settings, self.root, copy,
+                                                      session=session, mac_scope=scope), expected)
+
     def test_explicit_session_keeps_the_block_exemption_out_of_the_environment(self) -> None:
         self.write_block()
         target = targets.SshTarget("mac", "macos", self.settings)
