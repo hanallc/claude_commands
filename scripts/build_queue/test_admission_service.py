@@ -4,6 +4,7 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_protocol
 from scripts.lib import test_phase
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.admission_protocol_v1_fixture import parse_reply as decode_legacy
@@ -1879,13 +1880,19 @@ class LocalHoldPlacementTests(unittest.TestCase):
             path = eligibility.backoff_path("mac")
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text(f"{time.time() + 300}\n")
-            with (mock.patch.object(claim_state, "saved_mac_repository",
+            events = mock.Mock()
+            with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
+                  mock.patch.object(claim_state, "saved_mac_repository",
                                     wraps=claim_state.saved_mac_repository) as mirror,
                   mock.patch.object(subprocess, "run") as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                for name, spy in (("backoff", backoff), ("mirror", mirror), ("ssh", ssh), ("write", write)):
+                    events.attach_mock(spy, name)
                 result = observe(request, destination, claim_path, record, "macos", configuration)
             self.assertEqual(result, execution_identity.ExecutionEvidenceUnavailable(
                 "provider retry backoff is active", fixture.clock.now()))
+            self.assertEqual([call[0] for call in events.mock_calls],
+                             step_names("Admission per-claim SSH observation", 1))
             mirror.assert_not_called()
             ssh.assert_not_called()
             write.assert_not_called()
@@ -1893,7 +1900,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
     def test_claim_observation_requires_saved_mac_mirror_before_ssh(self) -> None:
         """Admission per-claim SSH observation row 2."""
         from scripts.build_queue.test_placement import placement_request
-        from scripts.mac_test import claim_state, offload
+        from scripts.mac_test import claim_state, eligibility, offload
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -1912,13 +1919,19 @@ class LocalHoldPlacementTests(unittest.TestCase):
             observe = cast(Callable[[wire.PlacementRequest, placement.PlacementDestination, Path,
                             claim_state.RemoteJobClaim, str, conf.ConfigRead], execution_identity.ExecutionEvidence],
                            getattr(fixture.server, "_observe_provider_execution"))
-            with (mock.patch.object(claim_state, "saved_mac_repository",
+            events = mock.Mock()
+            with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
+                  mock.patch.object(claim_state, "saved_mac_repository",
                                     wraps=claim_state.saved_mac_repository) as mirror,
                   mock.patch.object(subprocess, "run") as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                for name, spy in (("backoff", backoff), ("mirror", mirror), ("ssh", ssh), ("write", write)):
+                    events.attach_mock(spy, name)
                 result = observe(request, destination, claim_path, record, "macos", configuration)
             self.assertEqual(result, execution_identity.ExecutionEvidenceUnavailable(
                 "the claim has no saved Mac mirror", fixture.clock.now()))
+            self.assertEqual([call[0] for call in events.mock_calls],
+                             step_names("Admission per-claim SSH observation", 1, 2))
             mirror.assert_called_once_with(record)
             ssh.assert_not_called()
             write.assert_not_called()
@@ -1947,12 +1960,18 @@ class LocalHoldPlacementTests(unittest.TestCase):
             observe = cast(Callable[[wire.PlacementRequest, placement.PlacementDestination, Path,
                             claim_state.RemoteJobClaim, str, conf.ConfigRead], execution_identity.ExecutionEvidence],
                            getattr(fixture.server, "_observe_provider_execution"))
-            with (mock.patch.object(eligibility, "repository_identity", return_value=eligibility.UNKNOWN_REPOSITORY) as identity,
+            events = mock.Mock()
+            with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
+                  mock.patch.object(eligibility, "repository_identity", return_value=eligibility.UNKNOWN_REPOSITORY) as identity,
                   mock.patch.object(subprocess, "run") as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                for name, spy in (("backoff", backoff), ("identity", identity), ("ssh", ssh), ("write", write)):
+                    events.attach_mock(spy, name)
                 result = observe(request, destination, claim_path, record, "linux", configuration)
             self.assertEqual(result, execution_identity.ExecutionEvidenceUnavailable(
                 "repository execution scope is unavailable", fixture.clock.now()))
+            self.assertEqual([call[0] for call in events.mock_calls],
+                             step_names("Admission per-claim SSH observation", 1, 3))
             identity.assert_called_once_with(Path(request.constraints.repository))
             ssh.assert_not_called()
             write.assert_not_called()
@@ -1983,6 +2002,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                            getattr(fixture.server, "_observe_provider_execution"))
             repository = eligibility.KnownRepository("fixture", "fixture-key")
             select_mirror = offload.mirror_selector_script
+            events = mock.Mock()
 
             def capture(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                 script = shlex.split(command[-1])[-1]
@@ -1990,16 +2010,21 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertIn('ps -p "$placement_pid" -o lstart=', script)
                 return subprocess.CompletedProcess(command, 0, "42\tfixture-start\n", "")
 
-            with (mock.patch.object(eligibility, "repository_identity", return_value=repository),
+            with (mock.patch.object(eligibility, "repository_identity", return_value=repository) as identity,
                   mock.patch.object(offload, "mirror_selector_script", wraps=select_mirror) as selector,
                   mock.patch.object(subprocess, "run", side_effect=capture) as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                for name, spy in (("identity", identity), ("selector", selector), ("ssh", ssh), ("write", write)):
+                    events.attach_mock(spy, name)
                 result = observe(request, destination, claim_path, record, "linux", configuration)
             self.assertEqual(result, execution_identity.ObservedExecution(
                 execution_identity.ProcessExecution("saved-host", "", 42, "fixture-start")))
             selector.assert_called_once_with(repository, "box", 2)
             ssh.assert_called_once()
             write.assert_not_called()
+            self.assertEqual([call[0] for call in events.mock_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission per-claim SSH observation"]
+                              if step.name in ("identity", "selector", "ssh")])
 
     def test_claim_observation_uses_saved_host_and_registry_timeout(self) -> None:
         """Admission per-claim SSH observation row 5."""
@@ -2025,16 +2050,20 @@ class LocalHoldPlacementTests(unittest.TestCase):
             observe = cast(Callable[[wire.PlacementRequest, placement.PlacementDestination, Path,
                             claim_state.RemoteJobClaim, str, conf.ConfigRead], execution_identity.ExecutionEvidence],
                            getattr(fixture.server, "_observe_provider_execution"))
+            events = mock.Mock()
             with (mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("fixture")),
                   mock.patch.object(eligibility, "probe_settings", wraps=eligibility.probe_settings) as settings,
                   mock.patch.object(subprocess, "run",
                                     return_value=subprocess.CompletedProcess(["ssh"], 0, "42\tfixture-start\n", "")) as ssh,
                   mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                events.attach_mock(settings, "settings")
+                events.attach_mock(ssh, "ssh")
                 result = observe(request, destination, claim_path, record, "linux", configuration)
             self.assertEqual(result, execution_identity.ObservedExecution(
                 execution_identity.ProcessExecution("saved-host", "", 42, "fixture-start")))
             settings.assert_called_once()
             ssh.assert_called_once()
+            self.assertEqual([call[0] for call in events.mock_calls], step_names("Admission per-claim SSH observation", 5))
             command = cast(list[str], ssh.call_args.args[0])
             self.assertEqual(command[-2], "saved-host")
             self.assertEqual(command[command.index("-o", command.index("BatchMode=yes")) + 1], "ConnectTimeout=10")
@@ -2124,7 +2153,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.AllowedHost())
             self.assertIsInstance(service.mac_linux_backoff(fixture.clock.now()), service.MacLinuxReadyForProbe)
-            self.assertEqual([call[0] for call in trace.mock_calls], ["backoff", "block", "settings", "ssh"])
+            self.assertEqual([call[0] for call in trace.mock_calls], step_names("Admission mac-linux guest", 3, 4, 6, 7))
 
     def test_guest_checks_legacy_mac_block_before_reading_guest_settings(self) -> None:
         """Admission mac-linux guest row 4."""
@@ -2150,7 +2179,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 seen = fixture.server.read_provider_evidence(key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.AllowedHost())
-            self.assertEqual([call[0] for call in trace.mock_calls], ["block", "settings", "ssh"])
+            self.assertEqual([call[0] for call in trace.mock_calls], step_names("Admission mac-linux guest", 4, 6, 7))
             paths = cast(mac_test.StatePaths, block.call_args.args[0])
             self.assertEqual(paths.directory, mac_test.state_paths().directory)
 
@@ -2196,8 +2225,11 @@ class LocalHoldPlacementTests(unittest.TestCase):
             context = cast(ContextVar[object], getattr(service, "_MAC_HOST_PROBE_CYCLE"))
             token = context.set(make_cycle(fixture.admission.clock.now(), 0, (key,)))
             try:
+                trace = mock.Mock()
                 with (mock.patch.object(server, "_read_mac_host", side_effect=OSError("fixture read failed")) as read,
                       mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock):
+                    trace.attach_mock(read, "read_host")
+                    trace.attach_mock(lock, "enter_lock")
                     first = server.read_provider_evidence(key)
                     second = server.read_provider_evidence(key)
                 self.assertEqual(first, placement.HostEvidenceUnavailable(
@@ -2205,6 +2237,9 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(second, first)
                 read.assert_called_once()
                 lock.assert_not_called()
+                self.assertEqual([call[0] for call in trace.mock_calls],
+                                 [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                                  if step.name == "read_host"])
             finally:
                 context.reset(token)
 
@@ -2222,13 +2257,18 @@ class LocalHoldPlacementTests(unittest.TestCase):
             context = cast(ContextVar[object], getattr(service, "_MAC_HOST_PROBE_CYCLE"))
             token = context.set(make_cycle(fixture.admission.clock.now(), 0, (key,)))
             try:
-                with (mock.patch.object(build_targets, "step_policy", side_effect=ValueError("fixture policy fault")),
+                trace = mock.Mock()
+                with (mock.patch.object(build_targets, "step_policy", side_effect=ValueError("fixture policy fault")) as policy,
                       mock.patch.object(claim_state, "state_paths", wraps=claim_state.state_paths) as paths,
                       mock.patch.object(offload, "probe_mac_host", return_value=offload.UNAVAILABLE_PROBE)):
+                    trace.attach_mock(policy, "policy")
+                    trace.attach_mock(paths, "shared_paths")
                     seen = server.read_provider_evidence(key)
                 self.assertEqual(seen, placement.HostEvidenceUnavailable(
                     key, fixture.admission.clock.now(), "fixture policy fault"))
                 paths.assert_called_once_with("mac")
+                self.assertEqual([call[0] for call in trace.mock_calls],
+                                 step_names("Admission shared macOS reading", 2, 3))
             finally:
                 context.reset(token)
 
@@ -2254,7 +2294,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     seen = server.read_provider_evidence(key)
                 self.assertIsInstance(seen, placement.FreshHostEvidence)
                 self.assertEqual([call[0] for call in trace.mock_calls],
-                                 ["paths", "claims", "claims", "paths", "paths"])
+                                 [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                                  if step.name in ("paths", "claims")])
             finally:
                 context.reset(token)
 
@@ -2296,6 +2337,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             context = cast(ContextVar[object], getattr(service, "_MAC_HOST_PROBE_CYCLE"))
             token = context.set(make_cycle(fixture.admission.clock.now(), 0, (key,)))
             try:
+                trace = mock.Mock()
                 def fail_after_backoff(*_args: object, **_kwargs: object) -> offload.UnavailableProbe:
                     fixture.backoff.parent.mkdir(parents=True, exist_ok=True)
                     _ = fixture.backoff.write_text(f"{time.time() + 100}\n")
@@ -2304,12 +2346,16 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 with (mock.patch.object(offload, "probe_mac_host", side_effect=fail_after_backoff) as ssh,
                       mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as read,
                       mock.patch.object(offload, "write_backoff", wraps=offload.write_backoff) as write):
+                    for name, spy in (("backoff", read), ("ssh", ssh), ("write_backoff", write)):
+                        trace.attach_mock(spy, name)
                     seen = server.read_provider_evidence(key)
                 assert isinstance(seen, placement.FreshHostEvidence)
                 self.assertEqual(seen.eligibility, placement.TemporaryExclusion("backoff"))
                 self.assertEqual(read.call_count, 3)
                 ssh.assert_called_once()
                 write.assert_not_called()
+                self.assertEqual([call[0] for call in trace.mock_calls],
+                                 step_names("Admission shared macOS reading", 7, 10, 11, 12))
             finally:
                 context.reset(token)
 
@@ -2361,12 +2407,15 @@ class LocalHoldPlacementTests(unittest.TestCase):
             request = replace(request, constraints=replace(request.constraints, candidates=(candidate,)))
             key = fixture.server.host_evidence_key(request, destination)
             fixture.server.host_requests[key] = request
+            trace = mock.Mock()
             with (mock.patch.object(target_config, "read_targets", return_value=(target,)),
                   mock.patch.object(target_config, "read_execution_transport",
                                     wraps=target_config.read_execution_transport) as transport,
                   mock.patch.object(hana_placement, "read_evidence", wraps=hana_placement.read_evidence) as hana,
                   mock.patch.object(build_targets, "ssh_target_eligibility") as ssh,
                   mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock):
+                for name, spy in (("transport", transport), ("hana", hana), ("route", ssh), ("enter_lock", lock)):
+                    trace.attach_mock(spy, name)
                 seen = fixture.server.read_provider_evidence(key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.FixedExclusion("off"))
@@ -2376,27 +2425,50 @@ class LocalHoldPlacementTests(unittest.TestCase):
                           cast(object, transport.call_args.kwargs["configuration"]))
             ssh.assert_not_called()
             lock.assert_not_called()
+            self.assertEqual([call[0] for call in trace.mock_calls], step_names("Admission provider dispatch", 4))
 
     def test_per_key_mac_locks_and_sweeps_claims_after_eligibility(self) -> None:
         """Admission provider dispatch row 9."""
+        import fcntl
+
         from scripts.build_targets import build_targets
         from scripts.mac_test import claim_state, offload
 
         with self.mac_backoff_fixture(backoff=False) as fixture:
             trace = mock.Mock()
             observed = offload.ProbeSnapshot(80, "fixture-mac")
+            locked = claim_state.locked
+            read_claims = claim_state.read_claims
+
+            @contextmanager
+            def observe_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+                with locked(path, wait=wait):
+                    trace.method_calls.append(mock.call("enter_lock"))
+                    yield
+                trace.method_calls.append(mock.call("exit_lock"))
+
+            def read_under_lock(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
+                self.assertTrue(paths.lock.is_file())
+                with paths.lock.open("r") as descriptor, self.assertRaises(BlockingIOError):
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return read_claims(paths)
+
             with (mock.patch.object(build_targets, "ssh_target_eligibility",
                                     wraps=build_targets.ssh_target_eligibility) as route,
                   mock.patch.object(offload, "probe_mac", return_value=observed) as probe,
-                  mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock,
+                  mock.patch.object(claim_state, "locked", side_effect=observe_lock),
+                  mock.patch.object(claim_state, "read_claims", side_effect=read_under_lock) as read,
                   mock.patch.object(claim_state, "sweep_mac_replacements",
                                     wraps=claim_state.sweep_mac_replacements) as sweep):
-                for name, spy in (("route", route), ("probe", probe), ("lock", lock), ("sweep", sweep)):
+                for name, spy in (("route", route), ("probe", probe), ("read", read), ("sweep", sweep)):
                     trace.attach_mock(spy, name)
                 seen = fixture.admission.server.read_provider_evidence(fixture.key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.AllowedHost())
-            self.assertEqual([call[0] for call in trace.mock_calls], ["route", "probe", "lock", "sweep"])
+            probe.assert_called_once()
+            self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.row in (7, 9) and step.name != "capacity"])
 
     def test_mac_capacity_recheck_sees_block_added_after_probe(self) -> None:
         """Admission provider dispatch row 10."""
@@ -2421,7 +2493,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 seen = fixture.admission.server.read_provider_evidence(fixture.key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.eligibility, placement.TemporaryExclusion("blocked"))
-            self.assertEqual([call[0] for call in trace.mock_calls], ["capacity", "probe", "capacity"])
+            self.assertEqual([call[0] for call in trace.mock_calls], [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.row in (7, 10) and step.name in ('capacity', 'probe')])
 
     def test_linux_scope_is_resolved_again_before_selecting_a_holder(self) -> None:
         """Admission provider dispatch row 11."""
@@ -2463,7 +2536,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 seen = fixture.server.read_provider_evidence(key)
             assert isinstance(seen, placement.FreshHostEvidence)
             scope.assert_called_once_with(paths, str(repository))
-            self.assertEqual([call[0] for call in trace.mock_calls], ["scope", "match"])
+            self.assertEqual([call[0] for call in trace.mock_calls], step_names("Admission provider dispatch", 11))
             held.assert_not_called()
             self.assertEqual(seen.holder, placement.ResourceHolderUnknown())
 
@@ -2488,13 +2561,22 @@ class LocalHoldPlacementTests(unittest.TestCase):
             }
             record["cleanup_pending"] = True
             mac_test.write_json(paths.claims / "fixture.json", record)
+            trace = mock.Mock()
             with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-                  mock.patch.object(mac_test, "run_holds_work", wraps=mac_test.run_holds_work) as held):
+                  mock.patch.object(mac_test, "run_is_kept", wraps=mac_test.run_is_kept) as kept,
+                  mock.patch.object(mac_test, "run_holds_work", wraps=mac_test.run_holds_work) as held,
+                  mock.patch.object(placement, "BusyProviderDiagnostic",
+                                    wraps=placement.BusyProviderDiagnostic) as diagnostic):
+                for name, spy in (("kept", kept), ("diagnostic", diagnostic), ("held", held)):
+                    trace.attach_mock(spy, name)
                 seen = server.read_provider_evidence(read_key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.provider_diagnostic, placement.BusyProviderDiagnostic(
                 "mac", "fixture work (kept for cleanup)", record["since"]))
             held.assert_not_called()
+            self.assertEqual([call[0] for call in trace.mock_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.name in ("kept", "diagnostic")])
 
     def test_holder_scan_stops_at_first_foreign_live_session(self) -> None:
         """Admission provider dispatch row 13."""
@@ -2521,13 +2603,20 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     "since": f"2026-11-01T12:00:0{index}+00:00",
                 }
                 mac_test.write_json(paths.claims / f"{owner}.json", entry)
+            trace = mock.Mock()
             with (mock.patch.object(process_start, "process_start",
                                     return_value=process_start.Started(record["proc_start"])),
-                  mock.patch.object(mac_test, "run_holds_work", wraps=mac_test.run_holds_work) as held):
+                  mock.patch.object(mac_test, "run_holds_work", wraps=mac_test.run_holds_work) as held,
+                  mock.patch.object(placement, "ResourceHolderSession", wraps=placement.ResourceHolderSession) as holder):
+                trace.attach_mock(held, "held")
+                trace.attach_mock(holder, "holder")
                 seen = server.read_provider_evidence(read_key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.holder, placement.ResourceHolderSession("first-holder"))
             held.assert_called_once()
+            self.assertEqual([call[0] for call in trace.mock_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.name in ("held", "holder")])
 
     def test_provider_projection_retains_cleanup_and_skips_local_claims(self) -> None:
         """Admission provider dispatch row 14."""
@@ -2551,8 +2640,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
             mac_test.write_json(paths.claims / "remote.json", record)
             waiting = {name: value for name, value in record.items() if name not in ("remote_host", "cleanup_pending")}
             mac_test.write_json(paths.claims / "waiting.json", {**waiting, "claim_id": "local"})
-            with mock.patch.object(server, "_observe_provider_execution",
-                                   wraps=getattr(server, "_observe_provider_execution")) as observation:
+            trace = mock.Mock()
+            with (mock.patch.object(server, "_observe_provider_execution",
+                                    wraps=getattr(server, "_observe_provider_execution")) as observation,
+                  mock.patch.object(placement, "RetainedCleanupClaim",
+                                    wraps=placement.RetainedCleanupClaim) as retain):
+                trace.attach_mock(retain, "retain")
+                trace.attach_mock(observation, "observe")
                 seen = server.read_provider_evidence(read_key)
             assert isinstance(seen, placement.FreshHostEvidence)
             self.assertEqual(seen.claims, ())
@@ -2561,6 +2655,9 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(seen.executions, ((cleanup.reference, execution_identity.ExecutionEvidenceUnavailable(
                 "provider cleanup remains unresolved", fixture.admission.clock.now())),))
             observation.assert_not_called()
+            self.assertEqual([call[0] for call in trace.mock_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.name == "retain"])
 
     def test_per_key_provider_observes_each_adopted_claim_once(self) -> None:
         """Admission provider dispatch row 15."""
@@ -2583,12 +2680,17 @@ class LocalHoldPlacementTests(unittest.TestCase):
             mac_test.write_json(paths.claims / "fixture.json", record)
             observe = cast(Callable[..., execution_identity.ExecutionEvidence],
                            getattr(server, "_observe_provider_execution"))
+            trace = mock.Mock()
 
             def observe_after_unlock(*arguments: object) -> execution_identity.ExecutionEvidence:
                 with claim_state.locked(paths.lock, wait=False):
                     return observe(*arguments)
 
-            with mock.patch.object(server, "_observe_provider_execution", side_effect=observe_after_unlock) as observation:
+            with (mock.patch.object(server, "_observe_provider_execution", side_effect=observe_after_unlock) as observation,
+                  mock.patch.object(placement, "AdoptedProviderClaim",
+                                    wraps=placement.AdoptedProviderClaim) as adopt):
+                trace.attach_mock(adopt, "adopt")
+                trace.attach_mock(observation, "observe")
                 seen = server.read_provider_evidence(read_key)
             assert isinstance(seen, placement.FreshHostEvidence)
             adopted, = seen.claims
@@ -2596,6 +2698,9 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(seen.executions, ((adopted.reference, execution_identity.ExecutionEvidenceUnavailable(
                 "the claim has no saved Mac mirror", fixture.admission.clock.now())),))
             observation.assert_called_once()
+            self.assertEqual([call[0] for call in trace.mock_calls],
+                             [step.name for step in STEP_ONE_ORDER["Admission provider dispatch"]
+                              if step.name in ("adopt", "observe")])
 
     def test_failed_execution_probes_start_the_provider_backoff(self) -> None:
         from scripts.build_queue import placement

@@ -18,6 +18,8 @@ import tempfile
 import time
 from typing import cast, override
 
+from scripts.lib import conf
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import process_start as process_identity
 from scripts.lib.process_start_test_support import process_reader
@@ -181,18 +183,22 @@ class SshEligibilityTests(unittest.TestCase):
                 linux, self.root, "linux-part", "check", targets.ANY_ELIGIBLE_TARGET)
         self.assertEqual(result, targets.EligibleTarget(linux))
         self.assertEqual([call[0] for call in calls.mock_calls],
-                         ["dispatch_transport", "execution_transport", "dispatch_transport", "execution_settings"])
+                         step_names("Linux target eligibility", 3))
         recovery.assert_not_called()
 
     def test_inactive_backoff_returns_before_target_lookup(self) -> None:
         """command_probe_backoff row 1."""
+        trace = mock.Mock()
         with (mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as backoff,
               mock.patch.object(build_targets, "ssh_target_config") as settings,
               mock.patch.object(offload, "record_reachable") as reachable):
+            for name, spy in (("backoff", backoff), ("settings", settings), ("reachable", reachable)):
+                trace.attach_mock(spy, name)
             self.assertEqual(build_targets.command_probe_backoff("linux", probe=True), 0)
         backoff.assert_called_once()
         settings.assert_not_called()
         reachable.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("command_probe_backoff", 1))
         self.assertEqual(self.commands, [])
 
     def test_active_backoff_without_probe_skips_settings_and_publication(self) -> None:
@@ -223,7 +229,7 @@ class SshEligibilityTests(unittest.TestCase):
             calls.attach_mock(clock, "clock")
             calls.attach_mock(probe, "probe")
             self.assertEqual(build_targets.command_probe_backoff("linux", probe=True), 1)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["clock", "probe"])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("command_probe_backoff", 4))
         reachable.assert_not_called()
         self.assertEqual(len(self.commands), 1)
         self.assertEqual(path.read_text(), deadline)
@@ -236,13 +242,20 @@ class SshEligibilityTests(unittest.TestCase):
         args.kind = "check"
         args.repo_root = str(self.root)
         args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
-        with (mock.patch.object(build_targets, "ssh_target_config", wraps=build_targets.ssh_target_config) as settings,
+        trace = mock.Mock()
+        with (mock.patch.object(target_config, "configured_ssh_target",
+                                wraps=target_config.configured_ssh_target) as registration,
+              mock.patch.object(build_targets, "ssh_target_config", wraps=build_targets.ssh_target_config) as settings,
               mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock,
               mock.patch.object(offload, "claim_for_run") as claim):
+            for name, spy in (("registration", registration), ("settings", settings), ("lock", lock),
+                              ("complete_claim", claim)):
+                trace.attach_mock(spy, name)
             self.assertEqual(build_targets.command_recover_probe(args), 0)
         settings.assert_called_once_with(guest)
         lock.assert_not_called()
         claim.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Probe recovery start and worker", 6))
         self.assertEqual(self.commands, [])
 
     def test_recovery_missing_mirror_returns_before_claim_lock(self) -> None:
@@ -252,13 +265,20 @@ class SshEligibilityTests(unittest.TestCase):
         args.kind = "check"
         args.repo_root = str(self.root)
         args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
-        with (mock.patch.object(claim_state, "mac_repository_identity", return_value=claim_state.WHOLE_MAC) as mirror,
+        trace = mock.Mock()
+        with (mock.patch.object(build_targets, "ssh_target_config", wraps=build_targets.ssh_target_config) as settings,
+              mock.patch.object(claim_state, "mac_repository_identity", return_value=claim_state.WHOLE_MAC) as mirror,
               mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock,
               mock.patch.object(offload, "claim_for_run") as claim):
+            for name, spy in (("settings", settings), ("mirror", mirror), ("lock", lock), ("complete_claim", claim)):
+                trace.attach_mock(spy, name)
             self.assertEqual(build_targets.command_recover_probe(args), 0)
         mirror.assert_called_once_with(str(self.root))
         lock.assert_not_called()
         claim.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Probe recovery start and worker"]
+                          if step.name in ("settings", "mirror")])
         self.assertEqual(self.commands, [])
 
     def test_fixed_candidates_apply_explicit_settings_only_to_the_pin(self) -> None:
@@ -269,8 +289,12 @@ class SshEligibilityTests(unittest.TestCase):
         alternate = self.root / "alternate.conf"
         _ = write_config_fixture(alternate, "host=alternate-fixture\noffload=on\nkinds=check\n", template="mac_test")
         explicit = placement.ExplicitProviderSettings(alternate)
-        with mock.patch.object(build_targets, "fixed_remote_candidates",
-                               wraps=build_targets.fixed_remote_candidates) as remote:
+        trace = mock.Mock()
+        with (mock.patch.object(build_targets, "read_targets", wraps=target_config.read_targets) as registry,
+              mock.patch.object(build_targets, "fixed_remote_candidates",
+                                wraps=build_targets.fixed_remote_candidates) as remote):
+            trace.attach_mock(registry, "registry")
+            trace.attach_mock(remote, "remote")
             result = build_targets.fixed_placement_constraints(
                 self.root, "linux-part", "check", ("cargo", "check"), NoOwningSession(), "source",
                 selection=Pinned("linux"), provider_settings=explicit)
@@ -278,6 +302,7 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertEqual(candidate.destination.host, "alternate-fixture")
         self.assertEqual(candidate.settings, explicit)
         remote.assert_called_once()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Fixed placement candidates", 2, 3))
         self.assertEqual(cast(target_config.SshTarget, remote.call_args.args[0]).settings, alternate)
         self.assertEqual(remote.call_args.args[1], explicit)
 
@@ -305,7 +330,7 @@ class SshEligibilityTests(unittest.TestCase):
             result = build_targets.fixed_placement_constraints(
                 self.root, "linux-part", "check", ("cargo", "check"), NoOwningSession(), "source",
                 selection=Pinned("linux"))
-        self.assertEqual([call[0] for call in trace.mock_calls], ["transport", "paths"])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Fixed placement candidates", 7, 11))
         paths.assert_called_once_with("linux")
         candidate, = result.candidates
         self.assertEqual(candidate.destination.target, "linux")
@@ -316,8 +341,14 @@ class SshEligibilityTests(unittest.TestCase):
         from scripts.direct.step_selection import Pinned
 
         linux = target_config.configured_ssh_target("linux")
-        with mock.patch.object(eligibility, "configured_step_policy",
-                               wraps=eligibility.configured_step_policy) as policy:
+        trace = mock.Mock()
+        with (mock.patch.object(build_targets, "read_targets", return_value=(linux,)),
+              mock.patch.object(eligibility, "configured_step_policy",
+                                wraps=eligibility.configured_step_policy) as policy,
+              mock.patch.object(conf.ConfigRead, "text", autospec=True, side_effect=conf.ConfigRead.text) as read,
+              mock.patch.object(placement, "FixedExclusion", wraps=placement.FixedExclusion) as exclude):
+            trace.attach_mock(read, "read_host")
+            trace.attach_mock(exclude, "exclude")
             candidates = build_targets.fixed_placement_constraints(
                 self.root, "linux-part", "check", ("cargo", "check"), NoOwningSession(), "source",
                 routing=targets.LocalRequired("fixture requires local execution"), selection=Pinned(linux.name))
@@ -325,6 +356,9 @@ class SshEligibilityTests(unittest.TestCase):
         candidate = next(candidate for candidate in candidates.candidates if candidate.destination.target == linux.name)
         self.assertEqual(candidate.destination.host, "fake-linux")
         self.assertEqual(candidate.eligibility, placement.FixedExclusion("fixture requires local execution"))
+        self.assertEqual([call[0] for call in trace.mock_calls
+                          if call[0] == "exclude" or call.args[1] == "host"],
+                         step_names("Fixed placement candidates", 13, 14))
 
     def test_mac_linux_guest_config_is_excluded_without_offload_settings(self) -> None:
         guest = self.add_mac_linux_guest()

@@ -16,6 +16,7 @@ from unittest import mock
 
 
 from scripts.lib import conf, conf_reads
+from scripts.lib.step_one_order import step_names
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -51,13 +52,28 @@ class ConfTests(unittest.TestCase):
     def test_valid_host_value_and_default_skip_warning_and_history(self) -> None:
         """Configuration reading and recovery row 2."""
         self.write("# whole: 1..4\namount=2\n# whole: 5..8\namount.fixture=6\n")
+        events: list[str] = []
+
+        def read_live(path: Path) -> conf.ConfigurationBytes:
+            self.assertEqual(path, self.path)
+            events.append("live_config")
+            return conf.read_bytes(path)
+
+        def convert_amount(value: str) -> int:
+            events.append("convert_value")
+            return int(value)
+
+        def convert_default(value: str) -> int:
+            self.fail(f"The default used the converter for {value!r}")
+
         with (mock.patch("scripts.lib.conf.socket.gethostname", return_value="fixture"),
               mock.patch.object(conf, "_repository_path", wraps=getattr(conf, "_repository_path")) as repository,
               mock.patch.object(conf, "_committed_files") as history,
               redirect_stderr(io.StringIO()) as warning):
-            settings = conf.read(self.path)
-            self.assertEqual(settings.whole("amount"), 6)
-            self.assertEqual(settings.value("absent", int, default=3), 3)
+            settings = conf.read(self.path, load=read_live)
+            self.assertEqual(settings.value("amount", convert_amount), 6)
+            self.assertEqual(settings.value("absent", convert_default, default=3), 3)
+        self.assertEqual(events, step_names("Configuration reading and recovery", 1, 2))
         repository.assert_not_called()
         history.assert_not_called()
         self.assertEqual(warning.getvalue(), "")

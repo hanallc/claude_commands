@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast, override
 from unittest import mock
 
+from scripts.lib.step_one_order import step_names
 from scripts.build_hold.owning_session import OwningSession
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
 
@@ -346,7 +347,7 @@ class EligibilityTests(IsolatedTargetTest):
             calls.attach_mock(print_row, "print_row")
             self.assertEqual(build_targets.command_eligible(self.root, "hana"), 0)
         self.assertEqual([call[0] for call in calls.mock_calls],
-                         ["registry", "repository", "settings", "print_row", "print_row"])
+                         step_names("Basic eligibility", 1, 3, 5, 7))
         identity.assert_called_once_with(self.root)
         self.assertEqual([line.split("\t")[:3] for line in output.getvalue().splitlines()],
                          [["mac", "eligible", "-"], ["natedev", "eligible", "-"]])

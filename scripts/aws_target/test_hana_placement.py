@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import fcntl
 from io import StringIO
 import json
 import os
@@ -29,6 +30,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.buildlog import store
 from scripts.lib import conf, process_start
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.build_hold.owning_session import OwningSession
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -147,28 +149,53 @@ class HanaPlacementTests(CostFixture):
         paths = claim_state.state_paths(self.target.name)
         self.assertFalse(paths.directory.exists())
         inspect = self.controller.inspect
+        events: list[str] = []
+        open_path = Path.open
+
+        def observe_open(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                         errors: str | None = None, newline: str | None = None):
+            stream = open_path(path, mode, buffering, encoding, errors, newline)
+            if path == paths.lock:
+                events.append("open_target_lock")
+            return stream
 
         def inspect_after_open() -> box.HanaInspection:
             self.assertTrue(paths.lock.is_file())
+            events.append("inspect")
             return inspect()
 
-        with mock.patch.object(self.controller, 'inspect', side_effect=inspect_after_open) as lifecycle:
+        with (mock.patch.object(Path, 'open', observe_open),
+              mock.patch.object(self.controller, 'inspect', side_effect=inspect_after_open) as lifecycle):
             self.assertEqual(self.eligibility(), placement.AllowedHost())
         lifecycle.assert_called_once()
+        self.assertEqual(events, step_names("Hana read_evidence", 7, 10))
 
     def test_lifecycle_inspection_runs_under_the_target_lock(self) -> None:
         """Hana read_evidence row 8."""
         paths = claim_state.state_paths(self.target.name)
         inspect = self.controller.inspect
+        locked = claim_state.locked
+        events: list[str] = []
+
+        @contextmanager
+        def observe_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+            self.assertEqual(path, paths.lock)
+            with locked(path, wait=wait):
+                events.append("lock_target")
+                yield
+            events.append("unlock_target")
 
         def inspect_under_lock() -> box.HanaInspection:
-            with self.assertRaises(BlockingIOError), claim_state.locked(paths.lock, wait=False):
+            events.append("inspect")
+            with self.assertRaises(BlockingIOError), locked(paths.lock, wait=False):
                 self.fail('The target lock is free')
             return inspect()
 
-        with mock.patch.object(self.controller, 'inspect', side_effect=inspect_under_lock) as lifecycle:
+        with (mock.patch.object(claim_state, 'locked', side_effect=observe_lock),
+              mock.patch.object(self.controller, 'inspect', side_effect=inspect_under_lock) as lifecycle):
             self.assertEqual(self.eligibility(), placement.AllowedHost())
         lifecycle.assert_called_once()
+        self.assertEqual(events, step_names("Hana read_evidence", 8, 10))
         with claim_state.locked(paths.lock, wait=False):
             self.assertTrue(paths.lock.is_file())
 
@@ -187,6 +214,7 @@ class HanaPlacementTests(CostFixture):
             self.assertEqual(self.eligibility(), placement.TemporaryExclusion('busy'))
         self.assertEqual(reads.mock_calls,
                          [('replacement', (self.state,), {}), ('lock', (self.state,), {})])
+        self.assertEqual([call[0] for call in reads.mock_calls], step_names("Hana read_evidence", 12, 14))
 
     def test_execution_read_runs_after_the_target_lock_releases(self) -> None:
         """Hana read_evidence row 39."""
@@ -195,17 +223,30 @@ class HanaPlacementTests(CostFixture):
         adopted = self.ready()
         paths = claim_state.state_paths(self.target.name)
         read = hana_execution.read_claim_execution
+        locked = claim_state.locked
+        events: list[str] = []
+
+        @contextmanager
+        def observe_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+            self.assertEqual(path, paths.lock)
+            with locked(path, wait=wait):
+                events.append("lock_target")
+                yield
+            events.append("unlock_target")
 
         def read_unlocked(directory: Path, reference: placement.ProviderClaimReference
                           ) -> execution_identity.ExecutionEvidence:
-            with claim_state.locked(paths.lock, wait=False):
+            with locked(paths.lock, wait=False):
+                events.append("journal")
                 return read(directory, reference)
 
-        with mock.patch.object(hana_execution, 'read_claim_execution', side_effect=read_unlocked) as journal:
+        with (mock.patch.object(claim_state, 'locked', side_effect=observe_lock),
+              mock.patch.object(hana_execution, 'read_claim_execution', side_effect=read_unlocked) as journal):
             evidence = self.evidence(self.request())
         assert isinstance(evidence, placement.FreshHostEvidence)
         self.assertIn(adopted.reserved.claim, evidence.claims)
         journal.assert_called_once_with(self.state, adopted.reserved.claim.reference)
+        self.assertEqual(events, step_names("Hana read_evidence", 8, 39))
 
     def test_unmatched_lifecycle_claim_refuses_before_spending_preview(self) -> None:
         """Hana read_evidence row 40."""
@@ -255,8 +296,10 @@ class HanaPlacementTests(CostFixture):
             trace.attach_mock(inputs, 'inputs')
             trace.attach_mock(ledger_read, 'price')
             self.assertEqual(self.eligibility(), placement.AllowedHost())
+            self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana read_evidence", 46, 50, 52))
+            trace.mock_calls.clear()
             self.assertEqual(self.eligibility(), placement.AllowedHost())
-        self.assertEqual([call[0] for call in trace.mock_calls], ['inputs', 'price', 'inputs', 'inputs'])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana read_evidence", 46))
 
     def test_missing_image_digest_excludes_the_box_before_assignment(self) -> None:
         (self.state / 'hana/setup.json').unlink()
@@ -315,11 +358,14 @@ class HanaPlacementTests(CostFixture):
         """SSH dispatch row 8."""
         from scripts.build_targets import targets
 
+        trace = mock.Mock()
         with (mock.patch.object(hana, 'fixed_policy', wraps=hana.fixed_policy) as policy,
               mock.patch.object(hana, 'controller_for', wraps=hana.controller_for) as controller,
               mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspect,
               mock.patch.object(self.controller, 'image_is_current',
                                 wraps=self.controller.image_is_current) as image):
+            for name, spy in (('policy', policy), ('controller', controller), ('inspect', inspect), ('image', image)):
+                trace.attach_mock(spy, name)
             result = build_targets.ssh_target_eligibility(
                 self.target, self.root, 'hana', 'test', targets.ANY_ELIGIBLE_TARGET)
         self.assertEqual(result, targets.ExcludedTarget(self.target, 'command'))
@@ -327,20 +373,36 @@ class HanaPlacementTests(CostFixture):
         controller.assert_not_called()
         inspect.assert_not_called()
         image.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("SSH dispatch", 8))
 
     def test_ssh_hana_resource_lock_conflict_skips_lifecycle_read(self) -> None:
         """SSH dispatch row 9."""
         from scripts.aws_target import controller_lock
         from scripts.build_targets import targets
+        from scripts.lib.file_lock import LockResult
+
+        events: list[str] = []
+
+        @contextmanager
+        def observe_lock(directory: Path, *, existing: bool = False) -> Generator[LockResult]:
+            with controller_lock.hana_work_lock(directory, existing=existing) as access:
+                events.append('lock_controller')
+                self.assertIs(access, LockResult.BUSY)
+                with (directory / 'controller.lock').open('r') as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield access
+            events.append('unlock_controller')
 
         with (hana_command_lock(self.state) as hold,
-              mock.patch.object(box, 'hana_work_lock', wraps=controller_lock.hana_work_lock) as lock,
+              mock.patch.object(box, 'hana_work_lock', side_effect=observe_lock) as lock,
               mock.patch.object(self.controller, 'read_saved_lifecycle',
                                wraps=self.controller.read_saved_lifecycle) as read):
             self.assertIs(hold, HanaCommandAccess.ACQUIRED)
             result = build_targets.ssh_target_eligibility(
                 self.target, self.root, 'hana', 'check', targets.ANY_ELIGIBLE_TARGET)
         self.assertEqual(result, targets.ExcludedTarget(self.target, 'busy'))
+        self.assertEqual(events, [step.name for step in STEP_ONE_ORDER["SSH dispatch"]
+                                  if step.name in ('lock_controller', 'unlock_controller')])
         lock.assert_called_once_with(self.state)
         read.assert_not_called()
 
@@ -349,14 +411,21 @@ class HanaPlacementTests(CostFixture):
         from scripts.build_targets import targets
 
         _ = self.controller.path.write_text('{')
-        with (mock.patch.object(self.controller, 'read_saved_lifecycle',
+        trace = mock.Mock()
+        with (mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspect,
+              mock.patch.object(self.controller, 'read_saved_lifecycle',
                                wraps=self.controller.read_saved_lifecycle) as lifecycle,
               mock.patch.object(self.controller, 'image_is_current',
                                wraps=self.controller.image_is_current) as image):
+            trace.attach_mock(inspect, 'inspect')
+            trace.attach_mock(lifecycle, 'read_lifecycle')
             result = build_targets.ssh_target_eligibility(
                 self.target, self.root, 'hana', 'check', targets.ANY_ELIGIBLE_TARGET)
         self.assertEqual(result, targets.ExcludedTarget(self.target, 'state unreadable'))
         lifecycle.assert_called_once()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["SSH dispatch"]
+                          if step.name in ('inspect', 'read_lifecycle')])
         image.assert_not_called()
 
     def test_ssh_hana_stale_image_precedes_the_busy_lifecycle_refusal(self) -> None:
@@ -374,7 +443,9 @@ class HanaPlacementTests(CostFixture):
             result = build_targets.ssh_target_eligibility(
                 self.target, self.root, 'hana', 'check', targets.ANY_ELIGIBLE_TARGET)
         self.assertEqual(result, targets.ExcludedTarget(self.target, placement.HANA_IMAGE_STALE))
-        self.assertEqual([call[0] for call in calls.mock_calls], ['inspect', 'image'])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["SSH dispatch"]
+                          if step.name in ('inspect', 'image')])
 
     def test_ssh_hana_reports_busy_after_checking_the_current_image(self) -> None:
         """SSH dispatch row 13."""
@@ -855,7 +926,9 @@ with hana_command_lock(directory) as access:
             calls.attach_mock(transport, 'transport')
             result = hana.validate_assignment(self.assignment, self.holder)
         self.assertEqual(result, hana.HanaControlTransport(self.workload, self.assignment.destination.host))
-        self.assertEqual(calls.mock_calls, [('target', (self.target.name,), {}), ('transport', (self.target,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("Hana validate_assignment", 1))
+        target.assert_called_once_with(self.target.name)
+        transport.assert_called_once_with(self.target)
 
     def test_assignment_rejects_ordinary_ssh_before_loading_hana_policy(self) -> None:
         """Hana validate_assignment row 2."""
@@ -871,15 +944,23 @@ with hana_command_lock(directory) as access:
 
         from scripts.build_targets.execution_transport import ExecutionTransport
 
+        calls = mock.Mock()
+
         def choose(target: target_config.SshTarget) -> ExecutionTransport:
             transport = read(target)
             text_setting(self.workload, 'repository_identity', 'https://github.com/fixture/another')
             return transport
 
-        with mock.patch.object(target_config, 'read_execution_transport', side_effect=choose) as transport:
+        with (mock.patch.object(target_config, 'read_execution_transport', side_effect=choose) as transport,
+              mock.patch.object(adapter, 'read_settings', wraps=adapter.read_settings) as workload):
+            calls.attach_mock(transport, 'transport')
+            calls.attach_mock(workload, 'workload')
             result = hana.validate_assignment(self.assignment, self.holder)
         self.assertEqual(result, hana.HanaClaimRefused('The assignment differs from the configured Hana scope'))
         transport.assert_called_once_with(self.target)
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana validate_assignment"]
+                          if step.name != "target"])
 
     def test_assignment_switch_refusal_precedes_holder_validation(self) -> None:
         """Hana validate_assignment row 4."""
@@ -902,14 +983,20 @@ with hana_command_lock(directory) as access:
         paths = claim_state.state_paths(self.target.name)
         before = self.controller.path.read_bytes()
         other = box.HanaController(self.state, self.settings, self.root / 'other.conf', self.provider)
-        with (mock.patch.object(claim_state, 'state_paths', wraps=claim_state.state_paths) as resolve,
+        trace = mock.Mock()
+        with (mock.patch.object(adapter, 'validate_assignment', wraps=adapter.validate_assignment) as validate,
+              mock.patch.object(claim_state, 'state_paths', wraps=claim_state.state_paths) as resolve,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
               mock.patch.object(other, 'request', wraps=other.request) as request):
+            for name, spy in (('assignment', validate), ('paths', resolve), ('lock', lock)):
+                trace.attach_mock(spy, name)
             result = hana.claim_assigned(self.assignment, self.holder, other, worktree=str(self.root))
         self.assertEqual(result, hana.HanaClaimRefused('The lifecycle controller differs from the assigned workload'))
         resolve.assert_not_called()
         request.assert_not_called()
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"] if step.name == 'assignment'])
         self.assertFalse(paths.directory.exists())
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -923,9 +1010,11 @@ with hana_command_lock(directory) as access:
             calls.attach_mock(target, 'target')
             calls.attach_mock(lock, 'lock')
             self.assertIsInstance(self.claim(), hana.HanaClaimPending)
-        self.assertEqual(calls.mock_calls[:3],
-                         [('target', (self.target.name,), {}), ('target', (self.target.name,), {}),
-                          ('lock', (paths.lock,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"]
+                          if step.name in ('target', 'lock')])
+        self.assertEqual(target.call_args_list, [mock.call(self.target.name)] * 2)
+        lock.assert_called_once_with(paths.lock)
 
     def test_claim_reads_target_claims_before_considering_the_controller(self) -> None:
         """Hana claim_assigned row 4."""
@@ -934,10 +1023,16 @@ with hana_command_lock(directory) as access:
         paths.claims.mkdir(parents=True)
         _ = (paths.claims / 'bad.json').write_text('{')
         before = self.controller.path.read_bytes()
-        with (mock.patch.object(box, 'hana_work_lock', wraps=controller_lock.hana_work_lock) as lock,
+        trace = mock.Mock()
+        with (mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as target_lock,
+              mock.patch.object(claim_state, 'read_claims', wraps=claim_state.read_claims) as read,
+              mock.patch.object(box, 'hana_work_lock', wraps=controller_lock.hana_work_lock) as lock,
               self.assertRaises(claim_state.StateReadError)):
+            trace.attach_mock(target_lock, 'lock')
+            trace.attach_mock(read, 'claims')
             _ = self.claim()
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana claim_assigned", 3, 4))
         self.assertEqual(self.controller.path.read_bytes(), before)
 
     def test_foreign_target_claim_refuses_before_controller_lock(self) -> None:
@@ -966,15 +1061,23 @@ with hana_command_lock(directory) as access:
         execution = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
         guard = hana_execution.execution_guard_path(self.state, execution)
         original_read = cast(Callable[[], box.BoxRecord | box.NoDeployment], getattr(self.controller, '_read'))
+        trace = mock.Mock()
 
         def read_lifecycle() -> box.BoxRecord | box.NoDeployment:
             self.assertEqual(guard.read_text(), execution + '\n')
             return original_read()
 
         self.assertFalse(guard.exists())
-        with mock.patch.object(self.controller, '_read', side_effect=read_lifecycle) as read:
+        with (mock.patch.object(box, 'write_text_atomic', wraps=write_text_atomic) as guarded,
+              mock.patch.object(self.controller, '_read', side_effect=read_lifecycle) as read):
+            trace.attach_mock(guarded, 'write_guard')
+            trace.attach_mock(read, 'lifecycle')
             self.assertIsInstance(self.claim(), hana.HanaClaimPending)
         self.assertEqual(read.call_count, 2)
+        self.assertEqual([call[0] for call in trace.mock_calls
+                          if call[0] != 'write_guard' or call.args[0] == guard],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"]
+                          if step.name == 'write_guard' or step.name == 'lifecycle' and step.row in (11, 15)])
 
     def test_claim_reads_lifecycle_and_spending_before_stale_image_refusal(self) -> None:
         """Hana claim_assigned row 11."""
@@ -990,7 +1093,7 @@ with hana_command_lock(directory) as access:
             calls.attach_mock(spending, 'spending')
             calls.attach_mock(image, 'image')
             self.assertEqual(self.claim(), hana.HanaClaimRefused(placement.HANA_IMAGE_STALE))
-        self.assertEqual([call[0] for call in calls.mock_calls], ['lifecycle', 'spending', 'image'])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("Hana claim_assigned", 11))
         save.assert_not_called()
         self.assertEqual(self.controller.path.read_bytes(), saved)
 
@@ -998,6 +1101,7 @@ with hana_command_lock(directory) as access:
         """Hana claim_assigned row 12."""
         before = self.controller.path.read_bytes()
         starts: list[int] = []
+        trace = mock.Mock()
 
         def read_start(pid: int) -> process_start.ProcessStart:
             self.assertEqual(self.controller.path.read_bytes(), before)
@@ -1006,10 +1110,16 @@ with hana_command_lock(directory) as access:
                 return process_start.Started(self.holder.start_time)
             return process_start.Gone()
 
-        with mock.patch.object(process_start, 'process_start', side_effect=read_start):
+        with (mock.patch.object(process_start, 'process_start', side_effect=read_start) as start,
+              mock.patch.object(self.controller, '_save', wraps=getattr(self.controller, '_save')) as save):
+            trace.attach_mock(start, 'process_start')
+            trace.attach_mock(save, 'save_lifecycle')
             result = self.claim()
         assert isinstance(result, hana.HanaClaimPending)
         self.assertEqual(starts, [self.holder.pid, os.getpid()])
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"]
+                          if step.name in ('process_start', 'save_lifecycle')])
         self.assertEqual(result.claim.owner, box.UnrecordedClaimOwner())
 
     def test_claim_saves_lifecycle_before_inspection_and_target_publication(self) -> None:
@@ -1017,6 +1127,7 @@ with hana_command_lock(directory) as access:
         paths = claim_state.state_paths(self.target.name)
         reference = placement.assigned_claim_reference(self.assignment)
         inspect = self.controller.inspect
+        trace = mock.Mock()
 
         def inspect_published() -> box.HanaInspection:
             snapshot = inspect()
@@ -1025,9 +1136,15 @@ with hana_command_lock(directory) as access:
             self.assertEqual(claim_state.read_claims(paths), ())
             return snapshot
 
-        with mock.patch.object(self.controller, 'inspect', side_effect=inspect_published) as read:
+        with (mock.patch.object(self.controller, '_save', wraps=getattr(self.controller, '_save')) as save,
+              mock.patch.object(self.controller, 'inspect', side_effect=inspect_published) as read):
+            trace.attach_mock(save, 'save_lifecycle')
+            trace.attach_mock(read, 'inspect')
             self.assertIsInstance(self.claim(), hana.HanaClaimPending)
         read.assert_called_once()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"]
+                          if step.name in ('save_lifecycle', 'inspect')])
         claim, = claim_state.read_claims(paths)
         self.assertEqual(claim.record['claim_id'], reference.claim_id)
 
@@ -1046,6 +1163,7 @@ with hana_command_lock(directory) as access:
         paths = claim_state.state_paths(self.target.name)
         reference = placement.assigned_claim_reference(self.assignment)
         request = self.controller.request
+        trace = mock.Mock()
 
         def commit_then_damage(execution: str, *, assigned: bool = False
                                ) -> box.ClaimCommitted | box.ClaimRefused | box.HanaResourcesHeld:
@@ -1055,24 +1173,38 @@ with hana_command_lock(directory) as access:
             return result
 
         with (mock.patch.object(self.controller, 'request', side_effect=commit_then_damage),
+              mock.patch.object(self.controller, '_save', wraps=getattr(self.controller, '_save')) as save,
               mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspect):
+            trace.attach_mock(save, 'save_lifecycle')
+            trace.attach_mock(inspect, 'inspect')
             self.assertEqual(self.claim(), hana.HanaClaimRetained(reference, 'The Hana lifecycle evidence is unavailable'))
         inspect.assert_called_once()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana claim_assigned"]
+                          if step.name in ('save_lifecycle', 'inspect')])
         self.assertEqual(claim_state.read_claims(paths), ())
 
     def test_release_checks_journal_before_registration_and_target_lock(self) -> None:
         """Hana release_assigned row 1."""
+        from scripts.aws_target import hana_execution
+
         _ = self.ready()
         before = self.controller.path.read_bytes()
         paths = claim_state.state_paths(self.target.name)
         claim, = claim_state.read_claims(paths)
-        with (mock.patch.object(target_config, 'configured_ssh_target',
+        trace = mock.Mock()
+        with (mock.patch.object(hana_execution, 'execution_command_settled',
+                                wraps=hana_execution.execution_command_settled) as journal,
+              mock.patch.object(target_config, 'configured_ssh_target',
                                wraps=target_config.configured_ssh_target) as target,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock):
+            for name, spy in (('journal', journal), ('target', target), ('lock', lock)):
+                trace.attach_mock(spy, name)
             result = hana.release_assigned(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana.HanaClaimReleaseRefused('The Hana command settlement is unconfirmed'))
         target.assert_not_called()
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana release_assigned", 1))
         self.assertEqual(self.controller.path.read_bytes(), before)
         self.assertTrue(claim.path.is_file())
 
@@ -1100,8 +1232,10 @@ with hana_command_lock(directory) as access:
             calls.attach_mock(transport, 'transport')
             result = hana.release_assigned(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana.HanaClaimReleaseRefused('The assigned Hana transport differs from the lifecycle controller'))
-        self.assertEqual(calls.mock_calls, [('journal', (self.state, reference.claim_id,), {}),
-                                           ('target', (self.target.name,), {}), ('transport', (self.target,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("Hana release_assigned", 1, 2))
+        journal.assert_called_once_with(self.state, reference.claim_id)
+        target.assert_called_once_with(self.target.name)
+        transport.assert_called_once_with(self.target)
         lock.assert_not_called()
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -1144,8 +1278,11 @@ with hana_command_lock(directory) as access:
             calls.attach_mock(lock, 'lock')
             result = hana.release_assigned(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana.HanaClaimReleased())
-        self.assertEqual(calls.mock_calls, [('target', (self.target.name,), {}), ('target', (self.target.name,), {}),
-                                           ('lock', (paths.lock,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana release_assigned"]
+                          if step.name in ('target', 'lock')])
+        self.assertEqual(target.call_args_list, [mock.call(self.target.name)] * 2)
+        lock.assert_called_once_with(paths.lock)
         self.assertEqual(claim_state.read_claims(paths), ())
 
     def test_release_claim_read_failure_precedes_lifecycle_changes(self) -> None:
@@ -1160,11 +1297,18 @@ with hana_command_lock(directory) as access:
         before = self.controller.path.read_bytes()
         claim, = claim_state.read_claims(claim_state.state_paths(self.target.name))
         _ = claim.path.write_text('{')
-        with (mock.patch.object(self.controller, 'inspect_for_settlement',
+        trace = mock.Mock()
+        with (mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
+              mock.patch.object(claim_state, 'read_claims', wraps=claim_state.read_claims) as read,
+              mock.patch.object(self.controller, 'inspect_for_settlement',
                                 wraps=self.controller.inspect_for_settlement) as inspect,
               self.assertRaises(claim_state.StateReadError)):
+            trace.attach_mock(lock, 'lock')
+            trace.attach_mock(read, 'claims')
+            trace.attach_mock(inspect, 'inspect')
             _ = hana.release_assigned(self.assignment, self.holder, self.controller)
         inspect.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana release_assigned", 5, 6))
         self.assertEqual(claim.path.read_text(), '{')
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -1195,17 +1339,21 @@ with hana_command_lock(directory) as access:
         adopted = self.ready()
         reference = adopted.reserved.claim.reference
         before = self.controller.path.read_bytes()
+        trace = mock.Mock()
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               mock.patch.object(hana_execution, 'read_claim_execution',
                                 wraps=hana_execution.read_claim_execution) as read,
               mock.patch.object(hana_execution, '_journal_lock',
                                 wraps=getattr(hana_execution, '_journal_lock')) as lock):
+            trace.attach_mock(read, 'journal')
+            trace.attach_mock(lock, 'lock_claim_journal')
             evidence = self.evidence(replace(self.request(), episode='other'))
         assert isinstance(evidence, placement.FreshHostEvidence)
         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
         read.assert_has_calls([mock.call(self.state, reference), mock.call(self.state, reference)])
         self.assertEqual(read.call_count, 2)
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana read_evidence", 23, 39))
         self.assertEqual(self.controller.path.read_bytes(), before)
 
     def test_reading_relocks_the_controller_for_attached_release(self) -> None:
@@ -1218,17 +1366,52 @@ with hana_command_lock(directory) as access:
         closure = hana_execution.settle_unpublished_claim(self.state, reference,
             release_claim=lambda: hana.HanaClaimReleaseRefused('fixture holds the claim'), reason='fixture')
         self.assertIsInstance(closure, hana_execution.HanaCleanupPending)
-        calls = mock.Mock()
+        events: list[str] = []
+        saved_read = cast(Callable[[], box.BoxRecord | box.NoDeployment], getattr(self.controller, '_read'))
+        release = self.controller.release
+        releasing = False
+        settling = False
+
+        def observe_release(execution: str) -> hana.HanaClaimRelease:
+            nonlocal releasing
+            self.assertEqual(execution, reference.claim_id)
+            releasing = True
+            try:
+                return release(execution)
+            finally:
+                releasing = False
+
+        @contextmanager
+        def observe_lock(directory: Path, *, existing: bool = False) -> Generator[None]:
+            nonlocal settling
+            self.assertEqual(directory, self.state)
+            with controller_lock.control_lock(directory, existing=existing):
+                events.append('lock_release' if releasing else 'lock_settlement')
+                settling = not releasing
+                try:
+                    yield
+                finally:
+                    settling = False
+            events.append('unlock_release' if releasing else 'unlock_settlement')
+
+        def read_under_lock() -> box.BoxRecord | box.NoDeployment:
+            if releasing or settling:
+                with (self.state / 'controller.lock').open('r') as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                events.append('read_release' if releasing else 'read_settlement')
+            return saved_read()
+
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
-              mock.patch.object(box, 'control_lock', wraps=controller_lock.control_lock) as lock,
-              mock.patch.object(self.controller, 'release', wraps=self.controller.release) as release):
-            calls.attach_mock(lock, 'lock')
-            calls.attach_mock(release, 'release')
+              mock.patch.object(box, 'control_lock', side_effect=observe_lock),
+              mock.patch.object(self.controller, 'release', side_effect=observe_release) as called,
+              mock.patch.object(self.controller, '_read', side_effect=read_under_lock)):
             evidence = self.evidence(self.request())
         assert isinstance(evidence, placement.FreshHostEvidence)
         self.assertEqual(evidence.claims, ())
-        self.assertEqual(calls.mock_calls,
-                         [('lock', (self.state,), {}), ('release', (reference.claim_id,), {}), ('lock', (self.state,), {})])
+        called.assert_called_once_with(reference.claim_id)
+        self.assertEqual(events, [step.name for step in STEP_ONE_ORDER["Hana read_evidence"]
+                                  if step.row in (27, 28, 29, 30)
+                                  and step.name not in ('release_lifecycle', 'check_settlement')])
 
     def test_attached_release_rechecks_the_journal_before_saving(self) -> None:
         """Hana read_evidence row 30."""
@@ -1242,6 +1425,7 @@ with hana_command_lock(directory) as access:
         journal = hana_execution.execution_path(self.state, reference.claim_id)
         before = self.controller.path.read_bytes()
         release = self.controller.release
+        trace = mock.Mock()
 
         def release_after_lost_journal(execution: str) -> hana.HanaClaimRelease:
             journal.unlink()
@@ -1249,11 +1433,19 @@ with hana_command_lock(directory) as access:
 
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               mock.patch.object(self.controller, 'release', side_effect=release_after_lost_journal) as called,
+              mock.patch.object(hana_execution, 'execution_command_settled',
+                                wraps=hana_execution.execution_command_settled) as recheck,
               mock.patch.object(self.controller, '_save', wraps=getattr(self.controller, '_save')) as save):
+            trace.attach_mock(called, 'release_lifecycle')
+            trace.attach_mock(recheck, 'check_settlement')
+            trace.attach_mock(save, 'save_lifecycle')
             evidence = self.evidence(self.request())
         assert isinstance(evidence, placement.FreshHostEvidence)
         called.assert_called_once_with(reference.claim_id)
         save.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana read_evidence"]
+                          if step.name in ('release_lifecycle', 'check_settlement')])
         self.assertEqual(evidence.claims, (adopted.reserved.claim,))
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -1269,6 +1461,7 @@ with hana_command_lock(directory) as access:
         self.clock.advance(1)
         inspect = self.controller.inspect
         observed_claims: list[tuple[box.WorkClaim, ...]] = []
+        trace = mock.Mock()
 
         def inspect_release() -> box.HanaInspection:
             result = inspect()
@@ -1281,12 +1474,16 @@ with hana_command_lock(directory) as access:
             return result
 
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
-              mock.patch.object(self.controller, 'inspect', side_effect=inspect_release)):
+              mock.patch.object(self.controller, '_save', wraps=getattr(self.controller, '_save')) as save,
+              mock.patch.object(self.controller, 'inspect', side_effect=inspect_release) as inspection):
+            trace.attach_mock(save, 'save_lifecycle')
+            trace.attach_mock(inspection, 'inspect')
             evidence = self.evidence(self.request())
         assert isinstance(evidence, placement.FreshHostEvidence)
         self.assertEqual(evidence.claims, ())
         self.assertEqual([[row.execution for row in claims] for claims in observed_claims],
                          [[reference.claim_id], []])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana read_evidence", 10, 31, 36))
 
     def test_failed_refresh_after_attached_release_skips_spending(self) -> None:
         """Hana read_evidence row 36."""
@@ -1298,6 +1495,7 @@ with hana_command_lock(directory) as access:
             release_claim=lambda: hana.HanaClaimReleaseRefused('fixture holds the claim'), reason='fixture')
         self.assertIsInstance(closure, hana_execution.HanaCleanupPending)
         release = self.controller.release
+        trace = mock.Mock()
 
         def release_then_damage(execution: str) -> hana.HanaClaimRelease:
             result = release(execution)
@@ -1307,16 +1505,23 @@ with hana_command_lock(directory) as access:
 
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               mock.patch.object(self.controller, 'release', side_effect=release_then_damage) as released,
+              mock.patch.object(self.controller, 'inspect', wraps=self.controller.inspect) as inspect,
               mock.patch.object(self.controller, 'image_is_current',
                                 wraps=self.controller.image_is_current) as image,
               mock.patch.object(hana_spend, 'preview_placement_start',
                                wraps=hana_spend.preview_placement_start) as preview):
+            for name, spy in (('release_lifecycle', released), ('inspect', inspect), ('image', image),
+                              ('preview', preview)):
+                trace.attach_mock(spy, name)
             evidence = self.evidence(self.request())
         assert isinstance(evidence, placement.HostEvidenceUnavailable)
         self.assertEqual(evidence.reason, 'The Hana lifecycle evidence is unavailable')
         released.assert_called_once_with(reference.claim_id)
         image.assert_not_called()
         preview.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Hana read_evidence"]
+                          if step.name in ('release_lifecycle', 'inspect')])
 
     def test_foreign_lifecycle_claim_keeps_diagnostic_and_skips_preview(self) -> None:
         """Hana read_evidence row 38."""
@@ -1325,16 +1530,18 @@ with hana_command_lock(directory) as access:
         from scripts.aws_target import hana_execution
 
         trace = mock.Mock()
-        with (mock.patch.object(hana_execution, 'read_claim_execution',
+        with (mock.patch.object(adapter, 'generation_text', wraps=hana.generation_text) as generation,
+              mock.patch.object(hana_execution, 'read_claim_execution',
                                 wraps=hana_execution.read_claim_execution) as journal,
               mock.patch.object(self.controller, 'image_is_current',
                                 wraps=self.controller.image_is_current) as image,
               mock.patch.object(hana_spend, 'preview_placement_start',
                                 wraps=hana_spend.preview_placement_start) as preview):
+            trace.attach_mock(generation, 'generation')
             trace.attach_mock(journal, 'journal')
             trace.attach_mock(image, 'image')
             evidence = self.evidence(replace(self.request(), episode='other'))
-        self.assertEqual([call[0] for call in trace.mock_calls], ['journal', 'image'])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana read_evidence", 38, 39, 41))
         assert isinstance(evidence, placement.FreshHostEvidence)
         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
         self.assertEqual(evidence.claims, (adopted.reserved.claim,))
@@ -1347,12 +1554,17 @@ with hana_command_lock(directory) as access:
         """Hana recover_assigned_execution row 1."""
         from scripts.aws_target import hana_execution
 
-        with (mock.patch.object(claim_state, 'state_paths', wraps=claim_state.state_paths) as paths,
+        trace = mock.Mock()
+        with (mock.patch.object(process_start, 'process_start', wraps=process_start.process_start) as holder,
+              mock.patch.object(claim_state, 'state_paths', wraps=claim_state.state_paths) as paths,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock):
+            for name, spy in (('holder', holder), ('target', paths), ('lock', lock)):
+                trace.attach_mock(spy, name)
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana_execution.HanaSettlementPending('The Hana claim holder has not ended'))
         paths.assert_not_called()
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 1))
 
     def test_recovery_resolves_target_before_locking(self) -> None:
         """Hana recover_assigned_execution row 2."""
@@ -1368,7 +1580,10 @@ with hana_command_lock(directory) as access:
             trace.attach_mock(lock, 'lock')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana_execution.HanaSettlementPending('The assigned Hana dispatch journal is unavailable'))
-        self.assertEqual(trace.mock_calls, [('target', (self.target.name,), {}), ('lock', (paths.lock,), {})])
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         step_names("Hana recover_assigned_execution", 2, 3))
+        target.assert_called_once_with(self.target.name)
+        lock.assert_called_once_with(paths.lock)
 
     def test_recovery_refuses_a_changed_target_claim_before_controller_lock(self) -> None:
         """Hana recover_assigned_execution row 4."""
@@ -1380,12 +1595,19 @@ with hana_command_lock(directory) as access:
         changed = {**claim.record, 'remote_host': 'different-host'}
         _ = claim.path.write_text(json.dumps(changed))
         before = self.controller.path.read_bytes()
+        trace = mock.Mock()
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
+              mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
+              mock.patch.object(claim_state, 'read_claims', wraps=claim_state.read_claims) as read,
               mock.patch.object(self.controller, 'inspect_for_settlement',
                                 wraps=self.controller.inspect_for_settlement) as inspect):
+            trace.attach_mock(lock, 'lock')
+            trace.attach_mock(read, 'claims')
+            trace.attach_mock(inspect, 'inspect')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana_execution.HanaSettlementPending('The Hana claim differs from the assignment or holder'))
         inspect.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 3, 4))
         self.assertEqual(self.controller.path.read_bytes(), before)
         self.assertEqual(claim.path.read_text(), json.dumps(changed))
 
@@ -1433,23 +1655,30 @@ with hana_command_lock(directory) as access:
         changed = replace(self.assignment, source_key=execution_identity.SourceKeyKnown('changed-source'))
 
         paths = claim_state.state_paths(self.target.name)
+        trace = mock.Mock()
+        locked = claim_state.locked
 
         def read_unlocked(directory: Path, claim_id: str) -> dict[str, object]:
-            with claim_state.locked(paths.lock, wait=False):
+            with locked(paths.lock, wait=False):
                 return read(directory, claim_id)
 
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
+              mock.patch.object(claim_state, 'locked', wraps=locked) as target_lock,
               mock.patch.object(hana_execution, '_read_journal', side_effect=read_unlocked) as read_journal,
               mock.patch.object(hana_execution, '_journal_lock',
                                 wraps=getattr(hana_execution, '_journal_lock')) as journal_lock):
+            trace.attach_mock(target_lock, 'lock')
+            trace.attach_mock(read_journal, 'read')
             result = adapter.recover_assigned_execution(changed, self.holder, self.controller)
         self.assertEqual(result, hana_execution.HanaSettlementPending('The Hana journal differs from the assignment'))
         read_journal.assert_called_once_with(self.state, request.key.claim_id)
         journal_lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 3, 7))
         self.assertEqual(journal.read_text(), json.dumps(record))
 
     def test_settled_command_recovery_takes_the_exact_attempt_lock(self) -> None:
         """Hana recover_assigned_execution row 8."""
+        from scripts.aws_target import controller_lock
         from scripts.aws_target import hana_execution, hana_protocol
         from scripts.aws_target.test_hana_execution import HanaExecutionTests
 
@@ -1467,16 +1696,37 @@ with hana_command_lock(directory) as access:
         journal.parent.mkdir(parents=True)
         _ = journal.write_text(json.dumps(record))
         trace = mock.Mock()
+        read_journal = cast(Callable[[Path, str], dict[str, object]], getattr(hana_execution, '_read_journal'))
+        directory = journal.with_suffix('.lock')
+        reads = 0
+
+        @contextmanager
+        def observe_lock(state: Path, execution: str) -> Generator[None]:
+            self.assertEqual(state, self.state)
+            self.assertEqual(execution, request.key.claim_id)
+            with controller_lock.control_lock(directory):
+                trace.method_calls.append(mock.call('lock_attempt'))
+                yield
+            trace.method_calls.append(mock.call('unlock_attempt'))
+
+        def observe_read(state: Path, execution: str) -> dict[str, object]:
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                lock_path = directory / 'controller.lock'
+                self.assertTrue(lock_path.is_file())
+                with lock_path.open('r') as descriptor, self.assertRaises(BlockingIOError):
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return read_journal(state, execution)
+
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
-              mock.patch.object(hana_execution, '_read_journal',
-                                wraps=getattr(hana_execution, '_read_journal')) as read,
-              mock.patch.object(hana_execution, '_journal_lock',
-                                wraps=getattr(hana_execution, '_journal_lock')) as lock):
+              mock.patch.object(hana_execution, '_read_journal', side_effect=observe_read) as read,
+              mock.patch.object(hana_execution, '_journal_lock', side_effect=observe_lock) as lock):
             trace.attach_mock(read, 'read')
-            trace.attach_mock(lock, 'lock')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         self.assertIsInstance(result, hana_execution.HanaSettled)
-        self.assertEqual([call[0] for call in trace.mock_calls], ['read', 'lock', 'read'])
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                         step_names("Hana recover_assigned_execution", 7, 8, 9))
         lock.assert_called_once_with(self.state, request.key.claim_id)
 
     def test_recovery_refuses_journal_changed_under_attempt_lock(self) -> None:
@@ -1499,21 +1749,31 @@ with hana_command_lock(directory) as access:
         _ = journal.write_text(json.dumps(record))
         from scripts.aws_target import controller_lock
 
+        trace = mock.Mock()
+
         @contextmanager
         def lock_after_edit(directory: Path, claim_id: str) -> Generator[None]:
             self.assertEqual((directory, claim_id), (self.state, request.key.claim_id))
             with controller_lock.control_lock(journal.with_suffix('.lock')):
+                trace.method_calls.append(mock.call('lock_attempt'))
                 record['command_settled'] = False
                 _ = journal.write_text(json.dumps(record))
                 yield
+            trace.method_calls.append(mock.call('unlock_attempt'))
 
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
               mock.patch.object(hana_execution, '_journal_lock', side_effect=lock_after_edit),
+              mock.patch.object(hana_execution, '_read_journal',
+                                wraps=getattr(hana_execution, '_read_journal')) as read,
               mock.patch.object(hana_execution, '_save_journal',
                                 wraps=getattr(hana_execution, '_save_journal')) as save):
+            trace.attach_mock(read, 'read')
+            trace.attach_mock(save, 'save')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         self.assertEqual(result, hana_execution.HanaSettlementPending('The Hana journal has no exact command settlement'))
         save.assert_not_called()
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                         step_names("Hana recover_assigned_execution", 7, 8, 9))
         self.assertEqual(journal.read_text(), json.dumps(record))
 
     def test_recovery_saves_settled_phase_once_and_returns_terminal_result(self) -> None:
@@ -1535,15 +1795,24 @@ with hana_command_lock(directory) as access:
         journal.parent.mkdir(parents=True)
         _ = journal.write_text(json.dumps(record))
         before = self.controller.path.read_bytes()
+        trace = mock.Mock()
         with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
+              mock.patch.object(hana_execution, '_read_journal',
+                                wraps=getattr(hana_execution, '_read_journal')) as read,
               mock.patch.object(hana_execution, '_save_journal',
                                 wraps=getattr(hana_execution, '_save_journal')) as save):
+            trace.attach_mock(read, 'read')
+            trace.attach_mock(save, 'save')
             result = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
+            self.assertEqual([call[0] for call in trace.mock_calls],
+                             step_names("Hana recover_assigned_execution", 7, 9, 10))
+            trace.reset_mock()
             replay = adapter.recover_assigned_execution(self.assignment, self.holder, self.controller)
         expected = hana_execution.HanaSettled(placement.PrelaunchRefused('fixture closure'),
                                              execution_identity.ExecutionNotStarted())
         self.assertEqual((result, replay), (expected, expected))
-        save.assert_called_once()
+        save.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Hana recover_assigned_execution", 7, 9))
         self.assertEqual(journal.read_text(), json.dumps({**record, 'phase': 'settled'}, sort_keys=True) + '\n')
         self.assertEqual(self.controller.path.read_bytes(), before)
 
@@ -1617,8 +1886,9 @@ class HanaControllerReadingTests(CostFixture):
                 transport=hana.HanaControlTransport(workload, 'fixture-hana'), workload=settings)
         assert isinstance(snapshot, placement.FreshHostEvidence)
         self.assertEqual(snapshot.eligibility, placement.TemporaryExclusion('unprovisioned'))
-        self.assertEqual(reads.mock_calls,
-                         [('directory', ('aws',), {}), ('config', ('aws_target',), {}), ('directory', (target.name,), {})])
+        self.assertEqual([call[0] for call in reads.mock_calls], step_names("Hana read_evidence", 5, 6))
+        self.assertEqual(directories.call_args_list, [mock.call('aws'), mock.call(target.name)])
+        setting_paths.assert_called_once_with('aws_target')
         self.assertTrue(paths.lock.is_file())
 
 
@@ -1734,8 +2004,9 @@ class HanaGpuPlacementTests(CostFixture):
             calls.attach_mock(lock, 'lock')
             result = adapter.read_gpu_evidence(transport, key, request)
         self.assertEqual(result.eligibility, placement.FixedExclusion(adapter.GPU_SELECTION_REQUIRED))
-        self.assertEqual(calls.mock_calls, [('exclude', (adapter.GPU_SELECTION_REQUIRED,), {}),
-                                           ('lock', (paths.lock,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("GPU read_gpu_evidence", 2, 5))
+        fixed.assert_called_once_with(adapter.GPU_SELECTION_REQUIRED)
+        lock.assert_called_once_with(paths.lock)
         block.assert_not_called()
 
     def test_wrong_gpu_pin_is_fixed_before_the_claim_scan(self) -> None:
@@ -1764,8 +2035,9 @@ class HanaGpuPlacementTests(CostFixture):
             calls.attach_mock(lock, 'lock')
             result = adapter.read_gpu_evidence(transport, key, request)
         self.assertEqual(result.eligibility, placement.FixedExclusion(reason))
-        self.assertEqual(calls.mock_calls, [('exclude', (reason,), {}),
-                                           ('lock', (paths.lock,), {})])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("GPU read_gpu_evidence", 3, 5))
+        fixed.assert_called_once_with(reason)
+        lock.assert_called_once_with(paths.lock)
         block.assert_not_called()
 
     def test_ssh_gpu_routing_and_pin_refuse_before_repository_lookup(self) -> None:
@@ -1806,7 +2078,7 @@ class HanaGpuPlacementTests(CostFixture):
             result = build_targets.ssh_target_eligibility(target, self.root, self.package, 'test',
                 targets.ANY_ELIGIBLE_TARGET, selection=Pinned(target.name), configuration=settings)
         self.assertEqual(result, targets.EligibleTarget(target))
-        self.assertEqual([call[0] for call in calls.mock_calls], ['identity', 'step'])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("SSH dispatch", 5))
         self.assertEqual(step.call_args.args[1:], (KEY, self.package, 'test', ()))
         self.assertIs(cast(object, step.call_args.kwargs['configuration']), settings)
         lock.assert_not_called()
@@ -1838,17 +2110,21 @@ class HanaGpuPlacementTests(CostFixture):
 
         destination = claim_state.state_paths('hana-gpu')
         output = self.root / 'outcome'
+        trace = mock.Mock()
         with (mock.patch.object(treekey, 'tree_key', return_value='changed') as key,
               mock.patch.object(copies, 'capture_source', wraps=copies.capture_source) as capture,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
               mock.patch.object(admission_client, 'report_execution', side_effect=wire.AdmissionUnavailable('fixture')),
               redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            for name, spy in (('key', key), ('capture', capture), ('lock', lock)):
+                trace.attach_mock(spy, name)
             _ = adapter.run_gpu_assignment(self.assignment, self.root, self.package, self.command, output)
         key.assert_called_once_with(str(self.root))
         capture.assert_not_called()
         lock.assert_not_called()
         self.assertFalse(destination.lock.exists())
         self.assertIn('reason=source_changed', output.read_text())
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("GPU run_gpu_assignment", 7))
 
     def test_gpu_captures_a_commit_before_rechecking_the_caller_source(self) -> None:
         """GPU run_gpu_assignment row 8."""
@@ -1876,18 +2152,24 @@ class HanaGpuPlacementTests(CostFixture):
         assignment = replace(self.assignment, source_key=execution_identity.SourceKeyKnown(key))
         captured: list[str] = []
         real_capture = copies.capture_source
+        tree_key = treekey.tree_key
+        trace = mock.Mock()
 
         def capture(source: Path) -> str:
             self.assertFalse(destination.lock.exists())
-            commit = real_capture(source)
+            with mock.patch.object(treekey, 'tree_key', tree_key):
+                commit = real_capture(source)
             captured.append(commit)
             _ = (repo / 'fixture').write_text('after capture\n')
             return commit
 
-        with (mock.patch.object(copies, 'capture_source', side_effect=capture) as save,
+        with (mock.patch.object(treekey, 'tree_key', wraps=tree_key) as source,
+              mock.patch.object(copies, 'capture_source', side_effect=capture) as save,
               mock.patch.object(claim_state, 'locked', wraps=claim_state.locked) as lock,
               mock.patch.object(admission_client, 'report_execution', side_effect=wire.AdmissionUnavailable('fixture')),
               redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            trace.attach_mock(source, 'key')
+            trace.attach_mock(save, 'capture')
             _ = adapter.run_gpu_assignment(assignment, repo, self.package, self.command, output)
         save.assert_called_once_with(repo)
         commit, = captured
@@ -1896,6 +2178,7 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(saved.stdout, 'captured\n')
         self.assertIn('reason=source_changed', output.read_text())
         lock.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("GPU run_gpu_assignment", 7, 8, 9))
 
     def test_gpu_rechecks_source_after_capture_before_taking_target_lock(self) -> None:
         """GPU run_gpu_assignment row 9."""
@@ -1915,7 +2198,7 @@ class HanaGpuPlacementTests(CostFixture):
             trace.attach_mock(key, 'key')
             trace.attach_mock(capture, 'capture')
             _ = adapter.run_gpu_assignment(self.assignment, self.root, self.package, self.command, output)
-        self.assertEqual([call[0] for call in trace.mock_calls], ['key', 'capture', 'key'])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("GPU run_gpu_assignment", 7, 8, 9))
         lock.assert_not_called()
         self.assertFalse(destination.lock.exists())
         self.assertIn('reason=source_changed', output.read_text())
@@ -1931,12 +2214,17 @@ class HanaGpuPlacementTests(CostFixture):
         link.symlink_to(destination, target_is_directory=True)
         launch = trial.AssignedHanaGpuLaunch(link.name, lambda: self.fail('The trial started'))
         request = trial.HanaGpuNextestRequest(('--workspace', '--test', 'fixture'), ('g6.2xlarge',))
+        trace = mock.Mock()
         with (mock.patch.object(trial, 'trial_root', return_value=self.trials),
+              mock.patch.object(trial, 'host_trial_folder', wraps=trial.host_trial_folder) as resolve,
               mock.patch.object(trial, 'control_lock', wraps=controller_lock.control_lock) as root_lock,
               self.assertRaisesRegex(ValueError, 'canonical direct child')):
+            trace.attach_mock(resolve, 'resolve')
+            trace.attach_mock(root_lock, 'root_lock')
             _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
         root_lock.assert_not_called()
         self.assertEqual(list(destination.iterdir()), [])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("GPU assigned trial handoff", 1))
 
     def test_gpu_preparation_worker_runs_under_targeted_gate_reservation(self) -> None:
         """GPU assigned trial handoff row 5."""
@@ -1974,7 +2262,7 @@ class HanaGpuPlacementTests(CostFixture):
             with self.assertRaisesRegex(GateRefused, 'preparation failed with exit 7'):
                 _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
         self.assertEqual([call[0] for call in trace.mock_calls],
-                         ['wait', 'reserve', 'enter', 'wait', 'popen', 'exit_status', 'release'])
+                         step_names("GPU assigned trial handoff", 5))
         self.assertEqual(reserve.call_args.kwargs['mode'], gate.SuiteMode.TARGETED)
         self.assertEqual(cast(list[str], popen.call_args.args[0])[-2:], ['--prepare-worker', str(folder)])
         self.assertIn('preparation failed with exit 7', (folder / 'prepare.log').read_text())
@@ -1992,8 +2280,27 @@ class HanaGpuPlacementTests(CostFixture):
                 'commit': 'a' * 40, 'tree': 'b' * 40, 'sha256': {},
                 'hana_nextest': {'arguments': mode.arguments, 'instance_types': mode.instance_types},
             })
-        launch = trial.AssignedHanaGpuLaunch(folder.name, lambda: None)
         trace = mock.Mock()
+        check = mock.Mock()
+        launch = trial.AssignedHanaGpuLaunch(folder.name, check)
+        held_trial = trial.held_trial
+        validate_prepared = trial.validate_prepared
+
+        @contextmanager
+        def observe_lease(prepared: Path) -> Generator[None]:
+            with held_trial(prepared):
+                trace.method_calls.append(mock.call('enter_lease'))
+                yield
+            trace.method_calls.append(mock.call('exit_lease'))
+
+        def validate(prepared: Path, *, allow_removed_before_upload: bool = False) -> trial.ValidatedTrialManifest:
+            if allow_removed_before_upload:
+                trace.method_calls.append(mock.call('validate_cleanup'))
+            else:
+                trace.method_calls.append(mock.call('validate'))
+                with self.assertRaises(BlockingIOError), trial.trial_lock(prepared, exclusive=True):
+                    self.fail('The trial lease was free during manifest validation')
+            return validate_prepared(prepared, allow_removed_before_upload=allow_removed_before_upload)
 
         def worker(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             with self.assertRaises(BlockingIOError), trial.trial_lock(folder, exclusive=True):
@@ -2007,19 +2314,25 @@ class HanaGpuPlacementTests(CostFixture):
 
         with (mock.patch.object(trial, 'trial_root', return_value=self.trials),
               mock.patch.object(trial, 'prepare_locked', side_effect=prepare),
-              mock.patch.object(trial, 'held_trial', wraps=trial.held_trial) as lease,
+              mock.patch.object(trial, 'held_trial', side_effect=observe_lease) as lease,
+              mock.patch.object(trial, 'validate_prepared', side_effect=validate),
+              mock.patch.object(trial, 'remove_run_inputs', wraps=trial.remove_run_inputs) as cleanup,
               mock.patch.object(trial, 'ssh_target_state_directory', return_value=self.account_dir) as directory,
               mock.patch.object(conf, 'path', wraps=conf.path) as settings,
               mock.patch.object(cloud_gate, 'service_command', side_effect=command),
               mock.patch.object(subprocess, 'run', side_effect=worker) as execute,
               self.assertRaisesRegex(ValueError, 'service did not start')):
-            for name, spy in (('directory', directory), ('settings', settings), ('lease', lease), ('execute', execute)):
+            for name, spy in (('directory', directory), ('settings', settings), ('check', check),
+                              ('request_lease', lease), ('execute', execute), ('cleanup', cleanup)):
                 trace.attach_mock(spy, name)
             _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
-        self.assertEqual(trace.mock_calls[:3],
-                         [('directory', ('aws',), {}), ('settings', ('aws_target',), {}), ('lease', (folder,), {})])
-        self.assertEqual([call[0] for call in trace.mock_calls if call[0] in ('lease', 'execute')],
-                         ['lease', 'execute'])
+        directory.assert_any_call('aws')
+        settings.assert_any_call('aws_target')
+        lease.assert_called_once_with(folder)
+        arguments = {'directory': ('aws',), 'settings': ('aws_target',)}
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls
+                          if call[0] not in arguments or call.args == arguments[call[0]]],
+                         step_names("GPU assigned trial handoff", 6, 7, 8, 10))
 
     def test_assigned_service_validates_trial_identity_before_launch(self) -> None:
         """GPU assigned trial handoff row 7."""
@@ -2034,16 +2347,24 @@ class HanaGpuPlacementTests(CostFixture):
                 'hana_nextest': {'arguments': mode.arguments, 'instance_types': mode.instance_types},
             })
         launch = trial.AssignedHanaGpuLaunch(folder.name, lambda: self.fail('The callback ran'))
+        trace = mock.Mock()
         with (mock.patch.object(trial, 'trial_root', return_value=self.trials),
               mock.patch.object(trial, 'prepare_locked', side_effect=prepare),
+              mock.patch.object(trial, 'held_trial', wraps=trial.held_trial) as lease,
               mock.patch.object(trial, 'validate_prepared', wraps=trial.validate_prepared) as validate,
               mock.patch.object(cloud_gate, 'service_command') as command,
               mock.patch.object(subprocess, 'run') as worker,
               self.assertRaisesRegex(ValueError, 'does not match its assigned trial')):
+            trace.attach_mock(lease, 'request_lease')
+            trace.attach_mock(validate, 'validate')
+            trace.attach_mock(worker, 'execute')
             _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
         validate.assert_called_once_with(folder)
         command.assert_not_called()
         worker.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["GPU assigned trial handoff"]
+                          if step.name in ('request_lease', 'validate')])
 
     def test_assigned_service_callback_runs_before_the_worker_command(self) -> None:
         """GPU assigned trial handoff row 8."""
@@ -2069,9 +2390,9 @@ class HanaGpuPlacementTests(CostFixture):
               mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7)) as worker,
               self.assertRaisesRegex(ValueError, 'service did not start')):
             trace.attach_mock(callback, 'check')
-            trace.attach_mock(worker, 'worker')
+            trace.attach_mock(worker, 'execute')
             _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
-        self.assertEqual([call[0] for call in trace.mock_calls], ['check', 'worker'])
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("GPU assigned trial handoff", 8))
         arguments = cast(list[str], worker.call_args.args[0])
         self.assertEqual(arguments[arguments.index('--worker') + 1], str(folder))
         self.assertIn('--assigned', arguments)
@@ -2100,10 +2421,14 @@ class HanaGpuPlacementTests(CostFixture):
               mock.patch.object(trial, 'validate_prepared', wraps=trial.validate_prepared) as validate,
               mock.patch.object(trial, 'remove_run_inputs', wraps=trial.remove_run_inputs) as cleanup,
               self.assertRaisesRegex(ValueError, 'service did not start \\(status 7\\)')):
-            for name, spy in (('validate', validate), ('worker', worker), ('cleanup', cleanup)):
+            for name, spy in (('validate', validate), ('execute', worker), ('cleanup', cleanup)):
                 trace.attach_mock(spy, name)
             _ = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
-        self.assertEqual([call[0] for call in trace.mock_calls], ['validate', 'worker', 'validate', 'cleanup'])
+        operations = ["validate_cleanup" if call[0] == 'validate'
+                      and call.kwargs.get("allow_removed_before_upload") is True else call[0]
+                      for call in trace.mock_calls]
+        self.assertEqual(operations, [step.name for step in STEP_ONE_ORDER["GPU assigned trial handoff"]
+                                      if step.row in (7, 8, 10) and step.name != "check"])
         self.assertEqual(validate.call_args_list[-1], mock.call(folder, allow_removed_before_upload=True))
         self.assertTrue((folder / 'inputs-removed.json').is_file())
 
@@ -2147,8 +2472,10 @@ class HanaGpuPlacementTests(CostFixture):
             result = trial.run_nextest(self.root, 'HEAD', request, launch=launch)
         self.assertEqual(result, trial.HanaGpuNextestResult(
             attempt, 'a' * 40, 'b' * 40, 2, 'fixture output', 'fixture error'))
-        self.assertEqual(read.call_args_list[-3:], [
-            mock.call(folder / 'online-result.json'), mock.call(folder / 'manifest.json'), mock.call(finished)])
+        paths = {folder / 'online-result.json': 'read_receipt', folder / 'manifest.json': 'read_manifest',
+                 finished: 'read_result'}
+        self.assertEqual([paths[path] for call in read.call_args_list if (path := cast(Path, call.args[0])) in paths],
+                         step_names("GPU assigned trial handoff", 11))
 
     def test_admits_only_the_pinned_configured_test_in_one_slot(self) -> None:
         candidate = self.candidate()

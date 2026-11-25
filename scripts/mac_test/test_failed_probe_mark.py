@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 from decimal import Decimal
 import fcntl
 import io
@@ -20,6 +22,8 @@ import unittest
 from unittest import mock
 
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.aws_target import ledger
@@ -125,7 +129,8 @@ class FailedProbeTests(OffloadCommandFixture):
               mock.patch.object(offload, "record_reachable", wraps=offload.record_reachable) as reachable):
             self.assertEqual(offload.probe_mac(offload.ProcessController(), config, self.identity),
                              offload.ProbeSnapshot(42, "fixture"))
-        self.assertEqual(calls, ["target", "started", "target", "target", "ssh"])
+        self.assertEqual(calls, [step.name for step in STEP_ONE_ORDER["offload.probe_mac"]
+                          if step.row in (1, 5, 7) and step.name in ('target', 'started', 'ssh')])
         reachable.assert_called_once_with("mac", probe_started_ns=100)
 
     def test_linux_probe_requires_execution_settings_before_ssh_and_fence(self) -> None:
@@ -165,7 +170,8 @@ class FailedProbeTests(OffloadCommandFixture):
                 calls.attach_mock(spy, name)
             result = offload.probe_mac(controller, config, self.identity)
         self.assertEqual(result, offload.ProbeSnapshot(42, "fixture"))
-        self.assertEqual([call[0] for call in calls.mock_calls], ["mirror", "setup", "write", "ssh"])
+        self.assertEqual([call[0] for call in calls.mock_calls], [step.name for step in STEP_ONE_ORDER["offload.probe_mac"]
+                          if step.row in (5, 6, 7) and step.name in ('mirror', 'setup', 'write', 'ssh')])
 
     def test_probe_uses_bounded_ssh_before_claim_state_lock(self) -> None:
         """offload.probe_mac row 7."""
@@ -173,6 +179,7 @@ class FailedProbeTests(OffloadCommandFixture):
         controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         config = eligibility.read_config(self.config_path)
         lock_path = mac_test.state_paths().lock
+        trace = mock.Mock()
 
         def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
             self.assertEqual(arguments[0], "ssh")
@@ -184,9 +191,14 @@ class FailedProbeTests(OffloadCommandFixture):
 
         with (mock.patch.object(controller, "capture", side_effect=capture) as ssh,
               mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock):
+            trace.attach_mock(ssh, "ssh")
+            trace.attach_mock(lock, "enter_result_lock")
             result = offload.probe_mac(controller, config, self.identity)
         ssh.assert_called_once()
         self.assertEqual(result, offload.ProbeSnapshot(123, "fixture-host"))
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["offload.probe_mac"]
+                          if step.name in ("ssh", "enter_result_lock")])
 
     def test_unresolved_linux_startup_does_not_publish_probe_failure(self) -> None:
         """offload.probe_mac row 8."""
@@ -216,11 +228,14 @@ class FailedProbeTests(OffloadCommandFixture):
         with (mock.patch.object(eligibility, "state_directory", wraps=eligibility.state_directory) as directory,
               mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock,
               mock.patch.object(controller, "capture", return_value=offload.COMMAND_TIMED_OUT) as ssh):
-            for name, spy in (("directory", directory), ("lock", lock), ("ssh", ssh)):
+            for name, spy in (("directory", directory), ("try_lock", lock), ("ssh", ssh)):
                 calls.attach_mock(spy, name)
             result = offload.probe_mac(controller, config, self.identity)
         self.assertEqual(result, offload.UNAVAILABLE_PROBE)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["ssh", "directory", "lock"])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         step_names("offload.probe_mac", 7) + step_names("Probe result and backoff helpers", 5)
+                         + [step.name for step in STEP_ONE_ORDER["Probe result and backoff helpers"]
+                            if step.name == "try_lock"])
         lock.assert_called_once_with(lock_path, wait=False)
         self.assertEqual((lock_path.parent / "failed_probe").read_text(), "failed\n")
 
@@ -229,13 +244,54 @@ class FailedProbeTests(OffloadCommandFixture):
         controller = offload.ProcessController()
         config = eligibility.read_config(self.config_path)
         lock_path = mac_test.state_paths().directory / offload.PROBE_RESULT_LOCK_NAME
+        mark = lock_path.parent / "failed_probe"
+        exists = Path.exists
+        events: list[str] = []
+
+        def read_mark(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path == mark:
+                events.append("read")
+                with lock_path.open("r") as descriptor, self.assertRaises(BlockingIOError):
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return exists(path, follow_symlinks=follow_symlinks)
+
         with (claim_state.locked(lock_path),
               mock.patch.object(controller, "capture", return_value=offload.COMMAND_TIMED_OUT),
-              mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock):
+              mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock,
+              mock.patch.object(Path, "exists", read_mark)):
             result = offload.probe_mac(controller, config, self.identity)
         self.assertEqual(result, offload.UNAVAILABLE_PROBE)
         lock.assert_called_once_with(lock_path, wait=False)
-        self.assertFalse((lock_path.parent / "failed_probe").exists())
+        self.assertFalse(mark.exists())
+        self.assertEqual(events, [])
+
+        locked = claim_state.locked
+
+        @contextmanager
+        def observe_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+            self.assertEqual((path, wait), (lock_path, False))
+            events.append("try_lock")
+            with locked(path, wait=wait):
+                events.append("lock")
+                yield
+            events.append("unlock")
+
+        def write_mark(path: Path, value: str) -> None:
+            self.assertEqual(path, mark)
+            with lock_path.open("r") as descriptor, self.assertRaises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("write")
+            with mock.patch.object(Path, "exists", exists):
+                write_text_atomic(path, value)
+
+        with (mock.patch.object(controller, "capture", return_value=offload.COMMAND_TIMED_OUT),
+              mock.patch.object(claim_state, "locked", side_effect=observe_lock),
+              mock.patch.object(offload, "write_text_atomic", side_effect=write_mark),
+              mock.patch.object(Path, "exists", read_mark)):
+            result = offload.probe_mac(controller, config, self.identity)
+        self.assertEqual(result, offload.UNAVAILABLE_PROBE)
+        self.assertEqual(events, step_names("Probe result and backoff helpers", 6, 7))
+        self.assertEqual(mark.read_text(), "failed\n")
 
     def test_backoff_write_obeys_the_caller_lock_mode(self) -> None:
         """Probe result and backoff helpers row 9."""
@@ -247,9 +303,29 @@ class FailedProbeTests(OffloadCommandFixture):
             offload.write_backoff(deadline, "box", wait=False)
             lock.assert_called_once_with(lock_path, wait=False)
             self.assertFalse(path.exists())
-        with mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock:
+        events: list[str] = []
+        locked = claim_state.locked
+
+        @contextmanager
+        def observe_lock(lease: Path, *, wait: bool = True) -> Generator[None]:
+            with locked(lease, wait=wait):
+                events.append("lock_backoff")
+                yield
+            events.append("unlock_backoff")
+
+        def write_under_lock(destination: Path, contents: str, *, new_file_mode: int | None = None) -> None:
+            self.assertEqual(destination, path)
+            self.assertTrue(lock_path.is_file())
+            with lock_path.open("r") as descriptor, self.assertRaises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("write_backoff")
+            write_text_atomic(destination, contents, new_file_mode=new_file_mode)
+
+        with (mock.patch.object(claim_state, "locked", side_effect=observe_lock) as lock,
+              mock.patch.object(offload, "write_text_atomic", side_effect=write_under_lock)):
             offload.write_backoff(deadline, "box")
         lock.assert_called_once_with(lock_path, wait=True)
+        self.assertEqual(events, step_names("Probe result and backoff helpers", 9, 10))
         self.assertEqual(path.read_text(), f"{deadline:.6f}\n")
 
     def test_mac_probe_locks_claim_state_after_transport_for_watch_origin(self) -> None:
@@ -281,14 +357,38 @@ class FailedProbeTests(OffloadCommandFixture):
         token = offload.offload_mirror_root.set(root)
         self.addCleanup(offload.offload_mirror_root.reset, token)
         trace = mock.Mock()
+        locked = claim_state.locked
+        read_run = claim_state.read_run
+
+        @contextmanager
+        def observe_lock(lock_path: Path, *, wait: bool = True) -> Generator[None]:
+            if lock_path == paths.lock:
+                name = "claim_lock"
+            else:
+                self.assertEqual(lock_path, paths.directory / offload.PROBE_RESULT_LOCK_NAME)
+                name = "result_lock"
+            with locked(lock_path, wait=wait):
+                trace.method_calls.append(mock.call(f"enter_{name}"))
+                yield
+            trace.method_calls.append(mock.call(f"exit_{name}"))
+
+        def read_under_lock(claim: Path) -> claim_state.RunState:
+            self.assertEqual(claim, path)
+            self.assertTrue(paths.lock.is_file())
+            with paths.lock.open("r") as descriptor, self.assertRaises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return read_run(claim)
+
         with (mock.patch.object(controller, "capture",
                                 return_value=offload.CommandOutput(0, response, "")) as ssh,
-              mock.patch.object(claim_state, "locked", wraps=claim_state.locked) as lock):
+              mock.patch.object(claim_state, "locked", side_effect=observe_lock) as lock,
+              mock.patch.object(claim_state, "read_run", side_effect=read_under_lock) as read):
             trace.attach_mock(ssh, "ssh")
-            trace.attach_mock(lock, "lock")
+            trace.attach_mock(read, "read")
             result = offload.probe_mac(controller, config, self.identity)
         self.assertEqual(result, offload.ProbeSnapshot(42, "fixture"))
-        self.assertEqual([call[0] for call in trace.mock_calls], ["ssh", "lock", "lock"])
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                         step_names("offload.probe_mac", 7, 10, 11, 13))
         self.assertEqual(lock.call_args_list[0], mock.call(paths.lock))
 
     def test_mac_probe_rereads_changed_claim_before_watch_publication(self) -> None:
@@ -319,16 +419,21 @@ class FailedProbeTests(OffloadCommandFixture):
         response = f"rc=0\nfree_gib=42\nhost=fixture\ndispatch_mac_id={machine}\n"
         token = offload.offload_mirror_root.set(root)
         self.addCleanup(offload.offload_mirror_root.reset, token)
+        trace = mock.Mock()
+
         def capture(_command: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
             record["remote_host"] = "replacement-host"
             mac_test.write_json(path, record)
             return offload.CommandOutput(0, response, "")
 
-        with (mock.patch.object(controller, "capture", side_effect=capture),
+        with (mock.patch.object(controller, "capture", side_effect=capture) as ssh,
               mock.patch.object(claim_state, "read_run", wraps=claim_state.read_run) as read):
+            trace.attach_mock(ssh, "ssh")
+            trace.attach_mock(read, "read")
             result = offload.probe_mac(controller, config, self.identity)
         self.assertEqual(result, offload.ProbeSnapshot(42, "fixture"))
         read.assert_called_once_with(path)
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("offload.probe_mac", 7, 11))
         self.assertEqual(claim_state.read_run(path), record)
 
     def test_mac_probe_saves_and_clears_the_exact_claims_watch_origin(self) -> None:
@@ -359,16 +464,33 @@ class FailedProbeTests(OffloadCommandFixture):
         response = f"rc=0\nfree_gib=42\nhost=fixture\ndispatch_mac_id={machine}\n"
         token = offload.offload_mirror_root.set(root)
         self.addCleanup(offload.offload_mirror_root.reset, token)
+        trace = mock.Mock()
+        read_run = claim_state.read_run
+
+        def write_watch_origin(destination: Path, text: str) -> None:
+            if destination == path:
+                with paths.lock.open("r") as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                trace.method_calls.append(mock.call("write_watch_origin"))
+            write_text_atomic(destination, text)
+
         with mock.patch.object(controller, "capture", side_effect=[
                 offload.CommandOutput(0, response, ""),
                 offload.CommandOutput(0, "rc=0\nfree_gib=42\nhost=fixture\n", "")]) as ssh:
-            self.assertEqual(offload.probe_mac(controller, config, self.identity),
-                             offload.ProbeSnapshot(42, "fixture"))
-            saved = claim_state.read_run(path)
-            assert not isinstance(saved, claim_state.NoRun)
-            self.assertEqual(saved.get("mac_watch_origin"), {"mirror_root": root.relative, "machine_id": machine})
-            self.assertEqual(offload.probe_mac(controller, config, self.identity),
-                             offload.ProbeSnapshot(42, "fixture"))
+            expected_origin = {"mirror_root": root.relative, "machine_id": machine}
+            for origin in (expected_origin, None):
+                trace = mock.Mock()
+                trace.attach_mock(ssh, "ssh")
+                with (mock.patch.object(claim_state, "read_run", wraps=read_run) as read,
+                      mock.patch.object(offload, "write_text_atomic", side_effect=write_watch_origin)):
+                    trace.attach_mock(read, "read")
+                    self.assertEqual(offload.probe_mac(controller, config, self.identity),
+                                     offload.ProbeSnapshot(42, "fixture"))
+                self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                                 step_names("offload.probe_mac", 7, 11, 12))
+                saved = read_run(path)
+                assert not isinstance(saved, claim_state.NoRun)
+                self.assertEqual(saved.get("mac_watch_origin"), origin)
         self.assertEqual(ssh.call_count, 2)
         self.assertEqual(claim_state.read_run(path), record)
 
@@ -381,6 +503,7 @@ class FailedProbeTests(OffloadCommandFixture):
         request = offload.OffloadRequest(self.repository, "hana", "fixture", offload.NoResultFile(), (),
                                          owner="fixture", holder_session="fixture-session")
         identity = claim_state.ClaimIdentity("fixture", "episode", "attempt")
+        trace = mock.Mock()
 
         def claim(_arguments: Sequence[str], attempt: offload.LocalClaimAttempt) -> None:
             controller.claim_identity = identity
@@ -392,12 +515,15 @@ class FailedProbeTests(OffloadCommandFixture):
             self.assertEqual(target, request.target)
             return 0
 
-        with (mock.patch.object(controller, "complete_claim", side_effect=claim),
+        with (mock.patch.object(controller, "complete_claim", side_effect=claim) as completed,
               mock.patch.object(offload, "release_claim", side_effect=release) as released,
               self.assertRaises(offload.OffloadInterrupted) as interrupted):
+            trace.attach_mock(completed, "complete_claim")
+            trace.attach_mock(released, "release_interrupted")
             _ = offload.claim_for_run(controller, config, request, self.identity)
         self.assertEqual(interrupted.exception.signal_number, signal.SIGTERM)
         released.assert_called_once_with(controller, request.target)
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Probe recovery start and worker", 10, 11))
 
     def test_recovery_rejects_missing_saved_mirror_before_copying(self) -> None:
         """Probe recovery start and worker row 12."""
@@ -410,17 +536,35 @@ class FailedProbeTests(OffloadCommandFixture):
         args.package = "hana"
         args.repo_root = str(self.repository)
         args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
+        trace = mock.Mock()
+        saved: claim_state.SavedMacRepository = claim_state.NO_SAVED_MAC_REPOSITORY
+
+        def read_saved(_controller: offload.ProcessController) -> claim_state.SavedMacRepository:
+            trace.method_calls.append(mock.call("read_saved_mirror"))
+            return saved
+
+        def set_saved(_controller: offload.ProcessController, repository: claim_state.SavedMacRepository) -> None:
+            nonlocal saved
+            saved = repository
+
         with (mock.patch.object(mac_test, "free_now", return_value="bad"),
+              mock.patch.object(offload.ProcessController, "mac_repository", property(read_saved, set_saved),
+                                create=True),
               mock.patch.object(offload, "interrupt_handlers", return_value=nullcontext()),
               mock.patch.object(copies, "remote_lease", return_value=nullcontext()),
               mock.patch.object(offload, "claim_for_run", return_value=offload.FreshMacClaim()) as claim,
               mock.patch.object(offload, "copy_tracked_scripts", wraps=offload.copy_tracked_scripts) as copy,
               mock.patch.object(offload, "release_claim") as release):
+            trace.attach_mock(claim, "complete_claim")
+            trace.attach_mock(release, "release_after_recovery")
+            trace.attach_mock(copy, "copy_scripts")
             result = build_targets.command_recover_probe(args)
         self.assertEqual(result, 0)
         claim.assert_called_once()
         copy.assert_not_called()
         release.assert_called_once()
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                         step_names("Probe recovery start and worker", 10, 12, 19))
 
     def test_script_copy_rechecks_cleanliness_and_head_before_remote_stamp(self) -> None:
         """Probe recovery start and worker row 15."""
@@ -446,7 +590,7 @@ class FailedProbeTests(OffloadCommandFixture):
         with (mock.patch.object(controller, "capture_copy", side_effect=capture),
               mock.patch.object(offload, "expected_linux_parity", return_value={"scripts_commit": commit})):
             self.assertFalse(offload.copy_tracked_scripts(controller, config))
-        self.assertEqual(commands, ["ls-files", "diff", "rev-parse", "rsync", "diff", "rev-parse"])
+        self.assertEqual(commands, step_names("Probe recovery start and worker", 13, 14, 15))
 
     def test_two_mac_eligibility_reads_share_the_failure_backoff(self) -> None:
         target = target_config.configured_ssh_target("mac")

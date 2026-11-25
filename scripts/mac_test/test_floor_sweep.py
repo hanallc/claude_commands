@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ from unittest import mock
 
 from scripts.mac_test import eligibility, offload
 from scripts.lib import conf
+from scripts.lib.step_one_order import step_names
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -64,6 +67,36 @@ class FloorSweepTests(unittest.TestCase):
     def sweep(self) -> offload.MacDiskReady | offload.SweepShort | offload.SweepFailed:
         return offload.ensure_mac_disk_floor(self.controller, eligibility.read_config(self.settings), self.repository, self.before)
 
+    @contextmanager
+    def watch_sweep_file(self, path: Path, events: list[str]) -> Generator[None]:
+        flock = fcntl.flock
+        with ExitStack() as patches:
+            def lock_file(stream: TextIO, operation: int) -> None:
+                self.assertEqual(Path(stream.name), path)
+                self.assertEqual(os.fstat(stream.fileno()).st_ino, path.stat().st_ino)
+                events.append("open_lock_file")
+                flock(stream, operation)
+                events.append("lock")
+                flush = stream.flush
+                last = path.read_text()
+
+                def flush_marker() -> None:
+                    nonlocal last
+                    flush()
+                    current = path.read_text()
+                    if not current or current == last:
+                        return
+                    last = current
+                    if current == "floor sweep was interrupted":
+                        events.append("flush_interruption")
+                    else:
+                        events.append("flush_result")
+
+                _ = patches.enter_context(mock.patch.object(stream, "flush", side_effect=flush_marker))
+
+            with mock.patch.object(fcntl, "flock", side_effect=lock_file):
+                yield
+
     def test_ready_disk_reading_skips_the_sweep_lock_file(self) -> None:
         """Mac disk sweep row 2."""
         config = eligibility.read_config(self.settings)
@@ -83,47 +116,69 @@ class FloorSweepTests(unittest.TestCase):
         state = self.root / "state"
         path = state / "floor-sweep-mac.lock"
         self.assertFalse(state.exists())
-        flock = fcntl.flock
+        events: list[str] = []
 
-        def lock_file(stream: TextIO, operation: int) -> None:
-            self.assertEqual(path.read_text(), "")
-            self.assertEqual(os.fstat(stream.fileno()).st_ino, path.stat().st_ino)
-            flock(stream, operation)
-
-        with (mock.patch.object(fcntl, "flock", side_effect=lock_file) as lock,
+        with (self.watch_sweep_file(path, events),
               mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "", "")),
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(105, "fake-mac"))):
             self.assertEqual(self.sweep(), offload.MacDiskReady(105))
-        lock.assert_called_once()
+        self.assertEqual(events, step_names("Mac disk sweep", 3, 4, 5, 8))
 
     def test_sweep_flushes_the_interrupted_marker_before_ssh(self) -> None:
         """Mac disk sweep row 5."""
         path = self.root / "state/floor-sweep-mac.lock"
+        events: list[str] = []
+        flock = fcntl.flock
+        number = conf.ConfigRead.number
+
+        def read_number(settings: conf.ConfigRead, key: str) -> float:
+            if key == "floor_sweep_timeout_s":
+                events.append("read_timeout")
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_text(), "floor sweep was interrupted")
+                with path.open("r") as locked_file, self.assertRaises(BlockingIOError):
+                    flock(locked_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return number(settings, key)
 
         def capture(_arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            events.append("ssh")
             self.assertEqual(path.read_text(), "floor sweep was interrupted")
             with path.open("r") as locked_file, self.assertRaises(BlockingIOError):
-                fcntl.flock(locked_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock(locked_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return offload.CommandOutput(0, "", "")
 
-        with (mock.patch.object(self.controller, "capture", side_effect=capture) as command,
-              mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(105, "fake-mac"))):
+        def recheck(*_arguments: object) -> offload.ProbeSnapshot:
+            events.append("read_disk")
+            return offload.ProbeSnapshot(105, "fake-mac")
+
+        with (self.watch_sweep_file(path, events),
+              mock.patch.object(conf.ConfigRead, "number", read_number),
+              mock.patch.object(self.controller, "capture", side_effect=capture) as command,
+              mock.patch.object(offload, "probe_mac", side_effect=recheck)):
             self.assertEqual(self.sweep(), offload.MacDiskReady(105))
         command.assert_called_once()
+        self.assertEqual(events, step_names("Mac disk sweep", 3, 4, 5, 6, 7, 8, 9))
 
     def test_sweep_replaces_the_marker_before_the_final_disk_read(self) -> None:
         """Mac disk sweep row 8."""
         path = self.root / "state/floor-sweep-mac.lock"
+        events: list[str] = []
+        flock = fcntl.flock
 
         def recheck(*_arguments: object) -> offload.ProbeSnapshot:
             self.assertEqual(path.read_text(), "floor sweep exited with status 1: permission denied")
+            with path.open("r") as lock, self.assertRaises(BlockingIOError):
+                flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("read_disk")
             return offload.ProbeSnapshot(105, "fake-mac")
 
-        with (mock.patch.object(self.controller, "capture",
+        with (self.watch_sweep_file(path, events),
+              mock.patch.object(self.controller, "capture",
                                return_value=offload.CommandOutput(1, "", "permission denied")),
               mock.patch.object(offload, "probe_mac", side_effect=recheck) as probe):
             self.assertEqual(self.sweep(), offload.SweepFailed("floor sweep exited with status 1: permission denied"))
         probe.assert_called_once()
+        self.assertEqual(events, step_names("Mac disk sweep", 3, 4, 5, 8, 9))
 
     def test_host_probe_reads_disk_and_saved_mirror_processes_in_one_command(self) -> None:
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")

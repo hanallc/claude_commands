@@ -30,6 +30,7 @@ from scripts.copies import copies
 from scripts.direct import phase_wait_holder
 from scripts.lib import conf, process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS
 from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload
 from scripts.production.gate_routes import SuiteMode
@@ -486,17 +487,27 @@ sys.exit(71)
     def test_mac_identity_walks_git_link_and_commondir_before_reading_origin(self) -> None:
         """Run identity and process helpers row 3."""
         from scripts.buildlog import repository
+        from scripts.lib import git_files
 
         linked = self.root / "linked"
         _ = subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-q", "--detach", str(linked)],
                            check=True)
         nested = linked / "sub" / "folder"
         nested.mkdir(parents=True)
-        with mock.patch.object(repository, "mac_source_repository", wraps=repository.mac_source_repository) as source:
+        trace = mock.Mock()
+        with (mock.patch.object(repository, "mac_source_repository", wraps=repository.mac_source_repository) as source,
+              mock.patch.object(git_files, "_read_entry", wraps=getattr(git_files, "_read_entry")) as read):
+            trace.attach_mock(source, "source")
+            trace.attach_mock(read, "git")
             identity = claim_state.mac_repository_identity(str(nested))
         assert isinstance(identity, claim_state.ResolvedMacMirror)
         self.assertEqual(identity.key, REPOSITORY_KEY)
         source.assert_called_once_with(str(nested), str(self.repo / ".git"))
+        operations = ["source" if call[0] == "source" else cast(Path, call.args[0]).name
+                      for call in trace.mock_calls
+                      if call[0] == "source" or cast(Path, call.args[0]).parent in
+                      (linked, self.repo / ".git" / "worktrees" / linked.name)]
+        self.assertEqual(operations, step_names("Run identity and process helpers", 3, 7))
         (linked / ".git").unlink()
         source.reset_mock()
         with mock.patch.object(repository, "mac_source_repository", source):
@@ -514,11 +525,17 @@ sys.exit(71)
         git.mkdir(parents=True)
         _ = (git / "config").write_text(f'[remote "origin"]\nurl = {source}\n')
         paths = claim_state.StatePaths(self.root / "state", "fixture", platform="linux")
-        with (mock.patch.object(repository, "source_git_dir", wraps=repository.source_git_dir) as follow,
+        trace = mock.Mock()
+        with (mock.patch.object(repository, "git_common_dir", wraps=repository.git_common_dir) as common,
+              mock.patch.object(repository, "source_git_dir", wraps=repository.source_git_dir) as follow,
               mock.patch.object(repository, "repository_key", wraps=repository.repository_key) as key):
+            trace.attach_mock(common, "common_directory")
+            trace.attach_mock(follow, "follow_source")
+            trace.attach_mock(key, "repository_key")
             scope = claim_state.target_claim_scope(paths, str(cloned))
         self.assertEqual(scope, claim_state.RepositoryScope("source"))
         follow.assert_called_once_with(str(git))
+        self.assertEqual([call[0] for call in trace.mock_calls], step_names("Run identity and process helpers", 5))
         key.assert_not_called()
 
     def test_repository_key_reads_origin_before_falling_back_to_root_commit(self) -> None:
@@ -533,8 +550,12 @@ sys.exit(71)
         with mock.patch.object(repository, "output", wraps=repository.output) as git:
             key = repository.repository_key(str(path))
         self.assertEqual(key, f"git-root:{commit}")
-        self.assertEqual([cast(list[str], call.args[0])[3:] for call in git.call_args_list],
-                         [["remote", "get-url", "origin"], ["rev-list", "--max-parents=0", "--reverse", "HEAD"]])
+        operations: dict[tuple[str, ...], str] = {
+            ("remote", "get-url", "origin"): "read_origin",
+            ("rev-list", "--max-parents=0", "--reverse", "HEAD"): "read_root_commit",
+        }
+        self.assertEqual([operations[tuple(cast(list[str], call.args[0])[3:])] for call in git.call_args_list],
+                         step_names("Run identity and process helpers", 6))
 
     def test_mac_capacity_shares_global_alias_and_ssh_https_origins(self) -> None:
         for scope in ("GLOBAL", "SYSTEM"):
@@ -901,17 +922,33 @@ sys.exit(71)
         path = self.paths.run
         path.parent.mkdir(parents=True, exist_ok=True)
         mac_test.write_json(path, record)
-        claim = claim_state.HeldClaim(claim_state.WHOLE_MAC, path, record)
         del record["replaced_reservation"]
         mac_test.write_json(path, record)
         before = path.read_bytes()
+        trace = mock.Mock()
+
+        class ClaimWithoutReplacement(dict[str, object]):
+            @override
+            def __contains__(self, key: object, /) -> bool:
+                if key == "replaced_reservation":
+                    trace.method_calls.append(mock.call("check_replacement"))
+                return super().__contains__(key)
+
+        observed_record = cast(object, ClaimWithoutReplacement(record))
+        claim = claim_state.HeldClaim(claim_state.WHOLE_MAC, path, cast(claim_state.RemoteJobClaim, observed_record))
         with (mock.patch.object(claim_state, "claim_pending_start", wraps=claim_state.claim_pending_start) as start,
               mock.patch.object(claim_state, "retire_replaced_reservation",
-                                wraps=claim_state.retire_replaced_reservation) as retire):
+                                wraps=claim_state.retire_replaced_reservation) as retire,
+              mock.patch.object(claim_state, "_sweep_retired_mac_reservations",
+                                wraps=getattr(claim_state, "_sweep_retired_mac_reservations")) as sweep):
+            for name, spy in (("pending_start", start), ("retire_reservation", retire), ("read_retry_records", sweep)):
+                trace.attach_mock(spy, name)
             claims, retained = claim_state.sweep_mac_replacements(self.paths, (claim,))
         self.assertEqual((claims, retained), ((claim,), set()))
         start.assert_not_called()
         retire.assert_not_called()
+        self.assertEqual([call[0] or call[1][0] for call in trace.method_calls],
+                         step_names("Interrupted Mac claim replacement sweep", 2, 7))
         self.assertEqual(path.read_bytes(), before)
 
     def test_pending_start_precedes_legacy_owner_read_in_sweep(self) -> None:
@@ -929,12 +966,21 @@ sys.exit(71)
         pending = claim_state.claim_pending_start(self.paths, path, record)
         pending.parent.mkdir(parents=True, exist_ok=True)
         pending.touch()
-        with (mock.patch.object(claim_state, "claim_owner_ended", wraps=claim_state.claim_owner_ended) as owner,
+        trace = mock.Mock()
+        with (mock.patch.object(claim_state, "claim_pending_start", wraps=claim_state.claim_pending_start) as start,
+              mock.patch.object(claim_state, "claim_owner_ended", wraps=claim_state.claim_owner_ended) as owner,
               mock.patch.object(claim_state, "claim_uses_legacy_fence",
-                                wraps=claim_state.claim_uses_legacy_fence) as fence):
+                                wraps=claim_state.claim_uses_legacy_fence) as fence,
+              mock.patch.object(claim_state, "retire_replaced_reservation",
+                                wraps=claim_state.retire_replaced_reservation) as retire):
+            for name, spy in (("pending_start", start), ("owner", owner), ("fence", fence),
+                              ("retire_reservation", retire)):
+                trace.attach_mock(spy, name)
             claims, _retained = claim_state.sweep_mac_replacements(self.paths, (claim,))
         fence.assert_called_once_with(record)
         owner.assert_not_called()
+        self.assertEqual([call[0] for call in trace.mock_calls],
+                         step_names("Interrupted Mac claim replacement sweep", 3, 5))
         saved, = claims
         self.assertNotIn("replaced_reservation", saved.record)
         self.assertTrue(pending.is_file())
@@ -992,19 +1038,50 @@ sys.exit(71)
                     marker.parent.mkdir(parents=True)
                     marker.touch()
                 claim = claim_state.HeldClaim(claim_state.RepositoryScope("fixture", "key"), path, record)
-                if state == "write-failed":
+                events: list[str] = []
+                retire = claim_state.retire_replaced_reservation
+                unlink = Path.unlink
+                glob = Path.glob
+
+                def retire_reservation(state_paths: claim_state.StatePaths, replacement: Path,
+                                       original: claim_state.RunRecord, *, allow_retry: bool = False
+                                       ) -> tuple[Path, ...]:
+                    events.append("retire_reservation")
+                    return retire(state_paths, replacement, original, allow_retry=allow_retry)
+
+                def update_claim(destination: Path, content: str) -> None:
+                    self.assertEqual(destination, path)
+                    events.append("update_claim")
+                    if state == "write-failed":
+                        raise OSError("fixture write failed")
+                    write_text_atomic(destination, content)
+
+                def delete_claim(destination: Path, missing_ok: bool = False) -> None:
+                    if destination == path:
+                        events.append("update_claim")
+                    unlink(destination, missing_ok=missing_ok)
+
+                def read_retry_records(directory: Path, pattern: str) -> list[Path]:
+                    self.assertEqual(directory, paths.retired_reservations)
+                    events.append("read_retry_records")
+                    return list(glob(directory, pattern))
+
+                with (claim_state.locked(paths.lock), redirect_stderr(StringIO()) as error,
+                      mock.patch.object(claim_state, "retire_replaced_reservation", side_effect=retire_reservation),
+                      mock.patch.object(claim_state, "write_text_atomic", side_effect=update_claim) as write,
+                      mock.patch.object(Path, "unlink", delete_claim),
+                      mock.patch.object(Path, "glob", read_retry_records)):
                     before = path.read_bytes()
-                    with (claim_state.locked(paths.lock), redirect_stderr(StringIO()) as error,
-                          mock.patch.object(claim_state, "write_text_atomic",
-                                            side_effect=OSError("fixture write failed")) as write):
-                        claims, retained = claim_state.sweep_mac_replacements(paths, (claim,))
+                    claims, retained = claim_state.sweep_mac_replacements(paths, (claim,))
+                self.assertEqual(events, [step.name for step in
+                                          STEP_ONE_ORDER["Interrupted Mac claim replacement sweep"]
+                                          if step.row in (5, 6, 7)])
+                if state == "write-failed":
                     write.assert_called_once()
                     self.assertEqual((claims, retained), ((claim,), set()))
                     self.assertEqual(path.read_bytes(), before)
                     self.assertIn("fixture write failed", error.getvalue())
                     continue
-                with claim_state.locked(paths.lock):
-                    claims, retained = claim_state.sweep_mac_replacements(paths, (claim,))
                 self.assertEqual(retained, set())
                 self.assertEqual(path.exists(), pending)
                 if pending:

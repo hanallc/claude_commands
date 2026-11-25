@@ -21,6 +21,7 @@ from unittest import mock
 import unittest
 
 
+from scripts.lib.step_one_order import STEP_ONE_ORDER, step_names
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_targets import build_targets
@@ -943,16 +944,25 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         target = target_config.SshTarget("mac", "macos", self.settings)
         routing = targets.LocalRequired("fixture requires Linux")
         query = mock.Mock()
+        calls = mock.Mock()
         with (mock.patch.object(claim_state, "submitting_session",
                                wraps=claim_state.submitting_session) as session,
               mock.patch.object(build_targets, "step_policy") as policy,
               mock.patch.object(eligibility, "read_config", wraps=eligibility.read_config) as settings,
               mock.patch.object(mac_test, "free_now", wraps=mac_test.free_now) as capacity,
               mock.patch.object(offload, "probe_mac") as probe):
+            calls.attach_mock(session, "session")
+            calls.attach_mock(policy, "policy")
+            calls.attach_mock(settings, "settings")
+            calls.attach_mock(capacity, "capacity")
+            calls.attach_mock(query, "query")
+            calls.attach_mock(probe, "probe")
             result = build_targets.mac_target_eligibility(
                 target, self.root, "portable", "test", routing, request_disk_recovery=query,
                 session=WAITING_SESSION)
         self.assertEqual(result, targets.ExcludedTarget(target, routing.reason))
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         step_names("macOS target eligibility", 4))
         session.assert_called_once_with(WAITING_SESSION)
         policy.assert_not_called()
         settings.assert_not_called()
@@ -997,7 +1007,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                 target, self.root, "portable", "test", targets.ANY_ELIGIBLE_TARGET,
                 answer="bad", request_disk_recovery=query)
         self.assertEqual(result, build_targets.MacDiskRecoveryPending(target, "disk", disk))
-        self.assertEqual([call[0] for call in calls.mock_calls], ["settings", "query"])
+        self.assertEqual([call[0] for call in calls.mock_calls], step_names("macOS target eligibility", 6, 10))
         self.assertEqual(query.call_args.args[1], build_targets.MacDiskRecoveryQuery())
         probe.assert_not_called()
 
@@ -1005,13 +1015,20 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         """macOS target eligibility row 12."""
         target = target_config.SshTarget("mac", "macos", self.settings)
         for answer in ("off", "busy", "state", "bad"):
+            calls = mock.Mock()
             with (self.subTest(answer=answer),
+                  mock.patch.object(eligibility, "read_config", wraps=eligibility.read_config) as settings,
                   mock.patch.object(offload, "probe_mac", return_value=offload.UnresolvedSlotStartup()) as probe,
                   mock.patch.object(offload, "write_backoff") as backoff):
+                calls.attach_mock(settings, "settings")
+                calls.attach_mock(probe, "probe")
+                calls.attach_mock(backoff, "write_backoff")
                 result = build_targets.mac_target_eligibility(
                     target, self.root, "portable", "test", targets.ANY_ELIGIBLE_TARGET,
                     answer=answer, recover_mac_backoff=answer == "bad")
                 self.assertEqual(result, targets.ExcludedTarget(target, "busy"))
+                self.assertEqual([call[0] for call in calls.mock_calls],
+                                 step_names("macOS target eligibility", 6, 12))
                 probe.assert_called_once()
                 backoff.assert_not_called()
 
@@ -1019,6 +1036,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         """macOS target eligibility row 14."""
         target = target_config.SshTarget("mac", "macos", self.settings)
         path = eligibility.backoff_path("mac")
+        calls = mock.Mock()
 
         def answer(*_arguments: object) -> offload.UnavailableProbe:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1026,10 +1044,16 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
             return offload.UnavailableProbe("fixture failure")
 
         with (mock.patch.object(offload, "probe_mac", side_effect=answer) as probe,
+              mock.patch.object(eligibility, "read_backoff", wraps=eligibility.read_backoff) as read_backoff,
               mock.patch.object(offload, "write_backoff") as write):
+            calls.attach_mock(probe, "probe")
+            calls.attach_mock(read_backoff, "backoff")
+            calls.attach_mock(write, "write_backoff")
             result = build_targets.mac_target_eligibility(
                 target, self.root, "portable", "test", targets.ANY_ELIGIBLE_TARGET, answer="free")
         self.assertEqual(result, targets.ExcludedTarget(target, "backoff"))
+        self.assertEqual([call[0] for call in calls.mock_calls][-2:],
+                         step_names("macOS target eligibility", 12, 14))
         probe.assert_called_once()
         write.assert_not_called()
 
@@ -1059,9 +1083,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
               mock.patch.object(atomic_file, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write,
               redirect_stdout(io.StringIO())):
             calls.attach_mock(identity, "identity")
-            calls.attach_mock(write, "write")
+            calls.attach_mock(write, "write_marks")
             self.assertEqual(build_targets.command_eligibility(args), 0)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["identity", "write"])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Eligibility CLI"]
+                          if step.name in ("identity", "write_marks")])
         identity.assert_called_once_with(self.root)
         self.assertIn("failed_probe", Path(args.probe_marks_file).read_text())
 
@@ -1083,9 +1109,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
               redirect_stdout(io.StringIO())):
             calls.attach_mock(directory, "directory")
             calls.attach_mock(version, "decline")
-            calls.attach_mock(write, "write")
+            calls.attach_mock(write, "write_marks")
             self.assertEqual(build_targets.command_eligibility(args), 0)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["directory", "decline", "directory", "write"])
+        self.assertEqual([call[0] for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Eligibility CLI"]
+                          if step.row == 2 or step.name == "write_marks"])
         self.assertEqual(Path(args.probe_marks_file).read_text().splitlines(), [str(failure), str(decline)])
 
     def test_eligibility_publishes_both_files_before_the_pinned_result(self) -> None:
@@ -1105,7 +1133,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
             calls.attach_mock(write, "write")
             calls.attach_mock(local, "local")
             self.assertEqual(build_targets.command_eligibility(args), 0)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["write", "write", "local"])
+        destinations = {Path(args.probe_marks_file): "write_marks", Path(args.remote_kinds_file): "write_kinds"}
+        self.assertEqual([destinations[cast(Path, call.args[0])] if call[0] == "write" else "local"
+                          for call in calls.mock_calls],
+                         [step.name for step in STEP_ONE_ORDER["Eligibility CLI"]
+                          if step.row == 3 or step.name == "local"])
         self.assertTrue(Path(args.probe_marks_file).is_file())
         self.assertEqual(Path(args.remote_kinds_file).read_text(), "nextest\ttest\n")
 
@@ -1116,6 +1148,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         args.package = "portable"
         _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=\n", template="mac_test")
         for target, kind, expected in (("natedev", "test", "pin"), ("", "test", "kind"), ("", "", "basic")):
+            trace = mock.Mock()
             with (self.subTest(target=target, kind=kind), redirect_stdout(io.StringIO()),
                   mock.patch.object(build_targets, "command_pinned_eligible",
                                    wraps=build_targets.command_pinned_eligible) as pin,
@@ -1124,8 +1157,13 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                   mock.patch.object(build_targets, "command_eligible",
                                    wraps=build_targets.command_eligible) as basic,
                   mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(100, "fake-mac"))):
+                for name, spy in (("pin", pin), ("kind", kind_check), ("basic", basic)):
+                    trace.attach_mock(spy, name)
                 args.target, args.kind = target, kind
                 self.assertEqual(build_targets.command_eligibility(args), 0)
+                self.assertEqual([call[0] for call in trace.mock_calls],
+                                 [step.name for step in STEP_ONE_ORDER["Eligibility CLI"]
+                                  if step.name == expected])
                 self.assertEqual({name: call.call_count for name, call in
                                   (("pin", pin), ("kind", kind_check), ("basic", basic))},
                                  {name: int(name == expected) for name in ("pin", "kind", "basic")})
@@ -1167,10 +1205,9 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
             result = build_targets.step_policy(target, self.root, "", "test", backoff=eligibility.NO_BACKOFF)
         self.assertEqual(result, targets.ExcludedTarget(target, "linux_only"))
         paths = [cast(Path, call.args[0]) for call in read.call_args_list]
-        self.assertEqual(paths.count(manifest), 1)
-        self.assertEqual(paths.count(dependency), 1)
-        self.assertLess(paths.index(manifest), paths.index(dependency))
+        manifests = {self.root / "Cargo.toml": "workspace", manifest: "member", dependency: "dependency"}
         self.assertNotIn(excluded, paths)
+        self.assertEqual([manifests[path] for path in paths], step_names("Shared SSH step policy", 8, 9))
 
     def test_floor_sweep_admits_the_mac_after_a_disk_exclusion(self) -> None:
         for background in (False, True):
