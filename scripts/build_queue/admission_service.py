@@ -21,7 +21,6 @@ from functools import cache
 from importlib import import_module
 import os
 from pathlib import Path
-from queue import SimpleQueue
 import select
 import shlex
 import socket
@@ -2343,16 +2342,8 @@ class AdmissionServer:
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
 
-        self.queue_history_write_lock: threading.Lock = threading.Lock()
         self._restore()
         _ = self.run_pass()
-        self.queue_move_records: SimpleQueue[QueueMoveRecord | None] = SimpleQueue()
-        self.queue_move_writer: threading.Thread = threading.Thread(
-            target=self._write_queue_moves, name="admission-queue-moves", daemon=True)
-        try:
-            self.queue_move_writer.start()
-        except RuntimeError as error:
-            print(f"memory admission: cannot start queue move history writer: {error}", file=sys.stderr)
 
     def _settle_priority(self) -> bool:
         """Write the history row of a pending priority change; False while the write fails."""
@@ -3164,7 +3155,7 @@ class AdmissionServer:
             return
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
-            self._append_queue_time({"kind": "held_place_ended", "unit": held.unit,
+            gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
                 "repository": held.repository, "job": held.job, "since": held.since, "failed_at": held.failed_at,
                 "ends_at": held.ends_at, "failed_run": held.failed_run,
                 "ended": held.ended}, now)
@@ -4345,14 +4336,14 @@ class AdmissionServer:
                     event["passed"] = pending.passed
                 if (memory_fit := pending.memory_fit) is not None:
                     event.update(room=memory_fit.room, loan=memory_fit.loan, fit=memory_fit.fit)
-                self._append_queue_time(cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
+                gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
                 self.fault("after_admitted_append")
             else:
                 left: gate.LeftEvent = {
                     **gate.lifecycle_event(pending.identity, "left", pending.episode + ":" + pending.reason),
                     "reason": pending.reason, "ended_at": pending.ended_at,
                 }
-                self._append_queue_time(cast(dict[str, object], codec.snapshot_value(left)), pending.ended_at)
+                gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(left)), pending.ended_at)
                 self.fault("after_left_append")
             self.lifecycle_outbox = self.lifecycle_outbox[1:]
 
@@ -7333,7 +7324,7 @@ done
             self._watch_owner(request.owner)
             if (isinstance(request, wire.AdmitRequest) and request.token_back_at
                     and not isinstance(place.token_left_at, TokenNotLeft)):
-                self._append_queue_time({"kind": "token_gap", "episode": key,
+                gate.append_queue_time(self.state_dir, {"kind": "token_gap", "episode": key,
                     **gate.queue_life_identity(self.waiters[key].row),
                     "token_left_at": place.token_left_at, "token_back_at": request.token_back_at}, self.clock.now())
         elif isinstance(request, wire.ReleaseRequest):
@@ -7416,8 +7407,6 @@ done
 
     def _record_queue_move(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, reply: wire.Reply,
                            answer: Literal["moved", "replay", "conflict", "refused"]) -> list[wire.Reply]:
-        if self.queue_move_writer.ident is None:
-            return [reply]
         undo = isinstance(request, wire.QueueUndoRequest)
         if undo:
             destination = {"kind": "undo", "move_request_id": request.move_request_id}
@@ -7438,20 +7427,12 @@ done
             "destination": destination, "old_place": old_place, "new_place": new_place, "answer": answer}
         if isinstance(reply, (wire.QueueMoveConflict, wire.Refused)):
             event["reason"] = reply.reason
-        self.queue_move_records.put(event)
+        try:
+            gate.append_queue_time(self.state_dir, dict(event), event["answered_at"])
+        except (OSError, ValueError, override_guard.SharedStateWriteRefused) as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"memory admission: cannot record queue move {request.request_id!r}: {detail}", file=sys.stderr)
         return [reply]
-
-    def _write_queue_moves(self) -> None:
-        while (event := self.queue_move_records.get()) is not None:
-            try:
-                self._append_queue_time(dict(event), event["answered_at"])
-            except (OSError, ValueError, override_guard.SharedStateWriteRefused) as error:
-                print(f"memory admission: cannot record queue move {event['request_id']}: {error}", file=sys.stderr)
-
-    def _append_queue_time(self, event: dict[str, object], now: float) -> None:
-        # A history trim replaces the file. Serialize writes across that replacement.
-        with self.queue_history_write_lock:
-            gate.append_queue_time(self.state_dir, event, now)
 
     def _publish_moved_queue(self, previous: records.QueueMoveLine, line: records.QueueMoveLine) -> None:
         published = self.published
@@ -8224,9 +8205,6 @@ done
                 if not os.environ.get("LISTEN_FDS"):
                     self.socket_path.unlink(missing_ok=True)
         self.epoll.close()
-        if self.queue_move_writer.ident is not None:
-            self.queue_move_records.put(None)
-            self.queue_move_writer.join()
 
 
 # These scripts retain admission functions for the lifetime of their process.
