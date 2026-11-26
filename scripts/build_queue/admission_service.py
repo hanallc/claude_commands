@@ -849,7 +849,7 @@ class QueueMoveRecord(TypedDict):
     destination: dict[str, str]
     old_place: int | None
     new_place: int | None
-    answer: Literal["moved", "replay", "conflict", "refused"]
+    answer: Literal["moved", "conflict", "refused"]
     reason: NotRequired[str]
 
 
@@ -7386,7 +7386,7 @@ done
         key = "queue-move:" + request.request_id
         previous = self.ledger.get(key)
         if previous is not None:
-            return self._record_queue_move(request, previous.reply, "replay")
+            return [previous.reply]
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
             return self._record_queue_move(request, wire.Refused(self.configuration.reason), "refused")
         full_order = self._full_queue_order(self._ranked_waiters())
@@ -7406,7 +7406,7 @@ done
         return self._record_queue_move(request, reply, "moved")
 
     def _record_queue_move(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, reply: wire.Reply,
-                           answer: Literal["moved", "replay", "conflict", "refused"]) -> list[wire.Reply]:
+                           answer: Literal["moved", "conflict", "refused"]) -> list[wire.Reply]:
         undo = isinstance(request, wire.QueueUndoRequest)
         if undo:
             destination = {"kind": "undo", "move_request_id": request.move_request_id}

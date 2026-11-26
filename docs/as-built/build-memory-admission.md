@@ -3013,12 +3013,13 @@ An Undo request identifies the move to restore. The service reads the saved anch
 The page applies the confirmed order to the rows it shows.
 The confirmation uses the table numbers, including the places of waits without handles.
 
-The service appends one `queue_move` record for each move or Undo reply, including a replay, conflict, or refusal.
+The service appends one `queue_move` record for each new move or Undo reply, including a conflict or refusal.
+A replay returns the saved reply without another append.
 Read these records in `~/.local/state/buildlog/admission/queue_times.jsonl`.
 The records stay in queue history after the service prunes the replay ledger.
 `answered_at` is the service time of the reply. `at` is the queue history time.
 The record includes the request ID, row ID, request kind, requested destination, answer kind, and any conflict or refusal reason.
 The destination identifies the head, the neighbor and side, or the move request ID for Undo.
 `old_place` and `new_place` are waiter positions without kept places. An unknown position is `null`.
-The service thread makes one local append per drag before it sends the reply.
+The service thread makes one local append before it sends a new reply.
 A write failure prints one line to stderr and leaves the reply unchanged.

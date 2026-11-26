@@ -69,7 +69,7 @@ class QueueMoveTests(unittest.TestCase):
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(patch.object(store, "host_name", return_value="natedev"))
 
-    def test_queue_move_history_records_each_answer(self) -> None:
+    def test_queue_move_history_records_new_answers_only(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -81,7 +81,10 @@ class QueueMoveTests(unittest.TestCase):
             move = wire.QueueMoveRequest("move", third, line.revision, wire.QueueDrop(second, "before"))
             moved, = fixture.server.handle_request(move)
             assert isinstance(moved, wire.QueueMoved)
+            history = fixture.state_dir / "queue_times.jsonl"
+            after_move = history.read_bytes()
             self.assertEqual(fixture.server.handle_request(move), [moved])
+            self.assertEqual(history.read_bytes(), after_move)
             conflict, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "conflict", third, line.revision, wire.QueueHeadDrop()))
             assert isinstance(conflict, wire.QueueMoveConflict)
@@ -101,14 +104,12 @@ class QueueMoveTests(unittest.TestCase):
             self.assertNotIn("queue-move:move", fixture.server.ledger)
             fixture.server.close()
 
-            history = fixture.state_dir / "queue_times.jsonl"
             entries = [row for row in store.locked_rows(history) if row.get("kind") == "queue_move"]
             drop = {"kind": "drop", "neighbor": second, "side": "before"}
             head = {"kind": "head"}
             undo = {"kind": "undo", "move_request_id": "move"}
             expected = (
                 ("move", third, "move", drop, 3, 2, "moved", None),
-                ("move", third, "move", drop, 3, 2, "replay", None),
                 ("conflict", third, "move", head, 2, 2, "conflict", conflict.reason),
                 ("refused", first, "move", head, None, None, "refused", refused.reason),
                 ("undo", third, "undo", undo, 2, 3, "moved", None),
@@ -148,7 +149,7 @@ class QueueMoveTests(unittest.TestCase):
                                  ["memory admission: cannot record queue move 'move': fixture append failed"])
                 self.assertEqual(fixture.server.handle_request(move), [moved])
                 entries = list(store.locked_rows(fixture.state_dir / "queue_times.jsonl"))
-                self.assertEqual([entry["answer"] for entry in entries], ["replay"])
+                self.assertEqual(entries, [])
 
     def test_queue_move_history_keeps_both_records_across_a_trim(self) -> None:
         with AdmissionFixture() as fixture:
