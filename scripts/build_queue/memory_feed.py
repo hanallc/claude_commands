@@ -732,8 +732,8 @@ def head_room(check: admission_records.RoomCheck,
     """Record the first waiter's memory arithmetic without a note."""
     if isinstance(room, admission_records.ReadingUnavailable):
         return {"unavailable": room.reason, "rows": []}
-    if isinstance(room.cap, admission_records.CapUnavailable):
-        return {"unavailable": cap_unavailable_reason(room.cap), "rows": []}
+    if missing := room.unavailable_runs:
+        return {"unavailable": cap_unavailable_reason(admission_records.CapUnavailable(missing)), "rows": []}
     free = max(0, check.room)
     earlier = max(0, ram["room_bytes"] - free)
     rows: list[RoomRow] = [
@@ -3640,7 +3640,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     ci_services = ci_runner_service_ram(ci_units, reservations, ci_history)
     tools = queue_tool_ram(captured, explanation.decided_from, explanation.ordered)
     ram = ram_blocks(captured, tools, explanation.now, configuration.other_rows, ci_services)
-    cap = gib(ram["cap_bytes"]) if isinstance(captured.cap, int) else captured.cap
+    missing = captured.unavailable_runs
+    cap = admission_records.CapUnavailable(missing) if missing else gib(ram["cap_bytes"])
     safety = gib(captured.safety)
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
@@ -4157,7 +4158,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if limit_source is not None:
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=ram["cap_bytes"])
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()

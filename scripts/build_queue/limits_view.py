@@ -1164,8 +1164,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     mac_heading = place_mac_counts(mac, rows, names) if mac is not None else MacHeading()
     room = explanation.room
     memory_used = room.cap_use / records.GIB if isinstance(room, records.MemoryRoom) else None
-    memory_cap = ((room.build_cap_bytes() if cap_bytes is None else cap_bytes) / records.GIB
-                  if isinstance(room, records.MemoryRoom) and isinstance(room.cap, int) else None)
+    memory_cap = cap_bytes / records.GIB if cap_bytes is not None else None
     limits = [Metric("memory", memory_used, memory_cap, "GiB", waits=metric_waits.get("memory", {}),
                      unreadable=isinstance(room, records.ReadingUnavailable))]
     disk = inputs.build_space

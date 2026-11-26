@@ -107,6 +107,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
+        elif writing and schema.__name__ == "MemoryRoom":
+            # Pinned clients require a cap field. It names unread runs and carries no number.
+            # Remove when no pinned client of the older form is left.
+            record = {**record, "cap": {"kind": "CapUnavailable", "runs": unread_run_records(record["runs"])}}
         elif not writing and schema.__name__ == "QueueInputs":
             record = recover_slot_callers(record)
         elif not writing and schema.__name__ == "BetweenStepsSlot":
@@ -122,6 +126,17 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         elif "running_with_remote" in record:
             return {**record, "running": record["running_with_remote"]}
     return record
+
+
+def unread_run_records(runs: object) -> list[object]:
+    """Return the encoded runs whose swap-backed use is unread."""
+    assert isinstance(runs, list)
+    unread: list[object] = []
+    for hold in cast(list[dict[str, object]], runs):
+        memory = cast(dict[str, object], hold["memory"])
+        if cast(dict[str, object], memory["use"])["kind"] == "RunUseUnavailable":
+            unread.append(memory)
+    return unread
 
 
 def ended_step_facts(value: object) -> object:

@@ -26,7 +26,7 @@ class RoomTextTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(queue_evidence.ci_amount(value), text)
 
-    def test_cap_text_shows_idle_ci_use_in_mib(self) -> None:
+    def test_room_text_shows_idle_ci_use_in_mib(self) -> None:
         room = gate.memory_room(records.HostMemory(20 * GIB, 64 * GIB),
             (records.RunMemory("run", 8 * GIB, records.AnonymousRunUse(3 * GIB)),),
             admission_policy_fixture(), ci_use=63 * GIB // 1024)
@@ -34,12 +34,12 @@ class RoomTextTests(unittest.TestCase):
         self.assertIn("anonymous use 3.0 GiB + CI use 63 MiB + free 20.0 GiB", queue_evidence.room_text(room))
 
 
-    def test_cap_text_names_ci_use_and_its_printed_terms_sum_to_the_cap(self) -> None:
+    def test_room_text_shows_the_saved_amounts_without_a_cap(self) -> None:
         for ci_use, swap_free, returned, text in (
-            (0, 32 * GIB, 0, "Cap 20.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (4 * GIB, 32 * GIB, 0, "Cap 24.0 GiB; anonymous use 3.0 GiB + CI use 4.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (0, 22 * GIB, 0, "Cap 20.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (0, 22 * GIB, 3 * GIB, "Cap 17.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB − 3.0 GiB swap coming back; kept aside 5.0 GiB; room 9.0 GiB"),
+            (0, 32 * GIB, 0, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (4 * GIB, 32 * GIB, 0, "anonymous use 3.0 GiB + CI use 4.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (0, 22 * GIB, 0, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (0, 22 * GIB, 3 * GIB, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB − 3.0 GiB swap coming back; kept aside 5.0 GiB; room 9.0 GiB"),
         ):
             with self.subTest(ci_use=ci_use, swap_free=swap_free):
                 room = gate.memory_room(records.HostMemory(20 * GIB, 64 * GIB, 32 * GIB, swap_free,
@@ -48,3 +48,13 @@ class RoomTextTests(unittest.TestCase):
                     admission_policy_fixture(), ci_use=ci_use)
                 assert isinstance(room, records.MemoryRoom)
                 self.assertEqual(queue_evidence.room_text(room), text)
+
+    def test_room_text_keeps_the_cap_unavailable_reason(self) -> None:
+        reading = records.ReadingUnavailable("meminfo is missing")
+        self.assertEqual(queue_evidence.room_text(reading), "Cap unavailable: meminfo is missing")
+        room = gate.memory_room(records.HostMemory(20 * GIB, 64 * GIB),
+            (records.RunMemory("run", 8 * GIB, records.RunUseUnavailable("memory.stat is missing")),),
+            admission_policy_fixture())
+        self.assertEqual(queue_evidence.room_text(room),
+            "Cap unavailable: swap-backed use unavailable for run: memory.stat is missing; "
+            + "free 20.0 GiB − safety 3.0 GiB; kept aside 8.0 GiB; room 9.0 GiB")
