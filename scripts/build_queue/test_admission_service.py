@@ -7307,7 +7307,7 @@ class ServiceTests(unittest.TestCase):
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.assertEqual(send.call_count, 2)
 
-    def test_named_grant_clears_a_saved_refusal_after_a_failed_repository_lookup(self) -> None:
+    def test_reload_keeps_a_saved_refusal_under_its_old_key(self) -> None:
         for delivered_before_restart, saved_clear in ((False, False), (True, False), (True, True)):
             with (self.subTest(delivered_before_restart=delivered_before_restart, saved_clear=saved_clear),
                   AdmissionFixture() as fixture):
@@ -7345,9 +7345,8 @@ class ServiceTests(unittest.TestCase):
                     fixture.restart()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     if saved_clear:
-                        for _ in range(2):
-                            fixture.server.persist()
-                            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                        fixture.server.persist()
+                        _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     previous_sends = 0 if delivered_before_restart and not saved_clear else 1
                     self.assertEqual(send.call_count, previous_sends)
                     self.assertEqual(name_lookup.call_count, previous_sends)
@@ -7358,12 +7357,16 @@ class ServiceTests(unittest.TestCase):
                             records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
                     self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
-                    self.assertIsInstance(outage_alerts.claim(old_key), outage_alerts.AlertClaim)
+                    self.assertIsInstance(outage_alerts.claim(old_key), outage_alerts.AlertDelivered)
                     refusal = fixture.request(need=GIB)
                     refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
                         repository=records.RepositoryIdentity(origin, "fixture")),
                         identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
                     self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, previous_sends + 1)
+                    retry = replace(refusal, episode=refusal.episode + "-again")
+                    self.assertIsInstance(fixture.server.handle_request(retry)[0], wire.Refused)
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.assertEqual(send.call_count, previous_sends + 1)
 

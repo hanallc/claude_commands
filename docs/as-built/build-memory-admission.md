@@ -1278,9 +1278,7 @@ The alert shows `Given: not resolved.` in place of a caller ID or name.
 A named admission clears alerts sent before the admission for that folder, even if the repository changes.
 The service saves pending alerts and clears in the lifecycle outbox.
 The service resumes that work after a reload.
-The service uses the folder in an older saved refusal to match it to a clear.
-The sender transfers its delivery record to the folder key.
-An older delivery record with only a hash needs its saved refusal to recover the folder.
+After upgrade, an old delivery can cause one more alert for the same cause under the new folder key.
 The sender processes entries in order for each folder.
 A refusal after a clear keeps its own entry, even if it matches an earlier refusal.
 A failed entry leaves other folders eligible.

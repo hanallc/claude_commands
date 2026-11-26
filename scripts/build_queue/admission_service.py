@@ -328,11 +328,6 @@ class SourceAlertClear:
 class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
     future: Future[bool] | None = None
-    folder_prefix: str = ""
-
-    @property
-    def prefix(self) -> str:
-        return self.folder_prefix or self.entry.prefix
 
 
 def send_admission_alert(recipient: str, message: str) -> bool:
@@ -370,15 +365,10 @@ def deliver_reading_alert(claimed: outage_alerts.AlertClaim, hold: UnreadableRea
             outage_alerts.release(claimed)
 
 
-def deliver_source_refusal(alert: SourceAlert, *, folder_prefix: str = "",
-                           now: Callable[[], float] = time.time) -> bool:
+def deliver_source_refusal(alert: SourceAlert, *, now: Callable[[], float] = time.time) -> bool:
     """Claim and send the source alert."""
     try:
-        if folder_prefix:
-            key = folder_prefix + alert.key.rpartition(":")[2]
-            claimed = outage_alerts.claim(key, previous_id=alert.key)
-        else:
-            claimed = outage_alerts.claim(alert.key)
+        claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
             try:
                 if not send_admission_alert("bob", source_refusal_delivery_message(alert.message)):
@@ -464,43 +454,6 @@ def source_alert_prefix(folder: str) -> str:
     return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
 
 
-def source_alert_location_line(message: str) -> re.Match[str] | None:
-    return re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
-
-
-def legacy_source_folder_prefix(alert: SourceAlert) -> str:
-    """Recover the folder only if the saved text matches the old key."""
-    match = source_alert_location_line(alert.message)
-    if match is None:
-        return ""
-    name, folder = match[1], match[2]
-    location = json.dumps((name, os.path.normpath(folder) if folder else ""))
-    if alert.prefix != "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":":
-        return ""
-    return source_alert_prefix(folder)
-
-
-def restore_source_alert_jobs(entries: list[SourceAlert | SourceAlertClear]) -> list[SourceAlertJob]:
-    aliases: dict[str, str] = {}
-    for entry in entries:
-        if isinstance(entry, SourceAlert) and (prefix := legacy_source_folder_prefix(entry)):
-            aliases[entry.prefix] = prefix
-    jobs: list[SourceAlertJob] = []
-    for index, entry in enumerate(entries):
-        prefix = aliases.get(entry.prefix, "")
-        if isinstance(entry, SourceAlert):
-            message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", entry.message, count=1)
-            jobs.append(SourceAlertJob(replace(entry, message=message), folder_prefix=prefix))
-        else:
-            jobs.append(SourceAlertJob(entry, folder_prefix=prefix))
-            if prefix:
-                # Keep both clears in order across another restart.
-                clear = replace(entry, prefix=prefix)
-                if index + 1 == len(entries) or entries[index + 1] != clear:
-                    jobs.append(SourceAlertJob(clear))
-    return jobs
-
-
 def start_source_refusal_alert(alert: SourceAlert) -> None:
     """Send a Mac source alert from outside the feed loop."""
     try:
@@ -523,7 +476,7 @@ def source_refusal_message(source: SourceLocation, *, observed_at: float, machin
 
 def source_refusal_delivery_message(message: str) -> str:
     """Fill a missing repository name on the alert sender."""
-    match = source_alert_location_line(message)
+    match = re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
     if match is None:
         return message
     name, folder = match[1], match[2]
@@ -2649,10 +2602,9 @@ class AdmissionServer:
                     **identity, "session_name": caller.name, "unit": caller.unit})
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
-            source_entries: list[SourceAlert | SourceAlertClear] = []
             for key, entry in state.ledger.items():
                 if (pending := legacy_source_alert_clear(key, entry)) is not None:
-                    source_entries.append(pending)
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
                 else:
                     self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
@@ -2663,11 +2615,13 @@ class AdmissionServer:
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
-                if isinstance(pending, (SourceAlert, SourceAlertClear)):
-                    source_entries.append(pending)
+                if isinstance(pending, SourceAlert):
+                    message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
+                    self.source_alert_jobs.append(SourceAlertJob(replace(pending, message=message)))
+                elif isinstance(pending, SourceAlertClear):
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
                 else:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
-            self.source_alert_jobs = restore_source_alert_jobs(source_entries)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
@@ -2851,14 +2805,14 @@ class AdmissionServer:
         folders: set[str] = set()
         for job in self.source_alert_jobs:
             pending = job.entry
-            if job.prefix in folders:
+            if pending.prefix in folders:
                 continue
-            folders.add(job.prefix)
+            folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
             if job.future is not None:
                 continue
             if isinstance(pending, SourceAlert):
-                action = partial(deliver_source_refusal, pending, folder_prefix=job.folder_prefix, now=self.clock.now)
+                action = partial(deliver_source_refusal, pending, now=self.clock.now)
             else:
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
             future = self.alerts.submit(action)
@@ -7542,7 +7496,7 @@ done
         for job in reversed(self.source_alert_jobs):
             if job.entry == alert:
                 return wire.Refused(reason)
-            if isinstance(job.entry, SourceAlertClear) and job.prefix == prefix:
+            if isinstance(job.entry, SourceAlertClear) and job.entry.prefix == prefix:
                 break
         self.source_alert_jobs.append(SourceAlertJob(alert))
         return wire.Refused(reason)
