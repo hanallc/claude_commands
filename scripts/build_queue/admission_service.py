@@ -6166,6 +6166,8 @@ done
                         policy: records.AdmissionPolicy,
                         remote_start_hold_seconds: int) -> tuple[records.QueueInputs, set[str]]:
         """Keep pending remote starts in the local order until their holds end."""
+        from scripts.mac_test.claim_state import RepositoryScope
+
         if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
             self.placement_holds = {}
             self.placement_hold_answers = {}
@@ -6189,6 +6191,13 @@ done
             and isinstance(saved.state, placement.CurrentAssignment)
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
+        # Settlement runs before placement and removes assignments that have closed.
+        open_mac_repositories = [saved.assignment.destination
+            for key in self.current_assignments.values()
+            if (saved := self.assignments.get(key)) is not None
+            and isinstance(saved.state, placement.CurrentAssignment)
+            and saved.assignment.destination.provider == "mac"
+            and isinstance(saved.assignment.destination.scope, RepositoryScope)]
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -6267,6 +6276,9 @@ done
                         if held_for_older:
                             continue
                 mac = destination.provider == "mac"
+                if mac and isinstance(destination.scope, RepositoryScope) and any(
+                        same_remote_resource(other, destination) for other in open_mac_repositories):
+                    continue
                 with self.mac_recovery_lock if mac else nullcontext():
                     # A sweep can start after candidate selection.
                     if mac and destination.host in self.mac_disk_recoveries:

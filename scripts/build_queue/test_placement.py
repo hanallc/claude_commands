@@ -5399,6 +5399,35 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(fixture.server.placement_holds, {})
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_an_open_hana_assignment_holds_the_mac_in_the_next_pass(self) -> None:
+        for consumed in (False, True):
+            with self.subTest(consumed=consumed), PlacementFixture() as fixture:
+                older, younger = self.queue_pair(fixture)
+                _ = publish_candidate(fixture, older)
+                younger_reading = publish_candidate(fixture, younger)
+                _ = fixture.run_pass()
+                self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+                key = fixture.server.current_assignments[older.episode]
+                assignment = fixture.server.assignments[key].assignment
+                if consumed:
+                    claim = adopt_assignment(fixture, older, assignment)
+                    self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
+                                     [wire.FirstAuthorization(assignment, claim)])
+
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                self.assertEqual(fixture.server.host_evidence(younger_reading.key), younger_reading)
+                self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+                fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+                if consumed:
+                    _ = publish_candidate(fixture, older, claims=())
+                _ = fixture.run_pass()
+                self.assertIsInstance(fixture.server.assignments[key].state, placement.ClosedAssignment)
+                self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_the_mac_free_reading_must_be_newer_than_the_busy_reading(self) -> None:
         for free_delay in (-1, 0, 1):
             with self.subTest(free_delay=free_delay), PlacementFixture() as fixture:
