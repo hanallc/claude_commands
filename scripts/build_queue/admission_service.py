@@ -6,7 +6,7 @@ except FileNotFoundError:
     pass
 
 from collections import deque
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -730,15 +730,25 @@ class ReplayLedger(dict[str, ReplayEntry]):
         self.revision: int = 0
         self.live: set[str] = set()
         self.ended: list[tuple[float, int, str]] = []
+        self.queue_moves: dict[str, str] = {}
         for key, entry in entries.items():
             self[key] = entry
 
     @override
     def __setitem__(self, key: str, entry: ReplayEntry) -> None:
-        if self.get(key) is entry:
+        previous = self.get(key)
+        if previous is entry:
             return
+        if previous is not None:
+            self._forget_queue_move(key, previous)
         super().__setitem__(key, entry)
         self.revision += 1
+        if isinstance(entry.reply, wire.QueueMoved):
+            row_id = entry.reply.row_id
+            last = self.get(self.queue_moves.get(row_id, ""))
+            if (last is None or isinstance(last.ended_at, LiveGrant)
+                    or not isinstance(entry.ended_at, LiveGrant) and entry.ended_at >= last.ended_at):
+                self.queue_moves[row_id] = key
         if isinstance(entry.ended_at, LiveGrant):
             self.live.add(key)
         else:
@@ -747,9 +757,14 @@ class ReplayLedger(dict[str, ReplayEntry]):
 
     @override
     def __delitem__(self, key: str) -> None:
+        self._forget_queue_move(key, self[key])
         super().__delitem__(key)
         self.live.discard(key)
         self.revision += 1
+
+    def _forget_queue_move(self, key: str, entry: ReplayEntry) -> None:
+        if isinstance(entry.reply, wire.QueueMoved) and self.queue_moves.get(entry.reply.row_id) == key:
+            del self.queue_moves[entry.reply.row_id]
 
     def expire(self, cutoff: float, protected_keys: set[str], reservations: set[str]) -> None:
         retained: list[tuple[float, int, str]] = []
@@ -2509,6 +2524,8 @@ class AdmissionServer:
         live_dispatches = {"dispatch:" + key for key, saved in self.assignments.items()
                            if isinstance(saved.state, placement.CurrentAssignment)}
         protected_keys = self.reservations.keys() | live_dispatches
+        protected_keys.update(self.ledger.queue_moves[pin.row_id] for pin in self.queue_pins
+                              if pin.row_id in self.ledger.queue_moves)
         for key in tuple(self.ledger.live):
             entry = self.ledger[key]
             if key not in protected_keys and entry.reservation not in live_reservations:
@@ -2731,11 +2748,11 @@ class AdmissionServer:
             return priority, order_since, place.since, place.first_owner.pid, since, pid
         return priority, order_since, since, pid, since, pid
 
-    def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
+    def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]], *, pins: QueuePins | None = None
                           ) -> list[tuple[Path, records.RankedWaiter]]:
         saved = {place.move_id for place in self.places.values() if place.move_id}
         rows = {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
-        return [rows[row_id] for row_id in pinned_order(list(rows), self.queue_pins)]
+        return [rows[row_id] for row_id in pinned_order(list(rows), self.queue_pins if pins is None else pins)]
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3756,8 +3773,9 @@ class AdmissionServer:
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
                         cargo_folder=cargo_folder, verify_slots=verify_slots,
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
-        self.persist()
         visible_order = self._visible_queue_order(self._full_queue_order(captured.ranked_waiters))
+        self._complete_bump_destinations(visible_order, captured.queue_order)
+        self.persist()
         published = self._project_replies(visible_order)
         assert isinstance(published, PublishedReplies)
         waiting_steps = published.view.reading.view.waiting
@@ -4273,21 +4291,24 @@ class AdmissionServer:
             self.queue_pins = pins
             self.move_line = replace(self.move_line, revision=uuid.uuid4().hex)
 
-    def _depart_queue_id(self, row_id: str, *, ranked_before: list[tuple[Path, records.RankedWaiter]] | None = None) -> None:
+    def _depart_queue_id(self, row_id: str) -> None:
+        self._set_queue_pins(self._pins_after_departure(row_id))
+
+    def _pins_after_departure(self, row_id: str,
+                              order_before: list[tuple[Path, records.RankedWaiter]] | None = None) -> QueuePins:
         if not self.queue_pins:
-            return
+            return self.queue_pins
         pins = {pin.row_id: pin.anchor for pin in self.queue_pins}
         departed = QueueRowAnchor(row_id)
         anchor = pins.pop(row_id, None)
         if anchor is None:
             if departed not in pins.values():
-                return
-            ranked = self._ranked_waiters() if ranked_before is None else ranked_before
-            order = [row.get("move_id", "") for _, row in self._full_queue_order(ranked)]
+                return self.queue_pins
+            rows = self._full_queue_order(self._ranked_waiters()) if order_before is None else order_before
+            order = [row.get("move_id", "") for _, row in rows]
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
-        self._set_queue_pins(tuple(QueuePin(member, anchor if previous == departed else previous)
-                                   for member, previous in pins.items()))
+        return tuple(QueuePin(member, anchor if previous == departed else previous) for member, previous in pins.items())
 
     def _end_move(self, waiting: WaitingAdmission) -> None:
         self._clear_wait_rank(waiting.request.owner, waiting.row["since"], waiting.request.episode)
@@ -7380,12 +7401,21 @@ done
             return replies if ran else []
         return [self.ledger[key].reply]
 
+    def _queue_move_replay(self, key: str) -> ReplayEntry | None:
+        entry = self.ledger.get(key)
+        config = self.last_usable_configuration
+        if (entry is not None and isinstance(entry.reply, wire.QueueMoved) and isinstance(config, records.MemoryConfig)
+                and not isinstance(entry.ended_at, LiveGrant)
+                and entry.ended_at <= self.clock.now() - config.replay_retention_seconds):
+            return None
+        return entry
+
     def _move_queue(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, *, refusal: str = ""
                     ) -> list[wire.Reply]:
         if refusal:
             return self._record_queue_move(request, wire.Refused(refusal), "refused")
         key = "queue-move:" + request.request_id
-        previous = self.ledger.get(key)
+        previous = self._queue_move_replay(key)
         if previous is not None:
             return [previous.reply]
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
@@ -7474,7 +7504,7 @@ done
         full_index = full_order.index(row_id)
         previous_anchor = queue_anchor_at(full_order, full_index)
         if isinstance(request, wire.QueueUndoRequest):
-            saved = self.ledger.get("queue-move:" + request.move_request_id)
+            saved = self._queue_move_replay("queue-move:" + request.move_request_id)
             if (saved is None or not isinstance(saved.reply, wire.QueueMoved) or saved.reply.row_id != row_id
                     or isinstance(saved.undo_anchor, NoQueueUndoAnchor)):
                 return unavailable
@@ -7659,15 +7689,52 @@ done
             return place if recorded_unit == unit else "the step no longer belongs to this unit"
         return "the step left the queue"
 
-    def _bump_queue_position(self, row_id: str) -> int:
-        rows = self._published_queue_order(self._queue_order(), self._hidden_speculative_waits())
+    def _published_queue_positions(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> Iterator[tuple[str, int]]:
+        rows = self._published_queue_order(ordered, self._hidden_speculative_waits())
         _, counts = records.kept_place_order(self.held_places, (row for _, row in rows), gate.waiter_order, self.priority)
         kept = 0
         for index, ((_, row), count) in enumerate(zip(rows, counts, strict=True), 1):
             kept = max(kept, count)
-            if row.get("move_id") == row_id:
-                return index + kept
-        return 0
+            yield row.get("move_id", ""), index + kept
+
+    def _bump_queue_position(self, row_id: str) -> int:
+        return next((position for member, position in self._published_queue_positions(self._queue_order())
+                     if member == row_id), 0)
+
+    def _complete_bump_destinations(self, visible: list[tuple[Path, records.RankedWaiter]],
+                                    before_grants: list[tuple[Path, records.RankedWaiter]]) -> None:
+        pending = {move.step_key: episode for episode, move in self.bumps.moves.items() if not move.to_place}
+        if not pending:
+            return
+        completed = {episode: replace(self.bumps.moves[episode], to_place=position)
+                     for ordered in (before_grants, visible)
+                     for row_id, position in self._published_queue_positions(ordered)
+                     if (episode := pending.get(row_id)) is not None}
+        if completed:
+            self.bumps = replace(self.bumps, moves={**self.bumps.moves, **completed})
+
+    def _bump_pin_position(self, row_id: str, full_order: list[tuple[Path, records.RankedWaiter]]) -> int:
+        for member, position in self._published_queue_positions(self._visible_queue_order(full_order)):
+            if member == row_id:
+                return position
+        return next(index for index, (_, row) in enumerate(full_order, 1) if row.get("move_id") == row_id)
+
+    def _bump_pins(self, row_id: str, written_at: float, order_before: list[tuple[Path, records.RankedWaiter]],
+                   position_before: int) -> None:
+        last_move = self.ledger.get(self.ledger.queue_moves.get(row_id, ""))
+        if last_move is not None and not isinstance(last_move.ended_at, LiveGrant) and last_move.ended_at >= written_at:
+            return
+        ranked = self._ranked_waiters()
+        has_pin = any(pin.row_id == row_id for pin in self.queue_pins)
+        if not has_pin and self._bump_pin_position(row_id, self._full_queue_order(ranked)) >= position_before:
+            return
+        pins = self._pins_after_departure(row_id, order_before)
+        if self._bump_pin_position(row_id, self._full_queue_order(ranked, pins=pins)) <= position_before:
+            self._set_queue_pins(pins)
+        elif has_pin:
+            pins = tuple(pin for pin in self.queue_pins if pin.row_id != row_id)
+            if self._bump_pin_position(row_id, self._full_queue_order(ranked, pins=pins)) <= position_before:
+                self._set_queue_pins(pins)
 
     def _apply_bumps(self) -> None:
         if not self._settle_priority():
@@ -7680,17 +7747,20 @@ done
             if not refusal:
                 previous = self.priority
                 pins = self.queue_pins
-                ranked_before = None
+                order_before = None
+                position_before = 0
                 from_place = action.from_place if isinstance(action, person_actions.SetBump) else 0
                 if isinstance(place, WaiterPlace):
                     if not from_place:
                         from_place = self._bump_queue_position(place.move_id)
-                    if any(pin.anchor == QueueRowAnchor(place.move_id) for pin in pins):
-                        ranked_before = self._ranked_waiters()
+                    if any(pin.row_id == place.move_id or pin.anchor == QueueRowAnchor(place.move_id) for pin in pins):
+                        order_before = self._full_queue_order(self._ranked_waiters())
+                        position_before = self._bump_pin_position(place.move_id, order_before)
                 refusal = self._change_priority("set" if isinstance(action, person_actions.SetBump) else "clear",
                     bump.unit, bump.reason, bump.actor, bump.id, bump.written_at)
                 if isinstance(place, WaiterPlace) and not refusal:
-                    self._depart_queue_id(place.move_id, ranked_before=ranked_before)
+                    if order_before is not None:
+                        self._bump_pins(place.move_id, bump.written_at, order_before, position_before)
                     if self.priority != previous or self.queue_pins != pins:
                         to_place = self._bump_queue_position(place.move_id)
                         moves = {**moves, place.episode: person_actions.AppliedBump(
