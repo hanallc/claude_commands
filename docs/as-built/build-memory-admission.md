@@ -260,6 +260,11 @@ A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
+
+An open Mac repository assignment prevents another grant for the same repository across queue passes.
+This applies before the provider sample reports the assignment.
+The queue uses its existing assignment closure rules to free the repository.
+
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
 A reading taken before the last backoff failure is also stale.
