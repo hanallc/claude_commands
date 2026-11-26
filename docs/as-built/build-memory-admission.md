@@ -650,8 +650,10 @@ The service retries a failed history write before it applies another change.
 The no-unit display placeholder supplies no unit.
 Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
 Each pass applies bump records in file order before it ranks the waiters.
-An accepted bump removes the selected row's older pin if the row does not move down.
-The service compares the bump time with the last move time for that row.
+An accepted bump removes the selected row's pin if the pin is older than the bump.
+A follower pinned to that row inherits the removed pin's anchor.
+All pins stay in place if the row has no pin or its pin time is at or after the bump time.
+The usual queue rules then place the row and the move records that place.
 The service saves the byte offset, pins, and priority in `admission/state.json`.
 A clear removes the priority. The deleted pin stays deleted.
 A restart resumes at that offset.
@@ -675,6 +677,7 @@ Mutation requests have replay ids. The service persists each terminal reply befo
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
 Ended replies expire under `replay_retention_seconds`. Wait replies remain only on their connection.
 The service keeps the latest move time in the ledger while the row has a pin.
+A retry of that expired move returns a conflict and keeps the saved move time.
 Each state write also removes an ended placement episode: no current attempt, an owner that is not live, and no request or attempt report newer than `ended_placement_seconds` (600 s).
 It removes the request and every closed attempt of that episode.
 `Wait` carries the decision, readings, need, policy, and `ConfigurationDiagnostic` records from the same pass.
@@ -3007,9 +3010,9 @@ The service applies the usual priority and arrival rules to all saved waits.
 It then places each pinned wait directly after its anchor.
 A move gives the moved row a new anchor and keeps its former successor in place.
 A drag after a bump gives the row a new pin, even if the bump waits for a pass.
-When a bump removes a pin, its follower can inherit the removed pin's anchor.
-If the bumped row has no pin and moves up, its follower can inherit the row's previous neighbor.
-The service changes the follower's anchor only if the bumped row keeps its place or moves up.
+When a bump removes an older pin, its follower inherits the removed pin's anchor.
+A bump on an unpinned row leaves every anchor in place.
+An older bump leaves a newer pin and every anchor in place.
 Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
