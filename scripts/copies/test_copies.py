@@ -98,6 +98,46 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
+class RemoteMirrorLeaseTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
+    def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
+        registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
+        with mock.patch.object(copies, "remote_registry", return_value=registry):
+            copies.register_remote(mirror)
+            record = copies.remote_record_path(mirror)
+            previous = record.read_bytes()
+        program = dedent("""
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            from unittest import mock
+            from scripts.copies import copies
+
+            registry, program, session = sys.argv[1:]
+            mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
+            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+                if session == "live":
+                    with copies.remote_lease(mirror):
+                        subprocess.run([sys.executable, "-c", program, registry, program, "contender"],
+                                       env={**os.environ, "CLAUDE_CODE_SESSION_ID": "contender"}, check=True)
+                else:
+                    try:
+                        with copies.remote_lease(mirror):
+                            raise AssertionError("The contender acquired the lease.")
+                    except copies.BusyRemoteMirror as error:
+                        print(error)
+            """)
+        environment = {**os.environ, "CLAUDE_CODE_SESSION_ID": "live"}
+        for name in ("UNIT_RUN_DIR", "PLAN_DELEGATE_BOARD_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_SESSION_DIR"):
+            _ = environment.pop(name, None)
+        result = subprocess.run([sys.executable, "-c", program, str(registry), program, "live"], env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(record.read_bytes(), previous)
+        self.assertIn("busy; held by session live", result.stdout)
+
+
 class StandingTests(unittest.TestCase):
     source_seed: ClassVar[ImmutableGitSeed]
     base: Path = Path()

@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     from scripts.aws_target import ledger as aws_ledger
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import eligibility, offload
-    from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim
+    from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
 
 
 
@@ -4001,7 +4001,8 @@ class AdmissionServer:
         verify_slots = self._verify_slot_requests(inputs, policy.repository_runs)
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
         # The placement pass rebuilds the local order from the queue order, so remove held waiters again.
-        inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds)
+        inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds,
+                                                evidence_keys)
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
         result = gate.admission_pass(inputs, inputs.now, policy)
@@ -6463,7 +6464,8 @@ done
 
     def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
                         policy: records.AdmissionPolicy,
-                        remote_start_hold_seconds: int) -> tuple[records.QueueInputs, set[str]]:
+                        remote_start_hold_seconds: int, keys: PlacementEvidenceKeys
+                        ) -> tuple[records.QueueInputs, set[str]]:
         """Keep pending remote starts in the local order until their holds end."""
         if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
             self.placement_holds = {}
@@ -6488,6 +6490,11 @@ done
             and isinstance(saved.state, placement.CurrentAssignment)
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
+        open_mac_assignments = [saved
+            for key in self.current_assignments.values()
+            if (saved := self.assignments.get(key)) is not None
+            and saved.assignment.destination.provider == "mac"
+            and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -6566,6 +6573,11 @@ done
                         if held_for_older:
                             continue
                 mac = destination.provider == "mac"
+                if mac and any(
+                        same_remote_resource(saved.assignment.destination, destination)
+                        and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
+                        for saved in open_mac_assignments):
+                    continue
                 with self.mac_recovery_lock if mac else nullcontext():
                     # A sweep can start after candidate selection.
                     if mac and destination.host in self.mac_disk_recoveries:
@@ -6608,6 +6620,49 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
+                                       purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
+        """Check the two cases that allow a handoff while the assignment stays current."""
+        from scripts.mac_test import claim_state, mac_test
+
+        if (not isinstance(scope, claim_state.RepositoryScope)
+                or not isinstance(saved.assignment.destination.scope, claim_state.RepositoryScope)
+                or not isinstance(saved.terminal_report, placement.NoTerminalReport)):
+            return False
+        # Row 10. The next run can take over cleanup after the coordinator abandons a pending start.
+        abandoned_start = (not self._placement_owner_live(saved.assignment.owner)
+                           and (self._ended_claim_holder(saved) or self._unconfirmed_holder_owner_ended(saved))
+                           and self._start_pending(saved))
+        # Row 26. A live speculative copy can give way to a normal step.
+        submitted = self.placement_requests.get(saved.assignment.episode)
+        can_give_way = (isinstance(purpose, placement.NormalStep) and submitted is not None
+                        and isinstance(submitted.purpose, placement.SpeculativeCopy))
+        if not (abandoned_start or can_give_way):
+            return False
+        reference = (saved.provider if isinstance(saved.provider, placement.ProviderClaimReference)
+                     else placement.assigned_claim_reference(saved.assignment))
+        identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+        try:
+            paths = claim_state.state_paths(reference.target)
+            # Read the claim without taking the provider lock. The launcher checks it again.
+            claims = [claim for claim in claim_state.read_claims(paths)
+                      if claim_state.claim_identity(claim.record) == identity]
+        except (OSError, ValueError):
+            return False
+        if not claims:
+            if not abandoned_start:
+                return False
+            # An empty file scan cannot prove abandonment while fresh evidence lists the claim.
+            evidence = self._provider_release_evidence(saved, keys)
+            return not (isinstance(evidence, placement.FreshHostEvidence)
+                        and any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)))
+        return all(
+            abandoned_start and mac_test.cleanup_claim_matches(paths, claim, scope)
+            and mac_test.recoverable_kept_claim(claim.record)
+            or can_give_way and mac_test.claim_scope_matches(paths, claim, scope)
+            and mac_test.copy_gives_way(claim.record)
+            for claim in claims)
 
     def _placement_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:
