@@ -4067,6 +4067,41 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(running.get("last_move", {}).get("to_place"), 1)
         self.assertEqual(person_actions.bump_progress(fixture.state_dir).moves[request.episode].to_place, 1)
 
+    def test_bump_counts_a_saved_head_pin_before_a_grant_after_restart(self) -> None:
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        request = fixture.request()
+        request = replace(request, identity=replace(request.identity, unit="demo"),
+                          sidecar=str(fixture.scope(request.owner, members=())))
+        peer = fixture.request(since=fixture.clock.now() + 1)
+        peer = replace(peer, identity=replace(peer.identity, unit="peer"))
+        for waiting in (request, peer):
+            self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.Wait)
+        demo, head = self.bump_row_ids(fixture)
+        self.move_bump_row(fixture, "pin-peer", head, wire.QueueHeadDrop())
+
+        fixture.free(60 * admission_records.GIB)
+        write_pressure_reading(fixture.root / "pressure")
+        with mock.patch.object(fixture.server, "_local_hold_reasons",
+                               return_value={peer.episode: admission_records.NatedevHeld("peer", "fixture hold")}):
+            _ = fixture.run_pass()
+        self.assertEqual(set(fixture.server.reservations), {request.episode})
+        self.assertEqual(self.bump_row_ids(fixture), [head, demo])
+        self.assertFalse(self.bump_move_line(fixture).members[1].movable)
+
+        _ = fixture.scope(request.owner)
+        fixture.clock.advance(1)
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            "bump", person_actions.SetBump(demo, 2), "demo", "user", fixture.clock.now(), "urgent"))
+        fixture.restart()
+        self.assertNotIn(peer.episode, fixture.server.waiters)
+        self.assertEqual(self.bump_row_ids(fixture), [])
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            running, = [row for row in memory_feed.reading()["walk"] if row["pid"] == request.owner.pid]
+        self.assertEqual(running.get("last_move", {}).get("to_place"), 2)
+        self.assertEqual(person_actions.bump_progress(fixture.state_dir).moves[request.episode].to_place, 2)
+
     def bump_fixture(self) -> AdmissionFixture:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
