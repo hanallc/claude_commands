@@ -764,7 +764,7 @@ small .aws-point { cursor: help; }
     <div class="walk-key">
       <span class="key" data-tip="waiting"><span class="sw waiting"></span>Waiting step, memory it needs</span>
       <span class="key" data-tip="progress">Progress: <span class="sw progress building"></span>building, <span class="sw progress testing"></span>testing</span>
-      <span class="key"><span id="bump-key"></span>someone moved the run to the top of the line</span>
+      <span class="key"><span id="bump-key"></span>someone bumped the row</span>
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
@@ -2165,9 +2165,10 @@ function tooltipRows(key, rawData) {
     if (move?.kind !== "bump") return [];
     const place = row.place ?? move.to_place;
     const actor = {kind:"staff", text:move.who, reference:move.who_id};
-    return [field("Bump", `place ${place}`, "title"), {...field("Moved by", move.who), valueParts:[actor]},
+    const placeText = place > 0 ? `place ${place}` : "place not recorded";
+    return [field("Bump", placeText, "title"), {...field("Moved by", move.who), valueParts:[actor]},
       field("From", move.from_place > 0 ? `place ${move.from_place}` : "place not recorded"),
-      field("To", "the top"), field("At", move.at)];
+      field("To", place === 1 ? "the top" : placeText), field("At", move.at)];
   }
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);

@@ -650,7 +650,8 @@ The service retries a failed history write before it applies another change.
 The no-unit display placeholder supplies no unit.
 Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
 Each pass applies bump records in file order before it ranks the waiters.
-An accepted bump removes the selected row's older pin and keeps its row ID.
+An accepted bump removes the selected row's older pin if the row does not move down.
+The service compares the bump time with the last move time for that row.
 The service saves the byte offset, pins, and priority in `admission/state.json`.
 A clear removes the priority. The deleted pin stays deleted.
 A restart resumes at that offset.
@@ -667,10 +668,13 @@ It shows the actor in an orange mark for a moved row and a dash for other rows.
 The mark's tooltip shows the actor, source place, destination, and request time in the user's zone.
 For a waiting row, the destination shows the row's published place.
 For a running row, the destination shows the place the service recorded when it applied the bump.
+If the row is absent during the bump, the service records its place when it next has a published place.
+The mark remains visible if the destination is still unknown.
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
 Ended replies expire under `replay_retention_seconds`. Wait replies remain only on their connection.
+The service keeps the latest move time in the ledger while the row has a pin.
 Each state write also removes an ended placement episode: no current attempt, an owner that is not live, and no request or attempt report newer than `ended_placement_seconds` (600 s).
 It removes the request and every closed attempt of that episode.
 `Wait` carries the decision, readings, need, policy, and `ConfigurationDiagnostic` records from the same pass.
@@ -3002,9 +3006,10 @@ The anchor identifies the row directly ahead or the head of the queue.
 The service applies the usual priority and arrival rules to all saved waits.
 It then places each pinned wait directly after its anchor.
 A move gives the moved row a new anchor and keeps its former successor in place.
-A drag after a bump gives the row a new pin.
-When a bump removes a pin, a follower inherits the removed pin's anchor.
-If the bumped row has no pin, the follower inherits the row's previous neighbor in the full order.
+A drag after a bump gives the row a new pin, even if the bump waits for a pass.
+When a bump removes a pin, its follower can inherit the removed pin's anchor.
+If the bumped row has no pin and moves up, its follower can inherit the row's previous neighbor.
+The service changes the follower's anchor only if the bumped row keeps its place or moves up.
 Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
