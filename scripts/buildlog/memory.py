@@ -371,10 +371,24 @@ def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: S
 
 
 def window_room_line(directory: Path, start: datetime, end: datetime) -> str:
-    """Read the room from the saved pass in this window."""
-    from scripts.build_queue import queue_snapshot
+    """Show the cap and room from the saved pass in this window."""
+    from scripts.build_queue import admission_protocol, admission_records, queue_snapshot
     from scripts.build_queue.queue_evidence import room_text
 
+    try:
+        published = queue_snapshot.read_view_snapshot(directory)
+    except admission_protocol.AdmissionUnavailable:
+        published = None
+    if published is not None and time.time() <= published.fresh_until:
+        explanation = published.reading.explanation
+        if start.timestamp() <= explanation.now < end.timestamp():
+            room = explanation.room
+            if isinstance(room, admission_records.MemoryRoom) and not room.unavailable_runs:
+                from scripts.build_queue.memory_feed import queue_tool_ram
+
+                tools = queue_tool_ram(room, explanation.decided_from, explanation.ordered)
+                return room_text(room, tool_use=tools.bytes)
+            return room_text(room)
     recorded = queue_snapshot.read_queue_snapshot(directory)
     if isinstance(recorded, queue_snapshot.QueueSnapshot) and start.timestamp() <= recorded.written_at < end.timestamp():
         from scripts.lint import memory_admit as gate

@@ -2587,9 +2587,10 @@ Repeated release cannot recreate a slot. A standalone request has no reusable sl
 Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
 
 Build limits takes the cap from the same render of the Builds page.
-The memory report shows room and its inputs from the saved queue pass.
-It shows the full safety and returning swap reserves.
-It omits the cap number.
+The memory report shows the cap and room from the saved queue pass.
+For a fresh view, it uses the same other build tool readings as the Builds page.
+For an older pass, it uses the saved queue and CI readings.
+The cap calculation subtracts the covered safety and returning swap reserves.
 The Builds page shows zero room during a shortfall and records the shortfall in the cap explanation.
 On 2026-11-21, Nate asked to “show the showrunner (in its color)” at 19:13.
 At 19:17 he changed the row start to “only show the unit (and the showrunner in small text under)”.
