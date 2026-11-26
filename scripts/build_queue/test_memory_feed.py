@@ -4047,6 +4047,26 @@ const refresh = createPageRefresh(tick);
             running, = [row for row in memory_feed.reading()["walk"] if row["pid"] == request.owner.pid]
         self.assertEqual(running.get("last_move", {}).get("to_place"), 1)
 
+    def test_bump_keeps_the_published_place_of_a_grant_that_starts(self) -> None:
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        request = fixture.request()
+        request = replace(request, identity=replace(request.identity, unit="demo"),
+                          sidecar=str(fixture.scope(request.owner, members=())))
+        grant, = fixture.server.handle_request(request)
+        self.assertIsInstance(grant, wire.Admitted)
+        demo, = self.bump_row_ids(fixture)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            waiting, = memory_feed.reading()["waiters"]
+        self.assertEqual((waiting["pid"], waiting.get("place")), (request.owner.pid, 1))
+
+        _ = fixture.scope(request.owner)
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo, 1))
+        self.assertEqual(self.bump_row_ids(fixture), [])
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            running, = [row for row in memory_feed.reading()["walk"] if row["pid"] == request.owner.pid]
+        self.assertEqual(running.get("last_move", {}).get("to_place"), 1)
+        self.assertEqual(person_actions.bump_progress(fixture.state_dir).moves[request.episode].to_place, 1)
+
     def bump_fixture(self) -> AdmissionFixture:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
