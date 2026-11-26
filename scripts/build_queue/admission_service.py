@@ -1609,7 +1609,14 @@ class PlacementHold:
     destination: placement.PlacementDestination
     key: placement.HostEvidenceKey
     observed_at: float
-    mac_busy_at: float | None = None
+
+
+@dataclass(frozen=True)
+class MacBusyHold:
+    """A busy reading that holds the same Mac destination."""
+
+    key: placement.HostEvidenceKey
+    observed_at: float
 
 
 @dataclass(frozen=True)
@@ -2235,6 +2242,7 @@ class AdmissionServer:
         self.host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = (
             host_probe if host_probe is not None else self._read_host_evidence)
         self.host_readers: dict[placement.HostEvidenceKey, HostEvidenceReader] = {}
+        self.mac_busy_expedited_at: dict[placement.HostEvidenceKey, float] = {}
         self.host_targets: dict[tuple[str, str], HostEvidenceWorker] = {}
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
@@ -5743,6 +5751,7 @@ done
             reader = self.host_readers.pop(key)
             reader.worker.remove(key)
             _ = self.host_observations.pop(key, None)
+            _ = self.mac_busy_expedited_at.pop(key, None)
         for key in self.host_requests.keys() - self.host_readers.keys():
             if key not in needed or not isinstance(self.host_observations.get(key), placement.FreshHostEvidence):
                 _ = self.host_requests.pop(key, None)
@@ -6184,6 +6193,7 @@ done
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
         held: list[PlacementHold] = []
+        held_mac_busy: dict[placement.PlacementDestination, list[MacBusyHold]] = {}
         taken: list[placement.PlacementDestination] = []
         holds: dict[tuple[str, placement.PlacementDestination], float] = {}
         answers: dict[tuple[str, placement.PlacementDestination], float] = {}
@@ -6196,6 +6206,7 @@ done
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
             waiting_for: list[PlacementHold] = []
+            waiting_for_mac_busy: list[MacBusyHold] = []
             for candidate in choices[owner]:
                 destination = candidate.destination
                 if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
@@ -6209,6 +6220,9 @@ done
                     hold = self._placement_hold(request, candidate, answers)
                     if hold is not None:
                         waiting_for.append(hold)
+                    mac_busy_hold = self._mac_busy_hold(request, candidate)
+                    if mac_busy_hold is not None:
+                        waiting_for_mac_busy.append(mac_busy_hold)
                     continue
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     if candidate.destination in held_copy_destinations:
@@ -6237,11 +6251,14 @@ done
                 else:
                     if any(same_remote_resource(other, destination) for other in taken):
                         continue
-                    if held:
+                    mac_busy_holds = held_mac_busy.get(destination)
+                    if held or mac_busy_holds:
                         key = self.placement_host_keys.get((request.episode, destination))
                         observed_at = (shared_at if shared_at is not None else
                             self.host_evidence(key).observed_at if key is not None else self.clock.now())
-                        if self._held_for_older(destination, observed_at, held, holds, answers):
+                        if self._held_for_older(destination, observed_at, held, holds):
+                            continue
+                        if mac_busy_holds and self._held_for_mac_busy(observed_at, mac_busy_holds):
                             continue
                 mac = destination.provider == "mac"
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -6270,6 +6287,8 @@ done
                     removed.add(owner)
                 break
             else:
+                for mac_busy_hold in waiting_for_mac_busy:
+                    held_mac_busy.setdefault(mac_busy_hold.key.destination, []).append(mac_busy_hold)
                 for hold in waiting_for:
                     held.append(hold)
                     start = self.placement_holds.get((hold.episode, hold.destination))
@@ -6289,69 +6308,84 @@ done
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:
         """Return the hold that keeps a remote destination for a waiting request that can use it now.
 
-        A Mac busy reading holds the destination until its own expiry.
-        Other holds use the next probe to check whether the request can use the destination.
+        The request can use it when its last reading allowed it or said busy, or when it has no reading.
+        A reading that answered an earlier hold starts no new hold: the request cannot use the destination now.
         """
         destination = candidate.destination
         eligibility = candidate.eligibility
-        busy = placement.TemporaryExclusion("busy")
         key = self.placement_host_keys.get((request.episode, destination))
         if (key is None or not isinstance(request.purpose, placement.NormalStep)
                 or destination.provider in ("local", "scaler")
-                or not (isinstance(eligibility, placement.EvidenceNeeded) or eligibility == busy)):
+                or not (isinstance(eligibility, placement.EvidenceNeeded)
+                        or isinstance(eligibility, placement.TemporaryExclusion) and eligibility.reason == "busy")):
             return None
         reader = self.host_readers.get(key)
         if reader is None:
             return None
         latest = reader.latest
         if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
-                and latest.eligibility != busy):
+                and not (isinstance(latest.eligibility, placement.TemporaryExclusion) and latest.eligibility.reason == "busy")):
             return None
-        mac_busy_at = (latest.observed_at if destination.provider == "mac"
-                       and isinstance(latest, placement.FreshHostEvidence) and latest.eligibility == busy else None)
         pair = (request.episode, destination)
         observed_at = self.host_evidence(key).observed_at
         start = self.placement_holds.get(pair)
         answer = observed_at if start is not None and observed_at >= start else self.placement_hold_answers.get(pair)
         if answer is not None:
             answers[pair] = answer
-        if answer == observed_at and mac_busy_at is None:
+        if answer == observed_at:
             return None
-        return PlacementHold(request.episode, destination, key, observed_at, mac_busy_at=mac_busy_at)
+        return PlacementHold(request.episode, destination, key, observed_at)
 
     def _held_for_older(self, destination: placement.PlacementDestination, observed_at: float,
-                        held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float],
-                        answers: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
-        """Keep a destination for an older request while its hold applies.
+                        held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
+        """Keep a destination for an older request whose last reading predates this request's reading.
 
-        A Mac busy reading can hold the same destination even when the younger reading is earlier or equal.
-        The worker gives priority to an older request whose reading predates the younger reading.
+        The older request's key is probed next. The hold ends when that probe answers, or after one probe time.
         """
         now = self.clock.now()
         for hold in held:
-            pair = (hold.episode, hold.destination)
-            mac_busy_at = hold.mac_busy_at if hold.destination == destination else None
-            if not same_remote_resource(hold.destination, destination):
-                continue
-            if mac_busy_at is None and (hold.observed_at >= observed_at or answers.get(pair) == hold.observed_at):
+            if not same_remote_resource(hold.destination, destination) or hold.observed_at >= observed_at:
                 continue
             reader = self.host_readers.get(hold.key)
             if reader is None:
                 continue
-            lifetime = self._waiting_pass_interval() + reader.timeout
-            if mac_busy_at is not None:
-                if now - mac_busy_at > lifetime:
-                    continue
-                if mac_busy_at < observed_at and pair not in holds:
-                    reader.worker.expedite(hold.key)
-                return True
-            start = holds.get(pair)
+            start = holds.get((hold.episode, hold.destination))
             if start is None:
                 start = now
-                holds[pair] = start
+                holds[(hold.episode, hold.destination)] = start
                 reader.worker.expedite(hold.key)
-            if now - start <= lifetime:
+            if now - start <= self._waiting_pass_interval() + reader.timeout:
                 return True
+        return False
+
+    def _mac_busy_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> MacBusyHold | None:
+        """Read a busy result for a waiter that can use this Mac destination."""
+        destination = candidate.destination
+        busy = placement.TemporaryExclusion("busy")
+        if (destination.provider != "mac" or not isinstance(request.purpose, placement.NormalStep)
+                or not (isinstance(candidate.eligibility, placement.EvidenceNeeded) or candidate.eligibility == busy)):
+            return None
+        key = self.placement_host_keys.get((request.episode, destination))
+        reader = self.host_readers.get(key) if key is not None else None
+        if reader is None:
+            return None
+        latest = reader.latest
+        if isinstance(latest, placement.FreshHostEvidence) and latest.eligibility == busy:
+            return MacBusyHold(reader.key, latest.observed_at)
+        return None
+
+    def _held_for_mac_busy(self, observed_at: float, holds: list[MacBusyHold]) -> bool:
+        """Keep the same destination until its busy reading expires."""
+        now = self.clock.now()
+        interval = self._waiting_pass_interval()
+        for hold in holds:
+            reader = self.host_readers.get(hold.key)
+            if reader is None or now - hold.observed_at > interval + reader.timeout:
+                continue
+            if hold.observed_at < observed_at and self.mac_busy_expedited_at.get(hold.key) != hold.observed_at:
+                self.mac_busy_expedited_at[hold.key] = hold.observed_at
+                reader.worker.expedite(hold.key)
+            return True
         return False
 
     def _consume_permission(self, request: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
