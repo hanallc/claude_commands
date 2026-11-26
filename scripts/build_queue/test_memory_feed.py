@@ -3782,12 +3782,13 @@ const refresh = createPageRefresh(tick);
     def bump_row_ids(self, fixture: AdmissionFixture) -> list[str]:
         return [member.row_id for member in self.bump_move_line(fixture).members]
 
-    def pinned_bump_fixture(self) -> tuple[AdmissionFixture, list[wire.AdmitRequest], list[str]]:
+    def pinned_bump_fixture(self, units: tuple[str, str, str, str] = ("alpha", "cables", "beta", "demo")
+                            ) -> tuple[AdmissionFixture, list[wire.AdmitRequest], list[str]]:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
         fixture.hold_starts()
         requests: list[wire.AdmitRequest] = []
-        for index, unit in enumerate(("alpha", "cables", "beta", "demo")):
+        for index, unit in enumerate(units):
             request = fixture.request(since=fixture.clock.now() + index)
             request = replace(request, identity=replace(request.identity, unit=unit))
             requests.append(request)
@@ -3825,12 +3826,28 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(fixture.server.queue_pins, (
             admission_service.QueuePin(alpha, admission_service.QueueRowAnchor(cables)),))
 
-    def test_bump_reanchors_the_follower_of_an_unpinned_row(self) -> None:
+    def test_bump_keeps_the_follower_pin_of_an_unpinned_row(self) -> None:
         fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
         self.apply_bump_action(fixture, "bump", person_actions.SetBump(cables), unit="cables")
-        self.assertEqual(self.bump_row_ids(fixture), [cables, alpha, demo, beta])
+        self.assertEqual(self.bump_row_ids(fixture), [cables, demo, alpha, beta])
         self.assertEqual(fixture.server.queue_pins, (
-            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(alpha)),))
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(cables)),))
+
+    def test_bump_uses_the_ranked_place_behind_older_steps_of_the_same_unit(self) -> None:
+        fixture, requests, (alpha, first, second, demo) = self.pinned_bump_fixture(("alpha", "demo", "demo", "demo"))
+        self.move_bump_row(fixture, "pin-demo-second", demo, wire.QueueDrop(alpha, "after"))
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, demo, first, second])
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo))
+        self.assertEqual(self.bump_row_ids(fixture), [first, second, demo, alpha])
+        self.assertEqual(fixture.server.queue_pins, ())
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            waiting = memory_feed.reading()["waiters"]
+        bumped, = [row for row in waiting if row["pid"] == requests[-1].owner.pid]
+        move = bumped.get("last_move")
+        assert move is not None
+        self.assertEqual(bumped.get("place"), 3)
+        self.assertEqual((move["from_place"], move["to_place"]), (2, 3))
+        self.assertEqual(person_actions.bump_progress(fixture.state_dir).moves[requests[-1].episode].to_place, 3)
 
     def test_clear_does_not_restore_a_pin_removed_by_bump(self) -> None:
         fixture, _, row_ids = self.pinned_bump_fixture()
@@ -3904,6 +3921,30 @@ const refresh = createPageRefresh(tick);
             fixture.server.persist()
         fixture.restart()
         self.assertEqual(person_actions.bump_status(fixture.state_dir), ())
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(beta)),))
+
+    def test_expired_move_retry_keeps_the_newer_pin_time(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            "bump", person_actions.SetBump(demo), "demo", "user", fixture.clock.now(), "urgent"))
+        fixture.clock.advance(1)
+        request = wire.QueueMoveRequest("later-drag", demo, self.bump_move_line(fixture).revision,
+                                        wire.QueueDrop(beta, "after"))
+        reply, = fixture.server.handle_request(request)
+        self.assertIsInstance(reply, wire.QueueMoved)
+        config = fixture.server.last_usable_configuration
+        assert isinstance(config, admission_records.MemoryConfig)
+        fixture.clock.advance(config.replay_retention_seconds + 1)
+        with fixture.loop_turn():
+            fixture.server.persist()
+        key = "queue-move:later-drag"
+        saved = fixture.server.ledger[key]
+        reply, = fixture.server.handle_request(request)
+        self.assertIsInstance(reply, wire.QueueMoveConflict)
+        self.assertIs(fixture.server.ledger[key], saved)
+        _ = fixture.run_pass()
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, cables, beta, demo])
         self.assertEqual(fixture.server.queue_pins, (
             admission_service.QueuePin(demo, admission_service.QueueRowAnchor(beta)),))
 
