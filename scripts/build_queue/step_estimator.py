@@ -664,8 +664,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
                 repository_peaks.setdefault(sample_step, []).append(peak)
             if (sample_step in ("check", "build")
                     and (step != "nextest" or not workspace_requested)
-                    and (sample_package == package
-                         or (not sample_package and package == repository.name))):
+                    and sample_package == package):
                 compile_peaks.append(peak)
             if (sample_step != step or selection.scope != "filtered"
                     or sample_package != package
@@ -707,8 +706,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
                         repository_index.setdefault(sample_step, []).append(value)
                     if sample_step in ("check", "build"):
                         if ((step != "nextest" or not workspace_requested)
-                                and (sample_package == package
-                                     or (not sample_package and package == repository.name))):
+                                and sample_package == package):
                             compile_index.append(int(value))
                     elif (sample_package == package and selection.scope == "filtered"
                           and (width is None or test_threads(arguments) == width)):

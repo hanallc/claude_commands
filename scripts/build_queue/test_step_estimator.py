@@ -38,9 +38,10 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         with (self.root / "admission/anon_peaks.jsonl").open("a", encoding="utf-8") as output:
             _ = output.write(json.dumps({
                 "host": self.host, "repo": self.repository.name, "repo_identity": self.repository.key,
-                "step": step, "package": package, "test_scope": "filtered" if filtered else "full",
+                "step": step, "test_scope": "filtered" if filtered else "full",
                 "filters": ["one_test"] if filtered else [], "anon_peak_bytes": int(gib * GIB),
                 "ended_at": self.earlier, "call_id": call_id,
+                **({"package": package} if package else {}),
             }) + "\n")
 
     def index_sample(self, step: str, gib: int, arguments: list[str], repo: str,
@@ -127,6 +128,13 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.sample("nextest", 0.5)
         with self.subTest(source="anonymous"):
             self.assertEqual(self.estimate("new"), expected)
+
+    def test_anonymous_workspace_build_does_not_supply_a_package_estimate(self) -> None:
+        self.sample("nextest", 14)
+        self.sample("build", 0.5, call_id="workspace-build")
+        self.index_sample("build", 1, ["cargo", "build", "--workspace"],
+                          self.repository.name, self.repository.key, call_id="workspace-build")
+        self.assertEqual(self.estimate(self.repository.name), ExpectedPeak(14 * GIB, "measured", 1))
 
 
 class GitIdentityCacheTests(unittest.TestCase):

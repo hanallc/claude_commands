@@ -2919,6 +2919,7 @@ Indexed peaks use `ANON_SHARE`.
 If no package estimate applies, filtered nextest uses the highest of the workspace's check, build, and nextest estimates.
 The fallback uses samples without a package selection or with a recorded `--workspace` argument.
 For filtered nextest, a compile sample with a known `--workspace` argument supplies only workspace history.
+Compile samples without a package also supply only workspace history for filtered nextest.
 The index matches the exact repository key across checkout names.
 An index row without a key must match the legacy checkout name.
 The repository fallback ranks each step separately and uses indexed peaks when that step has no anonymous peaks.
