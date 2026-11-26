@@ -3774,6 +3774,124 @@ const refresh = createPageRefresh(tick);
                         self.assertTrue(row["name"].strip())
                         self.assertNotIn(row["name"], {"run", "Build step", "Between steps", "Unknown program"})
 
+    def bump_move_line(self, fixture: AdmissionFixture) -> admission_records.QueueMoveLine:
+        line = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.move_line
+        assert isinstance(line, admission_records.QueueMoveLine)
+        return line
+
+    def bump_row_ids(self, fixture: AdmissionFixture) -> list[str]:
+        return [member.row_id for member in self.bump_move_line(fixture).members]
+
+    def pinned_bump_fixture(self) -> tuple[AdmissionFixture, list[wire.AdmitRequest], list[str]]:
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        requests: list[wire.AdmitRequest] = []
+        for index, unit in enumerate(("alpha", "cables", "beta", "demo")):
+            request = fixture.request(since=fixture.clock.now() + index)
+            request = replace(request, identity=replace(request.identity, unit=unit))
+            requests.append(request)
+            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+        row_ids = self.bump_row_ids(fixture)
+        _, cables, _, demo = row_ids
+        self.move_bump_row(fixture, "pin-demo", demo, wire.QueueDrop(cables, "after"))
+        return fixture, requests, row_ids
+
+    def move_bump_row(self, fixture: AdmissionFixture, key: str, row_id: str,
+                      drop: wire.QueueHeadDrop | wire.QueueDrop) -> None:
+        reply, = fixture.server.handle_request(wire.QueueMoveRequest(key, row_id, self.bump_move_line(fixture).revision, drop))
+        self.assertIsInstance(reply, wire.QueueMoved)
+
+    def apply_bump_action(self, fixture: AdmissionFixture, key: str, action: person_actions.SetBump | person_actions.ClearBump,
+                          unit: str = "demo") -> None:
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            key, action, unit, "user", fixture.clock.now(), "urgent"))
+        _ = fixture.run_pass()
+
+    def test_bump_removes_the_selected_rows_pin(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, cables, demo, beta])
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo))
+        self.assertEqual(self.bump_row_ids(fixture), [demo, alpha, cables, beta])
+        self.assertEqual(fixture.server.queue_pins, ())
+
+    def test_bump_keeps_the_former_follower_at_its_anchor(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.move_bump_row(fixture, "pin-alpha", alpha, wire.QueueDrop(demo, "after"))
+        self.assertEqual(self.bump_row_ids(fixture), [cables, demo, alpha, beta])
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo))
+        self.assertEqual(self.bump_row_ids(fixture), [demo, cables, alpha, beta])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(alpha, admission_service.QueueRowAnchor(cables)),))
+
+    def test_bump_reanchors_the_follower_of_an_unpinned_row(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(cables), unit="cables")
+        self.assertEqual(self.bump_row_ids(fixture), [cables, alpha, demo, beta])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(alpha)),))
+
+    def test_clear_does_not_restore_a_pin_removed_by_bump(self) -> None:
+        fixture, _, row_ids = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(row_ids[-1]))
+        self.apply_bump_action(fixture, "clear", person_actions.ClearBump())
+        self.assertEqual(self.bump_row_ids(fixture), row_ids)
+
+    def test_restart_keeps_a_pin_removed_by_bump(self) -> None:
+        fixture, requests, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo))
+        fixture.restart()
+        for request in requests:
+            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+        _ = fixture.run_pass()
+        self.assertEqual(self.bump_row_ids(fixture), [demo, alpha, cables, beta])
+        self.assertEqual(fixture.server.queue_pins, ())
+
+    def test_refused_bump_keeps_the_pin(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo), unit="wrong-unit")
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, cables, demo, beta])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(cables)),))
+        self.assertEqual(person_actions.bump_status(fixture.state_dir), (
+            person_actions.BumpNotApplied("wrong-unit", "the step no longer belongs to this unit"),))
+
+    def test_later_drag_moves_a_bumped_row(self) -> None:
+        fixture, requests, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo))
+        self.move_bump_row(fixture, "pin-demo-again", demo, wire.QueueDrop(beta, "after"))
+        _ = fixture.run_pass()
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, cables, beta, demo])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(beta)),))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            waiting = memory_feed.reading()["waiters"]
+        bumped, = [row for row in waiting if row["pid"] == requests[-1].owner.pid]
+        move = bumped.get("last_move")
+        assert move is not None
+        self.assertEqual(move["to_place"], bumped.get("place"))
+
+    def test_new_bump_removes_the_pin_of_an_already_prioritized_row(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "first-bump", person_actions.SetBump(demo))
+        self.move_bump_row(fixture, "pin-demo-again", demo, wire.QueueDrop(beta, "after"))
+        self.apply_bump_action(fixture, "second-bump", person_actions.SetBump(demo))
+        self.assertEqual(self.bump_row_ids(fixture), [demo, alpha, cables, beta])
+        self.assertEqual(fixture.server.queue_pins, ())
+
+    def test_applied_bump_reports_its_published_place_behind_a_head_pin(self) -> None:
+        fixture, requests, (_, cables, _, demo) = self.pinned_bump_fixture()
+        self.move_bump_row(fixture, "pin-head", cables, wire.QueueHeadDrop())
+        self.apply_bump_action(fixture, "bump", person_actions.SetBump(demo, 3))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            waiting = memory_feed.reading()["waiters"]
+        bumped, = [row for row in waiting if row["pid"] == requests[-1].owner.pid]
+        move = bumped.get("last_move")
+        assert move is not None
+        self.assertEqual(move["to_place"], bumped.get("place"))
+        self.assertEqual((move["from_place"], move["to_place"]), (3, 2))
+        self.assertEqual(person_actions.bump_progress(fixture.state_dir).moves[requests[-1].episode].to_place, 2)
+
     def bump_fixture(self) -> AdmissionFixture:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
