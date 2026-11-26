@@ -1273,9 +1273,12 @@ The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.
 The alert shows the command, process, and parent program names.
+The alert shows `Given: not resolved.` in place of a caller ID or name.
 A named admission clears alerts sent before the admission for that repository and folder.
 The service saves pending alerts and clears in the lifecycle outbox.
 The service resumes that work after a reload.
+The sender processes entries in order for each repository and folder.
+A failed entry leaves other folders eligible.
 The shared name check rejects blank text, dashes, raw IDs, text with `$`, and the fallback label.
 A staff unit uses its own name for priority. A worker uses its parent unit.
 A showrunner keeps its caller name and has an empty unit.

@@ -7219,6 +7219,7 @@ class ServiceTests(unittest.TestCase):
                   mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear)):
                 self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
                 self.assertTrue(delivered.wait(3))
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 fixture.clock.advance(5)
                 _ = only_admitted(fixture.server.handle_request(runner))
                 self.assertTrue(cleared.wait(3))
@@ -7281,6 +7282,10 @@ class ServiceTests(unittest.TestCase):
                     release.set()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 send.assert_called_once()
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 fixture.clock.advance(5)
                 request = fixture.request(need=GIB)
                 refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
@@ -7337,6 +7342,108 @@ class ServiceTests(unittest.TestCase):
                 self.assertIn("Command: cargo.", message)
                 self.assertIn(f"Repository: fixture. Folder: {fixture.root}.", message)
                 self.assertNotIn(value, message)
+
+    def test_source_refusal_alert_omits_exported_session_ids(self) -> None:
+        for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+            with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                value = "fixture-private-session-id"
+                environment = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
+                               "BUILDLOG_OWNER_STAFF_ID": "", "CLAUDE_SESSION_NAME": ""}
+                environment[key] = value
+                request = fixture.request(need=GIB)
+                with mock.patch.dict(os.environ, environment):
+                    identity = client.step_identity(request.identity.step, request.cwd)
+                self.assertEqual(identity.session_id, value)
+                self.assertIsInstance(fixture.connect(replace(request, identity=identity)).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertNotIn(value, message)
+                self.assertIn("\nGiven: not resolved.\n", message)
+
+    def test_reload_omits_the_given_value_in_an_older_saved_alert(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(need=GIB)
+            source = service.source_location(request)
+            value = "fixture-private-session-id"
+            alert = service.SourceAlert(source.alert_key(value, request.argv[0]),
+                f"Build queue refused a run with no named source.\nGiven: session id {value!r} (resolves to nothing).\n"
+                + f"Repository: {source.repository}. Folder: {source.folder}.\n")
+            saved = service.read_state(fixture.state_dir)
+            saved = replace(saved, lifecycle_outbox=(alert,))
+            _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                fixture.restart()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertNotIn(value, message)
+                self.assertIn("\nGiven: not resolved.\n", message)
+                self.assertNotIn(value, fixture.state_text())
+
+    def test_refusal_after_a_failed_clear_sends_when_the_clear_recovers(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+            clear_ready = threading.Event()
+            clear_prefix = outage_alerts.clear_prefix
+
+            def clear(prefix: str, at: float, *, delivered_only: bool) -> int:
+                if not clear_ready.is_set():
+                    raise OSError("fixture clear failed")
+                return clear_prefix(prefix, at, delivered_only=delivered_only)
+
+            def refuse() -> None:
+                request = fixture.request(need=GIB)
+                request = replace(request, identity=replace(request.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with (mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear) as clear_calls,
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                refuse()
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertGreaterEqual(clear_calls.call_count, 1)
+                refuse()
+                send.assert_called_once()
+
+                clear_ready.set()
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+
+    def test_failed_refusal_and_its_clear_do_not_block_another_folder(self) -> None:
+        with AdmissionFixture() as fixture:
+            other = fixture.root / "other checkout"
+            other.mkdir()
+            sent: list[str] = []
+
+            def send(recipient: str, message: str) -> bool:
+                self.assertEqual(recipient, "bob")
+                sent.append(message)
+                return f"Folder: {other}.\n" in message
+
+            def refuse(folder: Path) -> None:
+                request = fixture.request(need=GIB)
+                request = replace(request, cwd=str(folder),
+                    identity=replace(request.identity, name="", session_id="", folder=str(folder)))
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                refuse(fixture.root)
+                self.assertTrue(any(f"Folder: {fixture.root}.\n" in message for message in sent))
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                refuse(other)
+                self.assertEqual(sum(f"Folder: {other}.\n" in message for message in sent), 1)
 
     def test_pending_source_clear_does_not_replay_as_a_client_reply(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7408,6 +7515,8 @@ class ServiceTests(unittest.TestCase):
                     fixture.clock.advance(5)
                     refuse()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    fixture.server.persist()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.assertEqual(send.call_count, 2)
                 finally:
                     release.set()
@@ -7444,7 +7553,8 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(len(messages), 3)
                 for (given, program), (recipient, message) in zip(causes, messages, strict=True):
                     self.assertEqual(recipient, "bob")
-                    self.assertIn(f"Given: session id '{given}' (resolves to nothing).", message)
+                    self.assertIn("\nGiven: not resolved.\n", message)
+                    self.assertNotIn(given, message)
                     self.assertIn(f"Command: {program}.", message)
                     self.assertIn(f"Repository: fixture. Folder: {fixture.root}.", message)
                 refuse(replace(fixture.request(need=GIB), argv=("cargo", "check")), "missing-session")
@@ -7452,6 +7562,7 @@ class ServiceTests(unittest.TestCase):
 
                 fixture.clock.advance(5)
                 _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 refuse_causes()
                 self.assertEqual(len(messages), 6)
 

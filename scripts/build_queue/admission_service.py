@@ -449,12 +449,12 @@ def start_source_refusal_alert(alert: SourceAlert) -> None:
         print(f"memory admission: cannot start source refusal alert: {error}", file=sys.stderr)
 
 
-def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str, given: str,
+def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
                            command: str, process: str, parent: str) -> str:
     at = datetime.fromtimestamp(observed_at, ZoneInfo("America/Los_Angeles")).strftime("%H:%M %Z")
     return ("Build queue refused a run with no named source.\n"
             f"Time: {at}. Machine: {machine}.\n"
-            f"Given: {given or 'no session id, staff id or name'} (resolves to nothing).\n"
+            "Given: not resolved.\n"
             f"Repository: {source.repository}. Folder: {source.folder}.\n"
             f"Command: {command}.\nProcess: {process}. Parent: {parent}.\n"
             "Later refusals of this cause send no message until a run from this folder starts with a named source.")
@@ -2579,7 +2579,10 @@ class AdmissionServer:
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
-                if isinstance(pending, (SourceAlert, SourceAlertClear)):
+                if isinstance(pending, SourceAlert):
+                    message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
+                    self.source_alert_jobs[replace(pending, message=message)] = None
+                elif isinstance(pending, SourceAlertClear):
                     self.source_alert_jobs[pending] = None
                 else:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
@@ -2760,20 +2763,22 @@ class AdmissionServer:
         self._drain_lifecycle()
 
     def _submit_source_alert_jobs(self) -> None:
-        waiting_on_delivery = False
+        folders: set[str] = set()
         for pending, job in self.source_alert_jobs.items():
+            prefix = pending.key.rpartition(":")[0] + ":" if isinstance(pending, SourceAlert) else pending.prefix
+            if prefix in folders:
+                continue
+            folders.add(prefix)
+            # Persist this entry's completion before starting the next entry for the folder.
+            if job is not None:
+                continue
             if isinstance(pending, SourceAlert):
-                waiting_on_delivery = True
                 action = partial(deliver_source_refusal, pending, now=self.clock.now)
             else:
-                # Save completion before a clear removes the delivery record.
-                if waiting_on_delivery:
-                    break
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            if job is None:
-                job = self.alerts.submit(action)
-                self.source_alert_jobs[pending] = job
-                job.add_done_callback(self._wake_for_source_alert)
+            job = self.alerts.submit(action)
+            self.source_alert_jobs[pending] = job
+            job.add_done_callback(self._wake_for_source_alert)
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
@@ -7446,14 +7451,13 @@ done
         command = (request.argv if isinstance(request, wire.AdmitRequest)
                    else request.constraints.command if isinstance(request, wire.PlacementRequest)
                    else (request.profile.step,))
-        given_in_request = f"session id {supplied.session_id!r}" if supplied.session_id else ""
         alert = SourceAlert(source.alert_key(value, command[0] if command else ""),
-                            self._source_refusal_message(request, source, given_in_request, source_command_text(command)))
+                            self._source_refusal_message(request, source, source_command_text(command)))
         _ = self.source_alert_jobs.setdefault(alert, None)
         return wire.Refused(reason)
 
     def _source_refusal_message(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
-                                source: SourceLocation, given: str, command: str) -> str:
+                                source: SourceLocation, command: str) -> str:
         owner = request.owner
         machine = owner.host if isinstance(owner, placement.SubmittingOwner) else self.host
         process, parent = f"{owner.pid} unavailable", "unavailable"
@@ -7462,7 +7466,7 @@ done
             if isinstance(reading, gate.ProcessIdentity) and reading.start == owner.start_time:
                 process = source_process_text(self.proc.path, owner.pid)
                 parent = source_process_text(self.proc.path, reading.parent)
-        return source_refusal_message(source, observed_at=self.clock.now(), machine=machine, given=given,
+        return source_refusal_message(source, observed_at=self.clock.now(), machine=machine,
                                       command=command, process=process, parent=parent)
 
     def _stage_source_refusal_clear(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
