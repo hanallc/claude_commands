@@ -15,6 +15,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+import hashlib
 import io
 import json
 import math
@@ -7305,6 +7306,100 @@ class ServiceTests(unittest.TestCase):
                     self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.assertEqual(send.call_count, 2)
+
+    def test_named_grant_clears_a_saved_refusal_after_a_failed_repository_lookup(self) -> None:
+        for delivered_before_restart, saved_clear in ((False, False), (True, False), (True, True)):
+            with (self.subTest(delivered_before_restart=delivered_before_restart, saved_clear=saved_clear),
+                  AdmissionFixture() as fixture):
+                fixture.clock.epoch = time.time()
+                checkout = fixture.root / "checkout"
+                checkout.mkdir()
+                origin = "https://example.test/team/fixture"
+                _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+                _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin], check=True)
+                source = service.SourceLocation(store.UNKNOWN_IDENTITY, str(checkout))
+                location = hashlib.sha256(json.dumps((source.repository, source.folder)).encode()).hexdigest()
+                cause = hashlib.sha256(json.dumps(("", "cargo")).encode()).hexdigest()
+                old_key = f"source-refused:{location}:{cause}"
+                alert = service.SourceAlert(old_key, service.source_refusal_message(source,
+                    observed_at=fixture.clock.now(), machine="fixture", command="cargo", process="cargo",
+                    parent="unavailable"))
+                if delivered_before_restart:
+                    claim = outage_alerts.claim(old_key)
+                    assert isinstance(claim, outage_alerts.AlertClaim)
+                    outage_alerts.delivered(claim, sent_at=fixture.clock.now())
+                if saved_clear:
+                    fixture.clock.advance(5)
+                outbox = (service.SourceAlertClear(alert.prefix, fixture.clock.now()), alert) if saved_clear else (alert,)
+                saved = replace(service.read_state(fixture.state_dir), lifecycle_outbox=outbox)
+                _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+                admission_thread = threading.current_thread()
+
+                def repo_name(folder: str) -> str:
+                    self.assertIsNot(threading.current_thread(), admission_thread)
+                    self.assertEqual(folder, str(checkout))
+                    return "fixture"
+
+                with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                      mock.patch.object(repository, "repo_name", side_effect=repo_name) as name_lookup):
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    if saved_clear:
+                        for _ in range(2):
+                            fixture.server.persist()
+                            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    previous_sends = 0 if delivered_before_restart and not saved_clear else 1
+                    self.assertEqual(send.call_count, previous_sends)
+                    self.assertEqual(name_lookup.call_count, previous_sends)
+                    fixture.clock.advance(5)
+                    launch = fixture.launch(need=GIB)
+                    launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(checkout)),
+                        profile=records.ProgramProfile("gate", str(checkout), str(checkout),
+                            records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+                    self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertIsInstance(outage_alerts.claim(old_key), outage_alerts.AlertClaim)
+                    refusal = fixture.request(need=GIB)
+                    refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                        repository=records.RepositoryIdentity(origin, "fixture")),
+                        identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, previous_sends + 1)
+
+    def test_named_grant_clears_the_alert_when_a_folder_changes_repository(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            checkout = fixture.root / "checkout"
+            checkout.mkdir()
+            _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+
+            def use_repository(request: wire.AdmitRequest, name: str) -> wire.AdmitRequest:
+                origin = f"https://example.test/team/{name}"
+                _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin], check=True)
+                return replace(request, cwd=str(checkout), profile=replace(request.profile,
+                    repository=records.RepositoryIdentity(origin, name)),
+                    identity=replace(request.identity, folder=str(checkout)))
+
+            request = use_repository(fixture.request(need=GIB), "first-repository")
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                  mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
+                self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                named = use_repository(fixture.request(need=GIB), "second-repository")
+                _ = only_admitted(fixture.server.handle_request(named))
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                clear.assert_called_once_with(service.source_location(refusal).alert_prefix,
+                                              fixture.clock.now(), delivered_only=True)
+                next_refusal = replace(named, episode=named.episode + "-unnamed", owner=refusal.owner,
+                    identity=replace(named.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.server.handle_request(next_refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+                message = cast(str, send.call_args.args[1])
+                self.assertIn(f"Repository: second-repository. Folder: {checkout}.\n", message)
 
     def test_source_refusal_alert_omits_command_and_process_credentials(self) -> None:
         with AdmissionFixture(private=True) as fixture:

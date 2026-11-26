@@ -94,17 +94,28 @@ def _owner_alive(pid: int) -> bool:
         return True
 
 
-def claim(session_id: str) -> AlertClaim | AlertInFlight | AlertDelivered:
+def claim(session_id: str, *, previous_id: str = "") -> AlertClaim | AlertInFlight | AlertDelivered:
+    """Claim delivery or transfer a delivery record from its previous key."""
     with _locked_entries() as entries:
-        existing = entries.get(session_id)
-        if existing is not None:
+        keys = (session_id, previous_id) if previous_id and previous_id != session_id else (session_id,)
+        for key in keys:
+            existing = entries.get(key)
+            if existing is None:
+                continue
             if existing["state"] == "delivered":
+                if key != session_id:
+                    entries[session_id] = entries.pop(key)
+                elif (len(keys) == 2 and (previous := entries.get(previous_id)) is not None
+                      and previous["state"] == "delivered"):
+                    del entries[previous_id]
                 return AlertDelivered()
             # Entries from before owner leases have no active owner.
             if (time.time() - existing.get("at", 0) < conf.read("accounts").whole("outage_claim_lease_seconds")
                     and _owner_alive(existing.get("pid", 0))):
                 print(f"already claimed by {existing["token"]}")
                 return AlertInFlight()
+        if len(keys) == 2:
+            _ = entries.pop(previous_id, None)
         token = uuid.uuid4().hex
         entries[session_id] = AlertLedgerEntry(state="claimed", token=token, pid=os.getpid(), at=time.time())
         return AlertClaim(session_id, token)

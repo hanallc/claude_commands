@@ -1268,19 +1268,20 @@ The service refuses new admissions and placements that resolve to this fallback.
 A terminal, CI runner, named timer, or named session can still submit work.
 A showrunner needs no unit.
 The service sends bob one alert per cause through the outage alert ledger.
-The first hash uses the repository key and the resolved absolute working folder.
-The service uses the cached gate lookup or the repository from the request if the lookup has not run.
-The service uses `unknown` if the cached lookup failed before the first alert key selection.
-The cache keeps the first alert key for the folder. Alert handling starts no Git lookup.
+The first hash uses only the resolved absolute working folder.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.
 The alert shows the command, process, and parent program names.
+The alert shows the repository and folder. The sender reads the repository name if the request does not give it.
 The alert shows `Given: not resolved.` in place of a caller ID or name.
-A named admission clears alerts sent before the admission for that repository and folder.
+A named admission clears alerts sent before the admission for that folder, even if the repository changes.
 The service saves pending alerts and clears in the lifecycle outbox.
 The service resumes that work after a reload.
-The sender processes entries in order for each repository and folder.
+The service uses the folder in an older saved refusal to match it to a clear.
+The sender transfers its delivery record to the folder key.
+An older delivery record with only a hash needs its saved refusal to recover the folder.
+The sender processes entries in order for each folder.
 A refusal after a clear keeps its own entry, even if it matches an earlier refusal.
 A failed entry leaves other folders eligible.
 The shared name check rejects blank text, dashes, raw IDs, text with `$`, and the fallback label.

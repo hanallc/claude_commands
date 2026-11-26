@@ -328,6 +328,11 @@ class SourceAlertClear:
 class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
     future: Future[bool] | None = None
+    folder_prefix: str = ""
+
+    @property
+    def prefix(self) -> str:
+        return self.folder_prefix or self.entry.prefix
 
 
 def send_admission_alert(recipient: str, message: str) -> bool:
@@ -365,13 +370,18 @@ def deliver_reading_alert(claimed: outage_alerts.AlertClaim, hold: UnreadableRea
             outage_alerts.release(claimed)
 
 
-def deliver_source_refusal(alert: SourceAlert, *, now: Callable[[], float] = time.time) -> bool:
+def deliver_source_refusal(alert: SourceAlert, *, folder_prefix: str = "",
+                           now: Callable[[], float] = time.time) -> bool:
     """Claim and send the source alert."""
     try:
-        claimed = outage_alerts.claim(alert.key)
+        if folder_prefix:
+            key = folder_prefix + alert.key.rpartition(":")[2]
+            claimed = outage_alerts.claim(key, previous_id=alert.key)
+        else:
+            claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
             try:
-                if not send_admission_alert("bob", alert.message):
+                if not send_admission_alert("bob", source_refusal_delivery_message(alert.message)):
                     return False
                 outage_alerts.delivered(claimed, sent_at=now())
                 return True
@@ -442,12 +452,53 @@ class SourceLocation:
 
     @property
     def alert_prefix(self) -> str:
-        location = json.dumps((self.repository, os.path.normpath(self.folder) if self.folder else ""))
-        return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
+        return source_alert_prefix(self.folder)
 
     def alert_key(self, given: str, program: str) -> str:
         cause = json.dumps((given, program))
         return self.alert_prefix + hashlib.sha256(cause.encode()).hexdigest()
+
+
+def source_alert_prefix(folder: str) -> str:
+    location = json.dumps(os.path.normpath(folder) if folder else "")
+    return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
+
+
+def source_alert_location_line(message: str) -> re.Match[str] | None:
+    return re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
+
+
+def legacy_source_folder_prefix(alert: SourceAlert) -> str:
+    """Recover the folder only if the saved text matches the old key."""
+    match = source_alert_location_line(alert.message)
+    if match is None:
+        return ""
+    name, folder = match[1], match[2]
+    location = json.dumps((name, os.path.normpath(folder) if folder else ""))
+    if alert.prefix != "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":":
+        return ""
+    return source_alert_prefix(folder)
+
+
+def restore_source_alert_jobs(entries: list[SourceAlert | SourceAlertClear]) -> list[SourceAlertJob]:
+    aliases: dict[str, str] = {}
+    for entry in entries:
+        if isinstance(entry, SourceAlert) and (prefix := legacy_source_folder_prefix(entry)):
+            aliases[entry.prefix] = prefix
+    jobs: list[SourceAlertJob] = []
+    for index, entry in enumerate(entries):
+        prefix = aliases.get(entry.prefix, "")
+        if isinstance(entry, SourceAlert):
+            message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", entry.message, count=1)
+            jobs.append(SourceAlertJob(replace(entry, message=message), folder_prefix=prefix))
+        else:
+            jobs.append(SourceAlertJob(entry, folder_prefix=prefix))
+            if prefix:
+                # Keep both clears in order across another restart.
+                clear = replace(entry, prefix=prefix)
+                if index + 1 == len(entries) or entries[index + 1] != clear:
+                    jobs.append(SourceAlertJob(clear))
+    return jobs
 
 
 def start_source_refusal_alert(alert: SourceAlert) -> None:
@@ -470,21 +521,39 @@ def source_refusal_message(source: SourceLocation, *, observed_at: float, machin
             "Later refusals of this cause send no message until a run from this folder starts with a named source.")
 
 
+def source_refusal_delivery_message(message: str) -> str:
+    """Fill a missing repository name on the alert sender."""
+    match = source_alert_location_line(message)
+    if match is None:
+        return message
+    name, folder = match[1], match[2]
+    if name and name != store.UNKNOWN_IDENTITY and not Path(name).is_absolute():
+        return message
+    if folder:
+        try:
+            name = repository.repo_name(folder) or store.UNKNOWN_IDENTITY
+        except (OSError, RuntimeError, ValueError):
+            name = store.UNKNOWN_IDENTITY
+    return message[:match.start(1)] + (name or store.UNKNOWN_IDENTITY) + message[match.end(1):]
+
+
 def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> SourceLocation:
     profile = request.profile
     identity = profile.repository
-    repo = identity.key if isinstance(identity, records.RepositoryIdentity) else profile.repo
-    folder = request.identity.folder or profile.worktree
+    repo = (identity.name or profile.repo or identity.key
+            if isinstance(identity, records.RepositoryIdentity) else profile.repo)
+    if isinstance(request, wire.PlacementRequest):
+        repo = repo or request.constraints.repository
+    return SourceLocation(repo, source_folder(request))
+
+
+def source_folder(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> str:
+    folder = request.identity.folder or request.profile.worktree
     if isinstance(request, wire.AdmitRequest):
         folder = request.cwd or folder
-    elif isinstance(request, wire.PlacementRequest):
-        repo = repo or request.constraints.repository
-        if isinstance(request.local, wire.LocalAdmissionContext):
-            folder = request.local.cwd or folder
-    if folder:
-        folder = resolved_source_folder(folder)
-        repo = gate_worktree_repository(folder).alert_repository_key(repo)
-    return SourceLocation(repo, folder)
+    elif isinstance(request, wire.PlacementRequest) and isinstance(request.local, wire.LocalAdmissionContext):
+        folder = request.local.cwd or folder
+    return resolved_source_folder(folder) if folder else ""
 
 
 def resolved_source_folder(folder: str) -> str:
@@ -856,37 +925,16 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
     return row
 
 
-@dataclass
-class GateWorktreeRepository:
-    worktree: str
-    identity: records.Repository | None = None
-    source_repository_key: str | None = None
-
-    def alert_repository_key(self, supplied_key: str) -> str:
-        """Keep one repository key for alerts without starting a Git lookup."""
-        if self.source_repository_key is None:
-            if isinstance(self.identity, records.RepositoryIdentity):
-                self.source_repository_key = self.identity.key
-            elif isinstance(self.identity, records.UnknownRepository):
-                self.source_repository_key = store.UNKNOWN_IDENTITY
-            else:
-                self.source_repository_key = supplied_key
-        return self.source_repository_key
-
-
 @cache
-def gate_worktree_repository(worktree: str) -> GateWorktreeRepository:
-    return GateWorktreeRepository(worktree)
-
-
-def read_gate_worktree_repository(worktree: str) -> records.Repository:
-    """Read the Git repository key and name for this gate worktree."""
+def gate_worktree_repository_name(worktree: str) -> str | records.UnknownRepository:
+    """Read the Git repository name for this gate worktree."""
     try:
         key = repository.repository_key(worktree)
         if key == store.UNKNOWN_IDENTITY or key.startswith(repository.MANIFEST_IDENTITY_PREFIX):
             return records.UnknownRepository()
-        name = repository.repo_name(worktree) if key.startswith("git-root:") else key.rsplit("/", 1)[-1]
-        return records.RepositoryIdentity(key, name or "")
+        if key.startswith("git-root:"):
+            return repository.repo_name(worktree) or records.UnknownRepository()
+        return key.rsplit("/", 1)[-1] or records.UnknownRepository()
     except (OSError, ValueError):
         return records.UnknownRepository()
 
@@ -894,12 +942,9 @@ def read_gate_worktree_repository(worktree: str) -> records.Repository:
 def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
     """Resolve the Git repository for a gate with a legacy program profile."""
     if step in records.REPOSITORY_GATE_STEPS and Path(repository_name).is_absolute() and Path(worktree).is_absolute():
-        folder = resolved_source_folder(worktree)
-        cached = gate_worktree_repository(folder)
-        if cached.identity is None:
-            cached.identity = read_gate_worktree_repository(cached.worktree)
-        if isinstance(cached.identity, records.RepositoryIdentity) and cached.identity.name:
-            return cached.identity.name
+        name = gate_worktree_repository_name(resolved_source_folder(worktree))
+        if isinstance(name, str):
+            return name
     return repository_name
 
 
@@ -2604,9 +2649,10 @@ class AdmissionServer:
                     **identity, "session_name": caller.name, "unit": caller.unit})
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
+            source_entries: list[SourceAlert | SourceAlertClear] = []
             for key, entry in state.ledger.items():
                 if (pending := legacy_source_alert_clear(key, entry)) is not None:
-                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                    source_entries.append(pending)
                 else:
                     self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
@@ -2617,13 +2663,11 @@ class AdmissionServer:
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
-                if isinstance(pending, SourceAlert):
-                    message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
-                    self.source_alert_jobs.append(SourceAlertJob(replace(pending, message=message)))
-                elif isinstance(pending, SourceAlertClear):
-                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                if isinstance(pending, (SourceAlert, SourceAlertClear)):
+                    source_entries.append(pending)
                 else:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
+            self.source_alert_jobs = restore_source_alert_jobs(source_entries)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
@@ -2807,14 +2851,14 @@ class AdmissionServer:
         folders: set[str] = set()
         for job in self.source_alert_jobs:
             pending = job.entry
-            if pending.prefix in folders:
+            if job.prefix in folders:
                 continue
-            folders.add(pending.prefix)
+            folders.add(job.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
             if job.future is not None:
                 continue
             if isinstance(pending, SourceAlert):
-                action = partial(deliver_source_refusal, pending, now=self.clock.now)
+                action = partial(deliver_source_refusal, pending, folder_prefix=job.folder_prefix, now=self.clock.now)
             else:
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
             future = self.alerts.submit(action)
@@ -7498,7 +7542,7 @@ done
         for job in reversed(self.source_alert_jobs):
             if job.entry == alert:
                 return wire.Refused(reason)
-            if isinstance(job.entry, SourceAlertClear) and job.entry.prefix == prefix:
+            if isinstance(job.entry, SourceAlertClear) and job.prefix == prefix:
                 break
         self.source_alert_jobs.append(SourceAlertJob(alert))
         return wire.Refused(reason)
@@ -7521,7 +7565,7 @@ done
         """Save the clear with the grant before the sender can run it."""
         if not codec.public_queue_text(request.identity.name):
             return
-        pending = SourceAlertClear(source_location(request).alert_prefix, observed_at)
+        pending = SourceAlertClear(source_alert_prefix(source_folder(request)), observed_at)
         self.source_alert_jobs.append(SourceAlertJob(pending))
 
     @staticmethod
