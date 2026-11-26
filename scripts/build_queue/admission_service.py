@@ -3673,8 +3673,8 @@ class AdmissionServer:
     def _pass(self, configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration
               ) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
         self.last_pass_started = self.clock.monotonic()
-        self._apply_bumps()
         self._prune_runs()
+        bumped = self._apply_bumps()
         self._prune_verify_run_slots()
         self.configuration = configuration
         self.pass_stale = False
@@ -3774,7 +3774,7 @@ class AdmissionServer:
                         cargo_folder=cargo_folder, verify_slots=verify_slots,
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         visible_order = self._visible_queue_order(self._full_queue_order(captured.ranked_waiters))
-        self._complete_bump_destinations(visible_order, captured.queue_order)
+        self._complete_bump_destinations(bumped, visible_order, captured.queue_order)
         self.persist()
         published = self._project_replies(visible_order)
         assert isinstance(published, PublishedReplies)
@@ -7699,7 +7699,9 @@ done
         return "the step left the queue"
 
     def _published_queue_positions(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> Iterator[tuple[str, int]]:
-        rows = self._published_queue_order(ordered, self._hidden_speculative_waits())
+        return self._queue_positions(self._published_queue_order(ordered, self._hidden_speculative_waits()))
+
+    def _queue_positions(self, rows: list[tuple[Path, records.RankedWaiter]]) -> Iterator[tuple[str, int]]:
         _, counts = records.kept_place_order(self.held_places, (row for _, row in rows), gate.waiter_order, self.priority)
         kept = 0
         for index, ((_, row), count) in enumerate(zip(rows, counts, strict=True), 1):
@@ -7710,9 +7712,31 @@ done
         return next((position for member, position in self._published_queue_positions(self._queue_order())
                      if member == row_id), 0)
 
-    def _complete_bump_destinations(self, visible: list[tuple[Path, records.RankedWaiter]],
+    def _bump_destination(self, place: WaiterPlace) -> int:
+        if place.episode in self.reservations and isinstance(self.published, PublishedReplies):
+            # A recent grant can leave Waiting during the next reading.
+            line = self.published.view.reading.view.move_line
+            if isinstance(line, records.QueueMoveLine):
+                kept = 0
+                for index, member in enumerate(line.members, 1):
+                    kept = max(kept, member.kept_before)
+                    if member.row_id == place.move_id:
+                        return index + kept
+        ordered = self._full_queue_order(self._ranked_waiters())
+        visible = self._published_queue_positions(self._visible_queue_order(ordered))
+        position = next((number for row_id, number in visible if row_id == place.move_id), None)
+        if position is not None:
+            return position
+        return next(number for row_id, number in self._queue_positions(ordered) if row_id == place.move_id)
+
+    def _complete_bump_destinations(self, bumped: set[str], visible: list[tuple[Path, records.RankedWaiter]],
                                     before_grants: list[tuple[Path, records.RankedWaiter]]) -> None:
-        pending = {move.step_key: episode for episode, move in self.bumps.moves.items() if not move.to_place}
+        if not self.bumps.moves or not (before_grants or visible):
+            return
+        previous: set[str] = ({row.get("move_id", "") for _, row in self.published.view.reading.ordered}
+                              if isinstance(self.published, PublishedReplies) else set())
+        pending = {move.step_key: episode for episode, move in self.bumps.moves.items()
+                   if episode in bumped or not move.to_place or move.step_key not in previous}
         if not pending:
             return
         completed = {episode: replace(self.bumps.moves[episode], to_place=position)
@@ -7730,9 +7754,10 @@ done
             return
         self._depart_queue_id(row_id)
 
-    def _apply_bumps(self) -> None:
+    def _apply_bumps(self) -> set[str]:
+        bumped: set[str] = set()
         if not self._settle_priority():
-            return
+            return bumped
         for offset, bump in person_actions.pending_bumps(self.state_dir, self.bumps.offset):
             action = bump.action
             place = self._bump_place(action.step_key, bump.unit) if isinstance(action, person_actions.SetBump) else None
@@ -7749,15 +7774,18 @@ done
                 if isinstance(place, WaiterPlace) and not refusal:
                     self._bump_pins(place.move_id, bump.written_at)
                     if self.priority != previous or self.queue_pins != pins:
+                        destination = self._bump_destination(place)
                         moves = {**moves, place.episode: person_actions.AppliedBump(
-                            place.move_id, place.owner, place.since, bump.actor, from_place, 0, bump.written_at)}
+                            place.move_id, place.owner, place.since, bump.actor, from_place, destination, bump.written_at)}
+                        bumped.add(place.episode)
             refusals = self.bumps.refusals
             if refusal:
                 refusals = (*refusals, person_actions.BumpNotApplied(bump.unit, refusal))
             self.bumps = person_actions.BumpProgress(offset, refusals, moves)
             self.persist()
             if not self._settle_priority():
-                return
+                break
+        return bumped
 
     def _mutation_reply(self, key: str, reply: wire.Ok | wire.Refused | wire.QueueMoveConflict,
                         reservation: str = "") -> list[wire.Reply]:
