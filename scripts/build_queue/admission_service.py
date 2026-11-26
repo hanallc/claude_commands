@@ -6259,9 +6259,9 @@ done
                         # Keep the shared hold starts for later candidates with overlapping scopes.
                         held_for_older = self._held_for_older(destination, observed_at, held, holds)
                         if mac_busy_holds and isinstance(request.purpose, placement.NormalStep):
-                            busy_readings = set(mac_busy_holds)
-                            if all(MacBusyHold(hold.key, hold.observed_at) in busy_readings
-                                   for hold in held if same_remote_resource(hold.destination, destination)):
+                            has_other_hold = held_for_older and self._held_for_other_reason(
+                                destination, observed_at, held, holds, mac_busy_holds)
+                            if not has_other_hold:
                                 held_for_older = self._held_for_mac_busy(
                                     observed_at, mac_busy_holds, expedite=not held_for_older)
                         if held_for_older:
@@ -6363,6 +6363,20 @@ done
             if now - start <= self._waiting_pass_interval() + reader.timeout:
                 return True
         return False
+
+    def _held_for_other_reason(self, destination: placement.PlacementDestination, observed_at: float,
+                               held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float],
+                               mac_busy_holds: list[MacBusyHold]) -> bool:
+        """Check the shared holds apart from the busy readings for this destination."""
+        busy_readings = set(mac_busy_holds)
+        other_holds = [hold for hold in held if MacBusyHold(hold.key, hold.observed_at) not in busy_readings]
+        if not other_holds:
+            return False
+        now = self.clock.now()
+        # Supply a temporary start for each new hold so the check cannot expedite a probe.
+        starts = {(hold.episode, hold.destination): holds.get((hold.episode, hold.destination), now)
+                  for hold in other_holds}
+        return self._held_for_older(destination, observed_at, other_holds, starts)
 
     def _mac_busy_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> MacBusyHold | None:
         """Read a busy result for a waiter that can use this Mac destination."""
