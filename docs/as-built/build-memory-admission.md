@@ -261,9 +261,10 @@ Before this, a dead copy's kept claim held the Mac with no work until the claim 
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
 
-An open Mac repository assignment prevents another grant for the same repository across queue passes.
-This applies before the provider sample reports the assignment.
+The queue counts open Mac repository assignments across passes, including before the provider sample reports them.
 The queue uses its existing assignment closure rules to free the repository.
+An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+A normal step can take the place of a live speculative copy that can give way.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
