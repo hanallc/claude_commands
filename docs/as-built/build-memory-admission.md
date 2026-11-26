@@ -261,9 +261,10 @@ An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus 
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
 A strictly newer free reading for the same destination can advance the older waiter.
 
-An open Mac repository assignment prevents another grant for the same repository across queue passes.
-This applies before the provider sample reports the assignment.
+The queue counts open Mac repository assignments across passes, including before the provider sample reports them.
 The queue uses its existing assignment closure rules to free the repository.
+An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+A normal step can take the place of a live speculative copy that can give way.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.

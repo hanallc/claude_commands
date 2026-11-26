@@ -5380,6 +5380,26 @@ class MacOrderTests(unittest.TestCase):
     def assigned(fixture: PlacementFixture, *requests: wire.PlacementRequest) -> list[str]:
         return [request.episode for request in requests if request.episode in fixture.server.current_assignments]
 
+    @staticmethod
+    def write_mac_claim(fixture: PlacementFixture, assignment: placement.PlacementAssignment,
+                        claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity,
+                        *, copy: bool = False) -> None:
+        scope = assignment.destination.scope
+        assert isinstance(scope, RepositoryScope)
+        paths = claim_state.state_paths(assignment.destination.target)
+        path = mac_test.claim_path(paths, scope)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
+            "remote_host": assignment.destination.host, "submitting_session": "submitting-session",
+            "pid": holder.pid, "proc_start": holder.start_time, "what": "hana",
+            "worktree": str(fixture.root), "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(),
+            "repo_name": scope.name, "repo_key": scope.key,
+        }
+        if copy:
+            record["copy"] = True
+        mac_test.write_json(path, record)
+
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_first_rank_hana_step_takes_the_mac_hana_place_from_a_newer_lower_free_reading(self) -> None:
         with PlacementFixture() as fixture:
@@ -5426,6 +5446,107 @@ class MacOrderTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertIsInstance(fixture.server.assignments[key].state, placement.ClosedAssignment)
                 self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_an_abandoned_mac_start_allows_the_next_hana_grant(self) -> None:
+        for case in ("claim absent", "kept claim", "live unconfirmed holder"):
+            with self.subTest(case=case), PlacementFixture() as fixture:
+                scope = RepositoryScope("hana", HANA_REPOSITORY)
+                older = placement_request(fixture, scope=scope)
+                younger = placement_request(fixture, session=OwningSession("younger-session"), scope=scope)
+                _ = publish_candidate(fixture, older)
+                assignment = assignment_for(fixture, older)
+                self.assertIsInstance(fixture.connect(younger).replies()[-1], wire.PlacementWait)
+                claim = adopt_assignment(fixture, older, assignment)
+                self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
+                                 [wire.FirstAuthorization(assignment, claim)])
+                key = fixture.server.current_assignments[older.episode]
+                if case != "kept claim":
+                    fixture.server.assignments[key] = replace(fixture.server.assignments[key],
+                        holder=placement.ClaimHolderUnconfirmed("not recorded"))
+                if case == "kept claim":
+                    self.write_mac_claim(fixture, assignment, claim, coordinator_holder(assignment))
+                elif case == "live unconfirmed holder":
+                    runner = fixture.proc.spawn()
+                    holder = placement.ClaimHolderIdentity(older.owner.host, runner.pid, runner.start_time)
+                    self.write_mac_claim(fixture, assignment, claim, holder)
+                pending = offload.pending_start_path(assignment.destination.target,
+                    claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt))
+                pending.parent.mkdir(parents=True, exist_ok=True)
+                _ = pending.write_text("pending startup\n")
+                fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, older)
+                _ = publish_candidate(fixture, younger)
+                _ = fixture.run_pass()
+                self.assertEqual(fixture.server.assignments[key].state, placement.CurrentAssignment())
+                self.assertTrue(pending.exists())
+                expected = [older.episode] if case == "live unconfirmed holder" else [older.episode, younger.episode]
+                self.assertEqual(self.assigned(fixture, older, younger), expected)
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_yielding_copy_allows_a_normal_hana_grant(self) -> None:
+        for gives_way in (False, True):
+            with self.subTest(gives_way=gives_way), PlacementFixture() as fixture:
+                parent = fixture.request(run=fixture.run_owner())
+                _ = only_admitted(fixture.connect(parent).replies())
+                scope = RepositoryScope("hana", HANA_REPOSITORY)
+                now = fixture.clock.now()
+                copy = replace(placement_request(fixture, since=now - 60, scope=scope),
+                               purpose=placement.SpeculativeCopy(parent.episode, now - 60))
+                _ = publish_candidate(fixture, copy)
+                assignment = assignment_for(fixture, copy)
+                claim = adopt_assignment(fixture, copy, assignment)
+                self.assertEqual(fixture.server.handle_request(consume_permission("consume-copy", assignment, claim)),
+                                 [wire.FirstAuthorization(assignment, claim)])
+                self.write_mac_claim(fixture, assignment, claim, coordinator_holder(assignment), copy=gives_way)
+                younger = placement_request(fixture, session=OwningSession("younger-session"),
+                                            since=now - 10, scope=scope)
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, younger)
+                self.assertEqual(fixture.server.current_assignments[copy.episode],
+                                 execution_identity.attempt_key(assignment.episode, assignment.attempt))
+                reply, = fixture.server.handle_request(younger)
+                self.assertIsInstance(reply, wire.Assignment if gives_way else wire.PlacementWait)
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_mac_holder_exit_allows_the_next_hana_grant(self) -> None:
+        with PlacementFixture() as fixture:
+            older, younger = self.queue_pair(fixture)
+            _ = publish_candidate(fixture, older)
+            assignment = assignment_for(fixture, older)
+            claim = adopt_assignment(fixture, older, assignment)
+            self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
+                             [wire.FirstAuthorization(assignment, claim)])
+            key = fixture.server.current_assignments[older.episode]
+            fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, younger)
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.assignments[key].state, placement.ClosedAssignment("lost"))
+            self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_restart_keeps_two_open_hana_assignments_and_refuses_a_third(self) -> None:
+        with PlacementFixture() as fixture:
+            older, younger = self.queue_pair(fixture)
+            _ = publish_candidate(fixture, older)
+            first = assignment_for(fixture, older)
+            second = replace(first, episode=younger.episode, attempt="second-attempt",
+                             owner=younger.owner, session=younger.constraints.session, since=younger.since)
+            key = execution_identity.attempt_key(second.episode, second.attempt)
+            fixture.server.assignments[key] = records.SavedPlacementAssignment(second)
+            fixture.server.current_assignments[younger.episode] = key
+            fixture.server.persist()
+            expected = fixture.server.assignments.copy()
+            fixture.restart()
+
+            third = placement_request(fixture, session=OwningSession("third-session"))
+            _ = publish_candidate(fixture, third)
+            reply, = fixture.server.handle_request(third)
+            self.assertIsInstance(reply, wire.PlacementWait)
+            self.assertEqual(self.assigned(fixture, older, younger, third), [older.episode, younger.episode])
+            self.assertEqual(fixture.server.assignments, expected)
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_the_mac_free_reading_must_be_newer_than_the_busy_reading(self) -> None:

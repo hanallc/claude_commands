@@ -77,7 +77,7 @@ if TYPE_CHECKING:
     from scripts.aws_target import ledger as aws_ledger
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import eligibility, offload
-    from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim
+    from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim, RepositoryScope
 
 
 
@@ -6192,7 +6192,7 @@ done
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
         # Settlement runs before placement and removes assignments that have closed.
-        open_mac_repositories = [saved.assignment.destination
+        open_mac_assignments = [saved
             for key in self.current_assignments.values()
             if (saved := self.assignments.get(key)) is not None
             and isinstance(saved.state, placement.CurrentAssignment)
@@ -6277,7 +6277,9 @@ done
                             continue
                 mac = destination.provider == "mac"
                 if mac and isinstance(destination.scope, RepositoryScope) and any(
-                        same_remote_resource(other, destination) for other in open_mac_repositories):
+                        same_remote_resource(saved.assignment.destination, destination)
+                        and self._mac_repository_assignment_holds(saved, destination.scope, request.purpose)
+                        for saved in open_mac_assignments):
                     continue
                 with self.mac_recovery_lock if mac else nullcontext():
                     # A sweep can start after candidate selection.
@@ -6321,6 +6323,37 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _mac_repository_assignment_holds(self, saved: records.SavedPlacementAssignment, scope: RepositoryScope,
+                                         purpose: placement.PlacementPurpose) -> bool:
+        """Keep the grant unless the Mac claim permits a handoff."""
+        from scripts.mac_test import claim_state, mac_test
+
+        can_take_over = ((self._ended_claim_holder(saved) or self._unconfirmed_holder_owner_ended(saved))
+                         and self._next_claim_takes_over(saved))
+        submitted = self.placement_requests.get(saved.assignment.episode)
+        can_give_way = (isinstance(purpose, placement.NormalStep) and submitted is not None
+                        and isinstance(submitted.purpose, placement.SpeculativeCopy))
+        if not (can_take_over or can_give_way):
+            return True
+        reference = (saved.provider if isinstance(saved.provider, placement.ProviderClaimReference)
+                     else placement.assigned_claim_reference(saved.assignment))
+        identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+        try:
+            paths = claim_state.state_paths(reference.target)
+            # Read the claim without taking the provider lock. The launcher checks it again.
+            claims = [claim for claim in claim_state.read_claims(paths)
+                      if claim_state.claim_identity(claim.record) == identity]
+        except (OSError, ValueError):
+            return True
+        if not claims:
+            return not (can_take_over and not self._placement_owner_live(saved.assignment.owner))
+        return any(not (
+            can_take_over and mac_test.cleanup_claim_matches(paths, claim, scope)
+            and mac_test.recoverable_kept_claim(claim.record)
+            or can_give_way and mac_test.claim_scope_matches(paths, claim, scope)
+            and mac_test.copy_gives_way(claim.record)
+        ) for claim in claims)
 
     def _placement_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:
