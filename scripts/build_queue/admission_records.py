@@ -83,14 +83,14 @@ class RemoteStartHoldUnrecorded:
 
 @dataclass(frozen=True)
 class RemoteStartHold:
-    """Keep the local place until this deadline while a remote start is pending."""
+    """The deadline for a pending remote start to hold its place or Mac scope."""
 
     deadline: float
 
 
 @dataclass(frozen=True)
 class RemoteStartHoldEnded:
-    """The remote assignment no longer keeps a place on natedev."""
+    """The remote start hold ended."""
 
 
 @dataclass(frozen=True)

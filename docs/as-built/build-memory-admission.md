@@ -256,9 +256,14 @@ The Mac worker reads claims once after SSH and applies the same claim snapshot t
 `free_now` takes that snapshot as `claim_snapshot`, so the snapshot and a direct read use one set of claim rules.
 It checks the disk floor, session blocks, mirror readiness, and command policy for each request.
 It publishes the results together. The admission pass uses one set of published results.
-The oldest eligible waiter takes the free Mac scope. A pending assignment holds that scope until the claim succeeds or settles.
+Pass order gives bumped waiters priority. The oldest eligible waiter at the same priority takes the free Mac scope.
+An unused Mac assignment holds its scope until the existing remote start deadline, including for a Mac-only request.
+A Mac claim that the queue sees can keep the scope after that deadline.
 A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
-A waiter's busy reading works the same way: a free reading of the same scope that is not newer gives the Mac to nobody. The next reading of that scope gives it to the oldest waiter that can use it.
+A busy reading also requires a newer free reading for a scope that contains it.
+A busy reading for the whole Mac can block another whole-Mac request. A repository can still use its own free reading.
+While an older waiter's busy reading is fresh, a younger waiter in that scope waits for the older waiter's next reading.
+This rule also applies when their settings use separate probes. The existing evidence lifetime limits the wait for a new reading.
 Each Mac assignment saves `mac_eligibility` in `admission/state.json`.
 The record has `assigned_at` and a list of `waiters` in queue order.
 Each waiter entry has `episode`, `since`, `destination`, and `eligibility`.

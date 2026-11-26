@@ -1632,6 +1632,14 @@ def same_remote_resource(first: placement.PlacementDestination, second: placemen
             and isinstance(second.scope, RepositoryScope) and first.scope.name == second.scope.name)
 
 
+def mac_busy_blocks(busy: placement.PlacementDestination, destination: placement.PlacementDestination) -> bool:
+    """A claim that makes the busy scope busy must also overlap the destination."""
+    from scripts.mac_test.claim_state import WholeMacScope
+
+    return (same_remote_resource(busy, destination)
+            and (not isinstance(busy.scope, WholeMacScope) or isinstance(destination.scope, WholeMacScope)))
+
+
 @dataclass(frozen=True)
 class PlacementHold:
     """An older waiting request that permits a remote destination but has no current free reading for it."""
@@ -1640,6 +1648,7 @@ class PlacementHold:
     destination: placement.PlacementDestination
     key: placement.HostEvidenceKey
     observed_at: float
+    mac_busy: bool = False
 
 
 @dataclass(frozen=True)
@@ -5658,7 +5667,7 @@ done
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     from scripts.mac_test.mac_test import scopes_overlap
 
-                    retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+                    retained = tuple((attempt.provider, report) for attempt in self.assignments.values()
                         for report in (attempt.terminal_report,)
                         if isinstance(attempt.state, placement.ClosedAssignment)
                         and isinstance(report, placement.TerminalAttemptReport)
@@ -5671,7 +5680,9 @@ done
                                  or any(claim.reference == item[0] for item in retained))
                             for claim in (*evidence.cleanup_claims, *evidence.claims)):
                         permitted = placement.TemporaryExclusion("busy")
-                    elif evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
+                    elif evidence.observed_at < max((report.received_at for _, report in retained
+                            if destination.provider != "mac" or report.outcome != placement.PrelaunchRefused("busy")),
+                            default=float("-inf")):
                         permitted = placement.EvidenceNeeded("provider evidence predates the retained claim report")
             if is_mac_linux_guest(destination):
                 pair = (request.episode, destination)
@@ -5751,7 +5762,10 @@ done
         hold = saved.remote_start_hold
         if isinstance(hold, records.RemoteStartHoldEnded):
             return False
-        if not self._can_hold_local_place(request):
+        can_hold_local = self._can_hold_local_place(request)
+        unused_mac_start = (saved.assignment.destination.provider == "mac"
+                            and isinstance(saved.permission, placement.PermissionAvailable))
+        if not can_hold_local and not unused_mac_start:
             self.assignments[key] = self._end_remote_start_hold(request, saved)
             return False
         now = self.clock.now()
@@ -5759,7 +5773,7 @@ done
             hold = records.RemoteStartHold(now + remote_start_hold_seconds)
             self.assignments[key] = replace(saved, remote_start_hold=hold)
         if now < hold.deadline:
-            return True
+            return can_hold_local
         self.assignments[key] = self._end_remote_start_hold(request, saved)
         return False
 
@@ -5845,7 +5859,7 @@ done
         key = execution_identity.attempt_key(request.episode, assignment.attempt)
         evidence_key = self.placement_host_keys[(request.episode, destination)]
         hold = (records.RemoteStartHold(self.clock.now() + remote_start_hold_seconds)
-                if destination.provider != "local" and self._can_hold_local_place(request)
+                if destination.provider == "mac" or (destination.provider != "local" and self._can_hold_local_place(request))
                 else records.RemoteStartHoldUnrecorded())
         claim = (placement.assigned_claim_reference(assignment) if destination.provider == "scaler"
                  else placement.NoProviderClaim())
@@ -6141,7 +6155,7 @@ done
     def _mac_busy_times(self, waiters: list[wire.PlacementRequest]) -> dict[placement.PlacementDestination, float]:
         """Return the newest busy refusal or waiter busy reading for each Mac destination.
 
-        A free reading that is not newer than a busy time of the same scope does not give the Mac.
+        A busy reading can invalidate a free reading of a scope that contains it.
         """
         times: dict[placement.PlacementDestination, float] = {}
 
@@ -6174,10 +6188,26 @@ done
         if busy_reports:
             key = self.placement_host_keys[(request.episode, destination)]
             observed_at = self.host_evidence(key, from_pass=True).observed_at
-            if any(observed_at <= reported_at and same_remote_resource(other, destination)
+            if any(observed_at <= reported_at and mac_busy_blocks(other, destination)
                    for other, reported_at in busy_reports.items()):
                 return placement.EvidenceNeeded("Mac availability predates the busy report")
         return candidate.eligibility
+
+    def _mac_assignment_takes_scope(self, saved: records.SavedPlacementAssignment) -> bool:
+        """Keep an unused assignment until its start deadline or while its claim is present."""
+        assignment = saved.assignment
+        submitted = self.placement_requests.get(assignment.episode)
+        if not isinstance(saved.permission, placement.PermissionAvailable):
+            return submitted is None or isinstance(submitted.purpose, placement.NormalStep)
+        if submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded):
+            return True
+        key = self.placement_host_keys.get((assignment.episode, assignment.destination))
+        if key is None:
+            return False
+        evidence = self.host_evidence(key, from_pass=True)
+        reference = placement.assigned_claim_reference(assignment)
+        return (isinstance(evidence, placement.FreshHostEvidence)
+                and any(claim.reference == reference for claim in evidence.claims))
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
         """Stop the list of choices at a guest that needs a reading."""
@@ -6220,11 +6250,11 @@ done
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
         mac_waiters = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None
                        and any(candidate.destination.provider == "mac" for candidate in request.constraints.candidates)]
-        taken = [saved.assignment.destination for key in self.current_assignments.values()
-                 if (saved := self.assignments.get(key)) is not None and saved.assignment.destination.provider == "mac"
-                 and (isinstance(saved.permission, placement.PermissionAvailable)
-                      or (submitted := self.placement_requests.get(saved.assignment.episode)) is None
-                      or isinstance(submitted.purpose, placement.NormalStep))]
+        mac_assignments = {key: saved.assignment.destination for key in self.current_assignments.values()
+                           if (saved := self.assignments.get(key)) is not None
+                           and saved.assignment.destination.provider == "mac"
+                           and self._mac_assignment_takes_scope(saved)}
+        taken = list(mac_assignments.values())
         busy_reports = self._mac_busy_times(mac_waiters) if mac_waiters else {}
         if taken or busy_reports:
             for request in mac_waiters:
@@ -6244,6 +6274,8 @@ done
             for episode, key in self.current_assignments.items()
             if (saved := self.assignments.get(key)) is not None
             and isinstance(saved.state, placement.CurrentAssignment)
+            and (saved.assignment.destination.provider != "mac" or key in mac_assignments
+                 or isinstance(saved.permission, placement.PermissionConsumed))
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
         removed: set[str] = set()
@@ -6323,7 +6355,7 @@ done
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
                 saved = self.assignments[execution_identity.attempt_key(assignment.episode, assignment.attempt)]
-                if isinstance(saved.remote_start_hold, records.RemoteStartHold):
+                if isinstance(saved.remote_start_hold, records.RemoteStartHold) and self._can_hold_local_place(request):
                     if self._local_placement_eligibility(request) != placement.TemporaryExclusion("blocked"):
                         pending_remote_starts.add(owner)
                         folder = request.constraints.cargo_folder
@@ -6371,8 +6403,15 @@ done
             return None
         latest = (self.host_observations.get(key, placement.HostEvidenceUnavailable(key, 0, "not read"))
                   if destination.provider == "mac" else reader.latest)
+        busy = placement.TemporaryExclusion("busy")
+        if (destination.provider == "mac" and isinstance(latest, placement.FreshHostEvidence)
+                and latest.eligibility == busy):
+            # A busy answer still holds the scope while its reading is fresh.
+            if eligibility == busy:
+                return PlacementHold(request.episode, destination, key, latest.observed_at, mac_busy=True)
+            return None
         if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
-                and not (isinstance(latest.eligibility, placement.TemporaryExclusion) and latest.eligibility.reason == "busy")):
+                and latest.eligibility != busy):
             return None
         pair = (request.episode, destination)
         observed_at = latest.observed_at
@@ -6395,6 +6434,10 @@ done
         """
         now = self.clock.now()
         for hold in held:
+            if hold.mac_busy:
+                if mac_busy_blocks(hold.destination, destination):
+                    return True
+                continue
             if not same_remote_resource(hold.destination, destination) or hold.observed_at >= observed_at:
                 continue
             reader = self.host_readers.get(hold.key)
