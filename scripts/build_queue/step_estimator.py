@@ -659,9 +659,11 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
             selection = history_selection(item, evidence) if sample_step in TEST_STEPS else HistorySelection(
                 cast(str, item.get("package", "")), "full", ())
             sample_package = selection.package
-            if not sample_package or "--workspace" in evidence.arguments:
+            workspace_requested = "--workspace" in evidence.arguments
+            if not sample_package or workspace_requested:
                 repository_peaks.setdefault(sample_step, []).append(peak)
             if (sample_step in ("check", "build")
+                    and (step != "nextest" or not workspace_requested)
                     and (sample_package == package
                          or (not sample_package and package == repository.name))):
                 compile_peaks.append(peak)
@@ -679,28 +681,34 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
         return ExpectedPeak(package_peak, "measured", len(measured))
     indexed: list[int] = []
     indexed_exact: list[int] = []
-    if repository.legacy_name:
+    if repository.legacy_name or step == "nextest":
         try:
             with step_index(file_marks.index_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
-                identity_column = "repo_identity" if "repo_identity" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
-                rows = cast(list[tuple[int, str | None, str, str | None]], connection.execute(
-                    f"SELECT peak_mem_bytes, {argv_column}, step, {identity_column} FROM steps "
-                    + "WHERE host = ? AND repo = ? AND step IN (?, 'check', 'build') "
+                repository_clause = "repo = ? AND repo != ''"
+                repository_parameters: tuple[str, ...] = (repository.legacy_name,)
+                if step == "nextest" and "repo_identity" in columns:
+                    repository_clause = (f"(repo_identity = ? OR ({repository_clause} "
+                                         + "AND (repo_identity IS NULL OR repo_identity IN ('', ?))))")
+                    repository_parameters = (repository.key, repository.legacy_name, store.UNKNOWN_IDENTITY)
+                rows = cast(list[tuple[int, str | None, str]], connection.execute(
+                    f"SELECT peak_mem_bytes, {argv_column}, step FROM steps "
+                    + f"WHERE host = ? AND {repository_clause} AND step IN (?, 'check', 'build') "
                     + "AND started_at >= ? AND started_at < ? AND peak_mem_bytes > 0" + compile_clause,
-                    (host, repository.legacy_name, step, cutoff, before),
+                    (host, *repository_parameters, step, cutoff, before),
                 ).fetchall())
-                for value, raw_argv, sample_step, identity in rows:
+                for value, raw_argv, sample_step in rows:
                     arguments = history_arguments(raw_argv)
                     selection = test_selection(arguments)
                     sample_package = selection.package
-                    if ((not sample_package or "--workspace" in arguments)
-                            and identity in (None, "", store.UNKNOWN_IDENTITY, repository.key)):
+                    workspace_requested = "--workspace" in arguments
+                    if not sample_package or workspace_requested:
                         repository_index.setdefault(sample_step, []).append(value)
                     if sample_step in ("check", "build"):
-                        if (sample_package == package
-                                or (not sample_package and package == repository.name)):
+                        if ((step != "nextest" or not workspace_requested)
+                                and (sample_package == package
+                                     or (not sample_package and package == repository.name))):
                             compile_index.append(int(value))
                     elif (sample_package == package and selection.scope == "filtered"
                           and (width is None or test_threads(arguments) == width)):
@@ -725,7 +733,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     peaks.extend(ExpectedPeak(int(percentile(values, share_percent=share_percent) * ANON_SHARE),
                               "buildlog", len(values))
                  for sample_step, values in repository_index.items() if sample_step not in repository_peaks)
-    return max(peaks, key=lambda peak: peak.bytes, default=floor)
+    peaks.append(floor)
+    return max(peaks, key=lambda peak: peak.bytes)
 
 
 def current_worktree_steps(root: Path, host: str, worktree: str,

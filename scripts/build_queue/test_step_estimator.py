@@ -33,21 +33,32 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "admission").mkdir()
 
-    def sample(self, step: str, gib: int, *, package: str = "", filtered: bool = False) -> None:
+    def sample(self, step: str, gib: float, *, package: str = "", filtered: bool = False,
+               call_id: str = "") -> None:
         with (self.root / "admission/anon_peaks.jsonl").open("a", encoding="utf-8") as output:
             _ = output.write(json.dumps({
                 "host": self.host, "repo": self.repository.name, "repo_identity": self.repository.key,
                 "step": step, "package": package, "test_scope": "filtered" if filtered else "full",
-                "filters": ["one_test"] if filtered else [], "anon_peak_bytes": gib * GIB,
-                "ended_at": self.earlier,
+                "filters": ["one_test"] if filtered else [], "anon_peak_bytes": int(gib * GIB),
+                "ended_at": self.earlier, "call_id": call_id,
             }) + "\n")
 
-    def estimate(self, package: str) -> ExpectedPeak:
+    def index_sample(self, step: str, gib: int, arguments: list[str], repo: str,
+                     identity: str, *, call_id: str = "", crates: int = 2) -> None:
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
+            _ = database.execute("CREATE TABLE IF NOT EXISTS steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
+                                 + "peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, repo_identity TEXT, "
+                                 + "call_id TEXT)")
+            _ = database.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                self.host, repo, step, self.earlier, gib * GIB, json.dumps(arguments), crates, identity, call_id,
+            ))
+
+    def estimate(self, package: str, identity: RepositoryIdentity = repository) -> ExpectedPeak:
         args = ["cargo", "nextest", "run", "--workspace", "--lib", "--bins", "--tests",
                 "-E", f"package({package}) & test(one_test)", "--test-threads", "32"]
         selection = step_estimator.test_selection(args)
         return step_estimator.expected_peak(
-            self.repository, "nextest", self.host, self.now, self.root,
+            identity, "nextest", self.host, self.now, self.root,
             scope=selection.scope, package=selection.package, filters=selection.filters,
             first_peak_bytes=12 * GIB, share_percent=10)
 
@@ -80,19 +91,42 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.assertEqual(self.estimate("full-only"), ExpectedPeak(14 * GIB, "measured", 1))
 
     def test_new_package_uses_repository_buildlog_when_anonymous_peaks_are_missing(self) -> None:
-        with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
-            _ = database.execute("CREATE TABLE steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
-                                 + "peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, repo_identity TEXT)")
-            _ = database.executemany("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
-                (self.host, self.repository.name, "nextest", self.earlier, 10 * GIB,
-                 json.dumps(["cargo", "nextest", "run", "--workspace"]), 2, self.repository.key),
-                (self.host, self.repository.name, "build", self.earlier, 30 * GIB,
-                 json.dumps(["cargo", "build", "--workspace"]), 0, self.repository.key),
-                (self.host, self.repository.name, "nextest", self.earlier, 40 * GIB,
-                 json.dumps(["cargo", "nextest", "run", "--workspace"]), 4, "https://example.org/other/workspace"),
-            ])
+        arguments = ["cargo", "nextest", "run", "--workspace"]
+        self.index_sample("nextest", 10, arguments, self.repository.name, self.repository.key)
+        self.index_sample("build", 30, ["cargo", "build", "--workspace"],
+                          self.repository.name, self.repository.key, crates=0)
+        self.index_sample("nextest", 40, arguments, self.repository.name, "https://example.org/other/workspace")
         self.assertEqual(self.estimate("new"),
                          ExpectedPeak(int(10 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+
+    def test_renamed_checkout_uses_the_repository_key_for_indexed_workspace_peaks(self) -> None:
+        renamed = RepositoryIdentity(self.repository.key, self.repository.name)
+        arguments = ["cargo", "nextest", "run", "--workspace"]
+        self.index_sample("nextest", 16, arguments, "old-checkout", renamed.key)
+        self.index_sample("nextest", 32, arguments, renamed.name, store.UNKNOWN_IDENTITY)
+        self.assertEqual(self.estimate("new", renamed),
+                         ExpectedPeak(int(16 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+
+    def test_workspace_check_does_not_supply_the_repository_namesake_package_estimate(self) -> None:
+        self.sample("nextest", 14)
+        self.index_sample("check", 1, ["cargo", "check", "--workspace"],
+                          self.repository.name, self.repository.key, call_id="workspace-check")
+        expected = ExpectedPeak(14 * GIB, "measured", 1)
+        with self.subTest(source="indexed"):
+            self.assertEqual(self.estimate(self.repository.name), expected)
+        self.sample("check", 0.5, package=self.repository.name, call_id="workspace-check")
+        with self.subTest(source="anonymous"):
+            self.assertEqual(self.estimate(self.repository.name), expected)
+
+    def test_workspace_estimate_keeps_the_filtered_floor(self) -> None:
+        self.index_sample("nextest", 1, ["cargo", "nextest", "run", "--workspace"],
+                          self.repository.name, self.repository.key)
+        expected = ExpectedPeak(step_estimator.FILTERED_FLOOR, "fallback", 0)
+        with self.subTest(source="indexed"):
+            self.assertEqual(self.estimate("new"), expected)
+        self.sample("nextest", 0.5)
+        with self.subTest(source="anonymous"):
+            self.assertEqual(self.estimate("new"), expected)
 
 
 class GitIdentityCacheTests(unittest.TestCase):
