@@ -1045,6 +1045,23 @@ class MemoryRoom:
         return self.used + self.ci_use
 
     @property
+    def safety_covered(self) -> int:
+        return min(self.safety, self.available)
+
+    @property
+    def swap_covered(self) -> int:
+        return min(self.agent_swap_demand, max(0, self.available - self.safety))
+
+    @property
+    def build_covered(self) -> int:
+        """Return the build reserve that fits after the system reserves."""
+        return min(self.kept, max(0, self.available - self.safety - self.agent_swap_demand))
+
+    def build_cap_bytes(self, tool_use: int = 0) -> int:
+        """Add queued use, CI, other build tools, covered build reserve, and free room."""
+        return self.cap_use + tool_use + self.build_covered + self.room
+
+    @property
     def room(self) -> int:
         return max(0, self.signed_room)
 

@@ -399,6 +399,30 @@ class MemoryRoomRulesTests(unittest.TestCase):
                 self.assertEqual(after.state, state)
                 self.assertEqual(after, before)
 
+    def test_the_walk_uses_signed_room_when_analyzer_memory_reduces_available_memory(self) -> None:
+        policy = replace(admission_policy_fixture(), agent_swap_share_percent=100,
+                         build_reserve_share_percent=100)
+        run = admission_records.RunningStep("run", "run", "check", "/fixture", 7 * GIB,
+            admission_records.MeasuredMemory(5 * GIB, anonymous=admission_records.AnonymousRunUse(5 * GIB)),
+            pid=100)
+        ci = ci_step(GIB, RunningServiceJob(NOW_EPOCH - 60))
+        waiter: admission_records.Waiter = {"pid": 200, "start_time": "200", "need": round(4.4 * GIB),
+                                           "since": NOW_EPOCH}
+        for analyzer, expected_room, state in ((0, 6, "admit"), (4, 2, "hold")):
+            with self.subTest(analyzer=analyzer):
+                host = admission_records.HostMemory((12 - analyzer) * GIB, 64 * GIB, 8 * GIB, 7 * GIB,
+                                                    swap_in_window_bytes=GIB)
+                inputs = admission_records.QueueInputs([(Path("200.waiting"), waiter)], (run, ci),
+                    (fixture_reservation(100, 7 * GIB),), host, admission_records.NO_PRESSURE_HOLD,
+                    admission_records.ReadyToStart(), NOW_EPOCH)
+                result = gate.admission_pass(inputs, NOW_EPOCH, policy)
+                room = result.policy.room
+                assert isinstance(room, admission_records.MemoryRoom)
+                self.assertEqual((room.used, room.kept, room.ci_use, room.safety, room.agent_swap_demand),
+                                 (5 * GIB, 2 * GIB, GIB, 3 * GIB, GIB))
+                self.assertEqual(room.signed_room, expected_room * GIB)
+                self.assertEqual(result.rows[0].decision.state, state)
+
     def test_negative_room_shows_zero_and_keeps_the_exact_shortfall(self) -> None:
         reading = gate.memory_room(admission_records.HostMemory(5 * GIB, 64 * GIB), [admission_records.RunMemory("run", 18 * GIB, admission_records.AnonymousRunUse(10 * GIB))], admission_policy_fixture())
         assert isinstance(reading, admission_records.MemoryRoom)
@@ -4817,9 +4841,7 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 unreadable_status, = gate.sccache_memory(proc)
                 step = admission_records.RunningStep("", "sccache.service", "compile", "builds.slice", 0,
                                                      unreadable_status, pid=10)
-                entry = admission_records.ExplainedRunningStep(
-                    step, admission_records.AdmissionTimeNotRecorded(), 0, 7 * GIB, 7 * GIB)
-                tools = memory_feed.build_tool_ram((entry,), queued_use=2 * GIB)
+                tools = memory_feed.build_tool_ram((step,), queued_use=2 * GIB)
             self.assertEqual(tools, memory_feed.BuildToolRam(rust_analyzer=0, sccache=6 * GIB, other=0))
             assert isinstance(reading, admission_records.CompilerServiceMemory)
             self.assertEqual(reading.pid, 10)

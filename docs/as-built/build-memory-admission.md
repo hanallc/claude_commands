@@ -2489,8 +2489,12 @@ Unreadable folders can make the measured sizes incomplete.
 
 `memory_room` calculates room from one captured admission pass.
 For each admitted run, kept bytes equal `max(0, selected need − swap-backed use)` plus held slot bytes.
-Room equals free memory minus `safety_gib` and run keep-asides. The safety is 3 GiB.
-The cap equals our swap-backed use plus CI use plus free memory minus safety. It does not limit an estimate.
+Signed room equals available RAM minus safety, returning swap reserve, and run keep-asides.
+The default safety reserve is 3 GiB in `safety_gib`.
+`MemoryRoom.build_cap_bytes` adds queued swap-backed use, CI use, other build tools, covered build reserve, and free room.
+Available RAM covers safety first, then returning swap reserve, then build reserve.
+During a system shortfall, the cap consists of queued use, CI use, and other build tools.
+The admission walk uses signed room.
 The first two minutes use the same formula. Use and kept bytes never count the need twice.
 
 The first eligible step follows queue priority, first run arrival, step arrival, and PID.
@@ -2532,7 +2536,9 @@ A closed connection frees its claim. An idle slot expires or ends with its verif
 Repeated release cannot recreate a slot. A standalone request has no reusable slot.
 Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
 
-`queue_evidence.room_text` supplies the saved cap calculation to the Builds page and the memory report.
+Build limits takes the cap from the Builds page reading.
+The memory report uses the same cap function and tool accounting with a current admission view.
+For an older record, it uses the saved queue and CI readings.
 The Builds page shows zero room during a shortfall and records the shortfall in the cap explanation.
 On 2026-11-21, Nate asked to “show the showrunner (in its color)” at 19:13.
 At 19:17 he changed the row start to “only show the unit (and the showrunner in small text under)”.
