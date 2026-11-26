@@ -252,29 +252,6 @@ Busy, blocked, and disk refusals retain normal polling.
 A Mac that `free_now` reports busy is a busy exclusion in placement evidence, even though routing keeps it eligible.
 The step then waits for the Mac, or takes natedev when natedev is a candidate, and no attempt starts until the Mac is free.
 Before this rule, a waiting Mac step made one refused attempt each second.
-The Mac worker reads claims once after SSH and applies the same claim snapshot to each request that shares the probe.
-`free_now` takes that snapshot as `claim_snapshot`, so the snapshot and a direct read use one set of claim rules.
-It checks the disk floor, session blocks, mirror readiness, and command policy for each request.
-It publishes the results together. The admission pass uses one set of published results.
-Pass order gives bumped waiters priority. The oldest eligible waiter at the same priority takes the free Mac scope.
-A Mac scope stays held while an assignment is open or the latest claim snapshot shows a claim that overlaps it.
-The coordinator's exit closes its assignment.
-The remote start deadline closes an assignment if it still has unused launch permission.
-Each Mac probe reads the claim store for its target. The store includes whole-Mac and repository claims.
-A fresh snapshot from any key that reads that store can confirm that a claim ended.
-An older snapshot or a failed probe leaves the latest accepted snapshot in effect.
-A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
-A busy reading also requires a newer free reading for a scope that contains it.
-A busy reading for the whole Mac can block another whole-Mac request. A repository can still use its own free reading.
-While an older waiter's busy reading is fresh, a younger waiter in that scope waits for the older waiter's next reading.
-The older busy reading expires according to its own probe timeout and the waiting pass interval.
-After expiry, the queue expedites the older probe if a younger waiter could use the scope.
-The hold lasts until that probe answers, up to one waiting pass plus the older probe's timeout.
-Each Mac assignment saves `mac_eligibility` in `admission/state.json`.
-The record has `assigned_at` and a list of `waiters` in queue order.
-Each waiter entry has `episode`, `since`, `destination`, and `eligibility`.
-The eligibility gives `AllowedHost` or the reason that the waiter could not use the Mac at assignment time.
-Other assignments, and assignments that an older queue saved, have `MacEligibilityNotRecorded`.
 A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.

@@ -2755,13 +2755,6 @@ def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held
     return 0
 
 
-class ReadSavedClaims:
-    """Read the saved claims from disk."""
-
-
-READ_SAVED_CLAIMS = ReadSavedClaims()
-
-
 def free_now(
     paths: StatePaths, settings: Path | eligibility.DefaultMacSettings, repo_root: Path, copy: bool = False,
     *, session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
@@ -2771,14 +2764,12 @@ def free_now(
     = claim_state.RESOLVE_MAC_REPOSITORY,
     mac_scope: ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
     recover_mac_backoff: bool = False,
-    claim_snapshot: tuple[HeldClaim, ...] | ReadSavedClaims = READ_SAVED_CLAIMS,
 ) -> FreeNowAnswer:
     """Whether a claim for repo_root's repository made now could start a Mac run.
 
     Read local records without taking the claim lock or contacting the Mac.
     Mirror runs can replace a test copy and take over a kept claim for cleanup.
     Guest runs skip the mirror checks.
-    A claim snapshot replaces the claim read, so one probe cycle answers each waiter from the same claims.
     """
     from scripts.mac_test import eligibility
     from scripts.buildlog import repository
@@ -2816,7 +2807,7 @@ def free_now(
         block = blocking_claim_block(paths, session)
         if not isinstance(block, NoMacBlock):
             return "blocked"
-        claims = read_claims(paths) if isinstance(claim_snapshot, ReadSavedClaims) else claim_snapshot
+        claims = read_claims(paths)
     except (OSError, StateReadError):
         return "state"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"

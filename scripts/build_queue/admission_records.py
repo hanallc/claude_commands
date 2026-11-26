@@ -83,14 +83,14 @@ class RemoteStartHoldUnrecorded:
 
 @dataclass(frozen=True)
 class RemoteStartHold:
-    """The deadline for a pending remote start to hold its place or Mac scope."""
+    """Keep the local place until this deadline while a remote start is pending."""
 
     deadline: float
 
 
 @dataclass(frozen=True)
 class RemoteStartHoldEnded:
-    """The remote start hold ended."""
+    """The remote assignment no longer keeps a place on natedev."""
 
 
 @dataclass(frozen=True)
@@ -108,26 +108,6 @@ class ConfirmedGuestStart:
     """The queue accepted a start report for this guest attempt."""
 
     accepted_at: float
-
-
-@dataclass(frozen=True)
-class MacWaiterEligibility:
-    episode: str
-    since: float
-    destination: placement.PlacementDestination
-    eligibility: placement.HostEligibility
-
-
-@dataclass(frozen=True)
-class MacAssignmentEligibility:
-    """Each Mac waiter's eligibility when the queue assigned the Mac."""
-    assigned_at: float
-    waiters: tuple[MacWaiterEligibility, ...]
-
-
-@dataclass(frozen=True)
-class MacEligibilityNotRecorded:
-    """The assignment is not a Mac assignment, or an older queue saved it."""
 
 
 @dataclass(frozen=True)
@@ -149,7 +129,6 @@ class SavedPlacementAssignment:
     guest_proof_required: bool = False
     confirmed_guest_start: ConfirmedGuestStart | GuestStartNotRecorded = GuestStartNotRecorded()
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
-    mac_eligibility: MacAssignmentEligibility | MacEligibilityNotRecorded = MacEligibilityNotRecorded()
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
