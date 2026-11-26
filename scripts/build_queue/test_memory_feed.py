@@ -35,7 +35,7 @@ from scripts.accounts import outage_alerts
 from scripts.aws_target import config as aws_config, hana_result, ledger
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import install_cost_settings, numeric_settings, text_setting
-from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, parse, store
+from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, memory, parse, store
 from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -49,7 +49,7 @@ from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
 )
-from scripts.build_queue.queue_fixture import fixture_reservation, write_process, write_scope
+from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
                                                 ScopeProcess, ScopeProcesses)
 from scripts.herdr import herdr
@@ -4824,6 +4824,49 @@ const refresh = createPageRefresh(tick);
                     "until": "until released"}])
                 self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
+
+    def test_build_limits_and_memory_report_match_the_page_cap_including_a_shortfall(self) -> None:
+        gib = admission_records.GIB
+        start = datetime.now(UTC) - timedelta(seconds=1)
+        end = start + timedelta(minutes=1)
+        policy = replace(admission_policy_fixture(), agent_swap_share_percent=100,
+                         build_reserve_share_percent=100)
+        running = admission_records.RunningStep("build", "build", "check", "/fixture", 7 * gib,
+            admission_records.MeasuredMemory(5 * gib, anonymous=admission_records.AnonymousRunUse(5 * gib)),
+            pid=100)
+        ci = ci_step(gib, RunningServiceJob(start.timestamp()))
+        builds = self.root / "user/builds.slice"
+        write_scope(builds, current=9 * gib, anonymous=9 * gib)
+        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
+        directory = store.root() / "admission"
+        directory.mkdir(parents=True)
+        connection = self.enterContext(closing(sqlite3.connect(":memory:")))
+        index.create_schema(connection)
+        for available, expected_cap, safety, swap in ((8, 14.0, 3, 1), (2, 10.0, 2, 0)):
+            host = admission_records.HostMemory(available * gib, 64 * gib, 8 * gib, 7 * gib,
+                                                swap_in_window_bytes=gib)
+            inputs = admission_records.QueueInputs([], (running, ci), (fixture_reservation(100, 7 * gib),),
+                host, admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), start.timestamp())
+            reading = gate.queue_read_from(inputs, policy)
+            queue_snapshot.write_queue_snapshot(directory, inputs, policy)
+            queue_snapshot.write_view_snapshot(directory, start.timestamp(), end.timestamp(),
+                                               wire.encode_reply(wire.ViewReply(reading)).encode())
+            with (mock.patch.object(memory, "earlyoom_kills", return_value=[]),
+                  mock.patch.object(memory, "kernel_oom_kills", return_value=[])):
+                page = memory_feed.reading(limit_source=lambda _: background)
+                report = memory.window_report(connection, start, end)
+            limits = page.get("build_limits")
+            assert limits is not None
+            metric = next(metric for metric in limits.natedev.shared if metric.label == "memory")
+            self.assertEqual(page["ram"]["cap_bytes"], int(expected_cap * gib))
+            self.assertEqual(page["cap"], expected_cap)
+            with self.subTest(available=available, text="Build limits"):
+                self.assertEqual(metric.limit, page["cap"])
+            with self.subTest(available=available, text="memory report"):
+                expected = (f"Cap {expected_cap:.1f} GiB; anonymous use 9.0 GiB + CI use 1.0 GiB"
+                            + f" + free {available:.1f} GiB − safety {safety:.1f} GiB"
+                            + f" − {swap:.1f} GiB swap coming back;")
+                self.assertIn(expected, report.splitlines()[1])
 
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
         reading = queued_reading(captured_reading(), ())

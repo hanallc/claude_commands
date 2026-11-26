@@ -370,18 +370,37 @@ def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: S
             f"{peak('swap peak', earlier['swap_peak_bytes'], later['swap_peak_bytes'], later['swap_max'])}")
 
 
-def window_report(connection: sqlite3.Connection, start: datetime, end: datetime) -> str:
-    from scripts.build_queue import queue_snapshot
+def window_cap_line(directory: Path, start: datetime, end: datetime) -> str:
+    """Use the current view for live tool memory and the saved pass for older room evidence."""
+    from scripts.build_queue import admission_protocol, admission_records, queue_snapshot
+    from scripts.build_queue.queue_evidence import room_text
 
-    lines = [f"Memory, {local_time(start, with_date=True)} to {local_time(end, with_date=True)}"]
-    recorded = queue_snapshot.read_queue_snapshot(store.root() / "admission")
-    cap_line = ""
+    try:
+        published = queue_snapshot.read_view_snapshot(directory)
+    except admission_protocol.AdmissionUnavailable:
+        published = None
+    if published is not None and time.time() <= published.fresh_until:
+        explanation = published.reading.explanation
+        if start.timestamp() <= explanation.now < end.timestamp():
+            room = explanation.room
+            tool_use = 0
+            if isinstance(room, admission_records.MemoryRoom) and isinstance(room.cap, int):
+                from scripts.build_queue import memory_feed
+
+                tool_use = memory_feed.queue_tool_ram(room, explanation.decided_from, explanation.ordered).bytes
+            return room_text(room, tool_use=tool_use)
+    # Do not add current tool memory to an older admission reading.
+    recorded = queue_snapshot.read_queue_snapshot(directory)
     if isinstance(recorded, queue_snapshot.QueueSnapshot) and start.timestamp() <= recorded.written_at < end.timestamp():
-        from scripts.build_queue.queue_evidence import room_text
         from scripts.lint import memory_admit as gate
 
-        cap_line = room_text(gate.inputs_room(recorded.inputs, recorded.policy))
-    lines.append(cap_line or "Cap: no recorded admission pass in this window")
+        return room_text(gate.inputs_room(recorded.inputs, recorded.policy))
+    return "Cap: no recorded admission pass in this window"
+
+
+def window_report(connection: sqlite3.Connection, start: datetime, end: datetime) -> str:
+    lines = [f"Memory, {local_time(start, with_date=True)} to {local_time(end, with_date=True)}",
+             window_cap_line(store.root() / "admission", start, end)]
     early = earlyoom_kills(start, end)
     if early is JournalUnavailable.VALUE:
         lines.append("earlyoom kills: journal unavailable")
