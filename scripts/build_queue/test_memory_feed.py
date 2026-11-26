@@ -4872,7 +4872,9 @@ const refresh = createPageRefresh(tick);
         directory.mkdir(parents=True)
         connection = self.enterContext(closing(sqlite3.connect(":memory:")))
         index.create_schema(connection)
-        for available, room, shortfall in ((8, 2, ""), (2, 0, "; shortfall 4.0 GiB")):
+        for available, cap, safety, swap, room, shortfall in (
+            (8, 10, 3, 1, 2, ""), (2, 6, 2, 0, 0, "; shortfall 4.0 GiB")
+        ):
             with self.subTest(available=available):
                 host = admission_records.HostMemory(available * gib, 64 * gib, 8 * gib, 7 * gib,
                                                     swap_in_window_bytes=gib)
@@ -4884,8 +4886,9 @@ const refresh = createPageRefresh(tick);
                       mock.patch.object(queue_snapshot, "read_view_snapshot", side_effect=AssertionError)):
                     report = memory.window_report(connection, start, end)
                 self.assertEqual(report.splitlines()[1],
-                    f"anonymous use 5.0 GiB + CI use 1.0 GiB + free {available:.1f} GiB − safety 3.0 GiB"
-                    + f" − 1.0 GiB swap coming back; kept aside 2.0 GiB; room {room:.1f} GiB{shortfall}")
+                    f"Cap {cap:.1f} GiB; anonymous use 5.0 GiB + CI use 1.0 GiB + free {available:.1f} GiB"
+                    + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
+                    + f"; room {room:.1f} GiB{shortfall}")
 
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
         reading = queued_reading(captured_reading(), ())

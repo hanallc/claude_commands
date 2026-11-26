@@ -49,6 +49,16 @@ class RoomTextTests(unittest.TestCase):
                 assert isinstance(room, records.MemoryRoom)
                 self.assertEqual(queue_evidence.room_text(room), text)
 
+    def test_cap_text_shows_small_build_tool_use_in_mib(self) -> None:
+        tools = 44 * GIB // 1024
+        room = gate.memory_room(records.HostMemory(20 * GIB, 64 * GIB),
+            (records.RunMemory("run", 8 * GIB, records.AnonymousRunUse(3 * GIB + tools)),),
+            admission_policy_fixture())
+        assert isinstance(room, records.MemoryRoom)
+        self.assertEqual(queue_evidence.room_text(room, tool_use=tools),
+            "Cap 20.1 GiB; anonymous use 3.0 GiB + other build tools 44 MiB + free 20.0 GiB"
+            + " − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB")
+
     def test_cap_text_names_other_build_tools_during_a_shortfall(self) -> None:
         room = gate.memory_room(
             records.HostMemory(2 * GIB, 64 * GIB, 32 * GIB, 22 * GIB, swap_in_window_bytes=GIB),

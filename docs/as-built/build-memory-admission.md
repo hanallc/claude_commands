@@ -2599,8 +2599,7 @@ Slots are not saved. Restart keeps active reservations and run order, but drops 
 
 Build limits takes the cap from the same render of the Builds page.
 The memory report shows the cap and room from the saved queue pass.
-For a fresh view, it uses the same other build tool readings as the Builds page.
-For an older pass, it uses the saved queue and CI readings.
+It uses the saved queue and CI readings.
 The cap calculation subtracts the covered safety and returning swap reserves.
 The Builds page shows zero room during a shortfall and records the shortfall in the cap explanation.
 On 2026-11-21, Nate asked to “show the showrunner (in its color)” at 19:13.

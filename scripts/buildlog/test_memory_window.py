@@ -154,8 +154,8 @@ class MemoryWindowTests(unittest.TestCase):
         self.assertNotIn("Cap 27.0 GiB", older)
         self.assertIn("Cap: no recorded admission pass in this window", older)
 
-    def test_window_report_includes_other_build_tools_from_a_fresh_view(self) -> None:
-        from scripts.build_queue import admission_protocol as wire, admission_records as records, memory_feed, queue_snapshot
+    def test_window_report_reads_the_saved_pass_with_a_fresh_view_present(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_records as records, queue_snapshot
         from scripts.lint import memory_admit as gate
 
         self.stub_journal(early=[], kernel=[])
@@ -172,16 +172,12 @@ class MemoryWindowTests(unittest.TestCase):
         queue_snapshot.write_view_snapshot(directory, captured, captured + 10, reply)
         _ = index.update()
         with (
-            patch.object(memory_feed, "queue_tool_ram", return_value=memory_feed.BuildToolRam(2 * GIB, GIB, 0)) as tools,
+            patch.object(time, "time", return_value=captured + 1),
+            patch.object(queue_snapshot, "read_view_snapshot", side_effect=AssertionError),
             contextlib.closing(index.read_only()) as connection,
         ):
-            with patch.object(time, "time", return_value=captured + 1):
-                text = memory.window_report(connection, start, end)
-            with patch.object(time, "time", return_value=captured + 11):
-                older = memory.window_report(connection, start, end)
-        tools.assert_called_once()
-        self.assertIn("Cap 30.0 GiB; anonymous use 0.0 GiB + other build tools 3.0 GiB + free 30.0 GiB", text)
-        self.assertIn("Cap 27.0 GiB; anonymous use 0.0 GiB + free 30.0 GiB", older)
+            text = memory.window_report(connection, start, end)
+        self.assertIn("Cap 27.0 GiB; anonymous use 0.0 GiB + free 30.0 GiB", text)
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
