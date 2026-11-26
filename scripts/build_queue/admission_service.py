@@ -6138,14 +6138,28 @@ done
             for candidate in self.placement_eligibility.get(request.episode, ())
             if candidate.destination.provider == "mac" and candidate.destination.target == assigned.target))
 
-    def _mac_busy_report_times(self) -> dict[placement.PlacementDestination, float]:
+    def _mac_busy_times(self, waiters: list[wire.PlacementRequest]) -> dict[placement.PlacementDestination, float]:
+        """Return the newest busy refusal or waiter busy reading for each Mac destination.
+
+        A free reading that is not newer than a busy time of the same scope does not give the Mac.
+        """
         times: dict[placement.PlacementDestination, float] = {}
+
+        def add(destination: placement.PlacementDestination, at: float) -> None:
+            times[destination] = max(at, times.get(destination, float("-inf")))
+
         for saved in self.assignments.values():
             destination = saved.assignment.destination
             report = saved.terminal_report
             if (destination.provider == "mac" and isinstance(report, placement.TerminalAttemptReport)
                     and report.outcome == placement.PrelaunchRefused("busy")):
-                times[destination] = max(report.received_at, times.get(destination, float("-inf")))
+                add(destination, report.received_at)
+        busy = placement.TemporaryExclusion("busy")
+        for request in waiters:
+            for candidate in self.placement_eligibility.get(request.episode, ()):
+                key = self.placement_host_keys.get((request.episode, candidate.destination))
+                if candidate.destination.provider == "mac" and candidate.eligibility == busy and key is not None:
+                    add(candidate.destination, self.host_evidence(key, from_pass=True).observed_at)
         return times
 
     def _mac_waiter_eligibility(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
@@ -6211,7 +6225,7 @@ done
                  and (isinstance(saved.permission, placement.PermissionAvailable)
                       or (submitted := self.placement_requests.get(saved.assignment.episode)) is None
                       or isinstance(submitted.purpose, placement.NormalStep))]
-        busy_reports = self._mac_busy_report_times() if mac_waiters else {}
+        busy_reports = self._mac_busy_times(mac_waiters) if mac_waiters else {}
         if taken or busy_reports:
             for request in mac_waiters:
                 self.placement_eligibility[request.episode] = tuple(

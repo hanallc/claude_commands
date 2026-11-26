@@ -258,6 +258,7 @@ It checks the disk floor, session blocks, mirror readiness, and command policy f
 It publishes the results together. The admission pass uses one set of published results.
 The oldest eligible waiter takes the free Mac scope. A pending assignment holds that scope until the claim succeeds or settles.
 A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
+A waiter's busy reading works the same way: a free reading of the same scope that is not newer gives the Mac to nobody. The next reading of that scope gives it to the oldest waiter that can use it.
 Each Mac assignment saves `mac_eligibility` in `admission/state.json`.
 The record has `assigned_at` and a list of `waiters` in queue order.
 Each waiter entry has `episode`, `since`, `destination`, and `eligibility`.

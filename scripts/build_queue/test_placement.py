@@ -5486,9 +5486,13 @@ class MacOrderTests(unittest.TestCase):
                     fixture.clock.advance(free_delay)
                     _ = publish_candidate(fixture, younger)
                 _ = fixture.run_pass()
-                # A younger reading newer than the busy reading waits for the older waiter's next read.
-                expected = [younger.episode] if free_delay <= 0 else []
-                self.assertEqual(self.assigned(fixture, older, younger), expected)
+                # A busy reading of the scope keeps the Mac from the younger waiter until the next reading.
+                self.assertEqual(self.assigned(fixture, older, younger), [])
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, older)
+                _ = publish_candidate(fixture, younger)
+                _ = fixture.run_pass()
+                self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_whole_mac_free_reading_cannot_clear_a_repository_busy_reading(self) -> None:
