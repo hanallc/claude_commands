@@ -1341,11 +1341,12 @@ class MacDiskRecoveryPendingEvidence(placement.FreshHostEvidence):
 
 
 @dataclass(frozen=True)
-class MacClaimObservation:
-    """The latest reading that confirms the claim is present or has ended."""
+class MacScopeClaims:
+    """The last fresh claim snapshot for a Mac scope."""
 
+    probe: placement.HostEvidenceKey
     observed_at: float
-    present: bool
+    claims: frozenset[placement.ProviderClaimReference]
 
 
 @dataclass(frozen=True)
@@ -1646,6 +1647,11 @@ def mac_busy_blocks(busy: placement.PlacementDestination, destination: placement
 
     return (same_remote_resource(busy, destination)
             and (not isinstance(busy.scope, WholeMacScope) or isinstance(destination.scope, WholeMacScope)))
+
+
+def same_mac_scope(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
+    """Match one Mac scope without matching scopes that only overlap."""
+    return (first.host == second.host and mac_busy_blocks(first, second) and mac_busy_blocks(second, first))
 
 
 @dataclass(frozen=True)
@@ -2289,7 +2295,7 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        self.mac_claim_observations: dict[str, MacClaimObservation] = {}
+        self.mac_scope_claims: dict[placement.PlacementDestination, MacScopeClaims] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -3729,6 +3735,7 @@ class AdmissionServer:
         policy = config.policy
         self.last_diagnostics = config.diagnostics
         evidence_keys: PlacementEvidenceKeys = {}
+        self._refresh_host_observations()
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
@@ -4659,6 +4666,7 @@ class AdmissionServer:
     def publish_host_evidence(self, evidence: placement.HostEvidence) -> None:
         self._schedule_pass()
         self.host_observations[evidence.key] = evidence
+        self._record_mac_scope_claims(evidence)
         self.pass_stale = True
         reader = self.host_readers.get(evidence.key)
         if reader is not None:
@@ -4693,7 +4701,29 @@ class AdmissionServer:
             for key, evidence in worker.evidence_snapshot().items():
                 if evidence != self.host_observations.get(key):
                     self.host_observations[key] = evidence
+                    self._record_mac_scope_claims(evidence)
                     self.pass_stale = True
+
+    def _record_mac_scope_claims(self, evidence: placement.HostEvidence) -> None:
+        """Update the scope from an actual claim snapshot."""
+        destination = evidence.key.destination
+        if (destination.provider != "mac" or not isinstance(evidence, placement.FreshHostEvidence)
+                or evidence.eligibility == placement.FixedExclusion("command")):
+            return
+        scope = next((scope for scope in self.mac_scope_claims if same_mac_scope(scope, destination)), destination)
+        previous = self.mac_scope_claims.get(scope)
+        if (previous is not None and evidence.observed_at < previous.observed_at
+                or not isinstance(self.host_evidence(evidence.key, from_pass=True), placement.FreshHostEvidence)):
+            return
+        claims = frozenset(claim.reference for claim in (*evidence.claims, *evidence.cleanup_claims)
+                          if claim.reference.target == destination.target and claim.reference.provider == "mac"
+                          and same_mac_scope(destination, replace(destination, scope=claim.reference.scope)))
+        probe = evidence.key
+        if previous is not None and previous.observed_at == evidence.observed_at:
+            if previous.claims and not claims:
+                probe = previous.probe
+            claims |= previous.claims
+        self.mac_scope_claims[scope] = MacScopeClaims(probe, evidence.observed_at, claims)
 
     def _evidence_lifetime(self, key: placement.HostEvidenceKey) -> float:
         """Return how long one probe can take: a waiting pass plus the probe time limit."""
@@ -5280,13 +5310,30 @@ done
         return self.assignments.get(execution_identity.attempt_key(episode, attempt),
             status_wire.UnknownPlacementStatus(episode, attempt))
 
+    def _mac_assignment_end(self, saved: records.SavedPlacementAssignment) -> placement.DoNotRetry | None:
+        if saved.assignment.destination.provider != "mac":
+            return None
+        if not self._placement_owner_live(saved.assignment.owner):
+            return placement.DoNotRetry("coordinator ended")
+        hold = saved.remote_start_hold
+        if (isinstance(saved.permission, placement.PermissionAvailable)
+                and (isinstance(hold, records.RemoteStartHoldEnded)
+                     or isinstance(hold, records.RemoteStartHold) and self.clock.now() >= hold.deadline)):
+            return placement.DoNotRetry("Mac start deadline expired")
+        return None
+
     def _provider_release_evidence(self, saved: records.SavedPlacementAssignment, keys: PlacementEvidenceKeys | None = None
-                                   ) -> placement.HostEvidence | placement.EvidenceNeeded | NoSubmittedPlacementRequest:
-        """Read evidence for the submitted request under the current configuration."""
+                                   ) -> MacScopeClaims | placement.HostEvidence | placement.EvidenceNeeded | NoSubmittedPlacementRequest:
+        """Read the evidence that governs release of this claim."""
+        destination = saved.assignment.destination
+        if destination.provider == "mac":
+            return next((snapshot for scope, snapshot in self.mac_scope_claims.items()
+                         if same_mac_scope(scope, destination)),
+                        placement.EvidenceNeeded("Mac claim snapshot is unavailable"))
         submitted = self.placement_requests.get(saved.assignment.episode, NoSubmittedPlacementRequest())
         if isinstance(submitted, NoSubmittedPlacementRequest):
             return submitted
-        key = self._placement_evidence_key(submitted, saved.assignment.destination, keys)
+        key = self._placement_evidence_key(submitted, destination, keys)
         return key if isinstance(key, placement.EvidenceNeeded) else self.host_evidence(key)
 
     def _assignment_state(self, saved: records.SavedPlacementAssignment, keys: PlacementEvidenceKeys | None = None
@@ -5294,6 +5341,8 @@ done
         """Project placement lifetime without changing records or requesting evidence."""
         if isinstance(saved.state, placement.ClosedAssignment):
             return saved.state
+        if (end := self._mac_assignment_end(saved)) is not None:
+            return placement.ClosedAssignment(end.reason)
         assignment = saved.assignment
         if assignment.destination.provider == "local":
             replay = self.ledger.get(assignment.episode)
@@ -5311,7 +5360,8 @@ done
         return saved.state
 
     def _provider_claim_released(self, saved: records.SavedPlacementAssignment,
-                                 evidence: placement.HostEvidence | placement.EvidenceNeeded | NoSubmittedPlacementRequest) -> bool:
+                                 evidence: MacScopeClaims | placement.HostEvidence | placement.EvidenceNeeded
+                                 | NoSubmittedPlacementRequest) -> bool:
         """Confirm claim release under the same rules for status, replay, and settlement."""
         assignment = saved.assignment
         if (assignment.destination.provider == "scaler" or is_mac_linux_guest(assignment.destination)
@@ -5321,8 +5371,11 @@ done
             return False
         if self._claim_holder_ended(saved):
             return True
-        if (not isinstance(evidence, placement.FreshHostEvidence)
-                or any(claim.reference == saved.provider for claim in (*evidence.claims, *evidence.cleanup_claims))):
+        if isinstance(evidence, MacScopeClaims):
+            if saved.provider in evidence.claims:
+                return False
+        elif (not isinstance(evidence, placement.FreshHostEvidence)
+              or any(claim.reference == saved.provider for claim in (*evidence.claims, *evidence.cleanup_claims))):
             return False
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
@@ -5787,8 +5840,6 @@ done
         return False
 
     def _prune_host_evidence(self) -> None:
-        self.mac_claim_observations = {key: observation for key in self.current_assignments.values()
-                                       if (observation := self.mac_claim_observations.get(key)) is not None}
         active = {episode for episode, request in self.placement_requests.items()
                   if episode in self.current_assignments or self._placement_waiting(request)}
         active.update(saved.assignment.episode for saved in self.assignments.values() if _holds_consumed_guest_slot(saved))
@@ -5797,6 +5848,9 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
+        self.mac_scope_claims = {scope: snapshot for scope, snapshot in self.mac_scope_claims.items()
+                                 if snapshot.claims or any(same_mac_scope(scope, key.destination) for key in needed)}
+        needed.update(snapshot.probe for snapshot in self.mac_scope_claims.values() if snapshot.claims)
         for pair in tuple(self.mac_linux_read_deadlines):
             if pair[0] not in active:
                 del self.mac_linux_read_deadlines[pair]
@@ -5810,15 +5864,6 @@ done
 
     def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int) -> None:
         """Refresh provider evidence and prepare waiting placement rows on the loop thread."""
-        self._refresh_host_observations()
-        mac_readings: dict[tuple[str, str], list[placement.FreshHostEvidence]] = {}
-        for evidence in self.host_observations.values():
-            destination = evidence.key.destination
-            if (destination.provider == "mac" and isinstance(evidence, placement.FreshHostEvidence)
-                    and evidence.eligibility != placement.FixedExclusion("command")):
-                mac_readings.setdefault((destination.target, destination.host), []).append(evidence)
-        for readings in mac_readings.values():
-            readings.sort(key=lambda evidence: evidence.observed_at)
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
         for saved in self.assignments.values():
@@ -5834,10 +5879,6 @@ done
                 continue
             key = self.current_assignments.get(request.episode, "")
             saved = self.assignments.get(key)
-            if (saved is not None and saved.assignment.destination.provider == "mac"
-                    and isinstance(saved.permission, placement.PermissionAvailable)):
-                destination = saved.assignment.destination
-                self._observe_mac_claim(key, saved.assignment, mac_readings.get((destination.target, destination.host), ()))
             if not self._placement_owner_live(request.owner):
                 self._end_placement_rank(request)
                 if saved is not None:
@@ -6216,36 +6257,6 @@ done
                 return placement.EvidenceNeeded("Mac availability predates the busy report")
         return candidate.eligibility
 
-    def _observe_mac_claim(self, key: str, assignment: placement.PlacementAssignment,
-                           readings: Sequence[placement.FreshHostEvidence]) -> None:
-        """Use readings of the assigned scope to track the claim."""
-        destination = assignment.destination
-        reference = placement.assigned_claim_reference(assignment)
-        previous = self.mac_claim_observations.get(key)
-        for evidence in readings:
-            other = evidence.key.destination
-            if (type(other.scope) is not type(destination.scope) or not same_remote_resource(other, destination)
-                    or previous is not None and evidence.observed_at < previous.observed_at):
-                continue
-            if any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)):
-                previous = MacClaimObservation(evidence.observed_at, present=True)
-            elif (previous is not None and evidence.observed_at > previous.observed_at
-                    and isinstance(self.host_evidence(evidence.key, from_pass=True), placement.FreshHostEvidence)):
-                previous = MacClaimObservation(evidence.observed_at, present=False)
-        if previous is not None:
-            self.mac_claim_observations[key] = previous
-
-    def _mac_assignment_takes_scope(self, key: str, saved: records.SavedPlacementAssignment) -> bool:
-        """Keep an unused assignment until its start deadline or while its claim is present."""
-        assignment = saved.assignment
-        submitted = self.placement_requests.get(assignment.episode)
-        if not isinstance(saved.permission, placement.PermissionAvailable):
-            return submitted is None or isinstance(submitted.purpose, placement.NormalStep)
-        observation = self.mac_claim_observations.get(key)
-        if observation is not None:
-            return observation.present
-        return submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded)
-
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
         """Stop the list of choices at a guest that needs a reading."""
         candidates = self.placement_eligibility.get(request.episode, ())
@@ -6287,11 +6298,11 @@ done
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
         mac_waiters = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None
                        and any(candidate.destination.provider == "mac" for candidate in request.constraints.candidates)]
-        mac_assignments = {key: saved.assignment.destination for key in self.current_assignments.values()
-                           if (saved := self.assignments.get(key)) is not None
-                           and saved.assignment.destination.provider == "mac"
-                           and self._mac_assignment_takes_scope(key, saved)}
-        taken = list(mac_assignments.values())
+        taken = [saved.assignment.destination for key in self.current_assignments.values()
+                 if (saved := self.assignments.get(key)) is not None
+                 and isinstance(saved.state, placement.CurrentAssignment)
+                 and saved.assignment.destination.provider == "mac"]
+        taken.extend(scope for scope, snapshot in self.mac_scope_claims.items() if snapshot.claims)
         busy_reports = self._mac_busy_times(mac_waiters) if mac_waiters else {}
         if taken or busy_reports:
             for request in mac_waiters:
@@ -6311,8 +6322,6 @@ done
             for episode, key in self.current_assignments.items()
             if (saved := self.assignments.get(key)) is not None
             and isinstance(saved.state, placement.CurrentAssignment)
-            and (saved.assignment.destination.provider != "mac" or key in mac_assignments
-                 or isinstance(saved.permission, placement.PermissionConsumed))
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
         removed: set[str] = set()
@@ -6442,11 +6451,8 @@ done
                   if destination.provider == "mac" else reader.latest)
         busy = placement.TemporaryExclusion("busy")
         if (destination.provider == "mac" and isinstance(latest, placement.FreshHostEvidence)
-                and latest.eligibility == busy):
-            # A busy answer still holds the scope while its reading is fresh.
-            if eligibility == busy:
-                return PlacementHold(request.episode, destination, key, latest.observed_at, mac_busy=True)
-            return None
+                and latest.eligibility == busy and eligibility == busy):
+            return PlacementHold(request.episode, destination, key, latest.observed_at, mac_busy=True)
         if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
                 and latest.eligibility != busy):
             return None
@@ -6501,6 +6507,9 @@ done
             return self._placement_status(assignment, f"the attempt is closed: {saved.state.reason}")
         if self.current_assignments.get(assignment.episode) != key:
             return self._placement_status(assignment, "the attempt is no longer current")
+        if (end := self._mac_assignment_end(saved)) is not None:
+            self._close_placement(saved, "cancelled", end)
+            return self._placement_status(assignment, end.reason)
         if isinstance(saved.permission, placement.PermissionConsumed):
             return self._placement_status(assignment, "launch permission was already consumed")
         if (is_mac_linux_guest(assignment.destination)
@@ -6719,6 +6728,9 @@ done
             if (isinstance(report, placement.TerminalAttemptReport) and isinstance(report.path, placement.DispatchPathSettled)
                     and not isinstance(report.outcome, placement.AttemptDeclined)):
                 self._close_for_report(saved, report)
+                continue
+            if (end := self._mac_assignment_end(saved)) is not None:
+                self._close_placement(saved, "cancelled", end)
                 continue
             if assignment.destination.provider == "local":
                 # A coordinator that ends before its execution report leaves the local assignment current.
