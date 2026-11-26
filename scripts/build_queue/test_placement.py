@@ -5411,8 +5411,7 @@ class MacOrderTests(unittest.TestCase):
                     fixture.clock.advance(free_delay)
                     _ = publish_candidate(fixture, younger)
                 _ = fixture.run_pass()
-                winner = older if free_delay > 0 else younger
-                self.assertEqual(self.assigned(fixture, older, younger), [winner.episode])
+                self.assertEqual(self.assigned(fixture, older, younger), [older.episode] if free_delay > 0 else [])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_whole_mac_free_reading_cannot_clear_a_repository_busy_reading(self) -> None:
@@ -5457,6 +5456,31 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(order.worker.probe_next(), order.older_key)
             _ = fixture.run_pass()
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [order.older.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_the_older_busy_reading_expires_with_its_own_probe_timeout(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=1)
+            settings = fixture.root / "older-mac.conf"
+            _ = write_config_fixture(settings, "probe_timeout_s=5\n", template="mac_test")
+            older = placement_request(fixture, since=fixture.clock.now() - 60)
+            candidate = replace(older.constraints.candidates[0], settings=placement.ExplicitProviderSettings(settings))
+            older = replace(older, constraints=replace(older.constraints, candidates=(candidate,)))
+            self.assertIsInstance(fixture.connect(older).replies()[-1], wire.PlacementWait)
+            younger = placement_request(fixture, session=OwningSession("younger-session"),
+                                        since=fixture.clock.now() - 10)
+            self.assertIsInstance(fixture.connect(younger).replies()[-1], wire.PlacementWait)
+
+            _ = publish_candidate(fixture, younger)
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, older, placement.TemporaryExclusion("busy"))
+            fixture.clock.advance(HOLD_SECONDS)
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [])
+
+            fixture.clock.advance(0.01)
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
 
     def test_the_hold_never_lasts_past_one_probe_when_the_probe_fails_or_never_answers(self) -> None:
         for probe in ("fails", "never answers"):

@@ -1609,6 +1609,7 @@ class PlacementHold:
     destination: placement.PlacementDestination
     key: placement.HostEvidenceKey
     observed_at: float
+    mac_busy: bool = False
 
 
 @dataclass(frozen=True)
@@ -6288,23 +6289,25 @@ done
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:
         """Return the hold that keeps a remote destination for a waiting request that can use it now.
 
-        The request can use it when its last reading allowed it or said busy, or when it has no reading.
-        A reading that answered an earlier hold starts no new hold: the request cannot use the destination now.
+        A Mac busy reading holds the destination until its own expiry.
+        Other holds use the next probe to check whether the request can use the destination.
         """
         destination = candidate.destination
         eligibility = candidate.eligibility
+        busy = placement.TemporaryExclusion("busy")
         key = self.placement_host_keys.get((request.episode, destination))
         if (key is None or not isinstance(request.purpose, placement.NormalStep)
                 or destination.provider in ("local", "scaler")
-                or not (isinstance(eligibility, placement.EvidenceNeeded)
-                        or isinstance(eligibility, placement.TemporaryExclusion) and eligibility.reason == "busy")):
+                or not (isinstance(eligibility, placement.EvidenceNeeded) or eligibility == busy)):
             return None
         reader = self.host_readers.get(key)
         if reader is None:
             return None
         latest = reader.latest
+        if destination.provider == "mac" and isinstance(latest, placement.FreshHostEvidence) and latest.eligibility == busy:
+            return PlacementHold(request.episode, destination, key, latest.observed_at, mac_busy=True)
         if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
-                and not (isinstance(latest.eligibility, placement.TemporaryExclusion) and latest.eligibility.reason == "busy")):
+                and latest.eligibility != busy):
             return None
         pair = (request.episode, destination)
         observed_at = self.host_evidence(key).observed_at
@@ -6318,23 +6321,28 @@ done
 
     def _held_for_older(self, destination: placement.PlacementDestination, observed_at: float,
                         held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
-        """Keep a destination for an older request whose last reading predates this request's reading.
+        """Keep a destination for an older request while its hold applies.
 
-        The older request's key is probed next. The hold ends when that probe answers, or after one probe time.
+        A Mac busy reading can hold the destination even when the younger reading is earlier or equal.
+        The worker gives priority to an older request whose reading predates the younger reading.
         """
         now = self.clock.now()
         for hold in held:
-            if not same_remote_resource(hold.destination, destination) or hold.observed_at >= observed_at:
+            if (not same_remote_resource(hold.destination, destination)
+                    or not hold.mac_busy and hold.observed_at >= observed_at):
                 continue
             reader = self.host_readers.get(hold.key)
             if reader is None:
                 continue
+            lifetime = self._waiting_pass_interval() + reader.timeout
+            if hold.mac_busy and now - hold.observed_at > lifetime:
+                continue
             start = holds.get((hold.episode, hold.destination))
-            if start is None:
+            if start is None and hold.observed_at < observed_at:
                 start = now
                 holds[(hold.episode, hold.destination)] = start
                 reader.worker.expedite(hold.key)
-            if now - start <= self._waiting_pass_interval() + reader.timeout:
+            if hold.mac_busy or (start is not None and now - start <= lifetime):
                 return True
         return False
 
