@@ -146,11 +146,15 @@ class MemoryWindowTests(unittest.TestCase):
         with index.read_only() as connection:
             text = memory.window_report(connection, start, end)
         room = gate.memory_room(inputs.host, (), configuration.policy)
-        self.assertIn(room_text(room), text)
-        self.assertIn("Cap 27.0 GiB", text)
+        line = room_text(room)
+        self.assertIn(line, text)
+        for value in ("anonymous use 0.0 GiB", "free 30.0 GiB", "safety 3.0 GiB", "kept aside 0.0 GiB",
+                      "room 27.0 GiB"):
+            self.assertIn(value, line)
+        self.assertNotIn("Cap ", line)
         with index.read_only() as connection:
             older = memory.window_report(connection, start - timedelta(days=2), start - timedelta(days=1))
-        self.assertNotIn("Cap 27.0 GiB", older)
+        self.assertNotIn(line, older)
         self.assertIn("Cap: no recorded admission pass in this window", older)
 
     def env(self, **extra: str) -> dict[str, str]:

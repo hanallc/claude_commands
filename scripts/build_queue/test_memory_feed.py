@@ -2052,9 +2052,9 @@ process.stdout.write(JSON.stringify({
                 ram = page["ram"]
                 if check_totals:
                     room = reading.explanation.room
-                    assert isinstance(room, admission_records.MemoryRoom) and isinstance(room.cap, int)
-                    self.assertEqual(page["cap"], memory_feed.gib(room.cap))
-                    self.assertEqual(page["taken"], memory_feed.gib(room.cap - room.room))
+                    assert isinstance(room, admission_records.MemoryRoom) and not room.unavailable_runs
+                    self.assertEqual(page["cap"], memory_feed.gib(room.build_cap_bytes(0)))
+                    self.assertEqual(page["taken"], memory_feed.gib(room.build_cap_bytes(0) - room.room))
                     self.assertEqual(page["room"], memory_feed.gib(room.room))
                 first, second = expected_shares or (overhead, idle_use)
                 self.assertEqual([part["name"] for part in ram["ci_services"]], ["hana-linux-1", "hana-linux-2"])
@@ -4631,7 +4631,7 @@ const refresh = createPageRefresh(tick);
         gib = admission_records.GIB
         self.ram_fixture()
         tools = memory_feed.BuildToolRam(rust_analyzer=gib, sccache=0, other=0)
-        room = admission_records.MemoryRoom(28 * gib, 3 * gib, 2 * gib, 8 * gib, 7 * gib, 20 * gib, (),
+        room = admission_records.MemoryRoom(28 * gib, 3 * gib, 2 * gib, 8 * gib, 7 * gib, (),
                                             ci_use=3 * gib, agent_swap_demand=10 * gib)
         ram = memory_feed.ram_blocks(room, tools, 100.0, 1)
         for ahead in (0, 2):
@@ -4668,7 +4668,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual([(row["label"], row["gib"]) for row in shown["rows"]],
                          [("Queue cap", 6.0), ("− Builds", 6.0), ("− Build reserved", 0.0), ("= Free", 0.0)])
         self.assertNotIn("note", shown)
-        no_swap = replace(room, agent_swap_demand=0, cap=27 * gib, signed_room=17 * gib)
+        no_swap = replace(room, agent_swap_demand=0, signed_room=17 * gib)
         check = admission_records.RoomCheck(16 * gib, 17 * gib, False, basis=admission_records.DoesNotFit())
         no_swap_ram = memory_feed.ram_blocks(no_swap, tools, 100.0, 1)
         self.assertEqual(no_swap_ram["swap_target_bytes"], 0)
@@ -4678,7 +4678,7 @@ const refresh = createPageRefresh(tick);
                          [("Queue cap", 31.0), ("− Builds", 6.0), ("− Build reserved", 8.0), ("= Free", 17.0)])
         self.assertNotIn("note", shown)
         run = admission_records.RunMemory("organon", gib, admission_records.RunUseUnavailable("no cgroup"))
-        unavailable = memory_feed.head_room(check, replace(room, cap=admission_records.CapUnavailable((run,))), ram)
+        unavailable = memory_feed.head_room(check, replace(room, runs=(admission_records.RunKeepAside(run, gib),)), ram)
         self.assertEqual((unavailable["unavailable"], unavailable["rows"]),
                          ("memory use is unavailable for organon: no cgroup", []))
         unread = memory_feed.head_room(check, admission_records.ReadingUnavailable("meminfo is missing"), ram)
@@ -4825,7 +4825,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
-    def test_build_limits_and_memory_report_match_the_page_cap_including_a_shortfall(self) -> None:
+    def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
         gib = admission_records.GIB
         start = datetime.now(UTC) - timedelta(seconds=1)
         end = start + timedelta(minutes=1)
@@ -4840,21 +4840,15 @@ const refresh = createPageRefresh(tick);
         background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
         directory = store.root() / "admission"
         directory.mkdir(parents=True)
-        connection = self.enterContext(closing(sqlite3.connect(":memory:")))
-        index.create_schema(connection)
-        for available, expected_cap, safety, swap in ((8, 14.0, 3, 1), (2, 10.0, 2, 0)):
+        for available, expected_cap in ((8, 14.0), (2, 10.0)):
             host = admission_records.HostMemory(available * gib, 64 * gib, 8 * gib, 7 * gib,
                                                 swap_in_window_bytes=gib)
             inputs = admission_records.QueueInputs([], (running, ci), (fixture_reservation(100, 7 * gib),),
                 host, admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), start.timestamp())
             reading = gate.queue_read_from(inputs, policy)
-            queue_snapshot.write_queue_snapshot(directory, inputs, policy)
             queue_snapshot.write_view_snapshot(directory, start.timestamp(), end.timestamp(),
                                                wire.encode_reply(wire.ViewReply(reading)).encode())
-            with (mock.patch.object(memory, "earlyoom_kills", return_value=[]),
-                  mock.patch.object(memory, "kernel_oom_kills", return_value=[])):
-                page = memory_feed.reading(limit_source=lambda _: background)
-                report = memory.window_report(connection, start, end)
+            page = memory_feed.reading(limit_source=lambda _: background)
             limits = page.get("build_limits")
             assert limits is not None
             metric = next(metric for metric in limits.natedev.shared if metric.label == "memory")
@@ -4862,11 +4856,36 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(page["cap"], expected_cap)
             with self.subTest(available=available, text="Build limits"):
                 self.assertEqual(metric.limit, page["cap"])
-            with self.subTest(available=available, text="memory report"):
-                expected = (f"Cap {expected_cap:.1f} GiB; anonymous use 9.0 GiB + CI use 1.0 GiB"
-                            + f" + free {available:.1f} GiB − safety {safety:.1f} GiB"
-                            + f" − {swap:.1f} GiB swap coming back;")
-                self.assertIn(expected, report.splitlines()[1])
+                self.assertEqual(metric.used, 6.0)
+
+    def test_memory_report_keeps_the_full_reserves_from_the_saved_pass(self) -> None:
+        gib = admission_records.GIB
+        start = datetime.now(UTC) - timedelta(seconds=1)
+        end = start + timedelta(minutes=1)
+        policy = replace(admission_policy_fixture(), agent_swap_share_percent=100,
+                         build_reserve_share_percent=100)
+        run = admission_records.RunningStep("build", "build", "check", "/fixture", 7 * gib,
+            admission_records.MeasuredMemory(5 * gib, anonymous=admission_records.AnonymousRunUse(5 * gib)),
+            pid=100)
+        ci = ci_step(gib, RunningServiceJob(start.timestamp()))
+        directory = store.root() / "admission"
+        directory.mkdir(parents=True)
+        connection = self.enterContext(closing(sqlite3.connect(":memory:")))
+        index.create_schema(connection)
+        for available, room, shortfall in ((8, 2, ""), (2, 0, "; shortfall 4.0 GiB")):
+            with self.subTest(available=available):
+                host = admission_records.HostMemory(available * gib, 64 * gib, 8 * gib, 7 * gib,
+                                                    swap_in_window_bytes=gib)
+                inputs = admission_records.QueueInputs([], (run, ci), (fixture_reservation(100, 7 * gib),),
+                    host, admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), start.timestamp())
+                queue_snapshot.write_queue_snapshot(directory, inputs, policy)
+                with (mock.patch.object(memory, "earlyoom_kills", return_value=[]),
+                      mock.patch.object(memory, "kernel_oom_kills", return_value=[]),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", side_effect=AssertionError)):
+                    report = memory.window_report(connection, start, end)
+                self.assertEqual(report.splitlines()[1],
+                    f"anonymous use 5.0 GiB + CI use 1.0 GiB + free {available:.1f} GiB − safety 3.0 GiB"
+                    + f" − 1.0 GiB swap coming back; kept aside 2.0 GiB; room {room:.1f} GiB{shortfall}")
 
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
         reading = queued_reading(captured_reading(), ())
@@ -5739,7 +5758,7 @@ const refresh = createPageRefresh(tick);
     def fixture_room(available: int) -> admission_records.MemoryRoom:
         gib = admission_records.GIB
         signed = available - 4 * gib - 6 * gib - 2 * gib
-        return admission_records.MemoryRoom(available, 4 * gib, gib, 6 * gib, signed, gib + 2 * gib + available - 6 * gib,
+        return admission_records.MemoryRoom(available, 4 * gib, gib, 6 * gib, signed,
                                             (), total=64 * gib, ci_use=2 * gib, agent_swap_demand=2 * gib)
 
     def test_swap_share_tracks_the_configured_policy(self) -> None:
@@ -6359,15 +6378,14 @@ const refresh = createPageRefresh(tick);
         reading = reservation_reading()
         room = reading.explanation.room
         assert isinstance(room, admission_records.MemoryRoom)
-        missing_run = replace(room.runs[0].memory, use=admission_records.RunUseUnavailable("private memory.stat is missing"))
-        for cap, reason in (
-                (room.cap, ""),
-                (admission_records.CapUnavailable(()),
-                 "Cap unavailable because memory use is unavailable for a running build"),
-                (admission_records.CapUnavailable((missing_run,)),
+        hold = room.runs[0]
+        missing_run = replace(hold.memory, use=admission_records.RunUseUnavailable("private memory.stat is missing"))
+        for runs, reason in (
+                (room.runs, ""),
+                ((replace(hold, memory=missing_run), *room.runs[1:]),
                  f"Cap unavailable because memory use is unavailable for {missing_run.owner}: private memory.stat is missing")):
-            with self.subTest(cap=cap):
-                changed = replace(reading, explanation=replace(reading.explanation, room=replace(room, cap=cap)))
+            with self.subTest(reason=reason):
+                changed = replace(reading, explanation=replace(reading.explanation, room=replace(room, runs=runs)))
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(changed)):
                     page = memory_feed.reading()
                 self.assertIsInstance(page["cap"], admission_records.CapUnavailable if reason else float)
@@ -6381,7 +6399,7 @@ const refresh = createPageRefresh(tick);
         assert isinstance(room, admission_records.MemoryRoom)
         missing = admission_records.RunUseUnavailable("private memory.stat is missing")
         run = replace(room.runs[0], memory=replace(room.runs[0].memory, use=missing))
-        room = replace(room, runs=(run,), cap=admission_records.CapUnavailable((run.memory,)))
+        room = replace(room, runs=(run,))
         reading = replace(reading, explanation=replace(reading.explanation, room=room))
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
             page = memory_feed.reading()
@@ -6930,11 +6948,9 @@ def write_browser_fixture(folder: Path) -> None:
         room = base.explanation.room
         assert isinstance(room, admission_records.MemoryRoom)
         missing = replace(room.runs[0].memory, use=admission_records.RunUseUnavailable("private memory.stat is missing"))
-        for name, cap in (("old_cap", admission_records.CapUnavailable(())), ("missing_cap", admission_records.CapUnavailable((missing,)))):
-            readings[name] = replace(base, explanation=replace(base.explanation, room=replace(room, cap=cap)))
-        missing_room = replace(room, cap=admission_records.CapUnavailable((missing,)),
-            runs=(replace(room.runs[0], memory=missing),))
-        readings["missing_use"] = replace(base, explanation=replace(base.explanation, room=missing_room))
+        missing_room = replace(room, runs=(replace(room.runs[0], memory=missing),))
+        readings["missing_cap"] = readings["missing_use"] = replace(
+            base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["caller_selection"] = json.loads(memory_feed.page_json(fixture.caller_selection_page()))
         reports: dict[str, memory_feed.ReportFile] = {}
@@ -7002,6 +7018,11 @@ def write_browser_fixture(folder: Path) -> None:
         for name, reading in readings.items():
             with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
                 pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)):
+            old_cap = memory_feed.reading(configuration)
+        old_cap["cap"] = admission_records.CapUnavailable(())
+        old_cap["cap_text"] = "Cap unavailable because memory use is unavailable for a running build"
+        pages["old_cap"] = json.loads(memory_feed.page_json(old_cap))
         for name, units in (("queued_none", ()), ("queued_one", ("research",)),
                             ("queued_two", ("research", "cables"))):
             with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queued_reading(base, units))):

@@ -1031,7 +1031,6 @@ class MemoryRoom:
     used: int
     kept: int
     signed_room: int
-    cap: int | CapUnavailable
     runs: tuple[RunKeepAside, ...]
     total: int | UnknownHostTotal = field(default_factory=UnknownHostTotal, kw_only=True)
     ci_use: int = field(default=0, kw_only=True)
@@ -1043,6 +1042,10 @@ class MemoryRoom:
     def cap_use(self) -> int:
         """Return the swap-backed use and CI use shown inside the cap."""
         return self.used + self.ci_use
+
+    @property
+    def unavailable_runs(self) -> tuple[RunMemory, ...]:
+        return tuple(run.memory for run in self.runs if isinstance(run.memory.use, RunUseUnavailable))
 
     @property
     def safety_covered(self) -> int:
@@ -1057,7 +1060,7 @@ class MemoryRoom:
         """Return the build reserve that fits after the system reserves."""
         return min(self.kept, max(0, self.available - self.safety - self.agent_swap_demand))
 
-    def build_cap_bytes(self, tool_use: int = 0) -> int:
+    def build_cap_bytes(self, tool_use: int) -> int:
         """Add queued use, CI, other build tools, covered build reserve, and free room."""
         return self.cap_use + tool_use + self.build_covered + self.room
 
