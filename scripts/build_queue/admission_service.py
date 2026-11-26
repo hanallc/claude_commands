@@ -6339,15 +6339,18 @@ done
             if reader is None:
                 continue
             lifetime = self._waiting_pass_interval() + reader.timeout
-            if mac_busy_at is not None and now - mac_busy_at > lifetime:
-                continue
+            if mac_busy_at is not None:
+                if now - mac_busy_at > lifetime:
+                    continue
+                if mac_busy_at < observed_at and pair not in holds:
+                    reader.worker.expedite(hold.key)
+                return True
             start = holds.get(pair)
-            older_observed_at = hold.observed_at if mac_busy_at is None else mac_busy_at
-            if start is None and older_observed_at < observed_at:
+            if start is None:
                 start = now
                 holds[pair] = start
                 reader.worker.expedite(hold.key)
-            if mac_busy_at is not None or (start is not None and now - start <= lifetime):
+            if now - start <= lifetime:
                 return True
         return False
 

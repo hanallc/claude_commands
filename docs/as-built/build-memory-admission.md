@@ -258,7 +258,7 @@ The service also freed the dead copy's placement only when the claim watcher rel
 Other temporary Mac refusals delay that destination for 180 seconds.
 
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
-While this reading holds the resource, an earlier or equal free reading from another key cannot grant the younger waiter.
+When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
 A strictly newer free reading for the same destination can advance the older waiter.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
