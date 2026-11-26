@@ -1268,7 +1268,10 @@ The service refuses new admissions and placements that resolve to this fallback.
 A terminal, CI runner, named timer, or named session can still submit work.
 A showrunner needs no unit.
 The service sends bob one alert per cause through the outage alert ledger.
-The first hash in the key uses the resolved repository key and the resolved absolute working folder.
+The first hash uses the repository key and the resolved absolute working folder.
+The service uses the cached gate lookup or the repository from the request if the lookup has not run.
+The service uses `unknown` if the cached lookup failed before the first alert key selection.
+The cache keeps the first alert key for the folder. Alert handling starts no Git lookup.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.

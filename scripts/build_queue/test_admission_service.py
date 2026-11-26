@@ -47,7 +47,7 @@ from scripts.lint.memory_test_support import write_config_fixture, commit_config
 from scripts.lint import memory_admit as gate
 from scripts.accounts import outage_alerts
 
-from scripts.buildlog import store
+from scripts.buildlog import repository, store
 from scripts.buildlog import record as buildlog_record
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
@@ -7258,6 +7258,53 @@ class ServiceTests(unittest.TestCase):
                 fixture.server.persist()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 self.assertEqual(send.call_count, 2)
+
+    def test_named_gate_clear_reuses_the_repository_lookup(self) -> None:
+        origin = "https://example.test/team/fixture"
+        for lookup_key in (origin, store.UNKNOWN_IDENTITY, None):
+            with self.subTest(lookup_key=lookup_key), AdmissionFixture() as fixture, fixture.loop_turn():
+                checkout = fixture.root / "checkout"
+                checkout.mkdir()
+                alias = fixture.root / "alias"
+                alias.symlink_to(checkout, target_is_directory=True)
+                _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+                refusal = fixture.request(need=GIB)
+                refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                    repository=records.RepositoryIdentity(origin, "fixture")),
+                    identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+                launch = fixture.launch(need=GIB)
+                launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(alias)),
+                    profile=records.ProgramProfile("gate", str(alias), str(alias),
+                        records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+
+                with (mock.patch.object(repository, "repository_key",
+                                        return_value=lookup_key or store.UNKNOWN_IDENTITY) as lookup,
+                      mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                      mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
+                    if lookup_key is not None:
+                        expected_name = "fixture" if lookup_key == origin else str(alias)
+                        self.assertEqual(service.gate_repository_name("gate", str(alias), str(alias)), expected_name)
+                        lookup.assert_called_once()
+                        lookup.reset_mock()
+                    lookup.return_value = store.UNKNOWN_IDENTITY
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                    lookup.assert_not_called()
+                    fixture.clock.advance(5)
+                    self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+                    if lookup_key is None:
+                        lookup.assert_called_once_with(str(checkout))
+                    else:
+                        lookup.assert_not_called()
+                    clear.assert_called_once_with(service.source_location(refusal).alert_prefix,
+                                                  fixture.clock.now(), delivered_only=True)
+                    again = replace(refusal, episode=refusal.episode + "-again")
+                    self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, 2)
 
     def test_source_refusal_alert_omits_command_and_process_credentials(self) -> None:
         with AdmissionFixture(private=True) as fixture:

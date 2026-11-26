@@ -482,19 +482,16 @@ def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.Place
         if isinstance(request.local, wire.LocalAdmissionContext):
             folder = request.local.cwd or folder
     if folder:
-        try:
-            folder = str(Path(folder).resolve())
-        except (OSError, RuntimeError):
-            folder = os.path.abspath(folder)
-        if not isinstance(identity, records.RepositoryIdentity):
-            try:
-                if repository.git_common_dir(folder) is not None:
-                    origin = repository.repository_key(folder)
-                    if origin != store.UNKNOWN_IDENTITY:
-                        repo = origin
-            except (OSError, RuntimeError, ValueError):
-                pass
+        folder = resolved_source_folder(folder)
+        repo = gate_worktree_repository(folder).alert_repository_key(repo)
     return SourceLocation(repo, folder)
+
+
+def resolved_source_folder(folder: str) -> str:
+    try:
+        return str(Path(folder).resolve())
+    except (OSError, RuntimeError):
+        return os.path.abspath(folder)
 
 
 def source_program(argv0: str) -> str:
@@ -859,16 +856,37 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
     return row
 
 
+@dataclass
+class GateWorktreeRepository:
+    worktree: str
+    identity: records.Repository | None = None
+    source_repository_key: str | None = None
+
+    def alert_repository_key(self, supplied_key: str) -> str:
+        """Keep one repository key for alerts without starting a Git lookup."""
+        if self.source_repository_key is None:
+            if isinstance(self.identity, records.RepositoryIdentity):
+                self.source_repository_key = self.identity.key
+            elif isinstance(self.identity, records.UnknownRepository):
+                self.source_repository_key = store.UNKNOWN_IDENTITY
+            else:
+                self.source_repository_key = supplied_key
+        return self.source_repository_key
+
+
 @cache
-def gate_worktree_repository_name(worktree: str) -> str | records.UnknownRepository:
-    """Read the Git repository name for this gate worktree."""
+def gate_worktree_repository(worktree: str) -> GateWorktreeRepository:
+    return GateWorktreeRepository(worktree)
+
+
+def read_gate_worktree_repository(worktree: str) -> records.Repository:
+    """Read the Git repository key and name for this gate worktree."""
     try:
         key = repository.repository_key(worktree)
         if key == store.UNKNOWN_IDENTITY or key.startswith(repository.MANIFEST_IDENTITY_PREFIX):
             return records.UnknownRepository()
-        if key.startswith("git-root:"):
-            return repository.repo_name(worktree) or records.UnknownRepository()
-        return key.rsplit("/", 1)[-1] or records.UnknownRepository()
+        name = repository.repo_name(worktree) if key.startswith("git-root:") else key.rsplit("/", 1)[-1]
+        return records.RepositoryIdentity(key, name or "")
     except (OSError, ValueError):
         return records.UnknownRepository()
 
@@ -876,9 +894,12 @@ def gate_worktree_repository_name(worktree: str) -> str | records.UnknownReposit
 def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
     """Resolve the Git repository for a gate with a legacy program profile."""
     if step in records.REPOSITORY_GATE_STEPS and Path(repository_name).is_absolute() and Path(worktree).is_absolute():
-        name = gate_worktree_repository_name(worktree)
-        if isinstance(name, str):
-            return name
+        folder = resolved_source_folder(worktree)
+        cached = gate_worktree_repository(folder)
+        if cached.identity is None:
+            cached.identity = read_gate_worktree_repository(cached.worktree)
+        if isinstance(cached.identity, records.RepositoryIdentity) and cached.identity.name:
+            return cached.identity.name
     return repository_name
 
 
