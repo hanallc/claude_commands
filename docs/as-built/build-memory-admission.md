@@ -259,7 +259,8 @@ It publishes the results together. The admission pass uses one set of published 
 Pass order gives bumped waiters priority. The oldest eligible waiter at the same priority takes the free Mac scope.
 An unused Mac assignment holds its scope until the existing remote start deadline, including for a Mac-only request.
 An observed Mac claim keeps its scope after the start deadline, even if its reading expires.
-The queue releases the scope when the claim settles.
+A newer, fresh reading of the same scope can confirm that the claim ended, even from a different settings key.
+The queue then releases the scope.
 A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
 A busy reading also requires a newer free reading for a scope that contains it.
 A busy reading for the whole Mac can block another whole-Mac request. A repository can still use its own free reading.

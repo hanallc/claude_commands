@@ -1341,6 +1341,14 @@ class MacDiskRecoveryPendingEvidence(placement.FreshHostEvidence):
 
 
 @dataclass(frozen=True)
+class MacClaimObservation:
+    """The latest reading that confirms the claim is present or has ended."""
+
+    observed_at: float
+    present: bool
+
+
+@dataclass(frozen=True)
 class _MacHostExcluded:
     reason: str
 
@@ -2281,7 +2289,7 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        self.mac_claim_observed_at: dict[str, float] = {}
+        self.mac_claim_observations: dict[str, MacClaimObservation] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -5779,8 +5787,8 @@ done
         return False
 
     def _prune_host_evidence(self) -> None:
-        self.mac_claim_observed_at = {key: at for key in self.current_assignments.values()
-                                      if (at := self.mac_claim_observed_at.get(key)) is not None}
+        self.mac_claim_observations = {key: observation for key in self.current_assignments.values()
+                                       if (observation := self.mac_claim_observations.get(key)) is not None}
         active = {episode for episode, request in self.placement_requests.items()
                   if episode in self.current_assignments or self._placement_waiting(request)}
         active.update(saved.assignment.episode for saved in self.assignments.values() if _holds_consumed_guest_slot(saved))
@@ -5803,6 +5811,14 @@ done
     def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int) -> None:
         """Refresh provider evidence and prepare waiting placement rows on the loop thread."""
         self._refresh_host_observations()
+        mac_readings: dict[tuple[str, str], list[placement.FreshHostEvidence]] = {}
+        for evidence in self.host_observations.values():
+            destination = evidence.key.destination
+            if (destination.provider == "mac" and isinstance(evidence, placement.FreshHostEvidence)
+                    and evidence.eligibility != placement.FixedExclusion("command")):
+                mac_readings.setdefault((destination.target, destination.host), []).append(evidence)
+        for readings in mac_readings.values():
+            readings.sort(key=lambda evidence: evidence.observed_at)
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
         for saved in self.assignments.values():
@@ -5820,7 +5836,8 @@ done
             saved = self.assignments.get(key)
             if (saved is not None and saved.assignment.destination.provider == "mac"
                     and isinstance(saved.permission, placement.PermissionAvailable)):
-                self._observe_mac_claim(key, saved.assignment)
+                destination = saved.assignment.destination
+                self._observe_mac_claim(key, saved.assignment, mac_readings.get((destination.target, destination.host), ()))
             if not self._placement_owner_live(request.owner):
                 self._end_placement_rank(request)
                 if saved is not None:
@@ -6199,21 +6216,24 @@ done
                 return placement.EvidenceNeeded("Mac availability predates the busy report")
         return candidate.eligibility
 
-    def _observe_mac_claim(self, key: str, assignment: placement.PlacementAssignment) -> None:
-        """Keep the claim until a later reading confirms that it ended."""
-        host_key = self.placement_host_keys.get((assignment.episode, assignment.destination))
-        if host_key is None:
-            return
-        evidence = self.host_observations.get(host_key)
-        if not isinstance(evidence, placement.FreshHostEvidence):
-            return
+    def _observe_mac_claim(self, key: str, assignment: placement.PlacementAssignment,
+                           readings: Sequence[placement.FreshHostEvidence]) -> None:
+        """Use readings of the assigned scope to track the claim."""
+        destination = assignment.destination
         reference = placement.assigned_claim_reference(assignment)
-        previous = self.mac_claim_observed_at.get(key, float("-inf"))
-        if evidence.observed_at >= previous and any(
-                claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)):
-            self.mac_claim_observed_at[key] = evidence.observed_at
-        elif evidence.observed_at > previous:
-            _ = self.mac_claim_observed_at.pop(key, None)
+        previous = self.mac_claim_observations.get(key)
+        for evidence in readings:
+            other = evidence.key.destination
+            if (type(other.scope) is not type(destination.scope) or not same_remote_resource(other, destination)
+                    or previous is not None and evidence.observed_at < previous.observed_at):
+                continue
+            if any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)):
+                previous = MacClaimObservation(evidence.observed_at, present=True)
+            elif (previous is not None and evidence.observed_at > previous.observed_at
+                    and isinstance(self.host_evidence(evidence.key, from_pass=True), placement.FreshHostEvidence)):
+                previous = MacClaimObservation(evidence.observed_at, present=False)
+        if previous is not None:
+            self.mac_claim_observations[key] = previous
 
     def _mac_assignment_takes_scope(self, key: str, saved: records.SavedPlacementAssignment) -> bool:
         """Keep an unused assignment until its start deadline or while its claim is present."""
@@ -6221,8 +6241,10 @@ done
         submitted = self.placement_requests.get(assignment.episode)
         if not isinstance(saved.permission, placement.PermissionAvailable):
             return submitted is None or isinstance(submitted.purpose, placement.NormalStep)
-        return (key in self.mac_claim_observed_at
-                or submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded))
+        observation = self.mac_claim_observations.get(key)
+        if observation is not None:
+            return observation.present
+        return submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded)
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
         """Stop the list of choices at a guest that needs a reading."""
