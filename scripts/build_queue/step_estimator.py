@@ -497,12 +497,14 @@ def read_estimate_history(root: Path, host: str, steps: tuple[str, ...], now: da
     return EstimateHistory(root, host, now, steps, include_current_end, rows)
 
 
-def compiling_history(history: EstimateHistory) -> dict[str, list[tuple[dict[str, object], StepEvidence]]]:
+def compiling_history(history: EstimateHistory, *, include_build_arguments: bool = False
+                      ) -> dict[str, list[tuple[dict[str, object], StepEvidence]]]:
     """Join the requested steps once and exclude only known zero-compile peaks."""
     call_ids = tuple({call_id for step in history.steps for item in history.rows.get(step, [])
                       if isinstance(call_id := item.get("call_id"), str) and call_id})
     evidence = index_step_evidence(file_marks.index_path_in(history.root), history.host,
-                                   history.steps, call_ids, history.now)
+                                   history.steps, call_ids, history.now,
+                                   include_build_arguments=include_build_arguments)
     peaks: dict[str, list[tuple[dict[str, object], StepEvidence]]] = {step: [] for step in history.steps}
     for step in history.steps:
         for item in history.rows.get(step, []):
@@ -630,15 +632,22 @@ def filtered_steps(step: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((step, "check", "build")))
 
 
+def compile_history_selection(recorded_package: object, arguments: Sequence[str]) -> HistorySelection:
+    """Use the recorded compile package or recover it from the arguments."""
+    package = (recorded_package if isinstance(recorded_package, str) and recorded_package
+               else test_selection(arguments).package)
+    return HistorySelection(package, "full", ())
+
+
 def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, now: datetime,
                           root: Path, width: int | None, filters: tuple[str, ...],
                           package: str, history: EstimateHistory, *,
                           share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Use the larger exact-filter and package ranked anonymous peak.
 
-    Recorded selection fields take priority. The shared resolver reads indexed
-    test arguments only when a field is missing. Indexed tests, checks, and
-    builds cover missing filtered history. Nextest can then use workspace history.
+    Recorded selection fields take priority. Indexed arguments supply missing
+    selection fields. Indexed peaks cover missing filtered history.
+    Nextest can then use workspace history.
     """
     cutoff = store.utc_iso((now - timedelta(days=HISTORY_DAYS)).timestamp())
     before = store.utc_iso(now.timestamp())
@@ -648,7 +657,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     compile_index: list[int] = []
     repository_peaks: dict[str, list[int]] = {}
     repository_index: dict[str, list[int]] = {}
-    histories = compiling_history(history)
+    histories = compiling_history(history, include_build_arguments=True)
     for sample_step, samples in histories.items():
         selected = repository_history([entry[0] for entry in samples], repository)
         selected_ids = {id(item) for item in selected}
@@ -656,8 +665,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
             if id(item) not in selected_ids:
                 continue
             peak = cast(int, item["anon_peak_bytes"])
-            selection = history_selection(item, evidence) if sample_step in TEST_STEPS else HistorySelection(
-                cast(str, item.get("package", "")), "full", ())
+            selection = (history_selection(item, evidence) if sample_step in TEST_STEPS
+                         else compile_history_selection(item.get("package"), evidence.arguments))
             sample_package = selection.package
             workspace_requested = "--workspace" in evidence.arguments
             if not sample_package or workspace_requested:

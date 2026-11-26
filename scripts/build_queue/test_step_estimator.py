@@ -136,6 +136,15 @@ class FilteredNextestHistoryTests(unittest.TestCase):
                           self.repository.name, self.repository.key, call_id="workspace-build")
         self.assertEqual(self.estimate(self.repository.name), ExpectedPeak(14 * GIB, "measured", 1))
 
+    def test_compile_arguments_recover_the_measured_package_peak(self) -> None:
+        self.sample("nextest", 14)
+        for step, package in (("build", self.repository.name), ("check", "member")):
+            with self.subTest(step=step):
+                self.index_sample(step, 8, ["cargo", step, "-p", package],
+                                  self.repository.name, self.repository.key, call_id=step)
+                self.sample(step, 8, call_id=step)
+                self.assertEqual(self.estimate(package), ExpectedPeak(8 * GIB, "measured", 1))
+
 
 class GitIdentityCacheTests(unittest.TestCase):
     @override
