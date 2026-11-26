@@ -256,6 +256,11 @@ A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
+
+An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
+When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
+A strictly newer free reading for the same destination can advance the older waiter.
+
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
 A reading taken before the last backoff failure is also stale.
