@@ -6833,7 +6833,7 @@ class MoveNowTests(unittest.TestCase):
         _ = holder.enter_context(staff.session_operation(session, native_key=moves.native_row_key(session)))
         return holder
 
-    def test_an_automatic_move_with_a_live_step_moves_at_once(self) -> None:
+    def test_an_automatic_move_with_a_live_step_waits_for_the_step(self) -> None:
         from scripts.build_queue import admission_client
 
         # A live verify call and a queue row exist; the move reads neither.
@@ -6846,7 +6846,7 @@ class MoveNowTests(unittest.TestCase):
                 self.moved = []
                 results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause=cause)
                 self.assertEqual(results, [self.up("alpha"), self.up("beta")])
-                self.assertEqual(self.moved, [["alpha", "beta"]])
+                self.assertEqual(self.moved, [])
 
     def test_a_caller_hands_the_whole_batch_to_a_child(self) -> None:
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha"}), \
