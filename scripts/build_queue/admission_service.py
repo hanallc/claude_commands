@@ -3762,7 +3762,8 @@ class AdmissionServer:
             if placement_request is not None:
                 candidate = next(candidate for candidate in self.placement_eligibility[episode]
                     if candidate.destination.provider == "local" and isinstance(candidate.eligibility, placement.AllowedHost))
-                assignment = self._new_assignment(placement_request, candidate.destination, remote_start_hold_seconds)
+                assignment = self._new_assignment(placement_request, candidate.destination, remote_start_hold_seconds,
+                                                  mac_eligibility=records.MacEligibilityNotRecorded())
                 key = execution_identity.attempt_key(episode, assignment.attempt)
                 self.assignments[key] = replace(self.assignments[key], permission=placement.PermissionConsumed(inputs.now))
                 if isinstance(cargo_folder, placement.CargoFolder):
@@ -4933,11 +4934,17 @@ class AdmissionServer:
                               ) -> target_config.EligibleTarget | target_config.ExcludedTarget:
         """Apply the step and session rules to the shared Mac reading."""
         from scripts.build_targets import build_targets
-        from scripts.mac_test import offload
+        from scripts.mac_test import claim_state, eligibility, mac_test, offload
 
         if isinstance(repository, target_config.ExcludedTarget):
             return repository
-        capacity = self._mac_claim_capacity(key, reading, recover_mac_backoff=True)
+        name = key.destination.target
+        paths = claim_state.state_paths(name)
+        settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
+        capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
+                                    configuration=reading.settings.configuration,
+                                    mac_scope=key.destination.scope, recover_mac_backoff=True,
+                                    claim_snapshot=reading.claims)
         if capacity == "blocked":
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
@@ -4949,37 +4956,6 @@ class AdmissionServer:
         if isinstance(answer, target_config.EligibleTarget) and capacity in ("busy", "state"):
             return target_config.ExcludedTarget(target, capacity)
         return answer
-
-    @staticmethod
-    def _mac_claim_capacity(key: placement.HostEvidenceKey, reading: _MacHostReading,
-                            *, recover_mac_backoff: bool = False) -> Literal["free", "off", "backoff", "blocked", "state", "busy"]:
-        """Apply the Mac claim rules to the claim snapshot for this cycle."""
-        from scripts.mac_test import claim_state, eligibility, mac_test
-
-        target = key.destination.target
-        if not reading.settings.configuration.value("offload", conf.on_off):
-            return "off"
-        if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), target),
-                                                   eligibility.ActiveBackoff):
-            return "backoff"
-        paths = claim_state.state_paths(target)
-        try:
-            if not isinstance(mac_test.blocking_claim_block(paths, key.session), mac_test.NoMacBlock):
-                return "blocked"
-        except (OSError, claim_state.StateReadError):
-            return "state"
-        scope = key.destination.scope
-        if isinstance(scope, claim_state.RepositoryScope) and isinstance(
-                eligibility.read_mirror_busy(time.time(), scope.name, target), eligibility.ActiveBackoff):
-            return "busy"
-        active = tuple(claim for claim in reading.claims if mac_test.run_is_live(claim.record)
-                       and not (mac_test.cleanup_claim_matches(paths, claim, scope)
-                                and mac_test.recoverable_kept_claim(claim.record)))
-        if isinstance(scope, claim_state.RepositoryScope):
-            active = tuple(claim for claim in active if not (
-                mac_test.claim_scope_matches(paths, claim, scope) and mac_test.copy_gives_way(claim.record)))
-            active = mac_test.mac_claim_holders(scope, active, kind=mac_test.MacClaimKind.MIRROR)
-        return "busy" if active else "free"
 
     def _mac_claim_execution(self, reading: _MacHostReading, claim: HeldClaim, record: RemoteJobClaim
                              ) -> execution_identity.ExecutionEvidence:
@@ -5119,10 +5095,11 @@ class AdmissionServer:
                 and (isinstance(shared, _ReadProviderPerKey) or build_targets.mac_run_bypasses_repository_policy(target, kind))
                 and isinstance(target, target_config.SshTarget)
                 and target.platform == "macos"):
-            mac_answer = (self._mac_claim_capacity(key, shared) if isinstance(shared, _MacHostReading)
-                          else mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
-                                                 session=key.session, configuration=configuration,
-                                                 mac_scope=destination.scope))
+            mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
+                                           session=key.session, configuration=configuration,
+                                           mac_scope=destination.scope,
+                                           claim_snapshot=(shared.claims if isinstance(shared, _MacHostReading)
+                                                           else mac_test.READ_SAVED_CLAIMS))
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
         adopted: list[placement.AdoptedProviderClaim] = []
@@ -5861,7 +5838,7 @@ done
 
     def _new_assignment(self, request: wire.PlacementRequest,
                         destination: placement.PlacementDestination, remote_start_hold_seconds: int,
-                        *, mac_eligibility: records.MacAssignmentEligibility | None = None
+                        *, mac_eligibility: records.MacAssignmentEligibility | records.MacEligibilityNotRecorded
                         ) -> placement.PlacementAssignment:
         assignment = placement.PlacementAssignment(request.episode, uuid.uuid4().hex, destination,
             request.constraints.source_key, request.owner, request.constraints.session, request.since)
@@ -6324,7 +6301,8 @@ done
                             if item.destination == destination else item
                             for item in self.placement_eligibility[request.episode])
                         continue
-                    mac_eligibility = self._mac_assignment_eligibility(destination, mac_waiters, taken) if mac else None
+                    mac_eligibility = (self._mac_assignment_eligibility(destination, mac_waiters, taken) if mac
+                                       else records.MacEligibilityNotRecorded())
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds,
                                                       mac_eligibility=mac_eligibility)
                 taken.append(destination)
