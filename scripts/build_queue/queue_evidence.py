@@ -48,7 +48,7 @@ def room_text(room: admission_records.MemoryRoom | admission_records.ReadingUnav
     else:
         cap = gib(room.build_cap_bytes(tool_use))
         ci_use = f" + CI use {ci_amount(room.ci_use)}" if room.ci_use else ""
-        tools = f" + other build tools {gib(tool_use)}" if tool_use else ""
+        tools = f" + other build tools {ci_amount(tool_use)}" if tool_use else ""
         calculation = f"Cap {cap}; anonymous use {gib(room.used)}{ci_use}{tools} + free {gib(room.available)}"
         safety, swap = room.safety_covered, room.swap_covered
     swapped = f" − {gib(swap)} swap coming back" if room.agent_swap_demand else ""
