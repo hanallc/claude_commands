@@ -19,6 +19,8 @@ from scripts.build_queue import queue_snapshot, snapshot_codec as codec
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, snapshot_with_head_cause, wait_reply
 from scripts.build_queue.queue_fixture import fixture_reservation, head_reading
+from scripts.lint import memory_admit
+from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob
@@ -103,8 +105,7 @@ class SnapshotCodecTests(unittest.TestCase):
                     saved_reading = cast(dict[str, object], reply["reading"])
                     saved_explanation = cast(dict[str, object], saved_reading["explanation"])
                     saved_room = cast(dict[str, object], saved_explanation["room"])
-                    unread_runs = [codec.snapshot_value(run) for run in current.unavailable_runs]
-                    self.assertEqual(saved_room["cap"], {"kind": "CapUnavailable", "runs": unread_runs})
+                    self.assertEqual(saved_room["cap"], codec.snapshot_value(cap))
                     explain = cast(dict[str, object], json.loads(wire.encode_reply(wire.ExplainReply(explanation))))
                     explained = cast(dict[str, object], cast(dict[str, object], explain["data"])["explanation"])
                     self.assertEqual(cast(dict[str, object], explained["room"])["cap"], saved_room["cap"])
@@ -113,6 +114,29 @@ class SnapshotCodecTests(unittest.TestCase):
                     queue_snapshot.write_view_snapshot(directory, 1.0, 2.0, json.dumps(raw).encode())
                     loaded = queue_snapshot.read_view_snapshot(directory)
                     self.assertEqual(loaded.reading, expected)
+
+    def test_pinned_clients_read_the_cap_that_main_gave_them(self) -> None:
+        # The inputs and values are the cap assertions of test_memory_admit.py before the display owned the cap.
+        policy = admission_policy_fixture()
+        missing = records.RunUseUnavailable("scope memory.stat is missing")
+        cases: tuple[tuple[str, records.HostMemory, list[records.RunMemory], object], ...] = (
+            ("free memory", records.HostMemory(20 * GIB, 64 * GIB), [
+                records.RunMemory("first", 8 * GIB, records.AnonymousRunUse(3 * GIB)),
+                records.RunMemory("second", 6 * GIB, records.AnonymousRunUse(2 * GIB))], 22 * GIB),
+            ("shortfall", records.HostMemory(5 * GIB, 64 * GIB),
+             [records.RunMemory("run", 18 * GIB, records.AnonymousRunUse(10 * GIB))], 12 * GIB),
+            ("unread run", records.HostMemory(20 * GIB, 64 * GIB), [records.RunMemory("run", 12 * GIB, missing)],
+             codec.snapshot_value(records.CapUnavailable((records.RunMemory("run", 12 * GIB, missing),)))),
+        )
+        reading = head_reading()
+        for name, host, runs, expected in cases:
+            with self.subTest(name):
+                room = memory_admit.memory_room(host, runs, policy)
+                assert isinstance(room, records.MemoryRoom)
+                view = wire.encode_reply(wire.ViewReply(replace(reading, explanation=replace(reading.explanation, room=room))))
+                data = cast(dict[str, object], cast(dict[str, object], json.loads(view))["data"])
+                explanation = cast(dict[str, object], cast(dict[str, object], data["reading"])["explanation"])
+                self.assertEqual(cast(dict[str, object], explanation["room"])["cap"], expected)
 
     def test_snapshot_replies_preserve_the_ended_step_identity(self) -> None:
         reading = head_reading()
