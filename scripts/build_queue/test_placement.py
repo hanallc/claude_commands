@@ -5412,6 +5412,25 @@ class MacOrderTests(unittest.TestCase):
                          [wire.FirstAuthorization(assignment, claim)])
         return older, younger, assignment, claim
 
+    def hana_pair_after_coordinator_exit(self, fixture: PlacementFixture) -> tuple[
+            wire.PlacementRequest, wire.PlacementRequest, placement.PlacementAssignment]:
+        older, younger, assignment, claim = self.consumed_hana_pair(fixture)
+        key = fixture.server.current_assignments[older.episode]
+        fixture.server.assignments[key] = replace(fixture.server.assignments[key],
+            holder=placement.ClaimHolderUnconfirmed("not recorded"))
+        identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
+        self.assertFalse(offload.pending_start_path(claim.target, identity).exists())
+
+        fixture.clock.advance(1)
+        evidence = publish_candidate(fixture, older)
+        config = fixture.server.last_usable_configuration
+        assert isinstance(config, records.MemoryConfig)
+        fixture.clock.advance(config.waiting_pass_seconds + conf.read("mac_test").number("probe_timeout_s") + 1)
+        self.assertIsInstance(fixture.server.host_evidence(evidence.key), placement.StaleHostEvidence)
+        fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+        _ = publish_candidate(fixture, younger)
+        return older, younger, assignment
+
     def write_kept_mac_claim(self, fixture: PlacementFixture, assignment: placement.PlacementAssignment,
                              claim: placement.ProviderClaimReference) -> str:
         process = fixture.proc.spawn()
@@ -5496,6 +5515,38 @@ class MacOrderTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertEqual(fixture.server.assignments[key].state, placement.CurrentAssignment())
                 self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_stale_mac_evidence_blocks_the_next_hana_grant_after_the_coordinator_exits(self) -> None:
+        with PlacementFixture() as fixture:
+            older, younger, assignment = self.hana_pair_after_coordinator_exit(fixture)
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(status_wire.PlacementStatusRequest(
+                assignment.episode, assignment.attempt))
+            assert isinstance(reply, status_wire.PlacementStatusReply)
+            assert isinstance(reply.status, status_wire.KnownPlacementStatus)
+            self.assertEqual(reply.status.state, placement.CurrentAssignment())
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_fresh_mac_evidence_frees_hana_after_the_coordinator_exits(self) -> None:
+        with PlacementFixture() as fixture:
+            older, younger, assignment = self.hana_pair_after_coordinator_exit(fixture)
+            key = fixture.server.current_assignments[older.episode]
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, older)
+            reply, = fixture.server.handle_request(status_wire.PlacementStatusRequest(
+                assignment.episode, assignment.attempt))
+            assert isinstance(reply, status_wire.PlacementStatusReply)
+            assert isinstance(reply.status, status_wire.KnownPlacementStatus)
+            self.assertEqual(reply.status.state, placement.ClosedAssignment("provider claim released"))
+
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.assignments[key].state, placement.ClosedAssignment("lost"))
+            self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_kept_claim_with_stale_evidence_blocks_until_the_coordinator_replays(self) -> None:
