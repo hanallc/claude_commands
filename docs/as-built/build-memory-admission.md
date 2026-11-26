@@ -658,10 +658,9 @@ Moved is the last column.
 It shows the actor in an orange mark for a moved row and a dash for other rows.
 The mark's tooltip shows the actor, source place, destination, and request time in the user's zone.
 For a waiting row, the destination shows the row's published place.
-For a running row, the destination shows the place the service recorded in the bump pass after held places expired.
-If a recent grant leaves Waiting in that pass, the service saves its last published place.
-If the row is absent during the bump, the service saves its place in the full queue order.
-The next publication of that row gives the move its published place.
+For a running row, the destination shows the place from the full saved order when the service applied the bump.
+The service removes expired held places before it applies bumps.
+The full order includes waits that have yet to reconnect and recent grants that still have a saved place.
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
