@@ -257,18 +257,19 @@ The Mac worker reads claims once after SSH and applies the same claim snapshot t
 It checks the disk floor, session blocks, mirror readiness, and command policy for each request.
 It publishes the results together. The admission pass uses one set of published results.
 Pass order gives bumped waiters priority. The oldest eligible waiter at the same priority takes the free Mac scope.
-A Mac scope stays held while an assignment is open or the latest claim snapshot shows a claim.
+A Mac scope stays held while an assignment is open or the latest claim snapshot shows a claim that overlaps it.
 The coordinator's exit closes its assignment.
 The remote start deadline closes an assignment if it still has unused launch permission.
-A fresh snapshot from any settings key of the same scope can confirm that the claim ended.
-An older snapshot cannot override a newer snapshot.
+Each Mac probe reads the claim store for its target. The store includes whole-Mac and repository claims.
+A fresh snapshot from any key that reads that store can confirm that a claim ended.
+An older snapshot or a failed probe leaves the latest accepted snapshot in effect.
 A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
 A busy reading also requires a newer free reading for a scope that contains it.
 A busy reading for the whole Mac can block another whole-Mac request. A repository can still use its own free reading.
 While an older waiter's busy reading is fresh, a younger waiter in that scope waits for the older waiter's next reading.
-After the reading expires, the queue keeps the older waiter's hold for one waiting pass plus the probe timeout.
-The queue expedites the refresh when that hold starts.
-This rule also applies when their settings use separate probes. The existing evidence lifetime limits the wait for a new reading.
+The older busy reading expires according to its own probe timeout and the waiting pass interval.
+After expiry, the queue expedites the older probe if a younger waiter could use the scope.
+The hold lasts until that probe answers, up to one waiting pass plus the older probe's timeout.
 Each Mac assignment saves `mac_eligibility` in `admission/state.json`.
 The record has `assigned_at` and a list of `waiters` in queue order.
 Each waiter entry has `episode`, `since`, `destination`, and `eligibility`.
