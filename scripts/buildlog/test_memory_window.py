@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -146,16 +147,41 @@ class MemoryWindowTests(unittest.TestCase):
         with index.read_only() as connection:
             text = memory.window_report(connection, start, end)
         room = gate.memory_room(inputs.host, (), configuration.policy)
-        line = room_text(room)
-        self.assertIn(line, text)
-        for value in ("anonymous use 0.0 GiB", "free 30.0 GiB", "safety 3.0 GiB", "kept aside 0.0 GiB",
-                      "room 27.0 GiB"):
-            self.assertIn(value, line)
-        self.assertNotIn("Cap ", line)
+        self.assertIn(room_text(room), text)
+        self.assertIn("Cap 27.0 GiB", text)
         with index.read_only() as connection:
             older = memory.window_report(connection, start - timedelta(days=2), start - timedelta(days=1))
-        self.assertNotIn(line, older)
+        self.assertNotIn("Cap 27.0 GiB", older)
         self.assertIn("Cap: no recorded admission pass in this window", older)
+
+    def test_window_report_includes_other_build_tools_from_a_fresh_view(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_records as records, memory_feed, queue_snapshot
+        from scripts.lint import memory_admit as gate
+
+        self.stub_journal(early=[], kernel=[])
+        start, end = datetime.fromisoformat(START_UTC), datetime.fromisoformat(END_UTC)
+        captured = start.timestamp()
+        policy = records.read_memory_config().policy
+        inputs = records.QueueInputs([], (), (), records.HostMemory(30 * GIB, 60 * GIB),
+            records.NoPressureHold(), records.ReadyToStart(), captured)
+        directory = self.root / "admission"
+        directory.mkdir(parents=True)
+        queue_snapshot.write_queue_snapshot(directory, inputs, policy)
+        reading = gate.queue_read_from(inputs, policy)
+        reply = wire.encode_reply(wire.ViewReply(reading)).encode()
+        queue_snapshot.write_view_snapshot(directory, captured, captured + 10, reply)
+        _ = index.update()
+        with (
+            patch.object(memory_feed, "queue_tool_ram", return_value=memory_feed.BuildToolRam(2 * GIB, GIB, 0)) as tools,
+            contextlib.closing(index.read_only()) as connection,
+        ):
+            with patch.object(time, "time", return_value=captured + 1):
+                text = memory.window_report(connection, start, end)
+            with patch.object(time, "time", return_value=captured + 11):
+                older = memory.window_report(connection, start, end)
+        tools.assert_called_once()
+        self.assertIn("Cap 30.0 GiB; anonymous use 0.0 GiB + other build tools 3.0 GiB + free 30.0 GiB", text)
+        self.assertIn("Cap 27.0 GiB; anonymous use 0.0 GiB + free 30.0 GiB", older)
 
     def env(self, **extra: str) -> dict[str, str]:
         return {

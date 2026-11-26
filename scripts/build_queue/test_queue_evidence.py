@@ -34,12 +34,12 @@ class RoomTextTests(unittest.TestCase):
         self.assertIn("anonymous use 3.0 GiB + CI use 63 MiB + free 20.0 GiB", queue_evidence.room_text(room))
 
 
-    def test_room_text_shows_the_saved_amounts_without_a_cap(self) -> None:
+    def test_cap_text_names_ci_use_and_its_printed_terms_sum_to_the_cap(self) -> None:
         for ci_use, swap_free, returned, text in (
-            (0, 32 * GIB, 0, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (4 * GIB, 32 * GIB, 0, "anonymous use 3.0 GiB + CI use 4.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (0, 22 * GIB, 0, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
-            (0, 22 * GIB, 3 * GIB, "anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB − 3.0 GiB swap coming back; kept aside 5.0 GiB; room 9.0 GiB"),
+            (0, 32 * GIB, 0, "Cap 20.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (4 * GIB, 32 * GIB, 0, "Cap 24.0 GiB; anonymous use 3.0 GiB + CI use 4.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (0, 22 * GIB, 0, "Cap 20.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB; kept aside 5.0 GiB; room 12.0 GiB"),
+            (0, 22 * GIB, 3 * GIB, "Cap 17.0 GiB; anonymous use 3.0 GiB + free 20.0 GiB − safety 3.0 GiB − 3.0 GiB swap coming back; kept aside 5.0 GiB; room 9.0 GiB"),
         ):
             with self.subTest(ci_use=ci_use, swap_free=swap_free):
                 room = gate.memory_room(records.HostMemory(20 * GIB, 64 * GIB, 32 * GIB, swap_free,
@@ -48,6 +48,16 @@ class RoomTextTests(unittest.TestCase):
                     admission_policy_fixture(), ci_use=ci_use)
                 assert isinstance(room, records.MemoryRoom)
                 self.assertEqual(queue_evidence.room_text(room), text)
+
+    def test_cap_text_names_other_build_tools_during_a_shortfall(self) -> None:
+        room = gate.memory_room(
+            records.HostMemory(2 * GIB, 64 * GIB, 32 * GIB, 22 * GIB, swap_in_window_bytes=GIB),
+            (records.RunMemory("run", 8 * GIB, records.AnonymousRunUse(3 * GIB)),),
+            admission_policy_fixture(), ci_use=GIB)
+        assert isinstance(room, records.MemoryRoom)
+        self.assertEqual(queue_evidence.room_text(room, tool_use=4 * GIB),
+            "Cap 8.0 GiB; anonymous use 3.0 GiB + CI use 1.0 GiB + other build tools 4.0 GiB + free 2.0 GiB"
+            + " − safety 2.0 GiB − 0.0 GiB swap coming back; kept aside 5.0 GiB; room 0.0 GiB; shortfall 7.0 GiB")
 
     def test_room_text_keeps_the_cap_unavailable_reason(self) -> None:
         reading = records.ReadingUnavailable("meminfo is missing")
