@@ -5425,6 +5425,38 @@ class MacOrderTests(unittest.TestCase):
                              "The whole-Mac reading gave the busy repository step a slot.")
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_busy_whole_mac_does_not_hold_a_free_repository(self) -> None:
+        for source in ("reading", "earlier reading", "refusal"):
+            with self.subTest(source=source), PlacementFixture() as fixture:
+                older = placement_request(fixture, since=fixture.clock.now() - 60, scope=WholeMacScope())
+                if source == "refusal":
+                    _ = publish_candidate(fixture, older)
+                    assignment = assignment_for(fixture, older)
+                    refused, = fixture.server.handle_request(wire.ClaimFailure("whole-mac-busy", assignment, "busy"))
+                    assert isinstance(refused, wire.DispatchStatus)
+                    self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
+                    _ = publish_candidate(fixture, older, placement.TemporaryExclusion("disk"))
+                else:
+                    self.assertIsInstance(fixture.connect(older).replies()[-1], wire.PlacementWait)
+                    _ = publish_candidate(fixture, older, placement.TemporaryExclusion("busy"))
+                if source == "earlier reading":
+                    fixture.clock.advance(1)
+                younger = placement_request(fixture, session=OwningSession("younger-session"),
+                                            since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
+                _ = publish_candidate(fixture, younger)
+                _ = fixture.connect(younger).replies()
+                _ = fixture.run_pass()
+                if source == "earlier reading":
+                    self.assertEqual(self.assigned(fixture, older, younger), [])
+                    fixture.clock.advance(1)
+                    worker = fixture.server.host_targets[("mac", "mac")]
+                    assert isinstance(worker, ManualEvidenceWorker)
+                    older_key = self.provide(fixture, older, placement.TemporaryExclusion("busy"))
+                    self.assertEqual(worker.probe_next(), older_key)
+                    _ = fixture.run_pass()
+                self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_newer_free_reading_replaces_only_busy_eligibility(self) -> None:
         for reason in ("blocked", "disk", "busy"):
             with self.subTest(reason=reason), PlacementFixture() as fixture:

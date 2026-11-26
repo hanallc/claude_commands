@@ -1609,7 +1609,7 @@ class PlacementHold:
     destination: placement.PlacementDestination
     key: placement.HostEvidenceKey
     observed_at: float
-    mac_busy: bool = False
+    mac_busy_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -6241,7 +6241,7 @@ done
                         key = self.placement_host_keys.get((request.episode, destination))
                         observed_at = (shared_at if shared_at is not None else
                             self.host_evidence(key).observed_at if key is not None else self.clock.now())
-                        if self._held_for_older(destination, observed_at, held, holds):
+                        if self._held_for_older(destination, observed_at, held, holds, answers):
                             continue
                 mac = destination.provider == "mac"
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -6304,45 +6304,50 @@ done
         if reader is None:
             return None
         latest = reader.latest
-        if destination.provider == "mac" and isinstance(latest, placement.FreshHostEvidence) and latest.eligibility == busy:
-            return PlacementHold(request.episode, destination, key, latest.observed_at, mac_busy=True)
         if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
                 and latest.eligibility != busy):
             return None
+        mac_busy_at = (latest.observed_at if destination.provider == "mac"
+                       and isinstance(latest, placement.FreshHostEvidence) and latest.eligibility == busy else None)
         pair = (request.episode, destination)
         observed_at = self.host_evidence(key).observed_at
         start = self.placement_holds.get(pair)
         answer = observed_at if start is not None and observed_at >= start else self.placement_hold_answers.get(pair)
         if answer is not None:
             answers[pair] = answer
-        if answer == observed_at:
+        if answer == observed_at and mac_busy_at is None:
             return None
-        return PlacementHold(request.episode, destination, key, observed_at)
+        return PlacementHold(request.episode, destination, key, observed_at, mac_busy_at=mac_busy_at)
 
     def _held_for_older(self, destination: placement.PlacementDestination, observed_at: float,
-                        held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
+                        held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float],
+                        answers: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
         """Keep a destination for an older request while its hold applies.
 
-        A Mac busy reading can hold the destination even when the younger reading is earlier or equal.
+        A Mac busy reading can hold the same destination even when the younger reading is earlier or equal.
         The worker gives priority to an older request whose reading predates the younger reading.
         """
         now = self.clock.now()
         for hold in held:
-            if (not same_remote_resource(hold.destination, destination)
-                    or not hold.mac_busy and hold.observed_at >= observed_at):
+            pair = (hold.episode, hold.destination)
+            mac_busy_at = hold.mac_busy_at if hold.destination == destination else None
+            if not same_remote_resource(hold.destination, destination):
+                continue
+            if mac_busy_at is None and (hold.observed_at >= observed_at or answers.get(pair) == hold.observed_at):
                 continue
             reader = self.host_readers.get(hold.key)
             if reader is None:
                 continue
             lifetime = self._waiting_pass_interval() + reader.timeout
-            if hold.mac_busy and now - hold.observed_at > lifetime:
+            if mac_busy_at is not None and now - mac_busy_at > lifetime:
                 continue
-            start = holds.get((hold.episode, hold.destination))
-            if start is None and hold.observed_at < observed_at:
+            start = holds.get(pair)
+            older_observed_at = hold.observed_at if mac_busy_at is None else mac_busy_at
+            if start is None and older_observed_at < observed_at:
                 start = now
-                holds[(hold.episode, hold.destination)] = start
+                holds[pair] = start
                 reader.worker.expedite(hold.key)
-            if hold.mac_busy or (start is not None and now - start <= lifetime):
+            if mac_busy_at is not None or (start is not None and now - start <= lifetime):
                 return True
         return False
 
