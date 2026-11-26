@@ -637,8 +637,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     """Use the larger exact-filter and package ranked anonymous peak.
 
     Recorded selection fields take priority. The shared resolver reads indexed
-    test arguments only when a field is missing. Indexed test peaks, then
-    check and build peaks, cover missing anonymous history.
+    test arguments only when a field is missing. Indexed tests, checks, and
+    builds cover missing filtered history. Nextest can then use workspace history.
     """
     cutoff = store.utc_iso((now - timedelta(days=HISTORY_DAYS)).timestamp())
     before = store.utc_iso(now.timestamp())
@@ -646,6 +646,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     exact: list[int] = []
     compile_peaks: list[int] = []
     compile_index: list[int] = []
+    repository_peaks: dict[str, list[int]] = {}
+    repository_index: dict[str, list[int]] = {}
     histories = compiling_history(history)
     for sample_step, samples in histories.items():
         selected = repository_history([entry[0] for entry in samples], repository)
@@ -657,6 +659,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
             selection = history_selection(item, evidence) if sample_step in TEST_STEPS else HistorySelection(
                 cast(str, item.get("package", "")), "full", ())
             sample_package = selection.package
+            if not sample_package or "--workspace" in evidence.arguments:
+                repository_peaks.setdefault(sample_step, []).append(peak)
             if (sample_step in ("check", "build")
                     and (sample_package == package
                          or (not sample_package and package == repository.name))):
@@ -679,17 +683,21 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
         try:
             with step_index(file_marks.index_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
+                identity_column = "repo_identity" if "repo_identity" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
-                rows = cast(list[tuple[int, str | None, str]], connection.execute(
-                    f"SELECT peak_mem_bytes, {argv_column}, step FROM steps "
+                rows = cast(list[tuple[int, str | None, str, str | None]], connection.execute(
+                    f"SELECT peak_mem_bytes, {argv_column}, step, {identity_column} FROM steps "
                     + "WHERE host = ? AND repo = ? AND step IN (?, 'check', 'build') "
                     + "AND started_at >= ? AND started_at < ? AND peak_mem_bytes > 0" + compile_clause,
                     (host, repository.legacy_name, step, cutoff, before),
                 ).fetchall())
-                for value, raw_argv, sample_step in rows:
+                for value, raw_argv, sample_step, identity in rows:
                     arguments = history_arguments(raw_argv)
                     selection = test_selection(arguments)
                     sample_package = selection.package
+                    if ((not sample_package or "--workspace" in arguments)
+                            and identity in (None, "", store.UNKNOWN_IDENTITY, repository.key)):
+                        repository_index.setdefault(sample_step, []).append(value)
                     if sample_step in ("check", "build"):
                         if (sample_package == package
                                 or (not sample_package and package == repository.name)):
@@ -709,7 +717,15 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     if compile_index:
         return ExpectedPeak(int(percentile(compile_index, share_percent=share_percent) * ANON_SHARE),
                             "buildlog", len(compile_index))
-    return ExpectedPeak(FILTERED_FLOOR, "fallback", 0)
+    floor = ExpectedPeak(FILTERED_FLOOR, "fallback", 0)
+    if step != "nextest":
+        return floor
+    peaks = [ExpectedPeak(percentile(values, share_percent=share_percent), "measured", len(values))
+             for values in repository_peaks.values()]
+    peaks.extend(ExpectedPeak(int(percentile(values, share_percent=share_percent) * ANON_SHARE),
+                              "buildlog", len(values))
+                 for sample_step, values in repository_index.items() if sample_step not in repository_peaks)
+    return max(peaks, key=lambda peak: peak.bytes, default=floor)
 
 
 def current_worktree_steps(root: Path, host: str, worktree: str,

@@ -2,17 +2,97 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import closing
+from datetime import UTC, datetime
+import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 from unittest import mock
-from typing import override
+from typing import final, override
 
 from scripts.build_queue import step_estimator
-from scripts.build_queue.admission_records import RepositoryIdentity
+from scripts.build_queue.admission_records import ExpectedPeak, GIB, RepositoryIdentity
+from scripts.buildlog import index
 from scripts.buildlog import record, repository
 from scripts.buildlog import store
+
+
+@final
+class FilteredNextestHistoryTests(unittest.TestCase):
+    root: Path = Path()
+    host = "test-host"
+    repository = RepositoryIdentity("https://example.org/test/workspace", "workspace", "workspace")
+    now = datetime(2026, 11, 26, 18, tzinfo=UTC)
+    earlier = "2026-11-25T18:00:00+00:00"
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "admission").mkdir()
+
+    def sample(self, step: str, gib: int, *, package: str = "", filtered: bool = False) -> None:
+        with (self.root / "admission/anon_peaks.jsonl").open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps({
+                "host": self.host, "repo": self.repository.name, "repo_identity": self.repository.key,
+                "step": step, "package": package, "test_scope": "filtered" if filtered else "full",
+                "filters": ["one_test"] if filtered else [], "anon_peak_bytes": gib * GIB,
+                "ended_at": self.earlier,
+            }) + "\n")
+
+    def estimate(self, package: str) -> ExpectedPeak:
+        args = ["cargo", "nextest", "run", "--workspace", "--lib", "--bins", "--tests",
+                "-E", f"package({package}) & test(one_test)", "--test-threads", "32"]
+        selection = step_estimator.test_selection(args)
+        return step_estimator.expected_peak(
+            self.repository, "nextest", self.host, self.now, self.root,
+            scope=selection.scope, package=selection.package, filters=selection.filters,
+            first_peak_bytes=12 * GIB, share_percent=10)
+
+    def test_new_package_uses_the_higher_repository_compile_or_nextest_peak(self) -> None:
+        self.sample("check", 4)
+        self.sample("build", 9)
+        self.sample("nextest", 6)
+        with self.subTest(higher="build"):
+            self.assertEqual(self.estimate("new"), ExpectedPeak(9 * GIB, "measured", 1))
+        self.sample("nextest", 14)
+        with self.subTest(higher="nextest"):
+            self.assertEqual(self.estimate("new"), ExpectedPeak(14 * GIB, "measured", 2))
+
+    def test_only_the_new_package_uses_repository_history(self) -> None:
+        self.sample("check", 4, package="compile-only")
+        self.sample("build", 9)
+        self.sample("nextest", 3, package="measured", filtered=True)
+        self.sample("nextest", 5)
+        self.sample("nextest", 14)
+        self.assertEqual((self.estimate("measured"), self.estimate("compile-only"), self.estimate("new")), (
+            ExpectedPeak(3 * GIB, "measured", 1),
+            ExpectedPeak(4 * GIB, "measured", 1),
+            ExpectedPeak(14 * GIB, "measured", 2),
+        ))
+
+    def test_package_full_test_history_does_not_block_the_workspace_fallback(self) -> None:
+        self.sample("nextest", 20, package="full-only")
+        self.sample("build", 12)
+        self.sample("nextest", 14)
+        self.assertEqual(self.estimate("full-only"), ExpectedPeak(14 * GIB, "measured", 1))
+
+    def test_new_package_uses_repository_buildlog_when_anonymous_peaks_are_missing(self) -> None:
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
+            _ = database.execute("CREATE TABLE steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
+                                 + "peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, repo_identity TEXT)")
+            _ = database.executemany("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                (self.host, self.repository.name, "nextest", self.earlier, 10 * GIB,
+                 json.dumps(["cargo", "nextest", "run", "--workspace"]), 2, self.repository.key),
+                (self.host, self.repository.name, "build", self.earlier, 30 * GIB,
+                 json.dumps(["cargo", "build", "--workspace"]), 0, self.repository.key),
+                (self.host, self.repository.name, "nextest", self.earlier, 40 * GIB,
+                 json.dumps(["cargo", "nextest", "run", "--workspace"]), 4, "https://example.org/other/workspace"),
+            ])
+        self.assertEqual(self.estimate("new"),
+                         ExpectedPeak(int(10 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
 
 
 class GitIdentityCacheTests(unittest.TestCase):
