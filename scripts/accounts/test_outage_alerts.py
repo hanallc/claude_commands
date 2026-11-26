@@ -6,9 +6,10 @@ import tempfile
 import time
 from typing import cast
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.accounts import outage_alerts
+from scripts.lib import conf
 
 
 class OutageAlertsTests(unittest.TestCase):
@@ -50,7 +51,10 @@ class OutageAlertsTests(unittest.TestCase):
             outage_alerts.delivered(delivered_early, sent_at=11.0)
             outage_alerts.delivered(delivered_late, sent_at=13.0)
             self.assertEqual(outage_alerts.clear_prefix("source:", 12.0, delivered_only=True), 1)
-            with patch.object(time, "time", return_value=12.0):
+            lease = Mock()
+            _ = lease.configure_mock(**{"whole.return_value": 60})
+            with (patch.object(time, "time", return_value=12.0),
+                  patch.object(conf, "read", return_value=lease)):
                 self.assertIsInstance(outage_alerts.claim(pending.session_id), outage_alerts.AlertInFlight)
                 self.assertIsInstance(outage_alerts.claim(delivered_early.session_id), outage_alerts.AlertClaim)
                 self.assertIsInstance(outage_alerts.claim(delivered_late.session_id), outage_alerts.AlertDelivered)

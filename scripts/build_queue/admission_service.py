@@ -314,6 +314,12 @@ class SourceAlert:
     message: str
 
 
+@dataclass(frozen=True)
+class SourceAlertClear:
+    prefix: str
+    observed_at: float
+
+
 def send_admission_alert(recipient: str, message: str) -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
@@ -349,14 +355,22 @@ def deliver_reading_alert(claimed: outage_alerts.AlertClaim, hold: UnreadableRea
             outage_alerts.release(claimed)
 
 
-def deliver_source_refusal(alert: SourceAlert, *, now: Callable[[], float] = time.time) -> None:
+def deliver_source_refusal(alert: SourceAlert, *, now: Callable[[], float] = time.time) -> bool:
     """Claim and send the source alert."""
     try:
-        with outage_alerts.reserve((alert.key,)) as claims:
-            if (claimed := claims.get(alert.key)) is not None and send_admission_alert("bob", alert.message):
+        claimed = outage_alerts.claim(alert.key)
+        if isinstance(claimed, outage_alerts.AlertClaim):
+            try:
+                if not send_admission_alert("bob", alert.message):
+                    return False
                 outage_alerts.delivered(claimed, sent_at=now())
+                return True
+            finally:
+                outage_alerts.release(claimed)
+        return isinstance(claimed, outage_alerts.AlertDelivered)
     except (OSError, ValueError) as error:
         print(f"memory admission: source refusal alert failed: {error}", file=sys.stderr)
+        return False
 
 
 class AdmissionAlertSender:
@@ -366,6 +380,7 @@ class AdmissionAlertSender:
         self.pending: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
         self.thread: threading.Thread | None = None
         self.closed: threading.Event = threading.Event()
+        self.wake_lock: threading.Lock = threading.Lock()
 
     def submit[T](self, action: Callable[[], T]) -> Future[T]:
         result: Future[T] = Future()
@@ -387,8 +402,17 @@ class AdmissionAlertSender:
         while (action := self.pending.get()) is not None and not self.closed.is_set():
             action()
 
+    def wake(self, descriptor: int) -> None:
+        with self.wake_lock:
+            if not self.closed.is_set():
+                try:
+                    os.eventfd_write(descriptor, 1)
+                except BlockingIOError:
+                    pass
+
     def close(self) -> None:
-        self.closed.set()
+        with self.wake_lock:
+            self.closed.set()
         self.pending.put(None)
 
 
@@ -868,6 +892,20 @@ class ReplayEntry:
     undo_anchor: QueueAnchor | NoQueueUndoAnchor = NoQueueUndoAnchor()
 
 
+@dataclass(frozen=True)
+class ClientReplayEntry(ReplayEntry):
+    """Identify a client reply that has the shape of an old clear."""
+
+
+def legacy_source_alert_clear(key: str, entry: ReplayEntry) -> SourceAlertClear | None:
+    if (type(entry) is ReplayEntry and isinstance(entry.reply, wire.Ok)
+            and isinstance(entry.ended_at, (int, float)) and not entry.reservation
+            and isinstance(entry.undo_anchor, NoQueueUndoAnchor)
+            and re.fullmatch(r"source-refused:[0-9a-f]{64}:", key)):
+        return SourceAlertClear(key, float(entry.ended_at))
+    return None
+
+
 class ReplayLedger(dict[str, ReplayEntry]):
     """Index live replies and expiry without scanning ended replies each pass."""
 
@@ -883,6 +921,8 @@ class ReplayLedger(dict[str, ReplayEntry]):
     def __setitem__(self, key: str, entry: ReplayEntry) -> None:
         if self.get(key) is entry:
             return
+        if legacy_source_alert_clear(key, entry) is not None:
+            entry = ClientReplayEntry(entry.reply, entry.ended_at, entry.reservation, entry.undo_anchor)
         super().__setitem__(key, entry)
         self.revision += 1
         if isinstance(entry.ended_at, LiveGrant):
@@ -1030,14 +1070,14 @@ class VerifyRunSlot:
 class ServiceState:
     reservations: dict[str, ReservationRecord]
     places: dict[str, WaiterPlace]
-    ledger: dict[str, ReplayEntry]
+    ledger: dict[str, ClientReplayEntry | ReplayEntry]
     spacing: records.StartSpacing
     priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
     build_history_generation: int = 0
 
     run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
     caller_versions: dict[str, str] = field(default_factory=dict)
-    lifecycle_outbox: tuple[PendingAdmission | PendingLeft, ...] = ()
+    lifecycle_outbox: tuple[PendingAdmission | PendingLeft | SourceAlert | SourceAlertClear, ...] = ()
     placement_requests: dict[str, wire.PlacementRequest] = field(default_factory=dict)
     assignments: dict[str, records.SavedPlacementAssignment] = field(default_factory=dict)
     current_assignments: dict[str, str] = field(default_factory=dict)
@@ -2402,8 +2442,7 @@ class AdmissionServer:
         # The natedev hold of each held local waiter at the last pass.
         self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
         self.alerts: AdmissionAlertSender = AdmissionAlertSender()
-        # A saved replay entry holds each clear until the sender completes it.
-        self.source_clear_jobs: dict[str, Future[bool] | None] = {}
+        self.source_alert_jobs: dict[SourceAlert | SourceAlertClear, Future[bool] | None] = {}
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
         self.reading_alert_needs_clear: bool = True
@@ -2527,10 +2566,11 @@ class AdmissionServer:
                     **identity, "session_name": caller.name, "unit": caller.unit})
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
-            self.ledger = ReplayLedger(state.ledger)
-            self.source_clear_jobs = {key: None for key, entry in self.ledger.items()
-                                      if key.startswith("source-refused:") and isinstance(entry.reply, wire.Ok)
-                                      and isinstance(entry.ended_at, float)}
+            for key, entry in state.ledger.items():
+                if (pending := legacy_source_alert_clear(key, entry)) is not None:
+                    self.source_alert_jobs[pending] = None
+                else:
+                    self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
             self.spacing, self.priority = state.spacing, state.priority
             self.bumps = state.bumps
@@ -2538,7 +2578,11 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
-            self.lifecycle_outbox = state.lifecycle_outbox
+            for pending in state.lifecycle_outbox:
+                if isinstance(pending, (SourceAlert, SourceAlertClear)):
+                    self.source_alert_jobs[pending] = None
+                else:
+                    self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
@@ -2637,13 +2681,12 @@ class AdmissionServer:
         return self._inputs_with_current_slots(inputs, ordered)
 
     def persist(self) -> None:
-        for key, job in tuple(self.source_clear_jobs.items()):
+        for pending, job in tuple(self.source_alert_jobs.items()):
             if job is not None and job.done():
                 if job.exception() is None and job.result():
-                    del self.ledger[key]
-                    del self.source_clear_jobs[key]
+                    del self.source_alert_jobs[pending]
                 else:
-                    self.source_clear_jobs[key] = None
+                    self.source_alert_jobs[pending] = None
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -2654,7 +2697,7 @@ class AdmissionServer:
         live_reservations = self._live_reservation_ids()
         live_dispatches = {"dispatch:" + key for key, saved in self.assignments.items()
                            if isinstance(saved.state, placement.CurrentAssignment)}
-        protected_keys = self.reservations.keys() | live_dispatches | self.source_clear_jobs.keys()
+        protected_keys = self.reservations.keys() | live_dispatches
         for key in tuple(self.ledger.live):
             entry = self.ledger[key]
             if key not in protected_keys and entry.reservation not in live_reservations:
@@ -2670,7 +2713,8 @@ class AdmissionServer:
                 self.bumps = replace(self.bumps, moves={episode: move for episode, move in self.bumps.moves.items()
                                                        if episode in active})
         state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
-            self.build_history_generation, self.run_places, self.caller_versions, self.lifecycle_outbox,
+            self.build_history_generation, self.run_places, self.caller_versions,
+            (*self.lifecycle_outbox, *self.source_alert_jobs),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements)
@@ -2712,11 +2756,28 @@ class AdmissionServer:
                 self._persisted = encoded
                 self.fault("after_state_write")
         self.durable_encodings = encodings
-        for key, job in self.source_clear_jobs.items():
-            entry = self.ledger[key]
-            if job is None and isinstance(entry.ended_at, float):
-                self.source_clear_jobs[key] = self.alerts.submit(partial(clear_source_refusal, key, entry.ended_at))
+        self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _submit_source_alert_jobs(self) -> None:
+        waiting_on_delivery = False
+        for pending, job in self.source_alert_jobs.items():
+            if isinstance(pending, SourceAlert):
+                waiting_on_delivery = True
+                action = partial(deliver_source_refusal, pending, now=self.clock.now)
+            else:
+                # Save completion before a clear removes the delivery record.
+                if waiting_on_delivery:
+                    break
+                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+            if job is None:
+                job = self.alerts.submit(action)
+                self.source_alert_jobs[pending] = job
+                job.add_done_callback(self._wake_for_source_alert)
+
+    def _wake_for_source_alert(self, job: Future[bool]) -> None:
+        if job.exception() is None and job.result():
+            self.alerts.wake(self.priority_events)
 
     def _unwatch(self, descriptor: int) -> None:
         _ = self.watchers.pop(descriptor, None)
@@ -7067,6 +7128,7 @@ done
                 return [wire.Refused("placement episode changed its owner, start, run or purpose")]
             identity = self._source_identity(replace(request, identity=self._placement_identity(request)))
             if isinstance(identity, wire.Refused):
+                self.persist()
                 return [identity]
             request = replace(request, identity=identity)
             if previous is not None:
@@ -7384,9 +7446,10 @@ done
         command = (request.argv if isinstance(request, wire.AdmitRequest)
                    else request.constraints.command if isinstance(request, wire.PlacementRequest)
                    else (request.profile.step,))
+        given_in_request = f"session id {supplied.session_id!r}" if supplied.session_id else ""
         alert = SourceAlert(source.alert_key(value, command[0] if command else ""),
-                            self._source_refusal_message(request, source, given, source_command_text(command)))
-        _ = self.alerts.submit(partial(deliver_source_refusal, alert, now=self.clock.now))
+                            self._source_refusal_message(request, source, given_in_request, source_command_text(command)))
+        _ = self.source_alert_jobs.setdefault(alert, None)
         return wire.Refused(reason)
 
     def _source_refusal_message(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
@@ -7407,9 +7470,8 @@ done
         """Save the clear with the grant before the sender can run it."""
         if not codec.public_queue_text(request.identity.name):
             return
-        key = source_location(request).alert_prefix
-        self.ledger[key] = ReplayEntry(wire.Ok(), observed_at)
-        self.source_clear_jobs[key] = None
+        pending = SourceAlertClear(source_location(request).alert_prefix, observed_at)
+        _ = self.source_alert_jobs.setdefault(pending, None)
 
     @staticmethod
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
@@ -8261,6 +8323,8 @@ done
             self.input_event_count += 1
         if any(descriptor == self.priority_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.priority_events)
+            if any(job is not None and job.done() for job in self.source_alert_jobs.values()):
+                self.persist()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.reading_events)
             self._schedule_pass()

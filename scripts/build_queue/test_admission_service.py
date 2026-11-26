@@ -3840,7 +3840,8 @@ class ReplyPublicationTests(unittest.TestCase):
             def assert_full_state() -> None:
                 expected = service.ServiceState(server.reservations, server.places, server.ledger,
                     server.spacing, server.priority, server.build_history_generation,
-                    server.run_places, server.caller_versions, server.lifecycle_outbox)
+                    server.run_places, server.caller_versions,
+                    (*server.lifecycle_outbox, *server.source_alert_jobs))
                 self.assertEqual((fixture.state_dir / "state.json").read_text(), wire.encode_record(expected))
 
             assert_full_state()
@@ -3865,8 +3866,6 @@ class ReplyPublicationTests(unittest.TestCase):
 
     def test_unchanged_persist_does_not_encode_durable_records_again(self) -> None:
         with AdmissionFixture() as fixture:
-            _ = fixture.server.handle_request(fixture.request())
-            ledger = tuple(fixture.server.ledger.values())
             encode = wire.encode_record
             seen: list[object] = []
 
@@ -3874,10 +3873,18 @@ class ReplyPublicationTests(unittest.TestCase):
                 seen.append(value)
                 return encode(value)
 
-            with mock.patch.object(wire, "encode_record", side_effect=observe):
-                fixture.server.persist()
-            self.assertFalse(seen)
-            self.assertEqual(tuple(fixture.server.ledger.values()), ledger)
+            release = threading.Event()
+            _ = fixture.server.alerts.submit(lambda: release.wait(3))
+            try:
+                _ = fixture.server.handle_request(fixture.request())
+                ledger = tuple(fixture.server.ledger.values())
+                with mock.patch.object(wire, "encode_record", side_effect=observe):
+                    fixture.server.persist()
+                self.assertFalse(seen)
+                self.assertEqual(tuple(fixture.server.ledger.values()), ledger)
+            finally:
+                release.set()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
 
 class RunnerAuthorizationTests(unittest.TestCase):
@@ -7280,6 +7287,96 @@ class ServiceTests(unittest.TestCase):
                 self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 send.assert_called_once()
+
+    def test_reload_sends_the_saved_first_refusal_without_a_retry(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(need=GIB)
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            prior_sender = fixture.server.alerts
+            entered, release = threading.Event(), threading.Event()
+
+            def pause() -> None:
+                entered.set()
+                self.assertTrue(release.wait(3))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                _ = prior_sender.submit(pause)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    reply, = fixture.connect(refusal).replies()
+                    self.assertIsInstance(reply, wire.Refused)
+                    send.assert_not_called()
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                    self.assertEqual(fixture.connect(refusal).replies(), [reply])
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                finally:
+                    release.set()
+                    thread = prior_sender.thread
+                    assert thread is not None
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_source_refusal_alert_omits_unusable_environment_values(self) -> None:
+        cases = (("CLAUDE_SESSION_NAME", "$fixture-private-name"),
+                 ("BUILDLOG_OWNER_STAFF_ID", "fixture-private-staff-id"))
+        for key, value in cases:
+            with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                request = fixture.request(need=GIB)
+                request = replace(request, identity=replace(request.identity, name="", session_id=""))
+                _ = (fixture.proc.path / str(request.owner.pid) / "environ").write_text(f"{key}={value}\0")
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertIn("Command: cargo.", message)
+                self.assertIn(f"Repository: fixture. Folder: {fixture.root}.", message)
+                self.assertNotIn(value, message)
+
+    def test_pending_source_clear_does_not_replay_as_a_client_reply(self) -> None:
+        with AdmissionFixture() as fixture:
+            release = threading.Event()
+            sender = fixture.server.alerts
+            _ = sender.submit(lambda: release.wait(3))
+            try:
+                first = fixture.request(need=GIB)
+                _ = only_admitted(fixture.connect(first).replies())
+                episode = service.source_location(first).alert_prefix
+                second = fixture.request(need=GIB, episode=episode)
+                fixture.allow_next_start()
+                grant = only_admitted(fixture.connect(second).replies())
+                self.assertEqual(fixture.connect(second).replies(), [grant])
+            finally:
+                release.set()
+                _ = sender.submit(lambda: None).result(timeout=3)
+
+    def test_legacy_source_clear_moves_out_of_client_replay_on_reload(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+            request = fixture.request(need=GIB)
+            source = service.source_location(request)
+            claimed = outage_alerts.claim(source.alert_key("", request.argv[0]))
+            assert isinstance(claimed, outage_alerts.AlertClaim)
+            outage_alerts.delivered(claimed)
+            fixture.clock.advance(5)
+            saved = service.read_state(fixture.state_dir)
+            saved.ledger[source.alert_prefix] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+
+            fixture.restart()
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            self.assertNotIn(source.alert_prefix, fixture.server.ledger)
+            self.assertIsInstance(outage_alerts.claim(claimed.session_id), outage_alerts.AlertClaim)
+
+            mutation = wire.ReleaseRequest(source.alert_prefix, "absent", 0)
+            self.assertEqual(fixture.server.handle_request(mutation), [wire.Ok()])
+            fixture.restart()
+            self.assertEqual(fixture.server.ledger[source.alert_prefix].reply, wire.Ok())
 
     def test_reload_replays_a_named_grant_clear_before_the_next_refusal(self) -> None:
         with AdmissionFixture() as fixture:
