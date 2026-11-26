@@ -3524,13 +3524,17 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
-def move_fields(move: person_actions.AppliedBump | None, members: FeedStaff, zone: tzinfo) -> MoveFields:
+def move_fields(move: person_actions.AppliedBump | None, members: FeedStaff, zone: tzinfo,
+                *, waiting_place: int | None = None) -> MoveFields:
     if move is None:
+        return {}
+    to_place = move.to_place if waiting_place is None else waiting_place
+    if not to_place:
         return {}
     actor = members.members.by_member_reference(move.who) if move.who else None
     who = actor.name if actor is not None else ("user" if move.who == "user" else "name not recorded")
     last_move: LastMove = {"kind": "bump", "who": who, "from_place": move.from_place,
-                           "to_place": move.to_place, "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z")}
+                           "to_place": to_place, "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z")}
     if actor is not None:
         last_move["who_id"] = actor.id
     return {"last_move": last_move}
@@ -3920,7 +3924,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         notes: TargetNotes = {"runs_on": target_text, "targets": list(targets), "mac_text": ""} if targets else (
             ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
-                        **move_fields(move, members, zone),
+                        **move_fields(move, members, zone, waiting_place=waiting_position),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
