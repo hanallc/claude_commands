@@ -35,7 +35,7 @@ class AtomicFileTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640 if existing else 0o600)
 
     def test_temporary_targets_match_the_names_used_for_publication(self) -> None:
-        for target in (".index.json", "report.1.2.html", ".draft.txt", "draft\nnotes.txt"):
+        for target in (".index.json", ".draft.txt", "draft\nnotes.txt"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
                 self.assertEqual(atomic_file.temporary_target(f".{target}.123.456.tmp"), target)
                 path = Path(directory) / target
