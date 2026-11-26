@@ -183,8 +183,11 @@ MENU_PROBE = '''<script>
   check(cleared.get('group')==='units' && cleared.get('clear')==='first' && [...cleared.keys()].length===2,
    'No next move posts only the group and clear=first');
   check(menu.hidden && document.activeElement===button(),'clear returns focus to the button');
+  saves[2].resolve({ok:false,json:async()=>({reason:'The group has no next move.'})});await flush();
+  check(!error.hidden && error.textContent==='units: The group has no next move.','Clear shows the server reason.');
+  open();menu.querySelector('[data-move-clear]').click();
   freshPage=EMPTY_PAGE;
-  saves[2].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
+  saves[3].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
   check(button().closest('td').querySelector('.next-muted').textContent==='none','Clear changes the cell to none.');
   check(error.hidden && !error.textContent,'Clear removes the previous failure and shows no action status.');
   open();check(!menu.querySelector('[data-move-clear]'),'an empty group has no clear item');key('Escape');
@@ -978,7 +981,8 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(order["used / hour"], [5, 0, 1, 4, 2, 3])
         self.assertEqual(order["empty at"], [4, 0, 1, 2, 3, 5])
 
-    def test_weekly_forecast_excludes_history_before_a_scheduled_reset_or_refill(self) -> None:
+    def test_weekly_forecast_excludes_history_before_a_reset_and_skips_the_refill_span(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=50\n")
         rows = (
             replace(status_row("claude1"), weekly_left_percent=98,
                     resets_at=AT + timedelta(days=7, minutes=-1)),
@@ -991,8 +995,11 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
-        self.assertNotIn("<time", table)
-        self.assertEqual(table.count('title="No usage rate is available."'), 4)
+        lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
+        self.assertEqual(lines[0].count('title="No usage rate is available."'), 2)
+        self.assertNotIn("<time", lines[0])
+        self.assertIn(">6.0%</td>", lines[1])
+        self.assertIn("Mon 11-16 07:20 UTC", lines[1])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_sort_controls_reverse_and_persist_through_refresh(self) -> None:
