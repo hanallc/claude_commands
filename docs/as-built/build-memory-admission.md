@@ -921,9 +921,11 @@ A check peak without recorded arguments has unknown targets, so no check estimat
 A new peak joins its estimate when the buildlog index records its arguments.
 A filtered compile estimate (`filtered_history_peak`) takes the larger of two ranked anonymous peaks:
 the exact filter set's rows and the package's filtered rows.
-Indexed peaks times `ANON_SHARE` come next, exact filter first. Check or build compile peaks come last.
+It then tries indexed peaks and the package's check and build peaks.
+Without a package estimate, filtered nextest uses the highest ranked workspace peak from check, build, or nextest.
+For each step, it uses indexed peaks times `ANON_SHARE` when anonymous peaks are unavailable.
 A full-suite estimate does not cap a filtered compile estimate.
-The 1 GiB filtered floor applies when the repository has no usable compile history.
+The workspace estimate has a 1 GiB floor.
 Fresh nextest estimates retain `fresh_test_peak` and its 1 GiB floor.
 Freshness still requires both Cargo output roots to survive.
 
@@ -2923,7 +2925,15 @@ Waiter estimates reuse a selection only when package and filters match.
 `filtered_history_peak` uses the larger exact-filter and package-filtered anonymous p90.
 It then tries indexed exact-filter peaks, indexed package peaks, and package check/build compile peaks.
 Indexed peaks use `ANON_SHARE`.
-Without usable compile history, it uses `FILTERED_FLOOR`, which is 1 GiB.
+If no package estimate applies, filtered nextest uses the highest of the workspace's check, build, and nextest estimates.
+The fallback uses samples without a package selection or with a recorded `--workspace` argument.
+For filtered nextest, a compile sample with a known `--workspace` argument supplies only workspace history.
+For a compile sample without a stored package, the estimator uses the package from the indexed arguments.
+If neither source names a package, the compile sample supplies only workspace history for filtered nextest.
+The index matches the exact repository key across checkout names.
+An index row without a key must match the legacy checkout name.
+The repository fallback ranks each step separately and uses indexed peaks when that step has no anonymous peaks.
+The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
 
