@@ -5585,6 +5585,44 @@ class MacOrderTests(unittest.TestCase):
             self.assertIn(younger.episode, self.assigned(fixture, older, younger))
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_an_observed_mac_claim_keeps_its_scope_after_its_reading_expires(self) -> None:
+        with PlacementFixture() as fixture:
+            hold_seconds = 10
+            fixture.configure(waiting_pass_seconds=1, remote_start_hold_seconds=hold_seconds)
+            _ = write_config_fixture(fixture.root / "mac_test.conf", "probe_timeout_s=5\n", template="mac_test")
+            younger_settings = placement.ExplicitProviderSettings(fixture.root / "younger.conf")
+            _ = write_config_fixture(younger_settings.path, "probe_timeout_s=30\n", template="mac_test")
+            older, younger = self.queue_pair(fixture, younger_settings=younger_settings)
+            _ = publish_candidate(fixture, older)
+            assignment = assignment_for(fixture, older)
+            free = publish_candidate(fixture, younger)
+            claim = placement.AdoptedProviderClaim(placement.assigned_claim_reference(assignment),
+                coordinator_holder(assignment), assignment.session, assignment.destination.host, "host-generation-a")
+
+            fixture.clock.advance(1)
+            busy = publish_candidate(fixture, older, placement.TemporaryExclusion("busy"), (claim,))
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+            fixture.clock.advance(hold_seconds - 1)
+            self.assertIsInstance(fixture.server.host_evidence(busy.key, from_pass=True), placement.StaleHostEvidence)
+            self.assertEqual(fixture.server.host_evidence(free.key, from_pass=True), free)
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+            fixture.clock.advance(1)
+            fixture.server.publish_host_evidence(placement.HostEvidenceUnavailable(
+                busy.key, fixture.clock.now(), "no reading"))
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, older)
+            _ = publish_candidate(fixture, younger)
+            _ = fixture.run_pass()
+            self.assertIn(younger.episode, self.assigned(fixture, older, younger))
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_busy_answer_keeps_a_younger_settings_key_waiting_for_the_older_key(self) -> None:
         with PlacementFixture() as fixture:
             order = self.mac_order(fixture, separate_settings=True)

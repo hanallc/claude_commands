@@ -2281,6 +2281,7 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
+        self.mac_claim_observed_at: dict[str, float] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -5778,6 +5779,8 @@ done
         return False
 
     def _prune_host_evidence(self) -> None:
+        self.mac_claim_observed_at = {key: at for key in self.current_assignments.values()
+                                      if (at := self.mac_claim_observed_at.get(key)) is not None}
         active = {episode for episode, request in self.placement_requests.items()
                   if episode in self.current_assignments or self._placement_waiting(request)}
         active.update(saved.assignment.episode for saved in self.assignments.values() if _holds_consumed_guest_slot(saved))
@@ -5815,6 +5818,9 @@ done
                 continue
             key = self.current_assignments.get(request.episode, "")
             saved = self.assignments.get(key)
+            if (saved is not None and saved.assignment.destination.provider == "mac"
+                    and isinstance(saved.permission, placement.PermissionAvailable)):
+                self._observe_mac_claim(key, saved.assignment)
             if not self._placement_owner_live(request.owner):
                 self._end_placement_rank(request)
                 if saved is not None:
@@ -6193,21 +6199,30 @@ done
                 return placement.EvidenceNeeded("Mac availability predates the busy report")
         return candidate.eligibility
 
-    def _mac_assignment_takes_scope(self, saved: records.SavedPlacementAssignment) -> bool:
+    def _observe_mac_claim(self, key: str, assignment: placement.PlacementAssignment) -> None:
+        """Keep the claim until a later reading confirms that it ended."""
+        host_key = self.placement_host_keys.get((assignment.episode, assignment.destination))
+        if host_key is None:
+            return
+        evidence = self.host_observations.get(host_key)
+        if not isinstance(evidence, placement.FreshHostEvidence):
+            return
+        reference = placement.assigned_claim_reference(assignment)
+        previous = self.mac_claim_observed_at.get(key, float("-inf"))
+        if evidence.observed_at >= previous and any(
+                claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)):
+            self.mac_claim_observed_at[key] = evidence.observed_at
+        elif evidence.observed_at > previous:
+            _ = self.mac_claim_observed_at.pop(key, None)
+
+    def _mac_assignment_takes_scope(self, key: str, saved: records.SavedPlacementAssignment) -> bool:
         """Keep an unused assignment until its start deadline or while its claim is present."""
         assignment = saved.assignment
         submitted = self.placement_requests.get(assignment.episode)
         if not isinstance(saved.permission, placement.PermissionAvailable):
             return submitted is None or isinstance(submitted.purpose, placement.NormalStep)
-        if submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded):
-            return True
-        key = self.placement_host_keys.get((assignment.episode, assignment.destination))
-        if key is None:
-            return False
-        evidence = self.host_evidence(key, from_pass=True)
-        reference = placement.assigned_claim_reference(assignment)
-        return (isinstance(evidence, placement.FreshHostEvidence)
-                and any(claim.reference == reference for claim in evidence.claims))
+        return (key in self.mac_claim_observed_at
+                or submitted is not None and not isinstance(saved.remote_start_hold, records.RemoteStartHoldEnded))
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
         """Stop the list of choices at a guest that needs a reading."""
@@ -6253,7 +6268,7 @@ done
         mac_assignments = {key: saved.assignment.destination for key in self.current_assignments.values()
                            if (saved := self.assignments.get(key)) is not None
                            and saved.assignment.destination.provider == "mac"
-                           and self._mac_assignment_takes_scope(saved)}
+                           and self._mac_assignment_takes_scope(key, saved)}
         taken = list(mac_assignments.values())
         busy_reports = self._mac_busy_times(mac_waiters) if mac_waiters else {}
         if taken or busy_reports:
