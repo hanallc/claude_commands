@@ -313,11 +313,21 @@ class SourceAlert:
     key: str
     message: str
 
+    @property
+    def prefix(self) -> str:
+        return self.key.rpartition(":")[0] + ":"
+
 
 @dataclass(frozen=True)
 class SourceAlertClear:
     prefix: str
     observed_at: float
+
+
+@dataclass
+class SourceAlertJob:
+    entry: SourceAlert | SourceAlertClear
+    future: Future[bool] | None = None
 
 
 def send_admission_alert(recipient: str, message: str) -> bool:
@@ -463,8 +473,7 @@ def source_refusal_message(source: SourceLocation, *, observed_at: float, machin
 def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> SourceLocation:
     profile = request.profile
     identity = profile.repository
-    repo = (identity.key if isinstance(identity, records.RepositoryIdentity)
-            else gate_repository_name(profile.step, profile.repo, profile.worktree))
+    repo = identity.key if isinstance(identity, records.RepositoryIdentity) else profile.repo
     folder = request.identity.folder or profile.worktree
     if isinstance(request, wire.AdmitRequest):
         folder = request.cwd or folder
@@ -477,6 +486,14 @@ def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.Place
             folder = str(Path(folder).resolve())
         except (OSError, RuntimeError):
             folder = os.path.abspath(folder)
+        if not isinstance(identity, records.RepositoryIdentity):
+            try:
+                if repository.git_common_dir(folder) is not None:
+                    origin = repository.repository_key(folder)
+                    if origin != store.UNKNOWN_IDENTITY:
+                        repo = origin
+            except (OSError, RuntimeError, ValueError):
+                pass
     return SourceLocation(repo, folder)
 
 
@@ -2442,7 +2459,7 @@ class AdmissionServer:
         # The natedev hold of each held local waiter at the last pass.
         self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
         self.alerts: AdmissionAlertSender = AdmissionAlertSender()
-        self.source_alert_jobs: dict[SourceAlert | SourceAlertClear, Future[bool] | None] = {}
+        self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
         self.reading_alert_needs_clear: bool = True
@@ -2568,7 +2585,7 @@ class AdmissionServer:
             self.queue_pins = state.queue_pins
             for key, entry in state.ledger.items():
                 if (pending := legacy_source_alert_clear(key, entry)) is not None:
-                    self.source_alert_jobs[pending] = None
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
                 else:
                     self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
@@ -2581,9 +2598,9 @@ class AdmissionServer:
             for pending in state.lifecycle_outbox:
                 if isinstance(pending, SourceAlert):
                     message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
-                    self.source_alert_jobs[replace(pending, message=message)] = None
+                    self.source_alert_jobs.append(SourceAlertJob(replace(pending, message=message)))
                 elif isinstance(pending, SourceAlertClear):
-                    self.source_alert_jobs[pending] = None
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
                 else:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
@@ -2684,12 +2701,15 @@ class AdmissionServer:
         return self._inputs_with_current_slots(inputs, ordered)
 
     def persist(self) -> None:
-        for pending, job in tuple(self.source_alert_jobs.items()):
-            if job is not None and job.done():
-                if job.exception() is None and job.result():
-                    del self.source_alert_jobs[pending]
-                else:
-                    self.source_alert_jobs[pending] = None
+        pending_alerts: list[SourceAlertJob] = []
+        for job in self.source_alert_jobs:
+            future = job.future
+            if future is not None and future.done():
+                if future.exception() is None and future.result():
+                    continue
+                job.future = None
+            pending_alerts.append(job)
+        self.source_alert_jobs = pending_alerts
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -2717,7 +2737,7 @@ class AdmissionServer:
                                                        if episode in active})
         state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
             self.build_history_generation, self.run_places, self.caller_versions,
-            (*self.lifecycle_outbox, *self.source_alert_jobs),
+            (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements)
@@ -2764,21 +2784,21 @@ class AdmissionServer:
 
     def _submit_source_alert_jobs(self) -> None:
         folders: set[str] = set()
-        for pending, job in self.source_alert_jobs.items():
-            prefix = pending.key.rpartition(":")[0] + ":" if isinstance(pending, SourceAlert) else pending.prefix
-            if prefix in folders:
+        for job in self.source_alert_jobs:
+            pending = job.entry
+            if pending.prefix in folders:
                 continue
-            folders.add(prefix)
+            folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
-            if job is not None:
+            if job.future is not None:
                 continue
             if isinstance(pending, SourceAlert):
                 action = partial(deliver_source_refusal, pending, now=self.clock.now)
             else:
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            job = self.alerts.submit(action)
-            self.source_alert_jobs[pending] = job
-            job.add_done_callback(self._wake_for_source_alert)
+            future = self.alerts.submit(action)
+            job.future = future
+            future.add_done_callback(self._wake_for_source_alert)
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
@@ -7453,7 +7473,13 @@ done
                    else (request.profile.step,))
         alert = SourceAlert(source.alert_key(value, command[0] if command else ""),
                             self._source_refusal_message(request, source, source_command_text(command)))
-        _ = self.source_alert_jobs.setdefault(alert, None)
+        prefix = alert.prefix
+        for job in reversed(self.source_alert_jobs):
+            if job.entry == alert:
+                return wire.Refused(reason)
+            if isinstance(job.entry, SourceAlertClear) and job.entry.prefix == prefix:
+                break
+        self.source_alert_jobs.append(SourceAlertJob(alert))
         return wire.Refused(reason)
 
     def _source_refusal_message(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
@@ -7475,7 +7501,7 @@ done
         if not codec.public_queue_text(request.identity.name):
             return
         pending = SourceAlertClear(source_location(request).alert_prefix, observed_at)
-        _ = self.source_alert_jobs.setdefault(pending, None)
+        self.source_alert_jobs.append(SourceAlertJob(pending))
 
     @staticmethod
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
@@ -8327,7 +8353,7 @@ done
             self.input_event_count += 1
         if any(descriptor == self.priority_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.priority_events)
-            if any(job is not None and job.done() for job in self.source_alert_jobs.values()):
+            if any(job.future is not None and job.future.done() for job in self.source_alert_jobs):
                 self.persist()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.reading_events)

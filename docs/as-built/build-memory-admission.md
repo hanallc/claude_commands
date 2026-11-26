@@ -1268,7 +1268,7 @@ The service refuses new admissions and placements that resolve to this fallback.
 A terminal, CI runner, named timer, or named session can still submit work.
 A showrunner needs no unit.
 The service sends bob one alert per cause through the outage alert ledger.
-The first hash in the key uses the repository and the resolved absolute working folder.
+The first hash in the key uses the resolved repository key and the resolved absolute working folder.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.
@@ -1278,6 +1278,7 @@ A named admission clears alerts sent before the admission for that repository an
 The service saves pending alerts and clears in the lifecycle outbox.
 The service resumes that work after a reload.
 The sender processes entries in order for each repository and folder.
+A refusal after a clear keeps its own entry, even if it matches an earlier refusal.
 A failed entry leaves other folders eligible.
 The shared name check rejects blank text, dashes, raw IDs, text with `$`, and the fallback label.
 A staff unit uses its own name for priority. A worker uses its parent unit.

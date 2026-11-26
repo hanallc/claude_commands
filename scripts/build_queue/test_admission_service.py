@@ -3841,7 +3841,7 @@ class ReplyPublicationTests(unittest.TestCase):
                 expected = service.ServiceState(server.reservations, server.places, server.ledger,
                     server.spacing, server.priority, server.build_history_generation,
                     server.run_places, server.caller_versions,
-                    (*server.lifecycle_outbox, *server.source_alert_jobs))
+                    (*server.lifecycle_outbox, *(job.entry for job in server.source_alert_jobs)))
                 self.assertEqual((fixture.state_dir / "state.json").read_text(), wire.encode_record(expected))
 
             assert_full_state()
@@ -7226,6 +7226,39 @@ class ServiceTests(unittest.TestCase):
                 key = service.SourceLocation(repository.key, str(checkout)).alert_key("", refusal.argv[0])
                 self.assertIsInstance(outage_alerts.claim(key), outage_alerts.AlertClaim)
 
+    def test_named_gate_clears_a_cargo_refusal_from_the_same_checkout(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            checkout = fixture.root / "checkout"
+            checkout.mkdir()
+            alias = fixture.root / "alias"
+            alias.symlink_to(checkout, target_is_directory=True)
+            origin = "https://example.test/team/fixture"
+            _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+            _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin + ".git"],
+                               check=True)
+            refusal = fixture.request(need=GIB)
+            refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                repository=records.RepositoryIdentity(origin, "fixture")),
+                identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+            launch = fixture.launch(need=GIB)
+            launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(alias)),
+                profile=records.ProgramProfile("gate", str(alias), str(alias),
+                    records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                again = replace(refusal, episode=refusal.episode + "-again")
+                self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+
     def test_source_refusal_alert_omits_command_and_process_credentials(self) -> None:
         with AdmissionFixture(private=True) as fixture:
             request = fixture.request(need=GIB)
@@ -7418,6 +7451,46 @@ class ServiceTests(unittest.TestCase):
                 fixture.server.persist()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 self.assertEqual(send.call_count, 2)
+
+    def test_identical_refusal_after_a_queued_clear_sends_again(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            fixture.clock.epoch = int(time.time()) // 60 * 60 + 10
+            request = fixture.request(need=GIB)
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            again = replace(refusal, episode=refusal.episode + "-again")
+            recorded, release = threading.Event(), threading.Event()
+            deliver_claim = outage_alerts.delivered
+
+            def deliver(claim: outage_alerts.AlertClaim, *, sent_at: float) -> None:
+                deliver_claim(claim, sent_at=sent_at)
+                recorded.set()
+                self.assertTrue(release.wait(3))
+
+            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                  mock.patch.object(outage_alerts, "delivered", side_effect=deliver)):
+                try:
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    self.assertTrue(recorded.wait(3))
+                    fixture.clock.advance(5)
+                    _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+                    self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                    saved = service.read_state(fixture.state_dir)
+                    send.assert_called_once()
+                finally:
+                    release.set()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+                pending = [entry for entry in saved.lifecycle_outbox
+                           if isinstance(entry, (service.SourceAlert, service.SourceAlertClear))]
+                first, clear, later = pending
+                self.assertIsInstance(first, service.SourceAlert)
+                self.assertIsInstance(clear, service.SourceAlertClear)
+                self.assertEqual(first, later)
 
     def test_failed_refusal_and_its_clear_do_not_block_another_folder(self) -> None:
         with AdmissionFixture() as fixture:
