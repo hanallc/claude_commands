@@ -21,6 +21,7 @@ from functools import cache
 from importlib import import_module
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import select
 import shlex
 import socket
@@ -31,7 +32,7 @@ import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
+from typing import TYPE_CHECKING, Callable, Literal, NotRequired, Protocol, TypedDict, cast, override
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -838,6 +839,19 @@ class QueuePin:
 
 
 QueuePins = tuple[QueuePin, ...]
+
+
+class QueueMoveRecord(TypedDict):
+    kind: Literal["queue_move"]
+    answered_at: float
+    request_id: str
+    row_id: str
+    request_kind: Literal["move", "undo"]
+    destination: dict[str, str]
+    old_place: int | None
+    new_place: int | None
+    answer: Literal["moved", "replay", "conflict", "refused"]
+    reason: NotRequired[str]
 
 
 def queue_anchor_at(order: list[str], index: int) -> QueueAnchor:
@@ -2329,8 +2343,16 @@ class AdmissionServer:
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
 
+        self.queue_history_write_lock: threading.Lock = threading.Lock()
         self._restore()
         _ = self.run_pass()
+        self.queue_move_records: SimpleQueue[QueueMoveRecord | None] = SimpleQueue()
+        self.queue_move_writer: threading.Thread = threading.Thread(
+            target=self._write_queue_moves, name="admission-queue-moves", daemon=True)
+        try:
+            self.queue_move_writer.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot start queue move history writer: {error}", file=sys.stderr)
 
     def _settle_priority(self) -> bool:
         """Write the history row of a pending priority change; False while the write fails."""
@@ -3142,7 +3164,7 @@ class AdmissionServer:
             return
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
-            gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
+            self._append_queue_time({"kind": "held_place_ended", "unit": held.unit,
                 "repository": held.repository, "job": held.job, "since": held.since, "failed_at": held.failed_at,
                 "ends_at": held.ends_at, "failed_run": held.failed_run,
                 "ended": held.ended}, now)
@@ -4323,14 +4345,14 @@ class AdmissionServer:
                     event["passed"] = pending.passed
                 if (memory_fit := pending.memory_fit) is not None:
                     event.update(room=memory_fit.room, loan=memory_fit.loan, fit=memory_fit.fit)
-                gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
+                self._append_queue_time(cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
                 self.fault("after_admitted_append")
             else:
                 left: gate.LeftEvent = {
                     **gate.lifecycle_event(pending.identity, "left", pending.episode + ":" + pending.reason),
                     "reason": pending.reason, "ended_at": pending.ended_at,
                 }
-                gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(left)), pending.ended_at)
+                self._append_queue_time(cast(dict[str, object], codec.snapshot_value(left)), pending.ended_at)
                 self.fault("after_left_append")
             self.lifecycle_outbox = self.lifecycle_outbox[1:]
 
@@ -7198,6 +7220,8 @@ done
         uid = peer_uid(connection)
         refusal = self._authorize(request, uid)
         if refusal:
+            if isinstance(request, (wire.QueueMoveRequest, wire.QueueUndoRequest)):
+                return self._move_queue(request, refusal=refusal)
             return [wire.Refused(refusal)]
         if isinstance(request, status_wire.PlacementStatusRequest):
             saved = self._saved_assignment(request.episode, request.attempt)
@@ -7309,7 +7333,7 @@ done
             self._watch_owner(request.owner)
             if (isinstance(request, wire.AdmitRequest) and request.token_back_at
                     and not isinstance(place.token_left_at, TokenNotLeft)):
-                gate.append_queue_time(self.state_dir, {"kind": "token_gap", "episode": key,
+                self._append_queue_time({"kind": "token_gap", "episode": key,
                     **gate.queue_life_identity(self.waiters[key].row),
                     "token_left_at": place.token_left_at, "token_back_at": request.token_back_at}, self.clock.now())
         elif isinstance(request, wire.ReleaseRequest):
@@ -7364,27 +7388,70 @@ done
             return replies if ran else []
         return [self.ledger[key].reply]
 
-    def _move_queue(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest) -> list[wire.Reply]:
+    def _move_queue(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, *, refusal: str = ""
+                    ) -> list[wire.Reply]:
+        if refusal:
+            return self._record_queue_move(request, wire.Refused(refusal), "refused")
         key = "queue-move:" + request.request_id
         previous = self.ledger.get(key)
         if previous is not None:
-            return [previous.reply]
+            return self._record_queue_move(request, previous.reply, "replay")
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
-            return [wire.Refused(self.configuration.reason)]
+            return self._record_queue_move(request, wire.Refused(self.configuration.reason), "refused")
         full_order = self._full_queue_order(self._ranked_waiters())
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden)
         result = self._move_destination(request, line, [row.get("move_id", "") for _, row in full_order])
         if isinstance(result, wire.QueueMoveConflict):
-            return self._mutation_reply(key, result)
+            _ = self._mutation_reply(key, result)
+            return self._record_queue_move(request, result, "conflict")
         reply, undo_anchor = result
         self.ledger[key] = ReplayEntry(reply, self.clock.now(), undo_anchor=undo_anchor)
         self.pass_stale = True
         self._schedule_pass()
         self.persist()
         self._publish_moved_queue(line, reply.line)
+        return self._record_queue_move(request, reply, "moved")
+
+    def _record_queue_move(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, reply: wire.Reply,
+                           answer: Literal["moved", "replay", "conflict", "refused"]) -> list[wire.Reply]:
+        if self.queue_move_writer.ident is None:
+            return [reply]
+        undo = isinstance(request, wire.QueueUndoRequest)
+        if undo:
+            destination = {"kind": "undo", "move_request_id": request.move_request_id}
+        elif isinstance(request.destination, wire.QueueHeadDrop):
+            destination = {"kind": "head"}
+        else:
+            drop = request.destination
+            destination = {"kind": "drop", "neighbor": drop.neighbor, "side": drop.side}
+        old_place: int | None = None
+        new_place: int | None = None
+        if isinstance(reply, wire.QueueMoved) and reply.row_id == request.row_id:
+            old_place, new_place = reply.old_place, reply.new_place
+        elif isinstance(reply, wire.QueueMoveConflict):
+            old_place = new_place = next((index for index, row in enumerate(reply.line.members, 1)
+                                          if row.row_id == request.row_id), None)
+        event: QueueMoveRecord = {"kind": "queue_move", "answered_at": self.clock.now(),
+            "request_id": request.request_id, "row_id": request.row_id, "request_kind": "undo" if undo else "move",
+            "destination": destination, "old_place": old_place, "new_place": new_place, "answer": answer}
+        if isinstance(reply, (wire.QueueMoveConflict, wire.Refused)):
+            event["reason"] = reply.reason
+        self.queue_move_records.put(event)
         return [reply]
+
+    def _write_queue_moves(self) -> None:
+        while (event := self.queue_move_records.get()) is not None:
+            try:
+                self._append_queue_time(dict(event), event["answered_at"])
+            except (OSError, ValueError, override_guard.SharedStateWriteRefused) as error:
+                print(f"memory admission: cannot record queue move {event['request_id']}: {error}", file=sys.stderr)
+
+    def _append_queue_time(self, event: dict[str, object], now: float) -> None:
+        # A history trim replaces the file. Serialize writes across that replacement.
+        with self.queue_history_write_lock:
+            gate.append_queue_time(self.state_dir, event, now)
 
     def _publish_moved_queue(self, previous: records.QueueMoveLine, line: records.QueueMoveLine) -> None:
         published = self.published
@@ -8157,6 +8224,9 @@ done
                 if not os.environ.get("LISTEN_FDS"):
                     self.socket_path.unlink(missing_ok=True)
         self.epoll.close()
+        if self.queue_move_writer.ident is not None:
+            self.queue_move_records.put(None)
+            self.queue_move_writer.join()
 
 
 # These scripts retain admission functions for the lifetime of their process.

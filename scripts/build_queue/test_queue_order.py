@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import os
+from pathlib import Path
+import threading
 from typing import cast, override
 import unittest
 from unittest.mock import patch
@@ -23,6 +25,7 @@ from scripts.build_hold import build_hold
 from scripts.build_targets import build_targets
 from scripts.buildlog import store
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_pressure_reading
 from scripts.production import land_runs
@@ -62,6 +65,95 @@ class QueueMoveTests(unittest.TestCase):
     def setUp(self) -> None:
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(patch.object(store, "host_name", return_value="natedev"))
+
+    def test_queue_move_history_records_each_answer(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(3):
+                request = fixture.request(since=fixture.clock.now() + index)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            first, second, third = ids(line)
+            move = wire.QueueMoveRequest("move", third, line.revision, wire.QueueDrop(second, "before"))
+            moved, = fixture.server.handle_request(move)
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual(fixture.server.handle_request(move), [moved])
+            conflict, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "conflict", third, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(conflict, wire.QueueMoveConflict)
+            with fixture.peer_account(os.getuid() + 1):
+                refused, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "refused", first, moved.line.revision, wire.QueueHeadDrop()))
+            assert isinstance(refused, wire.Refused)
+            undone, = fixture.server.handle_request(wire.QueueUndoRequest(
+                "undo", third, moved.line.revision, "move"))
+            assert isinstance(undone, wire.QueueMoved)
+
+            answered_at = fixture.clock.now()
+            config = fixture.server.last_usable_configuration
+            assert isinstance(config, records.MemoryConfig)
+            fixture.clock.advance(config.replay_retention_seconds + 1)
+            fixture.server.persist()
+            self.assertNotIn("queue-move:move", fixture.server.ledger)
+            fixture.server.close()
+
+            history = fixture.state_dir / "queue_times.jsonl"
+            entries = [row for row in store.locked_rows(history) if row.get("kind") == "queue_move"]
+            drop = {"kind": "drop", "neighbor": second, "side": "before"}
+            head = {"kind": "head"}
+            undo = {"kind": "undo", "move_request_id": "move"}
+            expected = (
+                ("move", third, "move", drop, 3, 2, "moved", None),
+                ("move", third, "move", drop, 3, 2, "replay", None),
+                ("conflict", third, "move", head, 2, 2, "conflict", conflict.reason),
+                ("refused", first, "move", head, None, None, "refused", refused.reason),
+                ("undo", third, "undo", undo, 2, 3, "moved", None),
+            )
+            fields = ("request_id", "row_id", "request_kind", "destination",
+                      "old_place", "new_place", "answer", "reason")
+            for index, event in enumerate(expected):
+                with self.subTest(answer=event[6], request_id=event[0]):
+                    self.assertGreater(len(entries), index)
+                    self.assertEqual(tuple(entries[index].get(field) for field in fields), event)
+                    self.assertEqual(entries[index]["answered_at"], answered_at)
+                    self.assertGreaterEqual(cast(float, entries[index]["at"]), answered_at)
+            self.assertEqual(len(entries), len(expected))
+
+    def test_queue_move_history_can_block_and_fail_without_changing_replies(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(2):
+                request = fixture.request(since=fixture.clock.now() + index)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            _, last = ids(line)
+            move = wire.QueueMoveRequest("move", last, line.revision, wire.QueueHeadDrop())
+            entered, release = threading.Event(), threading.Event()
+            append = gate.append_queue_time
+            caller = threading.current_thread()
+
+            def append_with_failure(directory: Path, event: dict[str, object], now: float) -> None:
+                self.assertIsNot(threading.current_thread(), caller)
+                if event["answer"] == "moved":
+                    entered.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    raise OSError("fixture append failed")
+                append(directory, event, now)
+
+            with patch.object(gate, "append_queue_time", side_effect=append_with_failure):
+                try:
+                    moved, = fixture.server.handle_request(move)
+                    self.assertIsInstance(moved, wire.QueueMoved)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual(fixture.server.handle_request(move), [moved])
+                finally:
+                    release.set()
+                    fixture.server.close()
+
+            entries = list(store.locked_rows(fixture.state_dir / "queue_times.jsonl"))
+            self.assertEqual([entry["answer"] for entry in entries], ["replay"])
 
     def test_release_skips_remote_waiters_with_local_admission_context(self) -> None:
         for mac_only in (False, True):
