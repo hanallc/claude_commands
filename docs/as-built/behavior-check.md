@@ -34,3 +34,4 @@ A retry starts a new review if the prior reviewer process ended before it saved 
 The collector reads the first word of the answer. It ignores letter case and punctuation at the end of that word.
 If the first word is neither Yes nor No, `behavior_check.py run` quotes the answer and the land stays refused.
 A missing review, an incomplete review, a question without an answer, and a No answer stop the land. Review errors also stop the land.
+proof (a) line
