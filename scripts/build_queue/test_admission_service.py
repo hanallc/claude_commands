@@ -2363,9 +2363,11 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 super()._read()
 
             @override
-            def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
-                running = super()._probe(key, subscription)
-                readings.put(self.evidence(key))
+            def _publish_probes(self, results: Sequence[service.HostProbeResult], generation: int,
+                                *, atomic: bool = False) -> bool:
+                running = super()._publish_probes(results, generation, atomic=atomic)
+                for result in results:
+                    readings.put(self.evidence(result.evidence.key))
                 return running
 
         with (self.mac_backoff_fixture(backoff=False, probe_timeout=15) as fixture,
@@ -2426,8 +2428,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     self.assertFalse(worker.thread.is_alive())
 
     def test_mac_cycle_reads_the_host_once_for_many_policy_keys(self) -> None:
-        with self.mac_cycle_fixture(keys=5) as (fixture, _keys):
+        from scripts.mac_test import claim_state, mac_test
+
+        with (mock.patch.object(claim_state, "read_claims", wraps=claim_state.read_claims) as shared_claims,
+              mock.patch.object(mac_test, "read_claims", side_effect=AssertionError("Read the shared claims")),
+              self.mac_cycle_fixture(keys=5) as (fixture, _keys)):
             self.assertEqual(fixture.probe.call_count, 1)
+            self.assertEqual(shared_claims.call_count, 2)
 
     def test_mac_cycle_keeps_sixteen_slow_readings_fresh_together(self) -> None:
         with self.mac_cycle_fixture(keys=16, probe_seconds=12) as (fixture, keys):
@@ -2543,9 +2550,11 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
         class ObservedWorker(service.HostEvidenceWorker):
             @override
-            def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
-                running = super()._probe(key, subscription)
-                readings.put(self.evidence(key))
+            def _publish_probes(self, results: Sequence[service.HostProbeResult], generation: int,
+                                *, atomic: bool = False) -> bool:
+                running = super()._publish_probes(results, generation, atomic=atomic)
+                for result in results:
+                    readings.put(self.evidence(result.evidence.key))
                 return running
 
         def capture(arguments: Sequence[str]) -> offload.CommandOutput:

@@ -111,6 +111,20 @@ class ConfirmedGuestStart:
 
 
 @dataclass(frozen=True)
+class MacWaiterEligibility:
+    episode: str
+    since: float
+    destination: placement.PlacementDestination
+    eligibility: placement.HostEligibility
+
+
+@dataclass(frozen=True)
+class MacAssignmentEligibility:
+    assigned_at: float
+    waiters: tuple[MacWaiterEligibility, ...]
+
+
+@dataclass(frozen=True)
 class SavedPlacementAssignment:
     """The saved assignment holds its settings generation and dispatch state."""
     assignment: placement.PlacementAssignment
@@ -129,6 +143,7 @@ class SavedPlacementAssignment:
     guest_proof_required: bool = False
     confirmed_guest_start: ConfirmedGuestStart | GuestStartNotRecorded = GuestStartNotRecorded()
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
+    mac_eligibility: MacAssignmentEligibility | None = None
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125

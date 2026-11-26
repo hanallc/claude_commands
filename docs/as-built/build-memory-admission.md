@@ -252,6 +252,15 @@ Busy, blocked, and disk refusals retain normal polling.
 A Mac that `free_now` reports busy is a busy exclusion in placement evidence, even though routing keeps it eligible.
 The step then waits for the Mac, or takes natedev when natedev is a candidate, and no attempt starts until the Mac is free.
 Before this rule, a waiting Mac step made one refused attempt each second.
+The Mac worker reads claims once after SSH and applies the same claim snapshot to each request that shares the probe.
+It checks the disk floor, session blocks, mirror readiness, and command policy for each request.
+It publishes the results together. The admission pass uses one set of published results.
+The oldest eligible waiter takes the free Mac scope. A pending assignment holds that scope until the claim succeeds or settles.
+A busy refusal keeps the waiter's queue time. The next assignment for that scope requires a reading newer than the refusal.
+Each Mac assignment saves `mac_eligibility` in `admission/state.json`.
+The record has `assigned_at` and a list of `waiters` in queue order.
+Each waiter entry has `episode`, `since`, `destination`, and `eligibility`.
+The eligibility gives `AllowedHost` or the reason that the waiter could not use the Mac at assignment time.
 A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
