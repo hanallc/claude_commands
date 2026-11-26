@@ -3804,6 +3804,7 @@ const refresh = createPageRefresh(tick);
 
     def apply_bump_action(self, fixture: AdmissionFixture, key: str, action: person_actions.SetBump | person_actions.ClearBump,
                           unit: str = "demo") -> None:
+        fixture.clock.advance(1)
         person_actions.save_bump(fixture.state_dir, person_actions.Bump(
             key, action, unit, "user", fixture.clock.now(), "urgent"))
         _ = fixture.run_pass()
@@ -3878,6 +3879,67 @@ const refresh = createPageRefresh(tick);
         self.apply_bump_action(fixture, "second-bump", person_actions.SetBump(demo))
         self.assertEqual(self.bump_row_ids(fixture), [demo, alpha, cables, beta])
         self.assertEqual(fixture.server.queue_pins, ())
+
+    def test_pending_bump_preserves_a_later_drag(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            "bump", person_actions.SetBump(demo), "demo", "user", fixture.clock.now(), "urgent"))
+        fixture.clock.advance(1)
+        self.move_bump_row(fixture, "later-drag", demo, wire.QueueDrop(beta, "after"))
+        _ = fixture.run_pass()
+        self.assertEqual(self.bump_row_ids(fixture), [alpha, cables, beta, demo])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(beta)),))
+
+    def test_pending_bump_preserves_a_later_pin_after_replay_expires(self) -> None:
+        fixture, _, (_, _, beta, demo) = self.pinned_bump_fixture()
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            "bump", person_actions.SetBump(demo), "demo", "user", fixture.clock.now(), "urgent"))
+        fixture.clock.advance(1)
+        self.move_bump_row(fixture, "later-drag", demo, wire.QueueDrop(beta, "after"))
+        config = fixture.server.last_usable_configuration
+        assert isinstance(config, admission_records.MemoryConfig)
+        fixture.clock.advance(config.replay_retention_seconds + 1)
+        with fixture.loop_turn():
+            fixture.server.persist()
+        fixture.restart()
+        self.assertEqual(person_actions.bump_status(fixture.state_dir), ())
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(demo, admission_service.QueueRowAnchor(beta)),))
+
+    def test_repeated_bump_keeps_the_head_ahead_of_its_follower(self) -> None:
+        fixture, _, (alpha, cables, beta, demo) = self.pinned_bump_fixture()
+        self.apply_bump_action(fixture, "first-bump", person_actions.SetBump(demo))
+        self.move_bump_row(fixture, "pin-follower", beta, wire.QueueDrop(demo, "after"))
+        self.assertEqual(self.bump_row_ids(fixture), [demo, beta, alpha, cables])
+        self.apply_bump_action(fixture, "repeat-bump", person_actions.SetBump(demo))
+        self.assertEqual(self.bump_row_ids(fixture), [demo, beta, alpha, cables])
+        self.assertEqual(fixture.server.queue_pins, (
+            admission_service.QueuePin(beta, admission_service.QueueRowAnchor(demo)),))
+
+    def test_bump_applied_before_reconnect_keeps_the_running_mark(self) -> None:
+        fixture, requests, (_, _, _, demo) = self.pinned_bump_fixture()
+        request = replace(requests[-1], sidecar=str(fixture.scope(requests[-1].owner)))
+        fixture.clock.advance(1)
+        person_actions.save_bump(fixture.state_dir, person_actions.Bump(
+            "bump", person_actions.SetBump(demo, 3), "demo", "user", fixture.clock.now(), "urgent"))
+        fixture.restart()
+        self.assertIn(request.episode, person_actions.bump_progress(fixture.state_dir).moves)
+        self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+        _ = fixture.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            waiting, = memory_feed.reading()["waiters"]
+        self.assertEqual(waiting.get("place"), 1)
+        self.assertEqual(waiting.get("last_move", {}).get("to_place"), 1)
+
+        fixture.free(60 * admission_records.GIB)
+        write_pressure_reading(fixture.root / "pressure")
+        _ = fixture.server.handle_request(request)
+        _ = fixture.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            running, = [row for row in memory_feed.reading()["walk"] if row["pid"] == request.owner.pid]
+        self.assertIsNotNone(running.get("last_move"))
+        self.assertEqual(running.get("last_move"), waiting.get("last_move"))
 
     def test_applied_bump_reports_its_published_place_behind_a_head_pin(self) -> None:
         fixture, requests, (_, cables, _, demo) = self.pinned_bump_fixture()

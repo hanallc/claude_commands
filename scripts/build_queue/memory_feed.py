@@ -3529,8 +3529,6 @@ def move_fields(move: person_actions.AppliedBump | None, members: FeedStaff, zon
     if move is None:
         return {}
     to_place = move.to_place if waiting_place is None else waiting_place
-    if not to_place:
-        return {}
     actor = members.members.by_member_reference(move.who) if move.who else None
     who = actor.name if actor is not None else ("user" if move.who == "user" else "name not recorded")
     last_move: LastMove = {"kind": "bump", "who": who, "from_place": move.from_place,

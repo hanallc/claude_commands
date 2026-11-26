@@ -1506,6 +1506,18 @@ try {
                 assert.match(bump.text, /Moved by\s+nate/);
                 assert.ok(bump.text.includes(bumpTime), 'The bump tooltip shows the wrong time.');
                 assert.ok(bump.fits, 'The bump tooltip extends outside the card.');
+                const destinations = await evaluate(`(() => {
+                  const runner = latest.walk.find(row => row.last_move?.kind === 'bump');
+                  const waiter = latest.waiters[0];
+                  const destination = (key, data) => tooltipRows('moved:' + key, data)
+                    .find(row => row.label === 'To')?.value;
+                  const move = {...runner.last_move, to_place:2};
+                  return [destination('row:' + runner.key, latest),
+                    destination('row:' + runner.key, {...latest, walk:[{...runner, last_move:move}]}),
+                    destination('wait:' + waiter.key, {...latest, waiters:[{...waiter, last_move:move}]}),
+                    document.querySelector('#bump-key').closest('.key').textContent.includes('the top')];
+                })()`);
+                assert.deepEqual(destinations, ['the top', 'place 2', 'place 2', false]);
                 const withBump = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:bump.clip});
                 await writeFile(join(folder, 'moved-dark-5.png'), Buffer.from(withBump.data,'base64'));
               }
