@@ -669,15 +669,16 @@ Moved is the last column.
 It shows the actor in an orange mark for a moved row and a dash for other rows.
 The mark's tooltip shows the actor, source place, destination, and request time in the user's zone.
 For a waiting row, the destination shows the row's published place.
-For a running row, the destination shows the place the service recorded when it applied the bump.
+For a running row, the destination shows the place the service recorded in the bump pass after held places expired.
 If the row is absent during the bump, the service records its place when it next has a published place.
 The mark remains visible if the destination is still unknown.
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
 Ended replies expire under `replay_retention_seconds`. Wait replies remain only on their connection.
-The service keeps the latest move time in the ledger while the row has a pin.
-A retry of that expired move returns a conflict and keeps the saved move time.
+The service keeps the time of the action that set the pin while the row has that pin.
+A move that changes no pin keeps the prior pin time.
+With usable configuration, a retry of an expired move with a saved pin time returns a conflict and keeps that time.
 Each state write also removes an ended placement episode: no current attempt, an owner that is not live, and no request or attempt report newer than `ended_placement_seconds` (600 s).
 It removes the request and every closed attempt of that episode.
 `Wait` carries the decision, readings, need, policy, and `ConfigurationDiagnostic` records from the same pass.

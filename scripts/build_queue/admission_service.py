@@ -743,7 +743,7 @@ class ReplayLedger(dict[str, ReplayEntry]):
             self._forget_queue_move(key, previous)
         super().__setitem__(key, entry)
         self.revision += 1
-        if isinstance(entry.reply, wire.QueueMoved):
+        if isinstance(entry.reply, wire.QueueMoved) and key.startswith("queue-move:"):
             row_id = entry.reply.row_id
             last = self.get(self.queue_moves.get(row_id, ""))
             if (last is None or isinstance(last.ended_at, LiveGrant)
@@ -7523,6 +7523,11 @@ done
             return replies if ran else []
         return [self.ledger[key].reply]
 
+    def _queue_move_key(self, request_id: str) -> str:
+        key = "queue-move:" + request_id
+        no_op = "no-op:" + key
+        return no_op if no_op in self.ledger else key
+
     def _queue_move_replay(self, key: str) -> ReplayEntry | None:
         entry = self.ledger.get(key)
         config = self.last_usable_configuration
@@ -7536,7 +7541,7 @@ done
                     ) -> list[wire.Reply]:
         if refusal:
             return self._record_queue_move(request, wire.Refused(refusal), "refused")
-        key = "queue-move:" + request.request_id
+        key = self._queue_move_key(request.request_id)
         previous = self._queue_move_replay(key)
         if previous is not None:
             return [previous.reply]
@@ -7556,6 +7561,9 @@ done
             _ = self._mutation_reply(key, result)
             return self._record_queue_move(request, result, "conflict")
         reply, undo_anchor = result
+        if reply.line.revision == line.revision:
+            # Keep the reply and undo anchor without changing the pin time.
+            key = "no-op:" + key
         self.ledger[key] = ReplayEntry(reply, self.clock.now(), undo_anchor=undo_anchor)
         self.pass_stale = True
         self._schedule_pass()
@@ -7631,7 +7639,7 @@ done
         full_index = full_order.index(row_id)
         previous_anchor = queue_anchor_at(full_order, full_index)
         if isinstance(request, wire.QueueUndoRequest):
-            saved = self._queue_move_replay("queue-move:" + request.move_request_id)
+            saved = self._queue_move_replay(self._queue_move_key(request.move_request_id))
             if (saved is None or not isinstance(saved.reply, wire.QueueMoved) or saved.reply.row_id != row_id
                     or isinstance(saved.undo_anchor, NoQueueUndoAnchor)):
                 return unavailable
@@ -7867,9 +7875,8 @@ done
                 if isinstance(place, WaiterPlace) and not refusal:
                     self._bump_pins(place.move_id, bump.written_at)
                     if self.priority != previous or self.queue_pins != pins:
-                        to_place = self._bump_queue_position(place.move_id)
                         moves = {**moves, place.episode: person_actions.AppliedBump(
-                            place.move_id, place.owner, place.since, bump.actor, from_place, to_place, bump.written_at)}
+                            place.move_id, place.owner, place.since, bump.actor, from_place, 0, bump.written_at)}
             refusals = self.bumps.refusals
             if refusal:
                 refusals = (*refusals, person_actions.BumpNotApplied(bump.unit, refusal))
