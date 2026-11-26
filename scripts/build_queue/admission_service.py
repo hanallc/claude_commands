@@ -6256,9 +6256,15 @@ done
                         key = self.placement_host_keys.get((request.episode, destination))
                         observed_at = (shared_at if shared_at is not None else
                             self.host_evidence(key).observed_at if key is not None else self.clock.now())
-                        if self._held_for_older(destination, observed_at, held, holds):
-                            continue
-                        if mac_busy_holds and self._held_for_mac_busy(observed_at, mac_busy_holds):
+                        # Keep the shared hold starts for later candidates with overlapping scopes.
+                        held_for_older = self._held_for_older(destination, observed_at, held, holds)
+                        if mac_busy_holds and isinstance(request.purpose, placement.NormalStep):
+                            busy_readings = set(mac_busy_holds)
+                            if all(MacBusyHold(hold.key, hold.observed_at) in busy_readings
+                                   for hold in held if same_remote_resource(hold.destination, destination)):
+                                held_for_older = self._held_for_mac_busy(
+                                    observed_at, mac_busy_holds, expedite=not held_for_older)
+                        if held_for_older:
                             continue
                 mac = destination.provider == "mac"
                 with self.mac_recovery_lock if mac else nullcontext():
@@ -6374,7 +6380,7 @@ done
             return MacBusyHold(reader.key, latest.observed_at)
         return None
 
-    def _held_for_mac_busy(self, observed_at: float, holds: list[MacBusyHold]) -> bool:
+    def _held_for_mac_busy(self, observed_at: float, holds: list[MacBusyHold], *, expedite: bool) -> bool:
         """Keep the same destination until its busy reading expires."""
         now = self.clock.now()
         interval = self._waiting_pass_interval()
@@ -6382,7 +6388,8 @@ done
             reader = self.host_readers.get(hold.key)
             if reader is None or now - hold.observed_at > interval + reader.timeout:
                 continue
-            if hold.observed_at < observed_at and self.mac_busy_expedited_at.get(hold.key) != hold.observed_at:
+            if (expedite and hold.observed_at < observed_at
+                    and self.mac_busy_expedited_at.get(hold.key) != hold.observed_at):
                 self.mac_busy_expedited_at[hold.key] = hold.observed_at
                 reader.worker.expedite(hold.key)
             return True
