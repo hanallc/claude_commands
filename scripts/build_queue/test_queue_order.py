@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
+import fcntl
+from io import StringIO
 import json
 import os
+from pathlib import Path
+import threading
 from typing import cast, override
 import unittest
 from unittest.mock import patch
@@ -19,10 +23,12 @@ from scripts.build_queue.test_placement import (
     PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate,
     placement_request, publish_candidate,
 )
-from scripts.build_hold import build_hold
+from scripts.build_hold import build_hold, override_guard
 from scripts.build_targets import build_targets
 from scripts.buildlog import store
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_pressure_reading
 from scripts.production import land_runs
@@ -62,6 +68,153 @@ class QueueMoveTests(unittest.TestCase):
     def setUp(self) -> None:
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(patch.object(store, "host_name", return_value="natedev"))
+
+    def test_queue_move_history_records_new_answers_only(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(3):
+                request = fixture.request(since=fixture.clock.now() + index)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            first, second, third = ids(line)
+            move = wire.QueueMoveRequest("move", third, line.revision, wire.QueueDrop(second, "before"))
+            moved, = fixture.server.handle_request(move)
+            assert isinstance(moved, wire.QueueMoved)
+            history = fixture.state_dir / "queue_times.jsonl"
+            after_move = history.read_bytes()
+            self.assertEqual(fixture.server.handle_request(move), [moved])
+            self.assertEqual(history.read_bytes(), after_move)
+            conflict, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "conflict", third, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(conflict, wire.QueueMoveConflict)
+            with fixture.peer_account(os.getuid() + 1):
+                refused, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "refused", first, moved.line.revision, wire.QueueHeadDrop()))
+            assert isinstance(refused, wire.Refused)
+            undone, = fixture.server.handle_request(wire.QueueUndoRequest(
+                "undo", third, moved.line.revision, "move"))
+            assert isinstance(undone, wire.QueueMoved)
+
+            answered_at = fixture.clock.now()
+            config = fixture.server.last_usable_configuration
+            assert isinstance(config, records.MemoryConfig)
+            fixture.clock.advance(config.replay_retention_seconds + 1)
+            fixture.server.persist()
+            self.assertNotIn("queue-move:move", fixture.server.ledger)
+            fixture.server.close()
+
+            entries = [row for row in store.locked_rows(history) if row.get("kind") == "queue_move"]
+            drop = {"kind": "drop", "neighbor": second, "side": "before"}
+            head = {"kind": "head"}
+            undo = {"kind": "undo", "move_request_id": "move"}
+            expected = (
+                ("move", third, "move", drop, 3, 2, "moved", None),
+                ("conflict", third, "move", head, 2, 2, "conflict", conflict.reason),
+                ("refused", first, "move", head, None, None, "refused", refused.reason),
+                ("undo", third, "undo", undo, 2, 3, "moved", None),
+            )
+            fields = ("request_id", "row_id", "request_kind", "destination",
+                      "old_place", "new_place", "answer", "reason")
+            for index, event in enumerate(expected):
+                with self.subTest(answer=event[6], request_id=event[0]):
+                    self.assertGreater(len(entries), index)
+                    self.assertEqual(tuple(entries[index].get(field) for field in fields), event)
+                    self.assertEqual(entries[index]["answered_at"], answered_at)
+                    self.assertGreaterEqual(cast(float, entries[index]["at"]), answered_at)
+            self.assertEqual(len(entries), len(expected))
+
+    def test_queue_move_history_write_failure_keeps_the_reply(self) -> None:
+        failures = (OSError("fixture\nappend failed"), ValueError("fixture\nappend failed"),
+                    override_guard.SharedStateWriteRefused(override_guard.SharedStateRefused("fixture\nappend failed")))
+        for error in failures:
+            with self.subTest(error=type(error).__name__), AdmissionFixture() as fixture:
+                fixture.free(0)
+                fixture.hold_starts()
+                for index in range(2):
+                    request = fixture.request(since=fixture.clock.now() + index)
+                    self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+                line = move_line(fixture)
+                first, last = ids(line)
+                move = wire.QueueMoveRequest("move", last, line.revision, wire.QueueHeadDrop())
+                stderr = StringIO()
+                with patch.object(gate, "append_queue_time", side_effect=error) as append, redirect_stderr(stderr):
+                    moved, = fixture.server.handle_request(move)
+                append.assert_called_once()
+                assert isinstance(moved, wire.QueueMoved)
+                self.assertEqual(moved, fixture.server.ledger["queue-move:move"].reply)
+                self.assertEqual((moved.row_id, moved.old_place, moved.new_place), (last, 2, 1))
+                self.assertEqual(ids(moved.line), [last, first])
+                self.assertEqual(stderr.getvalue().splitlines(),
+                                 ["memory admission: cannot record queue move 'move': fixture append failed"])
+                self.assertEqual(fixture.server.handle_request(move), [moved])
+                entries = list(store.locked_rows(fixture.state_dir / "queue_times.jsonl"))
+                self.assertEqual(entries, [])
+
+    def test_queue_move_history_keeps_both_records_across_a_trim(self) -> None:
+        with AdmissionFixture() as fixture:
+            grant, = fixture.server.handle_request(fixture.request(need=4 * GIB))
+            assert isinstance(grant, wire.Admitted)
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(2):
+                request = fixture.request(since=fixture.clock.now() + index)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            first, last = ids(line)
+            history = fixture.state_dir / "queue_times.jsonl"
+            with store.locked_append(history) as handle:
+                store.append_locked(handle, {"kind": "padding", "at": fixture.clock.now(),
+                                             "padding": "x" * (8 * 1024 * 1024)})
+            original_inode = history.stat().st_ino
+            guard = LauncherHangGuard("queue move history trim")
+            finalizer_opened, second_written = threading.Event(), threading.Event()
+            caller = threading.current_thread()
+            finalizing = False
+            flock, append = fcntl.flock, gate.append_queue_time
+
+            def lock_history(fd: int, operation: int) -> None:
+                if finalizing and threading.current_thread() is caller and os.fstat(fd).st_ino == original_inode:
+                    finalizer_opened.set()
+                flock(fd, operation)
+
+            def replace_history(path: Path, contents: str) -> None:
+                if path == history:
+                    if threading.current_thread() is not caller:
+                        # Let finalization open the old file before the worker replaces it.
+                        guard.event(finalizer_opened)
+                    elif finalizing:
+                        # Let the second move reach the new file before a stale trim replaces it.
+                        guard.event(second_written)
+                write_text_atomic(path, contents)
+
+            def append_history(directory: Path, event: dict[str, object], now: float) -> None:
+                append(directory, event, now)
+                if event.get("request_id") == "second-move":
+                    second_written.set()
+
+            with patch.object(fcntl, "flock", side_effect=lock_history), \
+                    patch.object(gate, "write_text_atomic", side_effect=replace_history), \
+                    patch.object(gate, "append_queue_time", side_effect=append_history), guard.protect():
+                try:
+                    moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                        "first-move", last, line.revision, wire.QueueHeadDrop()))
+                    assert isinstance(moved, wire.QueueMoved)
+                    second, = fixture.server.handle_request(wire.QueueMoveRequest(
+                        "second-move", first, moved.line.revision, wire.QueueHeadDrop()))
+                    self.assertIsInstance(second, wire.QueueMoved)
+                    finalizing = True
+                    fixture.release(grant)
+                finally:
+                    finalizer_opened.set()
+                    second_written.set()
+                    fixture.server.close()
+
+            self.assertLess(history.stat().st_size, 6 * 1024 * 1024)
+            rows = list(store.locked_rows(history))
+            self.assertIn("ended", [row["kind"] for row in rows])
+            self.assertEqual([row["request_id"] for row in rows if row["kind"] == "queue_move"],
+                             ["first-move", "second-move"])
 
     def test_release_skips_remote_waiters_with_local_admission_context(self) -> None:
         for mac_only in (False, True):
