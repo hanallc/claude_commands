@@ -32,7 +32,7 @@ from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
-from scripts.build_queue import admission_service, placement, admission_protocol as wire
+from scripts.build_queue import admission_records, admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue.test_placement import placement_request
 from scripts.mac_test import claim_state, mac_test
@@ -435,6 +435,8 @@ class CopyWatchProcessTests(unittest.TestCase):
         }
         self.environment = {
             **os.environ,
+            **dict.fromkeys(admission_records.OWNER_VARIABLES, ""),
+            "CLAUDE_SESSION_FOLDER": "",
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
             "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"), **config_environment(self.root),
