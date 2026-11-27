@@ -36,7 +36,7 @@ from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
 from scripts.lib.process_group import run_process_group, stop_process_group
-from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
@@ -858,36 +858,39 @@ document.body.append(result);
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
-              new_item_notice_log(self.root, MORTY.id) as log,
-              serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
-            server.RequestHandlerClass = Probe
-            start_delivery = server.start_new_item_delivery
-
-            def record_delivery(send: Callable[[], object], *,
-                                claim: change_page.MessageDelivery | None) -> threading.Thread | None:
-                sender = start_delivery(send, claim=claim)
-                delivery.set_result(sender)
-                return sender
-
-            _ = self.enterContext(patch.object(server, "start_new_item_delivery", record_delivery))
-            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            thread.start()
+              new_item_notice_log(self.root, MORTY.id) as log):
             try:
-                url = f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}"
-                result = self.chrome().dom(url, "probe-results", reduced_motion=True, window_size=(1280, 900))
+                with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
+                    server.RequestHandlerClass = Probe
+                    server.daemon_threads = False  # Close the server after the request handlers finish.
+                    start_delivery = server.start_new_item_delivery
+
+                    def record_delivery(send: Callable[[], object], *,
+                                        claim: change_page.MessageDelivery | None) -> threading.Thread | None:
+                        sender = start_delivery(send, claim=claim)
+                        delivery.set_result(sender)
+                        return sender
+
+                    _ = self.enterContext(patch.object(server, "start_new_item_delivery", record_delivery))
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                    thread.start()
+                    try:
+                        url = f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}"
+                        result = self.chrome().dom(url, "probe-results", reduced_motion=True, window_size=(1280, 900))
+                    finally:
+                        server.shutdown()
+                        thread.join()
             finally:
-                server.shutdown()
-                thread.join()
+                sender = delivery.result() if delivery.done() else None
+                if sender is not None:
+                    sender.join()
             marker = '<p id="probe-results">'
             self.assertIn(marker, result.stdout, result.stderr)
             failures = cast(list[str], json.loads(html.unescape(result.stdout.split(marker, 1)[1].split("</p>", 1)[0])))
             self.assertEqual(failures, [])
             record, = investigation.records(MORTY.id, include_read=True)
             row, = the_list.records(MORTY.id, include_closed=True)
-            guard = LauncherHangGuard("New item notice")
-            sender = guard.result(delivery)
             assert sender is not None
-            guard.join(sender)
             notice, = read_new_item_notices(log)
             self.assertIn(words, notice["words"])
             self.assertEqual(notice["rows"], [row.id])

@@ -622,8 +622,7 @@ signal.pause()
         children: tuple[int, ...] = ()
         try:
             assert receiver.stdin is not None and receiver.stdout is not None
-            self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
-                            "The receiver did not start")
+            self.assertTrue(select.select([receiver.stdout], [], [], 10)[0], "The receiver did not start")
             children = tuple(map(int, cast(str, receiver.stdout.readline()).split()))
             self.assertEqual(len(children), 2)
             self.assertEqual(os.getsid(unrelated.pid), os.getsid(receiver.pid))
@@ -645,7 +644,7 @@ signal.pause()
             with subprocess.Popen(self.mirror_receiver("next-session", sys.executable, "-c", "pass"), stdin=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as next_receiver:
                 try:
-                    self.assertEqual(next_receiver.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                    self.assertEqual(next_receiver.wait(timeout=5), 0)
                 finally:
                     if next_receiver.poll() is None:
                         next_receiver.kill()
@@ -684,8 +683,7 @@ signal.pause()
               ExitStack() as descriptors):
             try:
                 assert receiver.stdin is not None and receiver.stdout is not None
-                self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
-                                "The receiver did not start")
+                self.assertTrue(select.select([receiver.stdout], [], [], 10)[0], "The receiver did not start")
                 leader, child = map(int, cast(str, receiver.stdout.readline()).split())
                 child_exit = os.pidfd_open(child)
                 _ = descriptors.callback(os.close, child_exit)
