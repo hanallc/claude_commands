@@ -450,17 +450,16 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
 
 def mac_linux_uses_mac() -> bool:
     """Check whether the guest's first SSH hop is the Mac host."""
-    from scripts.build_targets import target_config
+    from scripts.build_targets import mac_linux, target_config
     from scripts.lib import conf
 
     try:
         mac = target_config.configured_ssh_target("mac")
-        guest = target_config.configured_ssh_target("mac-linux")
         host = conf.read(mac.settings).text("host")
-        hops = conf.read(guest.settings).value("ssh.hops", str.split, recover_invalid=False)
-    except conf.Unusable:
+        guest = mac_linux.read_settings(conf.read("build_targets"))
+    except (conf.Unusable, mac_linux.GuestUnavailable):
         return False
-    return hops[:1] == [host]
+    return guest.ssh_hops[0] == host
 
 
 def watch_once(paths: MacIdlePaths, now: float) -> None:
@@ -479,10 +478,21 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
         calls = waiting_calls(paths, live) if has_steps else ()
         reading = mac_work(paths, now, waiting_for_mac=bool(calls))
         settings = mac_idle_alert.read_idle_config()
-        calls = calls_past_wait_limit(paths, calls, now, settings.alert_seconds)
+        guest_calls: tuple[VerifyCall, ...] = ()
+        if isinstance(reading, MacUnreachable) and has_steps and mac_linux_uses_mac():
+            native_ids = {call.call_id for call in calls}
+            guest_calls = tuple(
+                VerifyCall(record.call_id, record.pid, record.proc_start, str(record.repo),
+                           step_record.package_name(record.package), kind=record.kind,
+                           wait_state=record.state, updated=record.updated)
+                for record in step_record.live_records()
+                if record.state is step_record.StepState.WAITING_SSH
+                and record.selected_target == "mac-linux" and record.call_id not in native_ids)
+        ready = calls_past_wait_limit(paths, calls + guest_calls, now, settings.alert_seconds)
+        calls = tuple(call for call in ready if call.wait_state is not step_record.StepState.WAITING_SSH)
         previous = mac_idle_alert.read_alert(paths.state / "alert.json")
         saved: mac_idle_alert.SavedAlert = {"version": 1, "written": now, "state": "busy", "since": 0.0, "changed": 0.0,
-            "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
+            "waiting": len(ready), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
         if isinstance(reading, NatedevJobOnMac):
@@ -507,11 +517,6 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                 saved["state"], saved["detail"] = "unreadable", reading.reason
             elif isinstance(reading, MacUnreachable):
                 saved["state"], saved["until"] = "unreachable", reading.until
-                if has_steps and mac_linux_uses_mac():
-                    guest_waits = {record.call_id for record in step_record.live_records()
-                                   if record.state is step_record.StepState.WAITING_SSH
-                                   and record.selected_target == "mac-linux"}
-                    saved["waiting"] += len(guest_waits.difference(call.call_id for call in calls))
                 write_record(idle_file, {"since": since})
             else:
                 saved["state"] = "idle"

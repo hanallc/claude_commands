@@ -549,10 +549,11 @@ Set `notices.mac-linux=off` to suppress that push for the Mac Linux guest.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
-The saved Mac outage count includes `waiting_ssh` steps selected for `mac-linux` when the first `ssh.hops` alias matches the Mac `host`.
+The saved Mac outage count includes `waiting_ssh` steps selected for `mac-linux` past the Mac wait limit.
+The guest launcher must accept `ssh.hops`, and its first alias must match the Mac `host`.
 Only native Mac waits enter the idle repair list.
 A fresh unreachable reading for the Mac suppresses both guest notice types when the aliases match.
-With no fresh Mac reading, the guest uses its own check.
+If the aliases do not match or the Mac reading is stale or absent, the guest uses its own check.
 
 The Build limits section shows one facts line under each machine heading, in `<div class="build-limit-facts">` below the state.
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render and passes it to `limits_view.build_limits(..., facts=)`.

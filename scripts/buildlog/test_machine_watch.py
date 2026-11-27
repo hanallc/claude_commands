@@ -353,6 +353,51 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.receivers(), ["nate"])
         self.assertEqual(self.option("--text-id"), machine_watch.UNREACHABLE_TEXT)
 
+    def test_a_guest_wait_counts_only_after_the_mac_wait_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/mac_test.conf", "host=fixture-mac\n")
+        _ = write_config_fixture(self.root / "config/mac_linux.conf", "ssh.hops=fixture-mac fixture-guest\nenabled=on\n")
+        limit = mac_idle_alert.read_idle_config().alert_seconds
+        now = START + max(self.notice("mac"), limit)
+        started = now - 1
+        _ = (self.paths.mac.mac_state / "unreachable_until").write_text(str(now + limit + HOUR))
+        mac_idle.write_record(self.paths.mac.state / "idle.json", {"since": START})
+        self.step("guest", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux",
+                  updated=datetime.fromtimestamp(started, timezone.utc).isoformat())
+
+        mac_idle.watch_once(self.paths.mac, now)
+        self.watch("mac", now)
+        self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 0)
+        self.assertEqual(self.commands, [])
+
+        now = started + limit
+        self.step("guest", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux",
+                  updated=datetime.fromtimestamp(now, timezone.utc).isoformat())
+        mac_idle.watch_once(self.paths.mac, now)
+        self.watch("mac", now)
+        self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 1)
+        self.assertEqual(self.receivers(), ["nate"])
+        self.assertEqual(self.option("--text-id"), "mac_idle.unreachable")
+
+    def test_a_refused_or_unreadable_guest_hop_keeps_its_own_notice(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "mac_test.conf", "host=mac\n")
+        self.make_unusable("mac-linux")
+        for hops in ("mac", "mac bad/alias", ""):
+            with self.subTest(hops=hops):
+                _ = write_config_fixture(config / "mac_linux.conf", f"ssh.hops={hops}\nenabled=on\n")
+                (self.paths.state / "mac.json").unlink(missing_ok=True)
+                (self.paths.state / "mac-linux.json").unlink(missing_ok=True)
+                self.commands.clear()
+                for now in (START, START + self.notice("mac-linux")):
+                    self.write_alert(now, "unreachable", "", 1)
+                    self.watch("mac-linux", now)
+                self.assertEqual(self.receivers(), ["nate"])
+                self.assertEqual(self.option("--text-id"), machine_watch.UNREACHABLE_TEXT)
+                self.assertFalse(mac_idle.mac_linux_uses_mac())
+                self.watch("mac", START + self.notice("mac-linux"))
+                self.assertEqual(self.receivers(), ["nate", "nate"])
+                self.assertEqual(self.option("--text-id"), "mac_idle.unreachable")
+
     def test_a_guest_wait_stays_out_of_mac_idle_repairs(self) -> None:
         self.step("guest", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux")
         self.assertEqual(mac_idle.waiting_calls(self.paths.mac, {}), ())
