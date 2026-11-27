@@ -1754,6 +1754,36 @@ class GuestPlacementProbeTests(unittest.TestCase):
         self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
                          placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
 
+    def test_an_inner_ssh_refusal_then_a_launch_error_keeps_natedev_available(self) -> None:
+        from scripts.build_queue.test_placement import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        refused = subprocess.CompletedProcess(["ssh"], mac_linux.INNER_CONNECT_STATUS, "",
+            f"{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n")
+        with (mock.patch.object(mac_linux, "run_guest_ssh",
+                side_effect=[refused, OSError("fixture retry did not launch")]) as ssh,
+              mock.patch.object(mac_linux, "sleep") as delay):
+            _ = worker.probe_next()
+        self.assertEqual(ssh.call_count, 2)
+        delay.assert_called_once_with(mac_linux.CONNECT_RETRY_SECONDS)
+
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, host=records.HostMemory(40 * GIB, 60 * GIB),
+                                pressure=records.NoPressureHold())
+        _ = fixture.run_pass()
+        grant, = fixture.connect(request).replies()
+        assert isinstance(grant, wire.LocalPlacementGranted), grant
+        self.assertEqual(grant.assignment.destination, request.constraints.candidates[1].destination)
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        self.assertIs(worker.guest_probe_results[guest], service.GuestProbeResult.NO_ANSWER)
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.TemporaryExclusion("mac_linux_backoff"))
+
     def test_an_answer_during_a_busy_slot_is_kept_after_expiry(self) -> None:
         from scripts.build_queue.test_placement import assignment_for, placement_request, publish_candidate
         from scripts.build_targets import mac_linux

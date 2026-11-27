@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import cache
 from importlib import import_module
-from math import inf
 import os
 from pathlib import Path
 import select
@@ -210,6 +209,7 @@ PlacementEvidenceKeys = dict[tuple[str, placement.PlacementDestination], placeme
 class RetryAfterAvailability:
     """The target needs an available reading taken after the decline."""
     declined_at: float
+    reason: str
 
 
 PLACEMENT_REASON_TEXT = {
@@ -4738,8 +4738,7 @@ class AdmissionServer:
         return self.host_evidence(key)
 
     def _request_mac_linux_evidence(self, request: wire.PlacementRequest,
-                                    key: placement.HostEvidenceKey,
-                                    *, after_decline: float = -inf) -> placement.HostEvidence:
+                                    key: placement.HostEvidenceKey) -> placement.HostEvidence:
         from scripts.build_targets import mac_linux
         from scripts.mac_test import claim_state, eligibility, mac_test
 
@@ -4769,8 +4768,6 @@ class AdmissionServer:
             if (current.observed_at <= backoff.failed_at
                     or current.eligibility == placement.TemporaryExclusion("mac_linux_backoff")):
                 return placement.StaleHostEvidence(key, current.observed_at, "mac_linux_reading_required")
-            if isinstance(current.eligibility, placement.AllowedHost) and current.observed_at <= after_decline:
-                return placement.StaleHostEvidence(key, current.observed_at, "provider availability predates the decline")
             return current
 
         existing = self.host_readers.get(key)
@@ -5632,7 +5629,7 @@ done
                 and (destination.provider == "scaler" or is_mac_linux_guest(destination))
                 and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.PrelaunchRefused)):
-            return RetryAfterAvailability(report.received_at)
+            return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
                 and saved.state == placement.ClosedAssignment(retry.reason)):
             generation = (saved.refusal_settings if isinstance(saved.refusal_settings, records.RefusalSettings)
@@ -5669,11 +5666,6 @@ done
                 permitted = placement.FixedExclusion(state.reason)
             if isinstance(permitted, placement.AllowedHost):
                 evidence = self._request_host_evidence(request, destination, keys)
-                if (is_mac_linux_guest(destination) and isinstance(retry, RetryAfterAvailability)
-                        and isinstance(evidence, placement.FreshHostEvidence)
-                        and isinstance(evidence.eligibility, placement.AllowedHost)
-                        and evidence.observed_at <= retry.declined_at):
-                    evidence = self._request_mac_linux_evidence(request, evidence.key, after_decline=retry.declined_at)
                 if destination.provider == "local" and isinstance(evidence, placement.FreshHostEvidence):
                     local_holder = evidence.holder
                 permitted = (evidence.eligibility if isinstance(evidence, placement.FreshHostEvidence)
@@ -5683,6 +5675,9 @@ done
                     if isinstance(self.last_usable_configuration, records.MemoryConfig):
                         _ = self._host_evidence_reader(evidence.key, self.last_usable_configuration.waiting_pass_seconds)
                     permitted = placement.EvidenceNeeded("provider availability predates the decline")
+                if (is_mac_linux_guest(destination) and isinstance(retry, RetryAfterAvailability)
+                        and retry.reason == MAC_LINUX_NO_ANSWER and isinstance(permitted, placement.EvidenceNeeded)):
+                    permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
                 if (destination.provider == "scaler" and isinstance(permitted, placement.AllowedHost)
                         and self._cloud_slots_full()):
                     permitted = placement.TemporaryExclusion("cloud slots full")

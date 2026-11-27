@@ -683,6 +683,7 @@ Stale evidence prevents a new decision that needs it; it never releases a provid
 The Mac Linux worker keeps the last placement probe result for each pair of SSH hops and guest account.
 The worker records an answer for a commit or an empty guest main branch.
 It records no answer for a timeout or an unusable reply.
+An inner SSH refusal still counts as no answer if the next SSH launch fails.
 The last completed placement probe supplies the result.
 The worker keeps the result across switch changes and removal of a policy key.
 An off, blocked, busy, or backoff reading leaves the result as it is.
