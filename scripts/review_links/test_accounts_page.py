@@ -942,10 +942,14 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["next-reverse"], [0, 1, 3, 2])
 
     def test_weekly_forecast_columns_use_recent_history_for_both_tools(self) -> None:
+        lookback = 50
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+
         def history(used: float, rate: float, age_minutes: int = 0) -> list[run_out.Reading]:
-            return [run_out.Reading(AT - timedelta(minutes=age_minutes + 10 * step),
-                                    used - rate * step / 6 - max(0, step - 6))
-                    for step in range(12, -1, -1)]
+            ages = (*range(age_minutes, lookback, 10), lookback, lookback + 10)
+            return [run_out.Reading(AT - timedelta(minutes=age),
+                                    used - rate * (age - age_minutes) / 60 - max(0, age - lookback) / 10)
+                    for age in reversed(ages)]
 
         rows = (
             status_row("claude1"),
