@@ -407,6 +407,7 @@ class OffloadCommandFixture(unittest.TestCase):
             **config_environment(self.root),
             **copies_environment(self.root),
             **fixture_zsh_environment(),
+            "CLAUDE_SESSION_NAME": "fixture-offload",
             "HOME": str(self.root / "home"),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "MAC_TEST_STATE_DIR": str(self.state_directory),
