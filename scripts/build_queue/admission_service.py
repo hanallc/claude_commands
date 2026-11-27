@@ -1389,19 +1389,41 @@ class GuestProbeResult(Enum):
 
 
 @dataclass(frozen=True)
-class _PendingGuestProbe:
+class _PendingGuestEvidence:
     started_at: float
 
 
 @dataclass(frozen=True)
-class _NoPendingGuestProbe:
+class _NoPendingGuestEvidence:
     pass
 
 
-@dataclass(frozen=True)
-class _GuestProbeState:
-    last_probe_result: GuestProbeResult = GuestProbeResult.NEVER_PROBED
-    pending: _PendingGuestProbe | _NoPendingGuestProbe = _NoPendingGuestProbe()
+class _GuestEvidenceWindow:
+    """Keep one placement window for the Mac Linux target."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock: Clock = clock
+        self.lock: threading.Lock = threading.Lock()
+        self.pending: _PendingGuestEvidence | _NoPendingGuestEvidence = _NoPendingGuestEvidence()
+
+    def end(self) -> None:
+        with self.lock:
+            self.pending = _NoPendingGuestEvidence()
+
+    def eligibility(self, choice: placement.HostEligibility) -> placement.HostEligibility:
+        if not isinstance(choice, placement.EvidenceNeeded):
+            self.end()
+            return choice
+
+        from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
+
+        with self.lock:
+            now = self.clock.monotonic()
+            if isinstance(self.pending, _NoPendingGuestEvidence):
+                self.pending = _PendingGuestEvidence(now)
+            if now - self.pending.started_at >= GUEST_REF_TIMEOUT_SECONDS:
+                return placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
+        return choice
 
 
 @dataclass(frozen=True)
@@ -1417,7 +1439,8 @@ class HostEvidenceWorker:
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: Clock, wake: int, interval: float) -> None:
+                 clock: Clock, wake: int, interval: float, *,
+                 guest_evidence_window: _GuestEvidenceWindow | None = None) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
         self.clock: Clock = clock
@@ -1425,7 +1448,8 @@ class HostEvidenceWorker:
         self.interval: float = interval
         self.lock: threading.Lock = threading.Lock()
         self.observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        self.guest_probes: dict[GuestSshIdentity, _GuestProbeState] = {}
+        self.guest_probe_results: dict[GuestSshIdentity, GuestProbeResult] = {}
+        self.guest_evidence_window: _GuestEvidenceWindow | None = guest_evidence_window
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
@@ -1446,16 +1470,11 @@ class HostEvidenceWorker:
 
     def guest_evidence(self, key: placement.HostEvidenceKey, guest: GuestSshIdentity,
                        check: Callable[[placement.HostEvidence], placement.HostEvidence]
-                       ) -> tuple[placement.HostEvidence, _GuestProbeState]:
-        """Read the guest evidence and start a pending request under the same lock."""
+                       ) -> tuple[placement.HostEvidence, GuestProbeResult]:
+        """Read the guest evidence and the last probe result under the same lock."""
         with self.lock:
             current = self.observations.get(key, placement.HostEvidenceUnavailable(key, self.clock.now(), "not read"))
-            current = check(current)
-            state = self.guest_probes.get(guest, _GuestProbeState())
-            if not isinstance(current, placement.FreshHostEvidence) and isinstance(state.pending, _NoPendingGuestProbe):
-                state = replace(state, pending=_PendingGuestProbe(self.clock.monotonic()))
-                self.guest_probes[guest] = state
-            return current, state
+            return check(current), self.guest_probe_results.get(guest, GuestProbeResult.NEVER_PROBED)
 
     def dispatch_pending(self, probe: DispatchEvidenceProbe) -> bool:
         """Keep the attempt until the worker confirms settlement."""
@@ -1610,7 +1629,9 @@ class HostEvidenceWorker:
         with self.lock:
             if isinstance(evidence, _CompletedGuestProbe):
                 # A completed probe still counts if the policy key is gone.
-                self.guest_probes[evidence.guest] = _GuestProbeState(evidence.result)
+                self.guest_probe_results[evidence.guest] = evidence.result
+                if self.guest_evidence_window is not None:
+                    self.guest_evidence_window.end()
                 if self.subscriptions.get(key) is subscription:
                     self.observations[key] = placement.FreshHostEvidence(key, evidence.observed_at, "", evidence.eligibility)
             dispatches = tuple((attempt, probe) for attempt, probe in self.dispatch_probes.items() if probe.key == key)
@@ -2279,6 +2300,7 @@ class AdmissionServer:
         self.current_assignments: dict[str, str] = {}
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
+        self.guest_evidence_window: _GuestEvidenceWindow = _GuestEvidenceWindow(self.clock)
         self.manual_guest_settlement: set[str] = set()
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
@@ -4804,11 +4826,9 @@ class AdmissionServer:
                 guest = mac_linux.read_ssh_identity(conf.read(eligibility.mac_linux_target(backoff.registry).settings))
             except (mac_linux.GuestUnavailable, OSError, ValueError):
                 return current
-            current, state = reader.worker.guest_evidence(key, guest, check)
+            current, result = reader.worker.guest_evidence(key, guest, check)
             if (not isinstance(current, placement.FreshHostEvidence)
-                    and (state.last_probe_result is GuestProbeResult.NO_ANSWER
-                         or (isinstance(state.pending, _PendingGuestProbe)
-                             and self.clock.monotonic() - state.pending.started_at >= mac_linux.GUEST_REF_TIMEOUT_SECONDS))):
+                    and result is GuestProbeResult.NO_ANSWER):
                 return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))
         return current
 
@@ -4835,8 +4855,9 @@ class AdmissionServer:
             with self.mac_recovery_lock:
                 reader = self.host_targets.get(target)
                 if reader is None:
+                    guest_window = self.guest_evidence_window if is_mac_linux_guest(key.destination) else None
                     reader = HostEvidenceWorker(key, lambda current: self.host_probe(current), self.clock,
-                        self.reading_events, interval)
+                        self.reading_events, interval, guest_evidence_window=guest_window)
                     self.host_targets[target] = reader
                 else:
                     reader.request(key)
@@ -5726,6 +5747,8 @@ done
                         permitted = placement.TemporaryExclusion("busy")
                     elif evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
                         permitted = placement.EvidenceNeeded("provider evidence predates the retained claim report")
+            if is_mac_linux_guest(destination):
+                permitted = self.guest_evidence_window.eligibility(permitted)
             result.append(placement.CandidateEligibility(destination, permitted))
         return tuple(result), local_holder
 

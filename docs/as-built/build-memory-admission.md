@@ -680,17 +680,18 @@ Each background reader publishes immutable evidence through the service wake pat
 The loop takes no provider lock and performs no remote probe.
 Evidence expires after the existing waiting poll interval plus the target probe timeout.
 Stale evidence prevents a new decision that needs it; it never releases a provider claim.
-The Mac Linux worker keeps the last placement probe result and the pending request time for each pair of SSH hops and guest account.
+The Mac Linux worker keeps the last placement probe result for each pair of SSH hops and guest account.
 The worker records an answer for a commit or an empty guest main branch.
 It records no answer for a timeout or an unusable reply.
-The worker clears the pending time when it records the result.
 The last completed placement probe supplies the result.
-The worker keeps both fields across changes to the switch and removal of a policy key.
-An off, blocked, busy, or skipped probe leaves the fields as they are.
-Bundle and end-proof probes leave these fields as they are.
+The worker keeps the result across switch changes and removal of a policy key.
+An off, blocked, busy, or backoff reading leaves the result as it is.
+Skipped probes, bundle probes, and end-proof probes leave the result as it is.
 When the reading expires, a last result of no answer keeps natedev available.
-Otherwise, placement waits for evidence until the pending request reaches the guest probe time limit.
-The request uses the service monotonic clock and starts only when placement needs a reading from an enabled guest.
+The service keeps one pending window for the Mac Linux target and uses its monotonic clock.
+The window starts when placement gives `EvidenceNeeded`, including when the SSH settings are invalid.
+A different placement answer or a completed probe ends the window.
+If placement still needs evidence at the guest probe time limit, it can choose natedev.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
 The Mac allows one claim per repository.
