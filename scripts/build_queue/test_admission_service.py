@@ -7503,6 +7503,20 @@ class ServiceTests(unittest.TestCase):
                     thread.join(timeout=3)
                     self.assertFalse(thread.is_alive())
 
+    def test_source_refusal_alert_uses_utc_with_a_bad_user_zone(self) -> None:
+        with (AdmissionFixture(private=True) as fixture,
+              mock.patch.dict(os.environ, {"USER_ZONE": "Fixture/Invalid"}),
+              mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+            fixture.clock.epoch = datetime(2026, 10, 31, 14, 27, tzinfo=UTC).timestamp()
+            request = fixture.request(need=GIB)
+            request = replace(request, identity=wire.Identity("", "", "", ""))
+            self.assertEqual(fixture.connect(request).replies(), [wire.Refused(
+                "Refused: this request names no source. It gives no session id, staff id or name.")])
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            send.assert_called_once()
+            message = cast(str, send.call_args.args[1])
+            self.assertIn("\nTime: 14:27 UTC. Machine: ", message)
+
     def test_source_refusal_alert_omits_unusable_environment_values(self) -> None:
         cases = (("CLAUDE_SESSION_NAME", "$fixture-private-name"),
                  ("BUILDLOG_OWNER_STAFF_ID", "fixture-private-staff-id"))

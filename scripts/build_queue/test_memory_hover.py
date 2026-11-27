@@ -543,7 +543,7 @@ class MemoryHoverTests(unittest.TestCase):
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
                 "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2,
-                             "last_move": {**move, "to_place": 2}},
+                             "last_move": {**move, "to_place": 5}},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
                 "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(

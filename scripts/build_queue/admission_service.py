@@ -15,7 +15,7 @@ import hashlib
 import heapq
 import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from enum import Enum, auto
 from functools import cache, partial
 from importlib import import_module
@@ -465,7 +465,12 @@ def start_source_refusal_alert(alert: SourceAlert) -> None:
 
 def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
                            command: str, process: str, parent: str) -> str:
-    at = datetime.fromtimestamp(observed_at, user_zone()).strftime("%H:%M %Z")
+    zone: tzinfo
+    try:
+        zone = user_zone()
+    except (ValueError, OSError):
+        zone = UTC
+    at = datetime.fromtimestamp(observed_at, zone).strftime("%H:%M %Z")
     return ("Build queue refused a run with no named source.\n"
             f"Time: {at}. Machine: {machine}.\n"
             "Given: not resolved.\n"
