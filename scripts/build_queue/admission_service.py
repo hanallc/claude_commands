@@ -5192,7 +5192,8 @@ class AdmissionServer:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         guest = mac_linux.GuestSshIdentity(settings.ssh_hops, settings.guest_user)
         try:
-            _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+            _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
+                                         placement_probe=True)
         except mac_linux.GuestProbeBackoff:
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("mac_linux_backoff"))
         except (mac_linux.GuestConnectDeadlineBeforeLaunch, OSError, ValueError) as error:

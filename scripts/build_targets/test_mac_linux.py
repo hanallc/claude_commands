@@ -2831,6 +2831,23 @@ with (patch.object(conf, 'read', read_config),
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain('a' * 40))
         self.assertEqual(ssh.call_count, 2)
 
+    def test_guest_bundle_retry_launch_error_does_not_start_backoff(self) -> None:
+        settings = mac_linux.read_settings(conf.read(self.registry))
+        refused = subprocess.CompletedProcess(['ssh'], mac_linux.INNER_CONNECT_STATUS, '',
+            f'{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n')
+        launch_error = OSError('fixture retry did not launch')
+        healthy = subprocess.CompletedProcess(['ssh'], 0, '', '')
+        with (patch.object(mac_linux, 'run_guest_ssh', side_effect=[refused, launch_error, healthy]) as ssh,
+              patch.object(mac_linux, 'sleep') as delay):
+            with self.assertRaisesRegex(mac_linux.GuestTookNoRun, 'fixture retry did not launch') as result:
+                _ = mac_linux.guest_bundle(self.repo, settings)
+            self.assertIs(eligibility.read_backoff(time.time(), mac_linux.TARGET), eligibility.NO_BACKOFF)
+            self.assertIs(result.exception.__cause__, launch_error)
+            self.assertEqual(mac_linux.guest_bundle(self.repo, settings),
+                             mac_linux.FullBundle(mac_linux.BundleReason.FIRST_RUN))
+        self.assertEqual(ssh.call_count, 3)
+        delay.assert_called_once_with(mac_linux.CONNECT_RETRY_SECONDS)
+
     def test_guest_main_first_success_clears_backoff(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         offload.write_backoff(time.time(), mac_linux.TARGET, strict=True)

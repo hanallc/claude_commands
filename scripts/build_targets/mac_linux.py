@@ -608,7 +608,7 @@ def inner_connect_failure[Output: (bytes, str)](
 
 def retry_guest_connect[Output: (bytes, str)](
     run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *,
-    bundle_stream: bool = False, probe: bool = False,
+    bundle_stream: bool = False, placement_probe: bool = False,
 ) -> subprocess.CompletedProcess[Output]:
     """Retry only when the inner SSH client could not connect."""
     diagnostic = ''
@@ -617,8 +617,8 @@ def retry_guest_connect[Output: (bytes, str)](
         try:
             reply = run(remaining)
         except OSError as error:
-            # Arm and bundle errors can occur after the guest receives the command.
-            if not probe or not attempts:
+            # Placement records the earlier refusal as a completed probe.
+            if not placement_probe or not attempts:
                 raise
             raise GuestConnectionFailed(f'{diagnostic}. Cannot launch SSH attempt {attempts + 1}: {error}') from error
         attempts += 1
@@ -674,7 +674,8 @@ def guest_probe() -> Generator[None]:
             offload.record_reachable(TARGET, probe_started_ns=started_ns)
 
 
-def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf) -> GuestMain | EmptyGuestMain:
+def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
+                    placement_probe: bool = False) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -687,7 +688,7 @@ fi'''
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
     with guest_probe():
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
-                                    deadline, probe=True)
+                                    deadline, placement_probe=placement_probe)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
             raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
