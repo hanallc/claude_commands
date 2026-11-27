@@ -1859,7 +1859,10 @@ async function send(words = '', select = '') {
     const original = pending.get(item.request_id);
     check(original?.recipient_id === shown, 'Reload restores the draft ID and its recipient.');
     check(JSON.stringify(original) === JSON.stringify(item), 'Retry sends the original payload.');
-    check(toast.querySelector('span').textContent === 'Sending.', 'A retry that can recover a filing shows Sending.');
+    const name = shown === 'other' ? 'producer' : 'sdlc';
+    check(toast.querySelector('span').textContent === 'Sent to ' + name + '.' &&
+          toast.querySelector('button')?.textContent === 'Undo',
+          'A retry with time left shows its recipient and Undo.');
     toast.getAnimations()[0].finish();
     await Promise.race([created,
      new Promise((resolve, reject) => setTimeout(() => reject(new Error('Retry did not report a saved item.')), 8000))
@@ -1905,7 +1908,9 @@ if (scenario === 'reload') {
     }
     check(earlier.cleared ? item.request_id !== earlier.requestId : item.request_id === earlier.requestId,
           'Retry keeps the ID after reload. A kind change creates a new ID.');
-    if (!earlier.cleared) return Promise.resolve(Response.json({error:'The server refused this Send.'}, {status:409}));
+    if (!earlier.cleared) return Promise.resolve(Response.json({error:'The server refused this Send.'}, {
+     status:409, headers:{'X-Send-Hold-Resolved':'1'}
+    }));
    }
   }
   return fetchHTTP(path, options);

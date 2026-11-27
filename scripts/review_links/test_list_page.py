@@ -16,8 +16,8 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Generator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -36,7 +36,7 @@ from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
 from scripts.lib.process_group import run_process_group, stop_process_group
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
@@ -762,17 +762,33 @@ document.body.append(result);
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={MORTY.id}\n")
         _ = write_config_fixture(conf.path("producer_map"))
         words = "Keep the wait time next to the queue name."
-        saved: list[tuple[int, Mapping[str, object]]] = []
+        attempts: list[tuple[str, int]] = []
+        saved: list[send_hold.HeldResponse] = []
+        recovered: list[tuple[str, send_hold.HeldResponse]] = []
+        delivery = Future[threading.Thread | None]()
         probe = r"""<script>
 (async()=>{
  const result=document.createElement('p');
  result.id='probe-results';
+ if(__RETRY__){
+  const fetchHTTP=window.fetch;
+  let remaining=2;
+  window.fetch=async(path,options)=>{
+   const response=await fetchHTTP(path,options);
+   if(path==='/console/review/new-item' && options?.method==='POST' && remaining>0){
+    remaining--;
+    await response.arrayBuffer();
+    throw new TypeError('The reply was lost.');
+   }
+   return response;
+  };
+ }
  const until=(element,ready)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
   const timer=setTimeout(()=>{
    observer.disconnect();
    reject(new Error(document.querySelector('.new-item-error').textContent || 'The window did not settle.'));
-  },5000);
+  },__HANG_GUARD_MS__);
   function finish(){
    if(ready()){clearTimeout(timer);observer.disconnect();resolve();}
   }
@@ -813,7 +829,8 @@ document.body.append(result);
  document.body.append(result);
 })();
 </script>""".replace("__PRODUCER__", json.dumps(MORTY.id)).replace(
-            "__WORDS__", json.dumps(words)).replace("__RETRY__", json.dumps(lose_reply))
+            "__WORDS__", json.dumps(words)).replace("__RETRY__", json.dumps(lose_reply)).replace(
+            "__HANG_GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000))
 
         @final
         class Probe(serve.ReviewLinksHandler):
@@ -827,14 +844,15 @@ document.body.append(result);
                                       content_security_policy=content_security_policy, cache_gzip=cache_gzip)
 
             @override
-            def json_response(self, status: int, fields: Mapping[str, object], *,
-                              hold: send_hold.HoldHeader | None = None) -> None:
-                if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
-                    saved.append((status, fields))
-                    if lose_reply and len(saved) <= 2 and status == 200:
-                        self.close_connection = True
-                        return
-                super().json_response(status, fields, hold=hold)
+            def write_send_response(self, response: send_hold.HeldResponse, *,
+                                    hold: send_hold.HoldHeader | None = None, resolved: bool = False) -> None:
+                if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH:
+                    attempts.append((self.headers.get(send_hold.REQUEST_HEADER, ""), response.status))
+                    if resolved:
+                        saved.append(response)
+                elif self.command == "GET" and resolved and self.path.startswith(send_hold.HOLD_PATH + "/"):
+                    recovered.append((self.path.removeprefix(send_hold.HOLD_PATH + "/"), response))
+                super().write_send_response(response, hold=hold, resolved=resolved)
 
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
@@ -843,6 +861,15 @@ document.body.append(result);
               new_item_notice_log(self.root, MORTY.id) as log,
               serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
             server.RequestHandlerClass = Probe
+            start_delivery = server.start_new_item_delivery
+
+            def record_delivery(send: Callable[[], object], *,
+                                claim: change_page.MessageDelivery | None) -> threading.Thread | None:
+                sender = start_delivery(send, claim=claim)
+                delivery.set_result(sender)
+                return sender
+
+            _ = self.enterContext(patch.object(server, "start_new_item_delivery", record_delivery))
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
@@ -857,19 +884,25 @@ document.body.append(result);
             self.assertEqual(failures, [])
             record, = investigation.records(MORTY.id, include_read=True)
             row, = the_list.records(MORTY.id, include_closed=True)
+            guard = LauncherHangGuard("New item notice")
+            sender = guard.result(delivery)
+            assert sender is not None
+            guard.join(sender)
             notice, = read_new_item_notices(log)
             self.assertIn(words, notice["words"])
             self.assertEqual(notice["rows"], [row.id])
-            first_status, first = saved[0]
-            self.assertEqual(first_status, 200)
+            first_response, = saved
+            self.assertEqual(first_response.status, 200)
+            first = cast(dict[str, object], json.loads(first_response.body))
             self.assertEqual((first["id"], first["list_number"], row.reviews), (record.id, row.number, (first["key"],)))
+            request_id = attempts[0][0]
+            self.assertTrue(send_hold.valid_hold_id(request_id))
             if lose_reply:
-                _, fallback, retry = saved
-                for status, receipt in (fallback, retry):
-                    self.assertEqual(status, 200)
-                    self.assertEqual(receipt, {**first, "version": receipt["version"]})
+                self.assertEqual(attempts, [(request_id, 200), (request_id, 202), (request_id, 202)])
+                self.assertEqual(recovered, [(request_id, first_response)])
             else:
-                self.assertEqual(len(saved), 1)
+                self.assertEqual(attempts, [(request_id, 200)])
+                self.assertEqual(recovered, [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_new_item_refreshes_without_opening_a_row(self) -> None:
