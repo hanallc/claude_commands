@@ -32,7 +32,7 @@ from scripts.agents import detached_run_process, detached_runs, restart, shutdow
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
-from scripts.herdr.test_worker_panes import prepare_recorder_history
+from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
 from scripts.message import send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -218,6 +218,42 @@ class TurnEndTests(unittest.TestCase):
 
         self.assertEqual(self.stop_closed_worker(row), f"{row.name}: ended 1 open pass as canceled\n")
         self.assertEqual(worker_panes.worker_pass(row, run)["status"], "canceled")
+        self.assertEqual(self.case.command(*assign_next), (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
+
+    def test_agents_stop_releases_running_status_for_a_closed_workers_completed_pass(self) -> None:
+        run = self.case.run_dir
+        status = run / "impl_status"
+        options = ("--name", "impl", "--slot", "impl", "--phase", "8", "--kind", "assign",
+                   "--session-dir", str(run), "--launcher-command", '["assign.sh"]')
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            self.assertEqual(self.case.command("assign", "impl", str(self.case.prompt), *options), (0, "submitted\n", ""))
+        pane, _ = self.case.agent.submitted[-1]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+        self.case.agent.complete(pane)
+        self.assertEqual(self.case.finish(), turn_end.TurnOutcome.DONE)
+        self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
+        if pane in self.case.fixture.world.locations:
+            self.case.fixture.world.remove_pane(pane)
+        self.assertIsInstance(worker_panes.observe_worker(self.case.fixture.parent.id, row, staff.snapshot()),
+                              worker_panes.ClosedWorker)
+        self.assertIsInstance(progress_history.active_dispatch(row.id, run), progress_history.NoActiveDispatch)
+        atomic_file.write_text_atomic(status, "running\n")
+
+        following = run / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        assign_next = ("assign", "impl", str(following), *options)
+        code, output, errors = self.case.command(*assign_next)
+        self.assertEqual((code, output), (worker.ExitCode.BUSY, ""), errors)
+        self.assertIn("the assignment status is running", errors)
+
+        with live_detached_run(run, row):
+            self.assertEqual(self.stop_closed_worker(row), f"{row.current_session}: unchanged\n")
+            self.assertEqual(status.read_text(), "running\n")
+        self.assertEqual(self.stop_closed_worker(row), f"{row.name}: released 1 stale assignment status file\n")
+        self.assertEqual(status.read_text(), "error\n")
+        self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
         self.assertEqual(self.case.command(*assign_next), (0, "submitted\n", ""))
         self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
 

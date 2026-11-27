@@ -2479,6 +2479,51 @@ def cancel_worker_passes_in_runs(runs: Iterable[Path], worker_id: staff.StaffId)
             yield CanceledPassesInRun(run, count)
 
 
+def running_ended_assignment_statuses(state: dict[str, object], worker_id: staff.StaffId) -> Generator[Path]:
+    """Find running status files whose latest pass ended for this worker."""
+    latest: dict[Path, tuple[float, dict[str, object]]] = {}
+    open_statuses: set[Path] = set()
+    for passed in (*pass_recorder.retained_passes(state).values(), *pass_recorder.pass_slots(state).values()):
+        if not (saved := pass_recorder.assignment_status_file(passed)):
+            continue
+        path = Path(saved)
+        if passed.get("status") in ("active", "refused"):
+            open_statuses.add(path)
+        started = pass_recorder.number(passed.get("started_at"), float("-inf"))
+        if path not in latest or started >= latest[path][0]:
+            latest[path] = (started, passed)
+    for path, (_, passed) in latest.items():
+        if (path in open_statuses or passed.get("worker_id") != worker_id
+                or passed.get("status") not in ("completed", "error", "interrupted")):
+            continue
+        try:
+            if _read_run_artifact(path).strip() == "running":
+                yield path
+        except FileNotFoundError:
+            continue
+
+
+def release_ended_assignment_statuses(run: Path, worker_id: staff.StaffId) -> int:
+    """Release stale status files for a stopped worker. The caller holds the worker lock."""
+    if not pass_recorder.state_path(run).is_file():
+        return 0
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        record = staff.initial_snapshot()
+        state = _read_state(run, resolve_staff=False)
+        worker = record.by_id(worker_id)
+        owner = pass_recorder.resolve_run_owner(run, state, record)
+        if worker is None or not isinstance(owner, staff.StaffRow) or not worker.reports_to(owner.id):
+            raise ValueError(f"{worker_id}: cannot resolve the stopped worker's run owner")
+        if any(passed.get("worker_id") == worker_id for passed in pass_recorder.open_passes(state).values()):
+            return 0
+        released = 0
+        for path in running_ended_assignment_statuses(state, worker_id):
+            _write_run_artifact(path, "error\n")
+            released += 1
+        return released
+
+
 def _resolve_worker_agent(task: str) -> pass_recorder.AgentIdentity:
     """Ask the shared agent registry which agent a task resolves to.
 

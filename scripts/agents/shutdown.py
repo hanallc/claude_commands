@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 
-from scripts.accounts import accounts, moves
+from scripts.accounts import accounts, moves, session_state
 from scripts.build_hold import override_guard
 from scripts.herdr import herdr_types
 from scripts.agents import set_model
@@ -220,8 +220,11 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
             scanned = worker_panes.parent_run_index(record)
             primary = worker_panes.worker_run(current, record=record, scanned=scanned)
             runs = worker_panes.worker_pass_runs(current, primary, record, scanned=scanned)
-            if all(isinstance(progress_history.active_dispatch(current.id, run), progress_history.NoActiveDispatch)
-                   for run in runs):
+            has_open = any(not isinstance(progress_history.active_dispatch(current.id, run), progress_history.NoActiveDispatch)
+                           for run in runs)
+            stale_runs = [run for run in runs if any(progress_history.running_ended_assignment_statuses(
+                worker_panes.run_state(run), current.id))]
+            if not has_open and not stale_runs:
                 return _result_code(stopped)
             backend = record.backends.get(current.id)
             kind = backend.family if isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend)) else ""
@@ -231,7 +234,8 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                 return _result_code(stop_resume.StopUnproved(stopped.session_id, observed.reason))
             if isinstance(observed, herdr.LiveConversation):
                 return _result_code(stop_resume.StopFailed(stopped.session_id, "the worker resumed before pass cancellation"))
-            ended = sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(runs, current.id))
+            ended = (sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(runs, current.id))
+                     if has_open else 0)
             if ended:
                 passes = "pass" if ended == 1 else "passes"
                 print(f"{current.name}: ended {ended} open {passes} as canceled")
@@ -241,7 +245,18 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                     return _result_code(stop_resume.StopFailed(stopped.session_id, remaining.reason))
                 if isinstance(remaining, progress_history.ActiveDispatch):
                     return _result_code(stop_resume.StopFailed(stopped.session_id, "an open pass is pending completion"))
-            if ended:
+            released = 0
+            if stale_runs:
+                directories = unit_runs.LauncherRunDirectories({current.id: runs}, scanned)
+                detached = session_state.running_detached_work(record, worker_runs=directories)
+                state = worker_panes.worker_dispatch_state(current, primary, hold, detached=detached,
+                                                           record=record, related_runs=runs)
+                if not isinstance(state, worker_panes.DispatchHoldsWorker):
+                    released = sum(progress_history.release_ended_assignment_statuses(run, current.id) for run in stale_runs)
+                    if released:
+                        files = "file" if released == 1 else "files"
+                        print(f"{current.name}: released {released} stale assignment status {files}")
+            if ended or released:
                 return 0
     return _result_code(stopped)
 
