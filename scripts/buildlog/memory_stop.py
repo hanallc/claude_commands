@@ -196,8 +196,8 @@ def watch_once(host: str, now: float) -> None:
     start = f"--cursor={cursor}" if cursor else "--lines=1"
     entries = memory.journal_entries([start, f"--until=@{now:.6f}",
                                       "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT"])
-    if entries is memory.JournalUnavailable.VALUE:
-        raise ValueError("The journal is unavailable.")
+    if isinstance(entries, memory.JournalReadFailure):
+        raise ValueError(entries.reason)
     entries = [entry for entry in entries if entry.cursor and entry.at.timestamp() <= now]
     if not entries or entries[-1].cursor == cursor:
         return

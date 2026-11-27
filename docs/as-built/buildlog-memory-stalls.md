@@ -117,6 +117,10 @@ The kernel limit must give the full path of the queue slice in `oom_memcg`.
 The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
 
+The journal read uses `size.fast.seconds` in `waits.conf`. The current limit is 8 seconds.
+If the read reaches the limit or the setting is unusable, the sample reports the reason and keeps the cursor.
+The next sample reads again. Reports and `loan_starts.py` use their existing result for an unavailable journal.
+
 Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
 The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
 The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.

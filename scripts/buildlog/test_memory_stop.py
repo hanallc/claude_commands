@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+from datetime import UTC, datetime
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +16,8 @@ from unittest import mock
 
 from scripts.build_queue import admission_records as records, head_stall, queue_snapshot
 from scripts.build_queue.queue_fixture import fixture_reservation
-from scripts.buildlog import cli, machine_facts, machine_watch, sample, store
+from scripts.build_queue.loan_starts import last_kill
+from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment
 
 
@@ -291,6 +295,92 @@ class MemoryStopTests(unittest.TestCase):
         self.check_sample()
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_journal_timeout_keeps_the_cursor_after_the_other_sample_checks(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        _ = (self.root / "config/waits.conf").write_text("# whole: 1..\nsize.fast.seconds=6\n")
+        errors = io.StringIO()
+
+        def timed_journal(command: list[str], *, timeout: float | None = None,
+                          **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[0], "journalctl")
+            self.assertTrue(store.sample_file("natedev", self.at).is_file())
+            machine.assert_called_once()
+            stall.assert_called_once()
+            facts.assert_called_once()
+            self.assertEqual(timeout, 6)
+            raise subprocess.TimeoutExpired(command, 6)
+
+        with (
+            mock.patch.object(machine_watch, "watch_once") as machine,
+            mock.patch.object(head_stall, "watch_once") as stall,
+            mock.patch.object(machine_facts, "sample_once") as facts,
+            mock.patch.object(subprocess, "run", side_effect=timed_journal),
+            redirect_stderr(errors),
+        ):
+            self.check_sample()
+
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "old")
+        self.assertIn("Waited 6 seconds for the memory journal (waits.conf size.fast.seconds).", errors.getvalue())
+
+    def test_sample_retries_the_same_cursor_after_a_journal_timeout(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        journal_starts: list[str] = []
+
+        def timed_once(command: list[str], *, timeout: float | None = None, input: str = "",
+                       **_options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "journalctl":
+                journal_starts.append(command[1])
+                if len(journal_starts) == 1 and timeout is not None:
+                    raise subprocess.TimeoutExpired(command, timeout)
+            return self.run_command(command, input=input)
+
+        with mock.patch.object(subprocess, "run", side_effect=timed_once):
+            self.check_sample()
+            self.assertEqual(self.attempts, [])
+            self.assertEqual(self.cursor.read_text().strip(), "old")
+            self.at += 60
+            self.check_sample()
+
+        self.assertEqual(journal_starts, ["--cursor=old", "--cursor=old"])
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_unusable_journal_wait_keeps_the_cursor_and_skips_the_command(self) -> None:
+        self.start()
+        _ = (self.root / "config/waits.conf").write_text("# whole: 1..\nsize.short.seconds=30\n")
+        errors = io.StringIO()
+
+        def no_journal(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[0], "git")
+            return subprocess.CompletedProcess(command, 128, "", "Fixture is outside a repository.")
+
+        with mock.patch.object(subprocess, "run", side_effect=no_journal), redirect_stderr(errors):
+            self.check_sample()
+
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "old")
+        self.assertIn("buildlog sample: memory stop check failed:", errors.getvalue())
+        self.assertIn("size.fast.seconds", errors.getvalue())
+
+    def test_reports_keep_the_unavailable_result_for_a_journal_timeout(self) -> None:
+        start = datetime.fromtimestamp(START, UTC)
+        end = datetime.fromtimestamp(START + 60, UTC)
+        errors = io.StringIO()
+
+        with (
+            mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("journalctl", 8)),
+            redirect_stderr(errors),
+        ):
+            self.assertIs(memory.earlyoom_kills(start, end), memory.JournalUnavailable.VALUE)
+            self.assertIs(memory.kernel_oom_kills(start, end), memory.JournalUnavailable.VALUE)
+            with self.assertRaisesRegex(ValueError, "OOM journals unavailable"):
+                _ = last_kill()
+
+        self.assertEqual(errors.getvalue(), "")
 
     def test_a_failed_send_retries_the_same_key_on_the_next_pass(self) -> None:
         self.start()

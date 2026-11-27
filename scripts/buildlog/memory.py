@@ -19,7 +19,7 @@ from scripts.buildlog import index, cgroup_capture, store
 from scripts.buildlog.cgroup_capture import SliceAbsent as SliceAbsent, SlicePresent as SlicePresent, SliceCollection as SliceCollection
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
-from scripts.lib import conf
+from scripts.lib import conf, waits
 
 GIB = 2**30
 SNAPSHOT_DISTANCE_S = 120
@@ -249,14 +249,25 @@ class JournalEntry:
     transport: str
 
 
-def journal_entries(args: list[str]) -> list[JournalEntry] | JournalUnavailable:
+@dataclass(frozen=True)
+class JournalReadFailure:
+    reason: str
+
+
+def journal_entries(args: list[str]) -> list[JournalEntry] | JournalReadFailure:
     command = ["journalctl", *args, "-o", "json", "--no-pager"]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        limit = waits.read(waits.WaitSize.FAST)
+    except conf.Unusable as error:
+        return JournalReadFailure(str(error))
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired:
+        return JournalReadFailure(limit.limit_message("the memory journal"))
     except OSError:
-        return JournalUnavailable.VALUE
+        return JournalReadFailure("The journal is unavailable.")
     if result.returncode != 0:
-        return JournalUnavailable.VALUE
+        return JournalReadFailure("The journal is unavailable.")
     entries: list[JournalEntry] = []
     for line in result.stdout.splitlines():
         try:
@@ -278,8 +289,8 @@ def journal_entries(args: list[str]) -> list[JournalEntry] | JournalUnavailable:
 
 def journal_messages(args: list[str], start: datetime, end: datetime) -> list[tuple[datetime, str]] | JournalUnavailable:
     entries = journal_entries([*args, "--since", f"@{start.timestamp():.6f}", "--until", f"@{end.timestamp():.6f}"])
-    if entries is JournalUnavailable.VALUE:
-        return entries
+    if isinstance(entries, JournalReadFailure):
+        return JournalUnavailable.VALUE
     return [(entry.at, entry.message) for entry in entries if start <= entry.at < end and entry.message is not None]
 
 
