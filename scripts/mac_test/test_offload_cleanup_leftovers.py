@@ -33,6 +33,7 @@ class RunnerFenceCommandTests(unittest.TestCase):
 
 class OffloadCommandTests(SeededCleanupFixture):
     def test_fence_holder_diagnostic_preserves_the_test_verdict(self) -> None:
+        self.environment["CLAUDE_SESSION_NAME"] = "fixture-offload"
         stream = offload.ProcessController.stream_mac_run
 
         def remote_run(controller: offload.ProcessController, arguments: Sequence[str],
@@ -172,6 +173,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                         self.assert_leftover_diagnostic(result.stderr, outcome)
 
     def test_run_time_includes_remote_cleanup(self) -> None:
+        self.environment["CLAUDE_SESSION_NAME"] = "fixture-offload"
         self.fixture["run_lines"] = [
             {"stream": "stdout", "text": "partial output"}
         ]
@@ -199,6 +201,7 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assert_leftover_selectors(cleanup["args"][-1])
 
     def test_run_keeps_claim_when_leftover_check_does_not_prove_completion(self) -> None:
+        self.environment["CLAUDE_SESSION_NAME"] = "fixture-offload"
         self.fixture["run_status_reported"] = True
         self.fixture["run_cleanup_line"] = ""
         for outcome in ("remaining", "missing_status", "timeout", "ssh_error"):
