@@ -542,7 +542,8 @@ class MemoryHoverTests(unittest.TestCase):
         move = {"kind": "bump", "who": "nate <test>", "from_place": 31, "to_place": 1, "at": "12:22 PST"}
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
-                "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2, "last_move": move},
+                "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2,
+                             "last_move": {**move, "to_place": 2}},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
                 "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
@@ -556,8 +557,8 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(table.findtext(".//tr[@class='queue-head']/th[@class='moved']"), "Moved")
         self.assertEqual(table.findtext(".//tr[@class='held']/td[@class='moved']"), "—")
         self.assertEqual(table.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='moved']"), "—")
-        for key, hover, place in (("row:fixture-run-0", running_tip, "place 1"),
-                                  ("wait:fixture-wait-0", waiting_tip, "place 2")):
+        for key, hover, place, destination in (("row:fixture-run-0", running_tip, "place 1", "the top"),
+                                               ("wait:fixture-wait-0", waiting_tip, "place 2", "place 2")):
             with self.subTest(key=key):
                 mark = table.find(f".//td[@class='moved']/span[@data-tip='moved:{key}']")
                 assert mark is not None
@@ -566,7 +567,7 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertEqual(fields.get("class"), "tip")
                 self.assertEqual([cell.text for cell in fields.findall("dt")], ["Bump", "Moved by", "From", "To", "At"])
                 self.assertEqual([cell.text for cell in fields.findall("dd")],
-                                 [place, "nate <test>", "place 31", "the top", "12:22 PST"])
+                                 [place, "nate <test>", "place 31", destination, "12:22 PST"])
 
     def test_tooltip_colors_only_fields_that_name_staff(self) -> None:
         data = {"waiters": [{"name": "Compile", "unit": "builder", "showrunner": "helper",
