@@ -249,20 +249,25 @@ class MemoryHoverTests(unittest.TestCase):
                 chart = table.find(f".//div[@data-tip='{key}']")
                 assert cell is not None and chart is not None
                 unit = row["unit"] if row["unit"] != "—" and not row.get("ci_label") else ""
-                # A row with no unit starts with the text before ": " in its name; the rest goes in Step.
                 owner_name, _, step = name.partition(": ")
-                self.assertEqual("".join(cell.itertext()), row["title"]["step"] if unit else step)
-                self.assertEqual(chart.findtext(".//span[@class='name']"), unit or owner_name)
+                if pid == 50:
+                    self.assertEqual("".join(cell.itertext()), "")
+                    self.assertEqual(chart.findtext(".//span[@class='name']"), "CI nextest")
+                    expected_owner = "hana"
+                else:
+                    self.assertEqual("".join(cell.itertext()), row["title"]["step"] if unit else step)
+                    self.assertEqual(chart.findtext(".//span[@class='name']"), unit or owner_name)
+                    expected_owner = row.get("showrunner", "") if unit else ""
                 owner = chart.find(".//span[@class='owner']")
                 assert owner is not None
-                self.assertEqual("".join(owner.itertext()), row.get("showrunner", "") if unit else "")
+                self.assertEqual("".join(owner.itertext()), expected_owner)
                 tip = ElementTree.fromstring(hover)
                 self.assertEqual("".join(tip[0].itertext()), title)
                 if caller:
                     self.assertEqual(next(tip[index + 1].text for index, field in enumerate(tip)
                                           if field.text == "Caller"), caller)
 
-    def test_the_small_text_shows_only_a_showrunner_that_differs_from_the_unit(self) -> None:
+    def test_the_small_text_shows_ci_and_showrunners_that_differ_from_the_unit(self) -> None:
         walk = [{"name": "aws-unit: test affected", "unit": "aws-unit", "showrunner": "aws", "caller": "aws-unit",
                  "queued": True},
                 {"name": "builds: gate", "unit": "builds", "showrunner": "builds", "queued": True},
@@ -270,7 +275,7 @@ class MemoryHoverTests(unittest.TestCase):
                 {"kind": "mac-build", "name": "hana: nextest", "unit": "—", "showrunner": "hana"},
                 {"kind": "cloud", "name": "held caller", "caller": "held caller"}]
         lines = self.page_expression("data.walk.map(row => queueRowLabels(row).owner)", {"walk": walk})
-        self.assertEqual(lines, ["aws", "", "", "", ""])
+        self.assertEqual(lines, ["aws", "", "hana", "", ""])
 
     def test_mac_rows_without_units_show_the_checkout_or_showrunner(self) -> None:
         runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
@@ -304,10 +309,10 @@ class MemoryHoverTests(unittest.TestCase):
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
-        for index, (start, color, step, gate) in enumerate((
-                ("cargo-liner", None, "build", ""), ("builds", "role.showrunner", "test", ""),
-                ("clippy", None, "clippy", ""), ("hana CI", None, "nextest", "hana-ci"),
-                ("clippy", None, "clippy", "user"), ("clippy", None, "clippy", "unplaced"))):
+        for index, (start, color, owner, step, gate) in enumerate((
+                ("cargo-liner", None, "", "build", ""), ("builds", "role.showrunner", "", "test", ""),
+                ("clippy", None, "", "clippy", ""), ("CI nextest", None, "hana", "", "hana-ci"),
+                ("clippy", None, "", "clippy", "user"), ("clippy", None, "", "clippy", "unplaced"))):
             with self.subTest(start=start, gate=gate):
                 chart = root.find(f".//div[@data-run='fixture-run-{index}']")
                 table = root.find(f".//tr[@data-tip='row:fixture-run-{index}']")
@@ -317,14 +322,14 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertEqual("".join(name.itertext()), start)
                 colored = name.find("span[@data-color-text]")
                 self.assertEqual(colored.get("data-color-text") if colored is not None else None, color)
-                self.assertEqual(chart.findtext(".//span[@class='owner']"), "")
+                self.assertEqual(chart.findtext(".//span[@class='owner']"), owner)
                 self.assertEqual(step_text(table, "th[@class='step']"), step)
                 self.assertNotIn("<dt>Started by</dt>", rendered[index + 1])
-                self.assertEqual("<dt>Showrunner</dt>" in rendered[index + 1], start == "builds")
+                tip = ElementTree.fromstring(rendered[index + 1])
+                fields = dict((field.text, "".join(value.itertext())) for field, value in zip(
+                    tip.findall("dt"), tip.findall("dd"), strict=True))
+                self.assertEqual(fields.get("Showrunner"), owner or ("builds" if start == "builds" else None))
                 if gate:
-                    tip = ElementTree.fromstring(rendered[index + 1])
-                    fields = dict((field.text, value.text) for field, value in zip(
-                        tip.findall("dt"), tip.findall("dd"), strict=True))
                     self.assertEqual(fields.get("Mac build"), gate)
 
     def mac_owner_hover(self, extra: dict[str, object]) -> list[tuple[object, object]]:
