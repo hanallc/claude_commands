@@ -34,7 +34,6 @@ import time
 import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, NotRequired, Protocol, TypedDict, cast, override
-from zoneinfo import ZoneInfo
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -43,6 +42,7 @@ from scripts.build_queue import admission_wire as status_wire
 from scripts.lib import conf, inotify
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
@@ -465,7 +465,7 @@ def start_source_refusal_alert(alert: SourceAlert) -> None:
 
 def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
                            command: str, process: str, parent: str) -> str:
-    at = datetime.fromtimestamp(observed_at, ZoneInfo("America/Los_Angeles")).strftime("%H:%M %Z")
+    at = datetime.fromtimestamp(observed_at, user_zone()).strftime("%H:%M %Z")
     return ("Build queue refused a run with no named source.\n"
             f"Time: {at}. Machine: {machine}.\n"
             "Given: not resolved.\n"
