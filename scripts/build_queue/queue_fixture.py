@@ -84,6 +84,7 @@ def write_memory_config(path: Path, **changes: str | None) -> None:
         elif value is not None:
             form = "whole: 1.." if key.startswith("peak_hold_seconds.") else "range: 5e-324..1.6742321987285425e299"
             lines.extend((f"# {form}", f"{key}={value}"))
+    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_file.write_text_atomic(path, "\n".join(lines) + "\n")
 
 

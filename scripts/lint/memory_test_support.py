@@ -378,6 +378,7 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     source = _template(f"{template}.conf" if template else path.name)
     existing = path.read_text() if path.exists() else ""
     text = "\n".join(fixture_config_lines(source, existing, overrides)) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_file.write_text_atomic(path, text)
     return len(text)
 
