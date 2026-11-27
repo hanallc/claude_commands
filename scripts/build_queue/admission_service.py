@@ -1389,44 +1389,6 @@ class GuestProbeResult(Enum):
 
 
 @dataclass(frozen=True)
-class _PendingGuestEvidence:
-    started_at: float
-
-
-@dataclass(frozen=True)
-class _NoPendingGuestEvidence:
-    pass
-
-
-class _GuestEvidenceWindow:
-    """Keep one placement window for the Mac Linux target."""
-
-    def __init__(self, clock: Clock) -> None:
-        self.clock: Clock = clock
-        self.lock: threading.Lock = threading.Lock()
-        self.pending: _PendingGuestEvidence | _NoPendingGuestEvidence = _NoPendingGuestEvidence()
-
-    def end(self) -> None:
-        with self.lock:
-            self.pending = _NoPendingGuestEvidence()
-
-    def eligibility(self, choice: placement.HostEligibility) -> placement.HostEligibility:
-        if not isinstance(choice, placement.EvidenceNeeded):
-            self.end()
-            return choice
-
-        from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
-
-        with self.lock:
-            now = self.clock.monotonic()
-            if isinstance(self.pending, _NoPendingGuestEvidence):
-                self.pending = _PendingGuestEvidence(now)
-            if now - self.pending.started_at >= GUEST_REF_TIMEOUT_SECONDS:
-                return placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
-        return choice
-
-
-@dataclass(frozen=True)
 class _CompletedGuestProbe(placement.FreshHostEvidence):
     """Give the worker a completed placement probe before it publishes the reading."""
 
@@ -1439,8 +1401,7 @@ class HostEvidenceWorker:
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: Clock, wake: int, interval: float, *,
-                 guest_evidence_window: _GuestEvidenceWindow | None = None) -> None:
+                 clock: Clock, wake: int, interval: float) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
         self.clock: Clock = clock
@@ -1449,7 +1410,6 @@ class HostEvidenceWorker:
         self.lock: threading.Lock = threading.Lock()
         self.observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         self.guest_probe_results: dict[GuestSshIdentity, GuestProbeResult] = {}
-        self.guest_evidence_window: _GuestEvidenceWindow | None = guest_evidence_window
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
@@ -1630,8 +1590,6 @@ class HostEvidenceWorker:
             if isinstance(evidence, _CompletedGuestProbe):
                 # A completed probe still counts if the policy key is gone.
                 self.guest_probe_results[evidence.guest] = evidence.result
-                if self.guest_evidence_window is not None:
-                    self.guest_evidence_window.end()
                 if self.subscriptions.get(key) is subscription:
                     self.observations[key] = placement.FreshHostEvidence(key, evidence.observed_at, "", evidence.eligibility)
             dispatches = tuple((attempt, probe) for attempt, probe in self.dispatch_probes.items() if probe.key == key)
@@ -2300,8 +2258,8 @@ class AdmissionServer:
         self.current_assignments: dict[str, str] = {}
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
-        self.guest_evidence_window: _GuestEvidenceWindow = _GuestEvidenceWindow(self.clock)
         self.manual_guest_settlement: set[str] = set()
+        self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
@@ -4855,9 +4813,8 @@ class AdmissionServer:
             with self.mac_recovery_lock:
                 reader = self.host_targets.get(target)
                 if reader is None:
-                    guest_window = self.guest_evidence_window if is_mac_linux_guest(key.destination) else None
                     reader = HostEvidenceWorker(key, lambda current: self.host_probe(current), self.clock,
-                        self.reading_events, interval, guest_evidence_window=guest_window)
+                        self.reading_events, interval)
                     self.host_targets[target] = reader
                 else:
                     reader.request(key)
@@ -5748,7 +5705,16 @@ done
                     elif evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
                         permitted = placement.EvidenceNeeded("provider evidence predates the retained claim report")
             if is_mac_linux_guest(destination):
-                permitted = self.guest_evidence_window.eligibility(permitted)
+                pair = (request.episode, destination)
+                if isinstance(permitted, placement.EvidenceNeeded):
+                    from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
+
+                    now = self.clock.monotonic()
+                    deadline = self.mac_linux_read_deadlines.setdefault(pair, now + GUEST_REF_TIMEOUT_SECONDS)
+                    if now >= deadline:
+                        permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
+                else:
+                    _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
         return tuple(result), local_holder
 
@@ -5837,6 +5803,9 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
+        for pair in tuple(self.mac_linux_read_deadlines):
+            if pair[0] not in active:
+                del self.mac_linux_read_deadlines[pair]
         for key in set(self.host_readers) - needed:
             reader = self.host_readers.pop(key)
             reader.worker.remove(key)

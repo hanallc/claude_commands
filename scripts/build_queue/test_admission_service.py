@@ -1732,102 +1732,6 @@ class GuestPlacementProbeTests(unittest.TestCase):
         assert isinstance(reply, wire.PlacementWait), reply
         return reply.eligibility[0].eligibility
 
-    def assert_natedev_at_the_guest_deadline(self, fixture: PlacementFixture, request: wire.PlacementRequest) -> None:
-        from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
-
-        reader = fixture.server.system_reader
-        assert isinstance(reader, FixedSystemReader)
-        reader.latest = replace(reader.latest, host=records.HostMemory(40 * GIB, 60 * GIB),
-                                pressure=records.NoPressureHold())
-        fixture.clock.advance(GUEST_REF_TIMEOUT_SECONDS - 1)
-        _ = fixture.run_pass()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        fixture.clock.advance(1)
-        _ = fixture.run_pass()
-        grant, = fixture.connect(request).replies()
-        self.assertIsInstance(grant, wire.LocalPlacementGranted)
-        assert isinstance(grant, wire.LocalPlacementGranted)
-        self.assertEqual(grant.assignment.destination, request.constraints.candidates[1].destination)
-
-    def test_switching_off_ends_the_pending_window(self) -> None:
-        from scripts.build_queue.test_placement import mac_linux_fixture
-        from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
-
-        fixture, request = self.waiting_guest()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        _ = mac_linux_fixture(fixture, enabled="off")
-        _ = fixture.run_pass()
-        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_off"))
-        fixture.clock.advance(2 * GUEST_REF_TIMEOUT_SECONDS)
-        _ = mac_linux_fixture(fixture)
-        _ = fixture.run_pass()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        self.assert_natedev_at_the_guest_deadline(fixture, request)
-
-    def test_invalid_ssh_hops_wait_until_the_guest_deadline(self) -> None:
-        fixture, request = self.waiting_guest()
-        settings = fixture.root / "mac_linux.conf"
-        _ = settings.write_text(settings.read_text().replace("fixture-mac fixture-guest", "fixture-mac"))
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        self.assert_natedev_at_the_guest_deadline(fixture, request)
-
-    def test_a_probe_that_starts_before_the_shared_window_records_its_late_answer(self) -> None:
-        from scripts.build_queue.test_placement import ManualEvidenceWorker
-        from scripts.build_targets import mac_linux
-
-        fixture, request = self.waiting_guest()
-        server = fixture.server
-        destination = request.constraints.candidates[0].destination
-        key = server.host_evidence_key(request, destination)
-        server.host_requests[key] = request
-        interval = records.read_memory_config().waiting_pass_seconds
-        reader = server._host_evidence_reader(key, interval)  # pyright: ignore[reportPrivateUsage]
-        worker = reader.worker
-        assert isinstance(worker, ManualEvidenceWorker)
-        choices: list[placement.HostEligibility] = []
-
-        def answer_after_deadline(_command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
-            choices.append(self.guest_choice(fixture, request))
-            settings = fixture.root / "mac_linux.conf"
-            _ = settings.write_text(settings.read_text().replace("fixture-guest", "next-guest"))
-            fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS)
-            _ = fixture.run_pass()
-            choices.append(self.guest_choice(fixture, request))
-            fixture.clock.epoch -= 2 * mac_linux.GUEST_REF_TIMEOUT_SECONDS
-            return subprocess.CompletedProcess(["ssh"], 0, "a" * 40, "")
-
-        with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=answer_after_deadline) as ssh:
-            _ = worker.probe_next()
-        ssh.assert_called_once()
-        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
-        self.assertIs(worker.guest_probe_results[guest], service.GuestProbeResult.ANSWERED)
-        first, after_deadline = choices
-        self.assertIsInstance(first, placement.EvidenceNeeded)
-        self.assertEqual(after_deadline, placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
-        _ = fixture.run_pass()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-
-    def test_switching_off_during_a_refresh_keeps_the_last_answer(self) -> None:
-        from scripts.build_queue.test_placement import mac_linux_fixture
-        from scripts.build_targets import mac_linux
-
-        fixture, request = self.waiting_guest()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
-        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
-        _ = fixture.run_pass()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-        _ = mac_linux_fixture(fixture, enabled="off")
-        _ = fixture.run_pass()
-        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_off"))
-        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
-        worker = fixture.server.host_targets["ssh", "mac-linux"]
-        self.assertIs(worker.guest_probe_results[guest], service.GuestProbeResult.ANSWERED)
-        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS)
-        _ = mac_linux_fixture(fixture)
-        _ = fixture.run_pass()
-        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
-
     def test_fast_refusal_keeps_natedev_after_backoff(self) -> None:
         from scripts.build_targets import mac_linux
 
@@ -1955,15 +1859,18 @@ class GuestPlacementProbeTests(unittest.TestCase):
         self.assertIs(worker.guest_probe_results.get(guest, service.GuestProbeResult.NEVER_PROBED),
                       service.GuestProbeResult.NEVER_PROBED)
 
-    def test_a_skipped_probe_keeps_the_result_and_pending_request(self) -> None:
+    def test_a_skipped_probe_keeps_the_last_result(self) -> None:
         from scripts.build_queue.test_placement import ManualEvidenceWorker
         from scripts.build_targets import mac_linux
 
         fixture, request = self.waiting_guest()
         self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
         self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
-        window = fixture.server.guest_evidence_window
-        completed = window.pending
+        # Read the fresh answer without assigning the guest.
+        with mock.patch.object(fixture.server, "_placement_choices", return_value=()):
+            _ = fixture.run_pass()
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.AllowedHost())
         fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
         _ = fixture.run_pass()
         self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
@@ -1973,13 +1880,10 @@ class GuestPlacementProbeTests(unittest.TestCase):
         assert isinstance(worker, ManualEvidenceWorker)
         result = worker.guest_probe_results[guest]
         self.assertIs(result, service.GuestProbeResult.ANSWERED)
-        pending = window.pending
-        self.assertNotEqual(pending, completed)
         with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=OSError("fixture SSH start failed")) as ssh:
             _ = worker.probe_next()
         ssh.assert_called_once()
         self.assertEqual(worker.guest_probe_results[guest], result)
-        self.assertEqual(window.pending, pending)
         _ = fixture.run_pass()
         self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
 

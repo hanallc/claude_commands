@@ -688,10 +688,11 @@ The worker keeps the result across switch changes and removal of a policy key.
 An off, blocked, busy, or backoff reading leaves the result as it is.
 Skipped probes, bundle probes, and end-proof probes leave the result as it is.
 When the reading expires, a last result of no answer keeps natedev available.
-The service keeps one pending window for the Mac Linux target and uses its monotonic clock.
-The window starts when placement gives `EvidenceNeeded`, including when the SSH settings are invalid.
-A different placement answer or a completed probe ends the window.
+The service keeps one deadline per waiting episode and Mac Linux destination.
+The service sets the deadline with its monotonic clock when placement gives `EvidenceNeeded`.
 If placement still needs evidence at the guest probe time limit, it can choose natedev.
+A different placement answer clears the deadline.
+The service also clears deadlines for episodes that are no longer active.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
 The Mac allows one claim per repository.
