@@ -108,6 +108,27 @@ The file is `{"version":1,"written":<epoch>,"machines":{"natedev"|"mac"|"aws":{"
 `state` is `read`, `load_unreadable`, `unreachable`, `no_box`, `box_running` or `failed`; `battery` is `{"percent","mains"}`, `"unreadable"` or `"no_battery"`. A probe that reads no battery (`unreachable`, `no_box`, `box_running`, `failed`) also records `"no_battery"`.
 `failed` means the probe could not start: the `mac_test.conf` or `ssh -G` read failed, the cost ledger is unavailable, or a probe raised another exception.
 A failed write prints `buildlog sample: machine facts not saved: <error>` and the sample still exits 0.
+
+### Memory stop notices
+
+The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
+The kernel limit must name `builds.slice` in `oom_memcg`. A child scope or another cgroup does not qualify.
+
+Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
+The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
+The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+
+On a stop, the watch reads `admission/queue.json` for the local queue steps, promises, and recorded peaks.
+The message gives the snapshot time and says whether the reading is before or after the stop.
+The message still goes when the snapshot has no steps or is unavailable.
+The queue lifecycle log records admission times and final peaks. It cannot supply the running steps and their peaks at the stop time.
+
+An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.
+The watch uses the existing sample times for those windows, including on retry. A queue outcome alone sends no notice and gives no cause.
+
+A sample adds one journal command and decodes the records since its cursor. A stop adds a queue snapshot read and a read of the queue history tail.
+The watch reads the sample history tail only when it has queue ends to join. The cursor file is the only new saved state.
 The slowest probe sets the pass time. For the Mac it is at most three times `connect_timeout_s` (`ssh -G`, the name lookup, the connect) plus `probe_timeout_s`: 33 s with today's `mac_test.conf`, under the 60 s timer period.
 
 ### Hourly Rust cache readings

@@ -1,0 +1,229 @@
+"""Check memory stop notices with a private journal and sender."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import override
+import unittest
+from unittest import mock
+
+from scripts.build_queue import admission_records as records, head_stall, queue_snapshot
+from scripts.build_queue.queue_fixture import fixture_reservation
+from scripts.buildlog import cli, machine_facts, machine_watch, sample, store
+from scripts.lint.memory_test_support import admission_policy_fixture, config_environment
+
+
+START = 1_800_000_000
+BOOT = "0123456789abcdef0123456789abcdef"
+EARLY = 'sending SIGKILL to process 123 uid 1000 "rustc": memory low'
+GLOBAL = "oom-kill:constraint=CONSTRAINT_NONE,global_oom,task_memcg=/builds.slice/run.scope,task=cargo,pid=234,uid=1000"
+
+
+class MemoryStopTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.root: Path = Path()
+        self.cursor: Path = Path()
+        self.at: int = START
+        self.journal: list[dict[str, str]] = []
+        self.sent: list[tuple[str, str, str]] = []
+        self.attempts: list[tuple[str, str]] = []
+        self.accepted: set[str] = set()
+        self.refuse: set[str] = set()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cursor = self.root / "memory-stop.cursor"
+        self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / "config"), "USER_ZONE": "UTC"}))
+        _ = self.enterContext(mock.patch.object(store, "root", return_value=self.root))
+        _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(sample, "sample", side_effect=self.take_sample))
+        _ = self.enterContext(mock.patch.object(machine_watch, "watch_once"))
+        _ = self.enterContext(mock.patch.object(head_stall, "watch_once"))
+        _ = self.enterContext(mock.patch.object(machine_facts, "sample_once"))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
+        self.add_journal("old", START - 1, "An earlier journal entry.")
+
+    def run_command(self, command: list[str], *, input: str = "", **_options: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "journalctl":
+            until = next(word.removeprefix("--until=@") for word in command if word.startswith("--until=@"))
+            rows = [row for row in self.journal if int(row["__REALTIME_TIMESTAMP"]) <= float(until) * 1_000_000]
+            if "--lines=1" in command:
+                rows = rows[-1:]
+            else:
+                cursor = next(word.removeprefix("--cursor=") for word in command if word.startswith("--cursor="))
+                index = next(index for index, row in enumerate(rows) if row["__CURSOR"] == cursor)
+                rows = rows[index:]
+            return subprocess.CompletedProcess(command, 0, "".join(json.dumps(row) + "\n" for row in rows), "")
+        self.assertEqual(Path(command[1]).name, "send.py")
+        self.assertIn("--once-per-key", command)
+        recipient = command[command.index("--to") + 1]
+        key = command[command.index("--key") + 1]
+        self.attempts.append((recipient, key))
+        if recipient in self.refuse:
+            return subprocess.CompletedProcess(command, 3, "", "Fixture send failed.")
+        if key in self.accepted:
+            return subprocess.CompletedProcess(command, 0, "SKIPPED: The key was accepted.\n", "")
+        self.accepted.add(key)
+        self.sent.append((recipient, key, input))
+        return subprocess.CompletedProcess(command, 0, "SENT: Fixture delivery.\n", "")
+
+    def add_journal(self, cursor: str, at: int, message: str, *, early: bool = False, kernel: bool = False) -> None:
+        row = {"__CURSOR": cursor, "_BOOT_ID": BOOT, "__REALTIME_TIMESTAMP": str(at * 1_000_000),
+               "MESSAGE": message, "_TRANSPORT": "kernel" if kernel else "stdout"}
+        if early:
+            row["_SYSTEMD_UNIT"] = "earlyoom.service"
+        self.journal.append(row)
+
+    def check_sample(self) -> None:
+        self.assertEqual(cli.main(["sample"]), 0)
+
+    def take_sample(self) -> sample.SampleTaken:
+        store.append_line(store.sample_file("natedev", self.at), {"at": store.utc_iso(self.at)})
+        return sample.SampleTaken(self.at, "natedev")
+
+    def start(self) -> None:
+        _ = self.cursor.write_text("old\n", encoding="utf-8")
+        self.at = START + 60
+
+    def assert_notice(self, detail: str, *, cursor: str = "stop") -> None:
+        self.assertEqual(sorted(recipient for recipient, _, _ in self.sent), ["bob", "builds"])
+        for _, key, message in self.sent:
+            self.assertIn(f"natedev:{BOOT}:{cursor}", key)
+            self.assertIn(detail, message)
+
+    def queue_end(self, at: int, *, step: str = "nextest") -> None:
+        directory = self.root / "admission"
+        directory.mkdir(exist_ok=True)
+        row = {"kind": "ended", "outcome": "killed", "at": at, "ended_at": at,
+               "reservation_id": "reservation-17", "step": step, "folder": "/build/fixture-test", "pid": 77}
+        _ = (directory / "queue_times.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    def queue_reading(self, at: int, *, empty: bool = False) -> None:
+        directory = self.root / "admission"
+        directory.mkdir(exist_ok=True)
+        running = records.RunningStep("id", "worker", "check", "/build/fixture-check", 10 * records.GIB,
+                                      records.MeasuredMemory(records.GIB, observed_peak=4 * records.GIB), pid=55)
+        reservation = fixture_reservation(55, running.promise, step=running.step, folder=running.folder)
+        inputs = records.QueueInputs([], () if empty else (running,), () if empty else (reservation,),
+                                    records.HostMemory(25 * records.GIB, 60 * records.GIB),
+                                    records.NoPressureHold(), records.ReadyToStart(), at)
+        queue_snapshot.write_queue_snapshot(directory, inputs, admission_policy_fixture())
+
+    def test_earlyoom_kill_sends_one_notice_to_each_recipient(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, EARLY, early=True)
+        self.check_sample()
+        self.assert_notice("earlyoom killed rustc (pid 123)")
+        self.assertIn("2027-01-15T08:00:10", self.sent[0][2])
+
+    def test_kernel_global_oom_sends_a_notice(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo (pid 234)")
+
+    def test_a_kill_in_another_cgroup_sends_nothing(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10,
+                         "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/builds.slice/child.scope,task=rustc,pid=123",
+                         kernel=True)
+        self.check_sample()
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_builds_slice_memory_max_kill_sends_a_notice(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10,
+                         "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/builds.slice,task=rustc,pid=123",
+                         kernel=True)
+        self.check_sample()
+        self.assert_notice("builds.slice MemoryMax killed rustc (pid 123)")
+
+    def test_a_queue_status_137_without_a_journal_kill_sends_nothing(self) -> None:
+        self.start()
+        self.queue_end(START + 10)
+        self.add_journal("next", START + 20, "A later journal entry.")
+        self.check_sample()
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "next")
+
+    def test_a_queue_kill_joins_the_journal_notice_in_the_pass_window(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, EARLY, early=True)
+        self.queue_end(START + 11)
+        self.check_sample()
+        self.assert_notice("nextest in fixture-test")
+        self.assertIn("Queue steps that ended as killed in this sample window", self.sent[0][2])
+
+    def test_a_queue_kill_in_an_earlier_sample_window_does_not_join(self) -> None:
+        self.start()
+        self.queue_end(START + 10)
+        self.check_sample()
+        self.at += 60
+        self.add_journal("stop", START + 75, EARLY, early=True)
+        self.check_sample()
+        self.assert_notice("earlyoom killed rustc")
+        self.assertNotIn("fixture-test", self.sent[0][2])
+
+    def test_the_first_pass_skips_old_events(self) -> None:
+        self.add_journal("old-stop", START - 1, EARLY, early=True)
+        self.check_sample()
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "old-stop")
+        self.at += 60
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+
+    def test_a_journal_stop_without_queue_steps_still_sends(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.queue_reading(START + 9, empty=True)
+        self.check_sample()
+        self.assert_notice("No running queue steps.")
+
+    def test_the_step_list_names_a_reading_before_the_stop(self) -> None:
+        self.start()
+        self.queue_reading(START + 9)
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("last reading before the stop")
+        self.assertIn("check in fixture-check (pid 55): promise 10.0 GiB, peak 4.0 GiB", self.sent[0][2])
+
+    def test_the_step_list_names_a_reading_after_the_stop(self) -> None:
+        self.start()
+        self.queue_reading(START + 11)
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("first reading after the stop")
+
+    def test_replaying_the_same_cursor_sends_each_key_once(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.start()
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_failed_send_retries_the_same_key_on_the_next_pass(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.refuse.add("builds")
+        self.check_sample()
+        self.assertEqual(self.cursor.read_text().strip(), "old")
+        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        attempts = set(self.attempts)
+        self.refuse.clear()
+        self.at += 60
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(set(self.attempts), attempts)
+        self.assertEqual(sum(recipient == "builds" for recipient, _ in self.attempts), 2)
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
