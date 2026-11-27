@@ -305,14 +305,14 @@ class ReadingAlertDelivery:
     thread: threading.Thread
 
 
-def send_admission_alert(recipient: str, message: str) -> bool:
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
         result = subprocess.run(command, input=message, text=True, capture_output=True,
                                 timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):

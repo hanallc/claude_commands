@@ -15,7 +15,7 @@
   buildlog ci                       record new GitHub Actions run attempts
   buildlog launches                 collect example build and start times from Claude Code
   buildlog disk                     measure disk usage for the next report
-  buildlog sample                   record memory counters, check for idle Mac test waits, save machine facts
+  buildlog sample                   record memory counters, check machine waits and memory stops, save machine facts
   buildlog snapshot                 record slice and zram counters now
   buildlog memory START END         report memory between offset-bearing instants
   buildlog usage-hours [YYYY-MM-DD]  measured memory, CPU, disk and free pool tokens over 24 h
@@ -439,6 +439,12 @@ def main(argv: list[str]) -> int:
                 _ = machine_facts.sample_once(machine_facts.state_path(), taken.at)
             except OSError as error:
                 print(f"buildlog sample: machine facts not saved: {error}", file=sys.stderr)
+            from scripts.buildlog import memory_stop
+
+            try:
+                memory_stop.watch_once(taken.host, taken.at)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"buildlog sample: memory stop check failed: {error}", file=sys.stderr)
         return 0
     if command == "snapshot":
         from scripts.buildlog import memory
