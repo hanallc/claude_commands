@@ -555,6 +555,10 @@ The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The machine watch ignores keys for machines outside its target list.
+The Mac outage count includes waits for `mac-linux` when its first `ssh.hops` alias matches the Mac `host`.
+Only native Mac waits enter the idle repair list.
+A fresh unreachable reading for the Mac suppresses guest notices when the aliases match.
+With no fresh Mac reading, the guest uses its own check.
 
 `unreachable_wait_seconds` is one value for every machine that the queue sends a run to.
 A run on a machine that does not answer for this many seconds ends as failed with the reason `unreachable`.

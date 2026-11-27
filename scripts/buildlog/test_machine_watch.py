@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, final, override
@@ -134,10 +135,11 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.write_alert(now, state, cause, waiting)
         self.watch("mac", now)
 
-    def step(self, name: str, state: step_record.StepState, targets_: tuple[str, ...], selected: str = "") -> None:
+    def step(self, name: str, state: step_record.StepState, targets_: tuple[str, ...], selected: str = "",
+             *, mac_targets: tuple[str, ...] = (), updated: str = "2026-11-23T00:00:00Z") -> None:
         step_record.write(step_record.StepRecord(
             name, os.getpid(), step_record.process_start(os.getpid()), self.root / "repo", "test",
-            step_record.NamedPackage("sample"), step_record.AnyTarget(targets_), state, "2026-11-23T00:00:00Z",
+            step_record.NamedPackage("sample"), step_record.AnyTarget(targets_, mac_targets), state, updated,
             selected_target=selected))
 
     def unusable_pass(self, name: str, now: float) -> None:
@@ -184,6 +186,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
             with self.subTest(machine=name):
                 notice = self.notice(name)
                 self.commands.clear()
+                if name == "mac-linux":
+                    self.write_alert(START, "idle", "free", 0)
                 self.make_unusable(name)
                 for now in (START, START + notice - 1):
                     self.unusable_pass(name, now)
@@ -225,6 +229,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(machine_watch.read_notice(self.paths.state / "mac.json"),
                          {"since": START, "sent": False, "kind": machine_watch.NoticeKind.PUSH})
 
+        self.write_alert(START, "idle", "free", 0)
         self.make_unusable("mac-linux")
         self.watch("mac-linux", START)
         self.watch("mac-linux", START + self.notice("mac-linux"))
@@ -257,6 +262,102 @@ class MachineWatchTests(NotificationGuardedTestCase):
         with self.assertRaisesRegex(conf.Unusable, r"notices\.mac='invalid': expected (on or off|one of on, off)"):
             self.mac_pass(START + self.notice("mac"))
         self.assertEqual(self.commands, [])
+
+    def mac_guest_notice_counts(self, mac_answers: bool, guest_answers: bool, mac_push_off: bool,
+                                mac_off: bool, waits: str) -> tuple[int, int, int, int]:
+        config = self.root / "config" / "build_targets.conf"
+        notices = "off" if mac_push_off else "on"
+        enabled = "off" if mac_off else "on"
+        _ = write_config_fixture(config, f"notices.mac={notices}\nenabled.mac={enabled}\n")
+        target_state = self.paths.mac.mac_state / "unreachable_until"
+        target_state.unlink(missing_ok=True)
+        if not mac_answers:
+            _ = target_state.write_text(str(START + 2 * HOUR))
+        self.ssh_state = targets.Free() if guest_answers else targets.Unreachable("failed probe")
+        self.commands.clear()
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            root = Path(folder)
+            paths = machine_watch.WatchPaths(root / "watch", replace(self.paths.mac, state=root / "mac-idle"))
+            with (mock.patch.dict(os.environ, {"VERIFY_STEPS_DIR": str(root / "steps")}),
+                  mock.patch.object(mac_idle, "notify_outage", return_value=True) as outage,
+                  mock.patch.object(mac_idle, "notify_showrunner", return_value=True),
+                  mock.patch.object(mac_idle, "processes", return_value={}),
+                  mock.patch.object(mac_idle, "admission_waiters", return_value=mac_idle.AdmissionWaiters([]))):
+                updated = datetime.fromtimestamp(START - HOUR, timezone.utc).isoformat()
+                if waits in ("mac", "both"):
+                    self.step("mac", step_record.StepState.WAITING_MAC, ("mac",), mac_targets=("mac",), updated=updated)
+                if waits in ("guest", "both"):
+                    self.step("guest", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux", updated=updated)
+                settings = conf.read(config)
+                mac, guest = self.target("mac"), self.target("mac-linux")
+                for now in (START, START + max(self.notice("mac"), self.notice("mac-linux"))):
+                    mac_idle.watch_once(paths.mac, now)
+                    machine_watch.watch_machine(mac, paths, now, settings)
+                    machine_watch.watch_machine(guest, paths, now, settings)
+                if not mac_answers:
+                    saved = mac_idle.read_record(paths.mac.state / "alert.json")
+                    self.assertEqual(saved["waiting"], 2 if waits == "both" else 1)
+
+        keys = [self.option("--key", index) for index in range(len(self.commands))]
+        mac_pushes = keys.count(f"mac-idle-{int(START)}")
+        mac_messages = keys.count(f"machine-watch-mac-{int(START)}") + outage.call_count
+        guest_deliveries = keys.count(f"machine-watch-mac-linux-{int(START)}")
+        guest_pushes = sum(key == f"machine-watch-mac-linux-{int(START)}" and "--text-id" in command
+                           for key, command in zip(keys, self.commands, strict=True))
+        self.assertEqual(len(keys), mac_pushes + mac_messages - outage.call_count + guest_deliveries)
+        return mac_pushes, mac_messages, guest_pushes, guest_deliveries - guest_pushes
+
+    def test_mac_and_guest_notices_follow_the_mac_reading(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "mac_test.conf", "host=fixture-mac\n")
+        _ = write_config_fixture(config / "mac_linux.conf", "ssh.hops=fixture-mac fixture-guest\nenabled=on\n")
+        # Each row gives Mac push, Mac messages, guest push, and guest messages.
+        for mac_answers, guest_answers, mac_push_off, counts in (
+            (True, True, False, ((0, 3, 0, 0), (0, 0, 0, 2), (0, 3, 0, 2))),
+            (True, True, True,  ((0, 3, 0, 0), (0, 0, 0, 2), (0, 3, 0, 2))),
+            (True, False, False, ((0, 3, 1, 0), (0, 0, 1, 0), (0, 3, 1, 0))),
+            (True, False, True,  ((0, 3, 1, 0), (0, 0, 1, 0), (0, 3, 1, 0))),
+            (False, False, False, ((1, 1, 0, 0), (1, 0, 0, 0), (1, 1, 0, 0))),
+            (False, False, True,  ((0, 1, 0, 0), (0, 0, 0, 0), (0, 1, 0, 0))),
+            (False, True, False, ((1, 1, 0, 0), (1, 0, 0, 0), (1, 1, 0, 0))),
+            (False, True, True,  ((0, 1, 0, 0), (0, 0, 0, 0), (0, 1, 0, 0))),
+        ):
+            for waits, expected in zip(("mac", "guest", "both"), counts, strict=True):
+                with self.subTest(mac_answers=mac_answers, guest_answers=guest_answers,
+                                  mac_push_off=mac_push_off, waits=waits):
+                    self.assertEqual(self.mac_guest_notice_counts(
+                        mac_answers, guest_answers, mac_push_off, False, waits), expected)
+                    if mac_push_off:
+                        mac_push, mac_messages, guest_push, guest_messages = expected
+                        if mac_answers and waits != "guest":
+                            mac_messages -= 2
+                        self.assertEqual(self.mac_guest_notice_counts(
+                            mac_answers, guest_answers, False, True, waits),
+                            (mac_push, mac_messages, guest_push, guest_messages))
+
+    def test_a_stale_mac_reading_leaves_the_guest_check_enabled(self) -> None:
+        stale = START - mac_idle_alert.read_idle_config().stale_seconds - 1
+        self.write_alert(stale, "unreachable", "", 0)
+        self.make_unusable("mac-linux")
+        self.watch("mac-linux", START)
+        self.watch("mac-linux", START + self.notice("mac-linux"))
+        self.assertEqual(self.receivers(), ["nate"])
+        self.assertEqual(self.option("--text-id"), machine_watch.UNREACHABLE_TEXT)
+
+    def test_a_guest_with_a_different_first_hop_keeps_its_own_notice(self) -> None:
+        _ = write_config_fixture(self.root / "config/mac_linux.conf", "ssh.hops=other-mac fixture-guest\n")
+        self.make_unusable("mac-linux")
+        for now in (START, START + self.notice("mac-linux")):
+            self.write_alert(now, "unreachable", "", 0)
+            self.watch("mac-linux", now)
+        self.assertEqual(self.receivers(), ["nate"])
+        self.assertEqual(self.option("--text-id"), machine_watch.UNREACHABLE_TEXT)
+
+    def test_a_guest_wait_stays_out_of_mac_idle_repairs(self) -> None:
+        self.step("guest", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux")
+        self.assertEqual(mac_idle.waiting_calls(self.paths.mac, {}), ())
+        mac_idle.watch_once(self.paths.mac, START)
+        self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 0)
 
     def test_steps_that_wait_on_an_idle_machine_message_bob_and_builds_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""

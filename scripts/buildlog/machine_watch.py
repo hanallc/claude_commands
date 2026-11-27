@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -317,6 +318,12 @@ def read_machine(target: Target, transport: ExecutionTransport | LocalMachine, p
 
     if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
         return mac_reading(paths, now)
+    if target.name == "mac-linux":
+        with suppress(mac_idle_alert.MacIdleConfigError):
+            saved = fresh_alert(paths, now)
+            if (not isinstance(saved, NoFreshAlert) and saved["state"] == "unreachable"
+                    and mac_idle.mac_linux_uses_mac()):
+                return NO_OUTAGE
     broken = unusable(target, transport)
     if isinstance(broken, Outage):
         return broken

@@ -448,6 +448,21 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
     return tuple(ready)
 
 
+def mac_linux_uses_mac() -> bool:
+    """Check whether the guest's first SSH hop is the Mac host."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    try:
+        mac = target_config.configured_ssh_target("mac")
+        guest = target_config.configured_ssh_target("mac-linux")
+        host = conf.read(mac.settings).text("host")
+        hops = conf.read(guest.settings).value("ssh.hops", str.split, recover_invalid=False)
+    except conf.Unusable:
+        return False
+    return hops[:1] == [host]
+
+
 def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
     from scripts.mac_test import mac_test
@@ -492,6 +507,11 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                 saved["state"], saved["detail"] = "unreadable", reading.reason
             elif isinstance(reading, MacUnreachable):
                 saved["state"], saved["until"] = "unreachable", reading.until
+                if has_steps and mac_linux_uses_mac():
+                    guest_waits = {record.call_id for record in step_record.live_records()
+                                   if record.state is step_record.StepState.WAITING_SSH
+                                   and record.selected_target == "mac-linux"}
+                    saved["waiting"] += len(guest_waits.difference(call.call_id for call in calls))
                 write_record(idle_file, {"since": since})
             else:
                 saved["state"] = "idle"
