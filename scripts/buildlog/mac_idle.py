@@ -434,8 +434,10 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
     starts: dict[str, str] = {}
     ready: list[VerifyCall] = []
     for call in calls:
-        target = "mac-linux" if call.wait_state is step_record.StepState.WAITING_SSH else "mac"
-        identity = json.dumps([call.call_id, call.start, target])
+        identity_fields = [call.call_id, call.start]
+        if call.wait_state is step_record.StepState.WAITING_SSH:
+            identity_fields.append("mac-linux")
+        identity = json.dumps(identity_fields)
         starts[identity] = str(previous.get(identity, call.updated))
         try:
             started = datetime.fromisoformat(starts[identity].replace("Z", "+00:00")).timestamp()

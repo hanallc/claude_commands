@@ -76,7 +76,7 @@ class MacIdleTests(NotificationGuardedTestCase):
         }))
         _ = write_config_fixture(self.root / "mac_test.conf",
                                  "offload=on\nalert_seconds=180\nstale_seconds=300\n")
-        _ = write_config_fixture(self.root / "build_targets.conf", "notices.mac=on\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "notices.mac=on\nnotices.mac-linux=on\n")
         self.paths.proc.mkdir()
         self.paths.mac_state.mkdir()
         self.paths.admission.mkdir(parents=True)
@@ -200,6 +200,24 @@ class MacIdleTests(NotificationGuardedTestCase):
             mac_idle.watch_once(self.paths, now)
         outage.assert_called_once()
         self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["waiting"], 1)
+
+    def test_a_saved_native_wait_start_keeps_its_notice_time_after_upgrade(self) -> None:
+        self.unreachable()
+        started = self.call.updated
+        deadline = 1000 + mac_idle_alert.read_idle_config().alert_seconds
+        updated = datetime.fromtimestamp(deadline - 10, timezone.utc).isoformat()
+        self.step(state=step_record.StepState.WAITING_MAC, updated=updated)
+        path = self.paths.state / "wait_starts.json"
+        saved = {json.dumps([self.call.call_id, self.call.start]): started}
+        mac_idle.write_record(path, saved)
+
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as outage:
+            mac_idle.watch_once(self.paths, deadline - 1)
+            outage.assert_not_called()
+            mac_idle.watch_once(self.paths, deadline)
+            outage.assert_called_once()
+
+        self.assertEqual(mac_idle.read_record(path), saved)
 
     def test_call_that_leaves_the_waiting_set_starts_a_new_wait(self) -> None:
         state = step_record.state_path(self.call.call_id)

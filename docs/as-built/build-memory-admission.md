@@ -552,6 +552,8 @@ The Builds page continues to use the saved alert.
 The saved Mac outage count includes `waiting_ssh` steps selected for `mac-linux` past the Mac wait limit.
 The watch uses the guest launcher's `ssh.hops` check. The first alias must match the Mac `host`.
 Guest and native Mac waits use separate start times.
+The native Mac wait keeps its saved key `[call_id, start]` across the upgrade.
+The guest wait adds `mac-linux` to the key.
 Only native Mac waits enter the idle repair list.
 A fresh unreachable reading for the Mac suppresses both guest notice types when the aliases match.
 If the aliases do not match or the Mac reading is stale or absent, the guest uses its own check.
