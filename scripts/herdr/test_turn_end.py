@@ -32,7 +32,7 @@ from scripts.agents import detached_run_process, detached_runs, restart, shutdow
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
-from scripts.herdr.test_worker_panes import prepare_recorder_history
+from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
 from scripts.message import send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -220,6 +220,98 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(worker_panes.worker_pass(row, run)["status"], "canceled")
         self.assertEqual(self.case.command(*assign_next), (0, "submitted\n", ""))
         self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
+
+    def begin_assignment_with_status(self, launcher: list[str]) -> tuple[staff.StaffRow, Path, str]:
+        run = self.case.run_dir
+        row = self.case.fixture.worker("impl")
+        status = run / "phases/8/impl_status"
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(run, slot="impl", phase="8", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=launcher,
+                prompt=self.case.prompt, kind="assign", lens="")
+        self.assertEqual(status.read_text(), "running\n")
+        return row, status, instance
+
+    def cancel_in_recorder(self) -> None:
+        run = self.case.run_dir
+        self.assertTrue(pass_recorder.close_slot_pass(run, pass_recorder.read_state(run), "impl", "canceled",
+                                                     pass_recorder.now_epoch()))
+
+    def restart_phase(self) -> None:
+        for args in (("finish-phase", "--status", "stopped"), ("start-phase", "--phase-title", "Workers")):
+            with (patch.object(sys, "argv", ["progress_history.py", *args, "--phase-id", "8",
+                                            "--session-dir", str(self.case.run_dir)]), redirect_stdout(io.StringIO())):
+                progress_history.main()
+        self.assertEqual(pass_recorder.pass_slots(worker_panes.run_state(self.case.run_dir)), {})
+
+    def reassign_with_status(self, status: Path) -> tuple[int, str, str]:
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            return self.case.command("assign", "impl", str(self.case.prompt), "--name", "impl", "--slot", "impl",
+                                     "--phase", "8", "--kind", "assign", "--session-dir", str(self.case.run_dir),
+                                     "--launcher-command", '["assign.sh"]')
+
+    def test_canceled_assignment_can_reassign_after_phase_replacement(self) -> None:
+        row, status, canceled = self.begin_assignment_with_status(["assign.sh"])
+        self.cancel_in_recorder()
+        self.restart_phase()
+        self.assertEqual(status.read_text(), "running\n")
+        self.assertEqual(self.reassign_with_status(status), (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"], canceled)
+
+    def test_canceled_assignment_cannot_reassign_while_detached_work_is_live(self) -> None:
+        row, status, _ = self.begin_assignment_with_status(["assign.sh"])
+        with live_detached_run(self.case.run_dir, row):
+            self.cancel_in_recorder()
+            self.restart_phase()
+            code, output, errors = self.reassign_with_status(status)
+            self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+            self.assertIn("a detached run is live", errors)
+        self.assertEqual(self.reassign_with_status(status), (0, "submitted\n", ""))
+
+    def test_phase_interruption_keeps_the_interrupted_status_owner(self) -> None:
+        row, status, instance = self.begin_assignment_with_status(["assign.sh"])
+        started_at = pass_recorder.number(worker_panes.worker_pass(row, self.case.run_dir)["started_at"])
+        before = status.stat().st_mtime_ns
+        self.restart_phase()
+        code, output, errors = self.reassign_with_status(status)
+        self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+        self.assertIn("the assignment status is running", errors)
+        self.assertEqual((status.read_text(), status.stat().st_mtime_ns), ("running\n", before))
+        state = worker_panes.run_state(self.case.run_dir)
+        self.assertEqual(pass_recorder.assignment_status_owners(state),
+                         {status: pass_recorder.AssignmentStatusOwner(row.id, instance, started_at, "interrupted")})
+
+    def test_assignment_recovers_a_missing_canceled_owner_from_legacy_history(self) -> None:
+        run = self.case.run_dir
+        history_root = self.case.fixture.root / "history"
+        history = prepare_recorder_history(history_root / "runs" / f"{run.name}.jsonl")
+        state_path = run / unit_runs.STATE_FILE
+        state = worker_panes.run_state(run)
+        state.update(run_id=run.name, history_file=str(history))
+        atomic_file.write_text_atomic(state_path, json.dumps(state))
+        launcher = ["bash", str(Path(assign.__file__).with_suffix(".sh")), "--role", "implement", "--to", "impl",
+                    "--phase", "8", "--session-dir", str(run), "--prompt", str(self.case.prompt)]
+        row, status, instance = self.begin_assignment_with_status(launcher)
+        progress_history.save_dispatch_delivery(run, instance, pass_recorder.DispatchDelivery(
+            "", "", str(status.with_name("impl_reply.txt"))))
+        self.cancel_in_recorder()
+        self.restart_phase()
+        state = worker_panes.run_state(run)
+        _ = state.pop("assignment_status_owners", None)
+        atomic_file.write_text_atomic(state_path, json.dumps(state))
+        self.assertEqual(pass_recorder.retained_passes(state), {})
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history_root)}):
+            check = replace(worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, run),
+                            status_file=str(status))
+            with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                before = state_path.read_bytes(), status.read_bytes(), status.stat().st_mtime_ns
+                self.assertIsInstance(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
+                                      worker_panes.CloseAllowed)
+                self.assertEqual((state_path.read_bytes(), status.read_bytes(), status.stat().st_mtime_ns), before)
+                os.utime(status, ns=(before[2], before[2] + 60_000_000_000))
+                self.assertEqual(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
+                                 worker_panes.DispatchHoldsWorker("the assignment status is running"))
 
     def test_result_for_a_canceled_parked_pass_does_not_restore_the_worker(self) -> None:
         row, path, record = self.parked_worker_with_run()

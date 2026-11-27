@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from importlib import import_module
@@ -1321,8 +1321,63 @@ def retained_passes(state: dict[str, object]) -> dict[str, dict[str, object]]:
             if (passed := object_dict(value)) is not None}
 
 
-def retain_replaced_pass(state: dict[str, object], passed: dict[str, object]) -> None:
-    """Keep the pass available until its completion actions finish."""
+@dataclass(frozen=True)
+class AssignmentStatusOwner:
+    """Identify the pass that last owned an assignment status path."""
+
+    worker_id: staff.StaffId
+    instance_id: str
+    started_at: float
+    status: str
+
+
+def assignment_status_owners(state: dict[str, object]) -> dict[Path, AssignmentStatusOwner]:
+    owners: dict[Path, AssignmentStatusOwner] = {}
+    for path, value in (object_dict(state.get("assignment_status_owners")) or {}).items():
+        fields = object_dict(value) or {}
+        worker = string(fields.get("worker_id"))
+        instance = string(fields.get("instance_id"))
+        started = number(fields.get("started_at"), float("nan"))
+        if path and worker and instance and 0 <= started < float("inf"):
+            owners[Path(path)] = AssignmentStatusOwner(staff.StaffId(worker), instance, started, string(fields.get("status")))
+    return owners
+
+
+def _retain_assignment_status_owner(state: dict[str, object], passed: dict[str, object],
+                                    read_status: Callable[[Path], str]) -> None:
+    saved = assignment_status_file(passed)
+    worker = string(passed.get("worker_id"))
+    instance = string(passed.get("instance_id"))
+    started = number(passed.get("started_at"), float("nan"))
+    if not saved or not worker or not instance or not 0 <= started < float("inf"):
+        return
+    path = Path(saved)
+    owners = assignment_status_owners(state)
+    previous = owners.get(path)
+    if previous is not None and previous.started_at > started:
+        return
+    status = string(passed.get("status"))
+    try:
+        running = read_status(path).strip() == "running"
+    except FileNotFoundError:
+        running = False
+    except (OSError, ValueError):
+        running, status = True, "unknown"
+    if running:
+        if previous is not None and previous.started_at == started and previous.instance_id != instance:
+            status = "unknown"
+        owners[path] = AssignmentStatusOwner(staff.StaffId(worker), instance, started, status)
+    elif previous is not None:
+        del owners[path]
+    else:
+        return
+    state["assignment_status_owners"] = {str(path): asdict(owner) for path, owner in owners.items()}
+
+
+def retain_replaced_pass(state: dict[str, object], passed: dict[str, object], *,
+                         read_status: Callable[[Path], str] = Path.read_text) -> None:
+    """Keep pending completion work and unresolved assignment status ownership."""
+    _retain_assignment_status_owner(state, passed, read_status)
     instance = string(passed.get("instance_id"))
     completion = hook_completion(passed)
     if isinstance(completion, HookCompletion):

@@ -2419,7 +2419,9 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
         return state
     statuses = {Path(status_file)} if status_file and not isinstance(retry, RetryingAssignment) else set[Path]()
     latest_status_pass: dict[Path, tuple[float, bool]] = {}
-    for directory in detached.launcher_runs.by_worker[row.id]:
+    open_peer_statuses: set[Path] = set()
+    directories = detached.launcher_runs.by_worker[row.id]
+    for directory in directories:
         fields = read(directory)
         current_passes = _pass_records(fields)
         for passed in current_passes:
@@ -2433,16 +2435,36 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
             if saved := pass_recorder.assignment_status_file(passed):
                 statuses.add(Path(saved))
         for passed in (*current_passes, *pass_recorder.retained_passes(fields).values()):
-            if passed.get("worker_id") == row.id and (saved := pass_recorder.assignment_status_file(passed)):
+            if saved := pass_recorder.assignment_status_file(passed):
                 path = Path(saved)
                 started = pass_recorder.number(passed.get("started_at"), float("-inf"))
-                blocks_assignment = passed.get("status") != "canceled"
+                own = passed.get("worker_id") == row.id
+                if not own and passed.get("status") in ("active", "refused"):
+                    open_peer_statuses.add(path)
+                blocks_assignment = not own or passed.get("status") != "canceled"
                 latest_status_pass[path] = max(latest_status_pass.get(path, (float("-inf"), False)),
                                                (started, blocks_assignment))
+        for path, owner in pass_recorder.assignment_status_owners(fields).items():
+            blocks_assignment = owner.worker_id != row.id or owner.status != "canceled"
+            latest_status_pass[path] = max(latest_status_pass.get(path, (float("-inf"), False)),
+                                           (owner.started_at, blocks_assignment))
     for status in statuses:
         _, blocks_assignment = latest_status_pass.get(status, (0, True))
         try:
-            if status.read_text(encoding="utf-8").strip() == "running" and blocks_assignment:
+            with status.open(encoding="utf-8") as handle:
+                if handle.read().strip() != "running":
+                    continue
+                if status not in open_peer_statuses and not blocks_assignment:
+                    continue
+                if (status not in latest_status_pass and status == Path(status_file)
+                        and isinstance(lock, worker_panes.WorkerLockHold)):
+                    saved = os.fstat(handle.fileno())
+                    if (stat.S_ISREG(saved.st_mode) and saved.st_nlink == 1 and status.resolve() == status
+                            and any(progress_history.canceled_assignment_status_in_history(
+                                directory, read(directory), row, status, saved.st_mtime) for directory in directories)):
+                        current = status.stat(follow_symlinks=False)
+                        if os.path.samestat(saved, current) and saved.st_mtime_ns == current.st_mtime_ns:
+                            continue
                 return worker_panes.DispatchHoldsWorker("the assignment status is running")
         except FileNotFoundError:
             continue
