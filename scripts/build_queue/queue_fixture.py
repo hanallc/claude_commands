@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.build_queue import admission_records
-from scripts.lib import test_phase
+from scripts.lib import atomic_file, test_phase
 
 from contextlib import ExitStack
 from datetime import UTC, datetime
@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.buildlog import store
 from scripts.lint import memory_admit as gate
-from scripts.lint.memory_test_support import admission_policy_fixture, fake_memory_readings, write_config_fixture
+from scripts.lint.memory_test_support import (
+    ADMISSION_CONFIG_FIXTURE, admission_policy_fixture, fake_memory_readings, fixture_config_lines,
+)
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, NotServiceSlice, LiveBuildRun
 
 if TYPE_CHECKING:
@@ -66,8 +68,8 @@ STEPS = (
 
 def write_memory_config(path: Path, **changes: str | None) -> None:
     """Write one complete, private memory configuration for admission consumers."""
-    _ = write_config_fixture(path, template="build_admission")
-    lines = [line for line in path.read_text().splitlines()
+    existing = path.read_text() if path.exists() else ""
+    lines = [line for line in fixture_config_lines(ADMISSION_CONFIG_FIXTURE, existing, "")
              if not line.startswith("peak_hold_seconds.")
              and (not line.startswith("program_first_peak_gib.")
                   or line.startswith("program_first_peak_gib.cargo="))]
@@ -82,7 +84,7 @@ def write_memory_config(path: Path, **changes: str | None) -> None:
         elif value is not None:
             form = "whole: 1.." if key.startswith("peak_hold_seconds.") else "range: 5e-324..1.6742321987285425e299"
             lines.extend((f"# {form}", f"{key}={value}"))
-    _ = path.write_text("\n".join(lines) + "\n")
+    atomic_file.write_text_atomic(path, "\n".join(lines) + "\n")
 
 
 HEAD_NOW = datetime(2026, 10, 30, 11, 0, tzinfo=UTC).timestamp()

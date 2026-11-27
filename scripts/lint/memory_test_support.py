@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import conf, conf_reads
+from scripts.lib import atomic_file, conf, conf_reads
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
 if TYPE_CHECKING:
@@ -377,9 +377,9 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     """Write the merged configuration to the private fixture path."""
     source = _template(f"{template}.conf" if template else path.name)
     existing = path.read_text() if path.exists() else ""
-    lines = fixture_config_lines(source, existing, overrides)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = "\n".join(fixture_config_lines(source, existing, overrides)) + "\n"
+    atomic_file.write_text_atomic(path, text)
+    return len(text)
 
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
