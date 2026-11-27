@@ -5024,6 +5024,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
         for revision in ("", *OLDER_CLIENTS, "429f57a6c"):
             with self.subTest(client=revision or "current"), PlacementFixture() as fixture:
                 first = placement_request(fixture)
+                _ = (fixture.proc.path / str(first.owner.pid) / "environ").write_text(
+                    "CLAUDE_SESSION_NAME=fixture-client\0")
                 if revision:
                     # The first request comes from an older client, in the shape that client writes.
                     with pinned_snapshot_reader(revision):

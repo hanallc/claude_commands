@@ -267,6 +267,7 @@ class ClientTests(unittest.TestCase):
                 ("cargo", "check"), str(fixture.root), "sample", NoOwningSession(),
                 (placement.PlacementCandidate(destination),))
             request = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
+                identity=local.identity,
                 local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                     local.test_width, local.fresh_test))
             with fixture.serving(), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
