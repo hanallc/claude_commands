@@ -223,24 +223,9 @@ class TurnEndTests(unittest.TestCase):
 
     def test_agents_stop_releases_running_status_for_a_closed_workers_completed_pass(self) -> None:
         run = self.case.run_dir
-        status = run / "impl_status"
+        row, status, instance = self.closed_assignment_with_running_status(completed=True)
         options = ("--name", "impl", "--slot", "impl", "--phase", "8", "--kind", "assign",
                    "--session-dir", str(run), "--launcher-command", '["assign.sh"]')
-        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
-            self.assertEqual(self.case.command("assign", "impl", str(self.case.prompt), *options), (0, "submitted\n", ""))
-        pane, _ = self.case.agent.submitted[-1]
-        row = self.case.agent.row(pane)
-        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
-        self.case.agent.complete(pane)
-        self.assertEqual(self.case.finish(), turn_end.TurnOutcome.DONE)
-        self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
-        if pane in self.case.fixture.world.locations:
-            self.case.fixture.world.remove_pane(pane)
-        self.assertIsInstance(worker_panes.observe_worker(self.case.fixture.parent.id, row, staff.snapshot()),
-                              worker_panes.ClosedWorker)
-        self.assertIsInstance(progress_history.active_dispatch(row.id, run), progress_history.NoActiveDispatch)
-        atomic_file.write_text_atomic(status, "running\n")
-
         following = run / "next-prompt.md"
         atomic_file.write_text_atomic(following, "Start the next assignment.\n")
         assign_next = ("assign", "impl", str(following), *options)
@@ -256,6 +241,66 @@ class TurnEndTests(unittest.TestCase):
         self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
         self.assertEqual(self.case.command(*assign_next), (0, "submitted\n", ""))
         self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
+
+    def closed_assignment_with_running_status(self, *, completed: bool) -> tuple[staff.StaffRow, Path, str]:
+        run = self.case.run_dir
+        status = run / "impl_status"
+        options = ("--name", "impl", "--slot", "impl", "--phase", "8", "--kind", "assign",
+                   "--session-dir", str(run), "--launcher-command", '["assign.sh"]')
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            self.assertEqual(self.case.command("assign", "impl", str(self.case.prompt), *options), (0, "submitted\n", ""))
+        pane, _ = self.case.agent.submitted[-1]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+        if completed:
+            self.case.agent.complete(pane)
+            self.assertEqual(self.case.finish(), turn_end.TurnOutcome.DONE)
+            self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
+        if pane in self.case.fixture.world.locations:
+            self.case.fixture.world.remove_pane(pane)
+        self.assertIsInstance(worker_panes.observe_worker(self.case.fixture.parent.id, row, staff.snapshot()),
+                              worker_panes.ClosedWorker)
+        expected = progress_history.NoActiveDispatch if completed else progress_history.ActiveDispatch
+        self.assertIsInstance(progress_history.active_dispatch(row.id, run), expected)
+        atomic_file.write_text_atomic(status, "running\n")
+        return row, status, instance
+
+    def test_agents_stop_keeps_status_for_detached_work_in_a_run_without_the_pass(self) -> None:
+        row, status, _ = self.closed_assignment_with_running_status(completed=True)
+        sibling = self.sibling_run()
+        self.assertFalse(worker_panes.worker_pass(row, sibling))
+        with (patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(sibling.parent)}), live_detached_run(sibling, row)):
+            output = self.stop_closed_worker(row)
+            self.assertEqual(status.read_text(), "running\n")
+            self.assertEqual(output, f"{row.current_session}: unchanged\n")
+
+    def test_agents_stop_keeps_status_for_another_assignment_in_a_different_run(self) -> None:
+        row, status, _ = self.closed_assignment_with_running_status(completed=True)
+        sibling = self.sibling_run()
+        other = self.case.fixture.worker("impl2")
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(sibling, slot="impl", phase="8", role="impl",
+                worker_name=other.name, worker_id=other.id, launcher_command=["assign.sh"],
+                prompt=self.case.prompt, kind="assign", lens="")
+        self.assertEqual(pass_recorder.assignment_status_file(worker_panes.worker_pass(other, sibling)), str(status))
+        with patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(sibling.parent)}):
+            for other_status in ("active", "completed"):
+                with self.subTest(other_status=other_status):
+                    if other_status == "completed":
+                        progress_history.complete_dispatch(sibling, "impl", instance)
+                    output = self.stop_closed_worker(row)
+                    self.assertEqual(status.read_text(), "running\n")
+                    self.assertEqual(output, f"{row.current_session}: unchanged\n")
+                    other_pass = worker_panes.worker_pass(other, sibling)
+                    self.assertEqual((other_pass["instance_id"], other_pass["status"]), (instance, other_status))
+
+    def test_agents_stop_cancels_a_pass_without_changing_its_live_detached_status(self) -> None:
+        run = self.case.run_dir
+        row, status, _ = self.closed_assignment_with_running_status(completed=False)
+        with live_detached_run(run, row):
+            self.assertEqual(self.stop_closed_worker(row), f"{row.name}: ended 1 open pass as canceled\n")
+            self.assertEqual(status.read_text(), "running\n")
+            self.assertEqual(worker_panes.worker_pass(row, run)["status"], "canceled")
 
     def test_result_for_a_canceled_parked_pass_does_not_restore_the_worker(self) -> None:
         row, path, record = self.parked_worker_with_run()
@@ -283,12 +328,16 @@ class TurnEndTests(unittest.TestCase):
         row = self.case.fixture.worker("closed")
         self.assertEqual(self.stop_closed_worker(row), f"{row.current_session}: unchanged\n")
 
-    def begin_newer_pass(self, row: staff.StaffRow) -> tuple[Path, str]:
+    def sibling_run(self) -> Path:
         older = self.case.run_dir
         newer = older.with_name("newer-run")
         state = worker_panes.run_state(older)
         state.update({"pass": {}, "events": [], "history_file": str(newer / "history.jsonl")})
         atomic_file.write_text_atomic(newer / unit_runs.STATE_FILE, json.dumps(state))
+        return newer
+
+    def begin_newer_pass(self, row: staff.StaffRow) -> tuple[Path, str]:
+        newer = self.sibling_run()
         _ = staff.set_run(self.case.fixture.parent.id, staff.OpenRun(newer))
         instance = progress_history.begin_dispatch(newer, slot=row.name, phase="8", role="impl",
             worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"],

@@ -234,7 +234,18 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                 return _result_code(stop_resume.StopUnproved(stopped.session_id, observed.reason))
             if isinstance(observed, herdr.LiveConversation):
                 return _result_code(stop_resume.StopFailed(stopped.session_id, "the worker resumed before pass cancellation"))
-            ended = (sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(runs, current.id))
+            directories = worker_panes.worker_run_directories(record, scanned=scanned)
+            known_runs = {run.resolve() for run in runs}
+            known_runs.update(Path(run).resolve() for folders in scanned.values() for run in folders)
+            known_runs.update(run.resolve() for folders in directories.by_worker.values() for run in folders)
+            known_runs.update(member.run.path.resolve() for member in record.rows if isinstance(member.run, staff.OpenRun))
+            status_runs = tuple(sorted(known_runs))
+            detached_directories = unit_runs.LauncherRunDirectories({**directories.by_worker, current.id: status_runs}, scanned)
+            detached = session_state.running_detached_work(record, worker_runs=detached_directories)
+            ownership = progress_history.VerifyAssignmentStatusOwnership(
+                status_runs, detached.staff_ids | detached.unreadable_workers)
+            ended = (sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(
+                runs, current.id, status_ownership=ownership))
                      if has_open else 0)
             if ended:
                 passes = "pass" if ended == 1 else "passes"
@@ -247,12 +258,11 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                     return _result_code(stop_resume.StopFailed(stopped.session_id, "an open pass is pending completion"))
             released = 0
             if stale_runs:
-                directories = unit_runs.LauncherRunDirectories({current.id: runs}, scanned)
-                detached = session_state.running_detached_work(record, worker_runs=directories)
                 state = worker_panes.worker_dispatch_state(current, primary, hold, detached=detached,
                                                            record=record, related_runs=runs)
                 if not isinstance(state, worker_panes.DispatchHoldsWorker):
-                    released = sum(progress_history.release_ended_assignment_statuses(run, current.id) for run in stale_runs)
+                    released = sum(progress_history.release_ended_assignment_statuses(run, current.id, ownership)
+                                   for run in stale_runs)
                     if released:
                         files = "file" if released == 1 else "files"
                         print(f"{current.name}: released {released} stale assignment status {files}")
