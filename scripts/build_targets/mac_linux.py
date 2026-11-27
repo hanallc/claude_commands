@@ -234,20 +234,25 @@ esac
         return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
+def read_ssh_hops(settings: conf.ConfigRead) -> tuple[str, str]:
+    hops = settings.value('ssh.hops', str.split, recover_invalid=False)
+    if len(hops) != 2 or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', host) for host in hops):
+        raise GuestUnavailable('ssh.hops must name two SSH aliases')
+    return hops[0], hops[1]
+
+
 def read_settings(registry: conf.ConfigRead) -> GuestSettings:
     settings = conf.read(eligibility.mac_linux_target(registry).settings)
-    hops = settings.value('ssh.hops', str.split, recover_invalid=False)
+    hops = read_ssh_hops(settings)
     user = settings.text('guest.user', recover_invalid=False)
     jobs = settings.value('test.jobs', int, recover_invalid=False)
     limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
     proof_wait = target_config.unreachable_wait_seconds(registry)
-    if len(hops) != 2 or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', host) for host in hops):
-        raise GuestUnavailable('ssh.hops must name two SSH aliases')
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*', user):
         raise GuestUnavailable('guest.user must name a Linux user')
     if jobs < 1 or limit < 1:
         raise GuestUnavailable('test.jobs and run.time_limit_seconds must be positive')
-    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait)
+    return GuestSettings(hops, user, jobs, limit, proof_wait)
 
 
 def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,

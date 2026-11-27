@@ -404,6 +404,45 @@ class MachineWatchTests(NotificationGuardedTestCase):
         mac_idle.watch_once(self.paths.mac, START)
         self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 0)
 
+    def test_a_guest_wait_does_not_age_a_native_mac_wait(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "mac_test.conf", "host=fixture-mac\n")
+        _ = write_config_fixture(config / "mac_linux.conf", "ssh.hops=fixture-mac fixture-guest\nenabled=on\n")
+        limit = mac_idle_alert.read_idle_config().alert_seconds
+        guest_started = START - limit
+        unreachable = self.paths.mac.mac_state / "unreachable_until"
+        _ = unreachable.write_text(str(START + HOUR))
+        mac_idle.write_record(self.paths.mac.state / "idle.json", {"since": guest_started})
+        self.step("call", step_record.StepState.WAITING_SSH, ("mac-linux",), "mac-linux",
+                  updated=datetime.fromtimestamp(guest_started, timezone.utc).isoformat())
+        with (mock.patch.object(mac_idle, "notify_outage", return_value=True) as outage,
+              mock.patch.object(mac_idle, "notify_showrunner", return_value=True) as repair,
+              mock.patch.object(mac_idle, "processes", return_value={}),
+              mock.patch.object(mac_idle, "admission_waiters", return_value=mac_idle.AdmissionWaiters([]))):
+            mac_idle.watch_once(self.paths.mac, START)
+            self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 1)
+            unreachable.unlink()
+            self.step("call", step_record.StepState.WAITING_MAC, ("mac",), mac_targets=("mac",),
+                      updated=datetime.fromtimestamp(START, timezone.utc).isoformat())
+            mac_idle.watch_once(self.paths.mac, START + 1)
+            self.assertEqual((outage.call_count, repair.call_count), (0, 0))
+            self.assertEqual(mac_idle.read_record(self.paths.mac.state / "alert.json")["waiting"], 0)
+            mac_idle.watch_once(self.paths.mac, START + limit)
+            outage.assert_called_once()
+            repair.assert_called_once()
+
+    def test_a_bad_guest_job_count_does_not_change_the_hop_match(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "mac_test.conf", "host=fixture-mac\n")
+        _ = write_config_fixture(config / "mac_linux.conf",
+                                 "ssh.hops=fixture-mac fixture-guest\nenabled=on\ntest.jobs=bad\n")
+        self.make_unusable("mac-linux")
+        for now in (START, START + self.notice("mac-linux")):
+            self.write_alert(now, "unreachable", "", 1)
+            self.watch("mac-linux", now)
+        self.assertEqual(self.commands, [])
+        self.assertTrue(mac_idle.mac_linux_uses_mac())
+
     def test_steps_that_wait_on_an_idle_machine_message_bob_and_builds_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""
         for name in ("natedev", "mac", "mac-linux", "hana-aws", "hana-gpu"):

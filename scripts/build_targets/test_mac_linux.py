@@ -3524,6 +3524,19 @@ with (patch.object(conf, 'read', read_config),
         with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 1)):
             self.assertIsInstance(mac_linux.prove_guest_end(settings, armed), mac_linux.GuestEndPending)
 
+    def test_guest_settings_require_two_valid_ssh_aliases(self) -> None:
+        registry = conf.read(self.registry)
+        self.assertEqual(mac_linux.read_settings(registry).ssh_hops, ('fixture-mac', 'fixture-guest'))
+        settings = self.registry.with_name('mac_linux.conf')
+        for hops in ('fixture-mac', 'fixture-mac bad/alias', 'fixture-mac fixture-guest third'):
+            with self.subTest(hops=hops):
+                _ = write_config_fixture(settings, f'ssh.hops={hops}\n')
+                with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'ssh.hops must name two SSH aliases'):
+                    _ = mac_linux.read_settings(registry)
+        _ = write_config_fixture(settings, 'ssh.hops=fixture-mac fixture-guest\ntest.jobs=bad\n')
+        with self.assertRaisesRegex(conf.Unusable, r'test\.jobs'):
+            _ = mac_linux.read_settings(registry)
+
     def test_each_guest_ssh_hop_waits_the_unreachable_wait_for_a_keepalive_answer(self) -> None:
         # A busy Mac can be silent for more than 30 s, so each hop waits the unreachable wait of 600 s.
         settings = mac_linux.GuestSettings(('fixture-mac', 'fixture-guest'), 'gate-runner', 4, 1800, 600)

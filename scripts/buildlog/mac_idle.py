@@ -434,7 +434,8 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
     starts: dict[str, str] = {}
     ready: list[VerifyCall] = []
     for call in calls:
-        identity = json.dumps([call.call_id, call.start])
+        target = "mac-linux" if call.wait_state is step_record.StepState.WAITING_SSH else "mac"
+        identity = json.dumps([call.call_id, call.start, target])
         starts[identity] = str(previous.get(identity, call.updated))
         try:
             started = datetime.fromisoformat(starts[identity].replace("Z", "+00:00")).timestamp()
@@ -452,14 +453,16 @@ def mac_linux_uses_mac() -> bool:
     """Check whether the guest's first SSH hop is the Mac host."""
     from scripts.build_targets import mac_linux, target_config
     from scripts.lib import conf
+    from scripts.mac_test import eligibility
 
     try:
         mac = target_config.configured_ssh_target("mac")
+        guest = eligibility.mac_linux_target(conf.read("build_targets"))
         host = conf.read(mac.settings).text("host")
-        guest = mac_linux.read_settings(conf.read("build_targets"))
+        first_hop, _ = mac_linux.read_ssh_hops(conf.read(guest.settings))
     except (conf.Unusable, mac_linux.GuestUnavailable):
         return False
-    return guest.ssh_hops[0] == host
+    return first_hop == host
 
 
 def watch_once(paths: MacIdlePaths, now: float) -> None:
