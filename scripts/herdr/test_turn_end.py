@@ -38,7 +38,7 @@ from scripts.message import send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, test_worker, worker, worker_admission
-from scripts.production.staff_test_support import fixture_runtime_id, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts, note_file, quota_alert
 
 
@@ -268,20 +268,70 @@ class TurnEndTests(unittest.TestCase):
             self.assertIn("a detached run is live", errors)
         self.assertEqual(self.reassign_with_status(status), (0, "submitted\n", ""))
 
-    def test_phase_interruption_keeps_the_interrupted_status_owner(self) -> None:
-        row, status, instance = self.begin_assignment_with_status(["assign.sh"])
-        started_at = pass_recorder.number(worker_panes.worker_pass(row, self.case.run_dir)["started_at"])
-        before = status.stat().st_mtime_ns
-        self.restart_phase()
-        code, output, errors = self.reassign_with_status(status)
-        self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
-        self.assertIn("the assignment status is running", errors)
-        self.assertEqual((status.read_text(), status.stat().st_mtime_ns), ("running\n", before))
-        state = worker_panes.run_state(self.case.run_dir)
-        self.assertEqual(pass_recorder.assignment_status_owners(state),
-                         {status: pass_recorder.AssignmentStatusOwner(row.id, instance, started_at, "interrupted")})
+    def check_assignment_status(self, row: staff.StaffRow, status: Path
+                                ) -> worker_panes.CloseAllowed | worker_panes.DispatchHoldsWorker:
+        record = staff.snapshot()
+        check = replace(worker.CheckAssignmentAvailability.for_worker(record, row, self.case.run_dir),
+                        status_file=str(status))
+        with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            return check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY)
 
-    def test_assignment_recovers_a_missing_canceled_owner_from_legacy_history(self) -> None:
+    def test_open_assignment_holds_then_releases_after_phase_replacement(self) -> None:
+        row, status, instance = self.begin_assignment_with_status(["assign.sh"])
+        self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.DispatchHoldsWorker)
+        self.restart_phase()
+        self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.CloseAllowed)
+        self.assertEqual(self.reassign_with_status(status), (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"], instance)
+
+    def test_assignment_checks_the_owner_in_another_unit_through_an_alias(self) -> None:
+        row, status, _ = self.begin_assignment_with_status(["assign.sh"])
+        self.cancel_in_recorder()
+        showrunner = self.case.fixture.parent.parent
+        assert isinstance(showrunner, staff.ReportsTo)
+        parent = fixture_member("unit", name="other-unit", parent=showrunner)
+        peer = fixture_worker("impl", parent.id)
+        run = self.case.fixture.root / "another-unit" / "run"
+        state = worker_panes.run_state(self.case.run_dir)
+        state.update(owner_staff_id=parent.id,
+                     history_file=str(prepare_recorder_history(run / "history.jsonl")))
+        state["pass"] = {}
+        atomic_file.write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(state))
+        alias = status.parent / ".." / status.parent.name / status.name
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(alias)}):
+            instance = progress_history.begin_dispatch(run, slot=peer.name, phase="8", role="impl",
+                worker_name=peer.name, worker_id=peer.id, launcher_command=["assign.sh"],
+                prompt=self.case.prompt, kind="assign", lens="")
+        self.assertEqual(self.check_assignment_status(row, status),
+                         worker_panes.DispatchHoldsWorker("the assignment status is running"))
+        progress_history.complete_dispatch(run, peer.name, instance, status="error")
+        self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.CloseAllowed)
+
+    def test_assignment_checks_a_replaced_status_owners_pending_reply(self) -> None:
+        run = self.case.run_dir
+        status = run / "phases/8/impl_status"
+        next_worker = self.case.fixture.worker("impl2")
+        self.case.agent.without_done = True
+        self.assertEqual(self.reassign_with_status(status), (0, "submitted\n", ""))
+        pane, _ = self.case.agent.submitted[-1]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+        path, result = self.case.detached_record(row, "finished-before-reply")
+        result.update(pane_dispatch_id=instance, delivery=f"sent: worker {row.name} at {pane}", exit_code=0,
+                      finished_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"))
+        atomic_file.write_text_atomic(path, json.dumps(result))
+        self.case.agent.append(pane, "user", "Detached run: finished-before-reply\nRun finished: private verification")
+        receipt = self.case.receipt()
+        assert isinstance(receipt, worker.DispatchWaitingForRuns)
+        self.assertIsInstance(receipt.reply, worker.DispatchAwaitingReply)
+        self.assertFalse(receipt.has_live_run)
+        progress_history.complete_dispatch(run, row.name, instance, status="error")
+        self.restart_phase()
+        self.assertEqual(self.check_assignment_status(next_worker, status),
+                         worker_panes.DispatchHoldsWorker(worker.CompletionRecovery.WAITING_ON_REPLY))
+
+    def test_assignment_does_not_trust_copied_or_touched_status(self) -> None:
         run = self.case.run_dir
         history_root = self.case.fixture.root / "history"
         history = prepare_recorder_history(history_root / "runs" / f"{run.name}.jsonl")
@@ -291,27 +341,29 @@ class TurnEndTests(unittest.TestCase):
         atomic_file.write_text_atomic(state_path, json.dumps(state))
         launcher = ["bash", str(Path(assign.__file__).with_suffix(".sh")), "--role", "implement", "--to", "impl",
                     "--phase", "8", "--session-dir", str(run), "--prompt", str(self.case.prompt)]
-        row, status, instance = self.begin_assignment_with_status(launcher)
+        with patch.dict(os.environ, {"UNIT_NOW_EPOCH": "100"}):
+            row, status, instance = self.begin_assignment_with_status(launcher)
         progress_history.save_dispatch_delivery(run, instance, pass_recorder.DispatchDelivery(
             "", "", str(status.with_name("impl_reply.txt"))))
-        self.cancel_in_recorder()
+        with patch.dict(os.environ, {"UNIT_NOW_EPOCH": "300"}):
+            self.cancel_in_recorder()
         self.restart_phase()
         state = worker_panes.run_state(run)
         _ = state.pop("assignment_status_owners", None)
         atomic_file.write_text_atomic(state_path, json.dumps(state))
         self.assertEqual(pass_recorder.retained_passes(state), {})
+
+        duplicate = status.with_suffix(".copy")
+        _ = shutil.copy2(status, duplicate)
+        _ = duplicate.replace(status)
         with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history_root)}):
-            check = replace(worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, run),
-                            status_file=str(status))
-            with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
-                assert isinstance(hold, worker_panes.WorkerLockHold)
-                before = state_path.read_bytes(), status.read_bytes(), status.stat().st_mtime_ns
-                self.assertIsInstance(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
-                                      worker_panes.CloseAllowed)
-                self.assertEqual((state_path.read_bytes(), status.read_bytes(), status.stat().st_mtime_ns), before)
-                os.utime(status, ns=(before[2], before[2] + 60_000_000_000))
-                self.assertEqual(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
-                                 worker_panes.DispatchHoldsWorker("the assignment status is running"))
+            for change in ("copy", "touch"):
+                with self.subTest(change=change):
+                    if change == "touch":
+                        atomic_file.write_text_atomic(status, "running\n")
+                    os.utime(status, (200, 200))
+                    self.assertEqual(self.check_assignment_status(row, status),
+                                     worker_panes.DispatchHoldsWorker("the assignment status is running"))
 
     def test_result_for_a_canceled_parked_pass_does_not_restore_the_worker(self) -> None:
         row, path, record = self.parked_worker_with_run()

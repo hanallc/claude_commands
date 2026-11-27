@@ -8,18 +8,21 @@ if not __package__:
         pass
 
 import argparse
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from importlib import import_module
@@ -28,7 +31,7 @@ from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
 from scripts.agents import remote
 from scripts.direct import recorder_state
-from scripts.lib import conf_reads, transcripts, unit_runs
+from scripts.lib import atomic_file, conf_reads, transcripts, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_records
 from scripts.production import staff
@@ -1194,7 +1197,7 @@ def start_pass(args: argparse.Namespace,
     event["team_slot"] = team_slot
     append_event(state, event)
     if status_file:
-        write_text_atomic(Path(status_file), "running\n")
+        write_running_assignment(Path(status_file), AssignmentStatusOwner(session_dir.resolve(), instance_id))
     if early_id:
         opened = open_phase_named(state, string(phase.get("id")))
         if opened is not None:
@@ -1269,6 +1272,99 @@ def assignment_status_file(passed: dict[str, object]) -> str:
     return string(passed.get("assign_status_file")) or dispatch_delivery(passed).actions.status_file
 
 
+@dataclass(frozen=True)
+class AssignmentStatusOwner:
+    run: Path
+    instance_id: str
+
+
+class AssignmentStatusWithoutOwner(Enum):
+    SETTLED = "the assignment status is absent or no longer running"
+    LEGACY_RUNNING = "the running status has no recorded owner"
+    INVALID_OWNER = "the owner record does not identify this status file"
+
+
+_STATUS_OWNER_ATTRIBUTE = b"user.claude.assignment-owner"
+_MISSING_STATUS_OWNER_ATTRIBUTE = {errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)}
+
+
+def attach_assignment_status_owner(descriptor: int, owner: AssignmentStatusOwner) -> None:
+    """Attach ownership to the staged status file before publication."""
+    info = os.fstat(descriptor)
+    value = json.dumps({"run": str(owner.run), "pass": owner.instance_id,
+                        "device": info.st_dev, "inode": info.st_ino}).encode()
+    if sys.platform == "darwin":
+        set_attribute = ctypes.CDLL(None, use_errno=True).fsetxattr
+        set_attribute.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+                                  ctypes.c_uint32, ctypes.c_int)
+        if set_attribute(descriptor, _STATUS_OWNER_ATTRIBUTE, value, len(value), 0, 0) != 0:
+            failure = ctypes.get_errno()
+            raise OSError(failure, os.strerror(failure))
+    else:
+        os.setxattr(descriptor, _STATUS_OWNER_ATTRIBUTE, value)
+
+
+def _assignment_status_attribute(descriptor: int) -> bytes:
+    if sys.platform != "darwin":
+        return os.getxattr(descriptor, _STATUS_OWNER_ATTRIBUTE)
+    get_attribute = ctypes.CDLL(None, use_errno=True).fgetxattr
+    get_attribute.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                              ctypes.c_uint32, ctypes.c_int)
+    get_attribute.restype = ctypes.c_ssize_t
+    value = ctypes.create_string_buffer(16_384)
+    size = cast(int, get_attribute(descriptor, _STATUS_OWNER_ATTRIBUTE, value, len(value), 0, 0))
+    if size < 0:
+        failure = ctypes.get_errno()
+        raise OSError(failure, os.strerror(failure))
+    return value.raw[:size]
+
+
+def write_running_assignment(path: Path, owner: AssignmentStatusOwner) -> None:
+    """Publish the plain status and its owner in one replacement."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            with suppress(FileNotFoundError):
+                os.fchmod(descriptor, stat.S_IMODE(path.stat().st_mode))
+            _ = stream.write(b"running\n")
+            stream.flush()
+            attach_assignment_status_owner(descriptor, owner)
+            os.fsync(descriptor)
+        os.replace(temporary, path)
+        atomic_file.sync_folder(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_assignment_status_owner(path: Path) -> AssignmentStatusOwner | AssignmentStatusWithoutOwner:
+    """Read the status and its owner from the same open file."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return AssignmentStatusWithoutOwner.SETTLED
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path}: expected a regular assignment status file")
+        if stream.read().strip() != "running":
+            return AssignmentStatusWithoutOwner.SETTLED
+        try:
+            value = json_object(_assignment_status_attribute(descriptor).decode()) or {}
+        except UnicodeError:
+            return AssignmentStatusWithoutOwner.INVALID_OWNER
+        except OSError as error:
+            if error.errno not in _MISSING_STATUS_OWNER_ATTRIBUTE:
+                raise
+            return AssignmentStatusWithoutOwner.LEGACY_RUNNING
+        run, instance = string(value.get("run")), string(value.get("pass"))
+        if (Path(run).is_absolute() and instance
+                and (value.get("device"), value.get("inode")) == (info.st_dev, info.st_ino)):
+            return AssignmentStatusOwner(Path(run), instance)
+        return AssignmentStatusWithoutOwner.INVALID_OWNER
+
+
 def worker_artifact(path: Path, slot: str, worker: str) -> Path:
     """Keep artifacts with the worker selected for the recorded slot."""
     return path.with_name(worker + path.name.removeprefix(slot)) if path.name.startswith(slot + "_") else path
@@ -1321,63 +1417,8 @@ def retained_passes(state: dict[str, object]) -> dict[str, dict[str, object]]:
             if (passed := object_dict(value)) is not None}
 
 
-@dataclass(frozen=True)
-class AssignmentStatusOwner:
-    """Identify the pass that last owned an assignment status path."""
-
-    worker_id: staff.StaffId
-    instance_id: str
-    started_at: float
-    status: str
-
-
-def assignment_status_owners(state: dict[str, object]) -> dict[Path, AssignmentStatusOwner]:
-    owners: dict[Path, AssignmentStatusOwner] = {}
-    for path, value in (object_dict(state.get("assignment_status_owners")) or {}).items():
-        fields = object_dict(value) or {}
-        worker = string(fields.get("worker_id"))
-        instance = string(fields.get("instance_id"))
-        started = number(fields.get("started_at"), float("nan"))
-        if path and worker and instance and 0 <= started < float("inf"):
-            owners[Path(path)] = AssignmentStatusOwner(staff.StaffId(worker), instance, started, string(fields.get("status")))
-    return owners
-
-
-def _retain_assignment_status_owner(state: dict[str, object], passed: dict[str, object],
-                                    read_status: Callable[[Path], str]) -> None:
-    saved = assignment_status_file(passed)
-    worker = string(passed.get("worker_id"))
-    instance = string(passed.get("instance_id"))
-    started = number(passed.get("started_at"), float("nan"))
-    if not saved or not worker or not instance or not 0 <= started < float("inf"):
-        return
-    path = Path(saved)
-    owners = assignment_status_owners(state)
-    previous = owners.get(path)
-    if previous is not None and previous.started_at > started:
-        return
-    status = string(passed.get("status"))
-    try:
-        running = read_status(path).strip() == "running"
-    except FileNotFoundError:
-        running = False
-    except (OSError, ValueError):
-        running, status = True, "unknown"
-    if running:
-        if previous is not None and previous.started_at == started and previous.instance_id != instance:
-            status = "unknown"
-        owners[path] = AssignmentStatusOwner(staff.StaffId(worker), instance, started, status)
-    elif previous is not None:
-        del owners[path]
-    else:
-        return
-    state["assignment_status_owners"] = {str(path): asdict(owner) for path, owner in owners.items()}
-
-
-def retain_replaced_pass(state: dict[str, object], passed: dict[str, object], *,
-                         read_status: Callable[[Path], str] = Path.read_text) -> None:
-    """Keep pending completion work and unresolved assignment status ownership."""
-    _retain_assignment_status_owner(state, passed, read_status)
+def retain_replaced_pass(state: dict[str, object], passed: dict[str, object]) -> None:
+    """Keep the pass available until its completion actions finish."""
     instance = string(passed.get("instance_id"))
     completion = hook_completion(passed)
     if isinstance(completion, HookCompletion):

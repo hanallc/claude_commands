@@ -1072,12 +1072,18 @@ def _read_review_artifact(parent: int, path: Path) -> ExistingArtifact | Artifac
         return ExistingArtifact(source.read(), stat.S_IMODE(mode))
 
 
-def _write_review_artifact(parent: int, path: Path, content: bytes, *, create_only: bool = False) -> None:
+class CompletionArtifactOwner(Enum):
+    UNOWNED = "the artifact does not record an assignment owner"
+
+
+def _write_review_artifact(parent: int, path: Path, content: bytes, *, create_only: bool = False,
+                           owner: pass_recorder.AssignmentStatusOwner | CompletionArtifactOwner =
+                           CompletionArtifactOwner.UNOWNED) -> None:
     existing = _read_review_artifact(parent, path)
     if isinstance(existing, ExistingArtifact):
         if create_only:
             raise FileExistsError(f"{path}: the artifact already exists")
-        if existing.content == content:
+        if existing.content == content and owner is CompletionArtifactOwner.UNOWNED:
             return
     temporary = f".{path.name}.{uuid.uuid4().hex}.tmp"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=parent)
@@ -1087,6 +1093,8 @@ def _write_review_artifact(parent: int, path: Path, content: bytes, *, create_on
                 os.fchmod(output.fileno(), existing.mode)
             _ = output.write(content)
             output.flush()
+            if isinstance(owner, pass_recorder.AssignmentStatusOwner):
+                pass_recorder.attach_assignment_status_owner(output.fileno(), owner)
             os.fsync(output.fileno())
         if isinstance(existing, ArtifactAbsent):
             os.link(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
@@ -1257,6 +1265,13 @@ class CompletionArtifacts:
                 raise FileExistsError(f"{path}: the artifact already exists")
         else:
             _write_ordinary_artifact(path, text.encode())
+
+    def write_running_assignment(self, path: Path, owner: pass_recorder.AssignmentStatusOwner) -> None:
+        if self.protected:
+            with self._parent(path, create=True) as parent:
+                _write_review_artifact(parent, path, b"running\n", owner=owner)
+        else:
+            pass_recorder.write_running_assignment(path, owner)
 
     @contextmanager
     def append(self, path: Path) -> Generator[TextIO]:
@@ -1579,12 +1594,12 @@ class CheckAssignmentAvailability:
     status_file: str = ""
 
     @classmethod
-    def for_worker(cls, record: staff.StaffSnapshot, row: staff.StaffRow, run: Path
+    def for_worker(cls, record: staff.StaffSnapshot, row: staff.StaffRow, run: Path, *, status_file: str = ""
                    ) -> CheckAssignmentAvailability:
         parent = record.parent_of(row)
         runs = (_assignment_runs(record, parent.id, row, additional=(run,)) if parent is not None
                 else unit_runs.LauncherRunDirectories({}, {}))
-        return cls(runs)
+        return cls(runs, status_file)
 
     def check(self, row: staff.StaffRow, hold: worker_panes.WorkerLockHold, *,
               retry: RetryingAssignment | AssignmentCheckStage,
@@ -1601,6 +1616,7 @@ class CheckAssignmentAvailability:
                     or delivery.completion_id != retry.delivery.completion_id or delivery.line != retry.delivery.line
                     or delivery.reply_file != retry.delivery.reply_file):
                 return worker_panes.DispatchHoldsWorker("the pass or delivery changed before dispatch")
+            retry = replace(retry, status_file=pass_recorder.assignment_status_file(passed))
         detached = _worker_detached_work(current_record, self.runs, (current.id,))
         with progress_history.dispatch_reads(current_record, paths):
             return _assignment_hold(current, current_record, detached, hold, status_file=self.status_file, retry=retry)
@@ -1759,6 +1775,9 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         if record_status and not completion_actions.status_file:
             status = progress_history.worker_artifact(Path(record_status), slot, name.value).absolute()
             completion_actions = replace(completion_actions, status_file=str(status))
+    requested_status = completion_actions.status_file if kind == "assign" else ""
+    if record_status and not enrolled:
+        requested_status = str(progress_history.worker_artifact(Path(record_status), slot, name.value))
     with ExitStack() as after_dispatch, ExitStack() as operations, ExitStack() as cleanup:
         notice_delivery = notices if isinstance(notices, ExitStack) else after_dispatch
         expected = (worker_admission.find_worker(staff.snapshot(), parent, name.value)
@@ -1821,7 +1840,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
 
         if row is not None and not isinstance(matched, pass_recorder.MatchedDispatch):
             if isinstance(availability, AvailabilityAtUse):
-                availability = CheckAssignmentAvailability.for_worker(record, row, session_dir)
+                availability = CheckAssignmentAvailability.for_worker(record, row, session_dir, status_file=requested_status)
             if refuse_new_assignment(row, availability, hold):
                 return ExitCode.BUSY
         if (isinstance(matched, pass_recorder.MatchedDispatch) and matched.worker_name == name.value
@@ -1868,7 +1887,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             started = ready
         if row is None or row.id != started.row.id or isinstance(availability, AvailabilityAtUse):
             record = staff.snapshot()
-            availability = CheckAssignmentAvailability.for_worker(record, started.row, session_dir)
+            availability = CheckAssignmentAvailability.for_worker(record, started.row, session_dir,
+                                                                  status_file=requested_status)
             if refuse_new_assignment(started.row, availability, hold):
                 return ExitCode.BUSY
         current = worker_admission.find_worker(staff.snapshot(), parent, name.value)
@@ -1915,7 +1935,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 holder = record.by_id(parent)
                 if holder is None:
                     raise OSError(f"{parent}: completion owner is unavailable")
-                CompletionArtifacts(holder, session_dir).write(Path(completion_actions.status_file), "running\n")
+                CompletionArtifacts(holder, session_dir).write_running_assignment(Path(completion_actions.status_file),
+                    pass_recorder.AssignmentStatusOwner(session_dir.resolve(), instance))
         deferred = False
 
         def defer_compaction() -> None:
@@ -2370,6 +2391,7 @@ class RetryingAssignment:
     run: Path
     instance: str
     delivery: pass_recorder.DispatchDelivery
+    status_file: str = ""
 
 
 def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached: session_state.RunningDetachedWork,
@@ -2417,14 +2439,11 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
     state = _worker_dispatch_state(row, record, detached, lock, read=reply_checks)
     if isinstance(state, worker_panes.DispatchHoldsWorker):
         return state
-    statuses = {Path(status_file)} if status_file and not isinstance(retry, RetryingAssignment) else set[Path]()
-    latest_status_pass: dict[Path, tuple[float, bool]] = {}
-    open_peer_statuses: set[Path] = set()
+    requested = retry.status_file if isinstance(retry, RetryingAssignment) else status_file
+    statuses = {Path(requested)} if requested else set[Path]()
     directories = detached.launcher_runs.by_worker[row.id]
     for directory in directories:
-        fields = read(directory)
-        current_passes = _pass_records(fields)
-        for passed in current_passes:
+        for passed in _pass_records(read(directory)):
             if passed.get("worker_id") != row.id:
                 continue
             if passed.get("status") in ("active", "refused"):
@@ -2434,42 +2453,55 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
                 return worker_panes.DispatchHoldsWorker("a pass is open")
             if saved := pass_recorder.assignment_status_file(passed):
                 statuses.add(Path(saved))
-        for passed in (*current_passes, *pass_recorder.retained_passes(fields).values()):
-            if saved := pass_recorder.assignment_status_file(passed):
-                path = Path(saved)
-                started = pass_recorder.number(passed.get("started_at"), float("-inf"))
-                own = passed.get("worker_id") == row.id
-                if not own and passed.get("status") in ("active", "refused"):
-                    open_peer_statuses.add(path)
-                blocks_assignment = not own or passed.get("status") != "canceled"
-                latest_status_pass[path] = max(latest_status_pass.get(path, (float("-inf"), False)),
-                                               (started, blocks_assignment))
-        for path, owner in pass_recorder.assignment_status_owners(fields).items():
-            blocks_assignment = owner.worker_id != row.id or owner.status != "canceled"
-            latest_status_pass[path] = max(latest_status_pass.get(path, (float("-inf"), False)),
-                                           (owner.started_at, blocks_assignment))
     for status in statuses:
-        _, blocks_assignment = latest_status_pass.get(status, (0, True))
         try:
-            with status.open(encoding="utf-8") as handle:
-                if handle.read().strip() != "running":
+            owner = pass_recorder.read_assignment_status_owner(status)
+            if owner is pass_recorder.AssignmentStatusWithoutOwner.SETTLED:
+                continue
+            if isinstance(owner, pass_recorder.AssignmentStatusWithoutOwner):
+                if (owner is pass_recorder.AssignmentStatusWithoutOwner.LEGACY_RUNNING
+                        and isinstance(retry, RetryingAssignment) and retry.status_file and status == Path(retry.status_file)):
                     continue
-                if status not in open_peer_statuses and not blocks_assignment:
-                    continue
-                if (status not in latest_status_pass and status == Path(status_file)
-                        and isinstance(lock, worker_panes.WorkerLockHold)):
-                    saved = os.fstat(handle.fileno())
-                    if (stat.S_ISREG(saved.st_mode) and saved.st_nlink == 1 and status.resolve() == status
-                            and any(progress_history.canceled_assignment_status_in_history(
-                                directory, read(directory), row, status, saved.st_mtime) for directory in directories)):
-                        current = status.stat(follow_symlinks=False)
-                        if os.path.samestat(saved, current) and saved.st_mtime_ns == current.st_mtime_ns:
-                            continue
                 return worker_panes.DispatchHoldsWorker("the assignment status is running")
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError) as error:
+            if isinstance(retry, RetryingAssignment) and (owner.run, owner.instance_id) == (retry.run, retry.instance):
+                continue
+            result = _assignment_status_hold(owner, row.id, record, directories)
+            if isinstance(result, worker_panes.DispatchHoldsWorker):
+                return result
+        except (OSError, ValueError) as error:
             return worker_panes.DispatchHoldsWorker(f"the assignment status is unavailable: {error}")
+    return worker_panes.CloseAllowed()
+
+
+def _assignment_status_hold(owner: pass_recorder.AssignmentStatusOwner, checked_worker: StaffId,
+                            record: staff.StaffSnapshot, checked_runs: tuple[Path, ...]
+                            ) -> worker_panes.DispatchHoldsWorker | worker_panes.CloseAllowed:
+    assignment = progress_history.assignment_status_pass(owner, record)
+    if isinstance(assignment, progress_history.DispatchHistoryUnknown):
+        return worker_panes.DispatchHoldsWorker(assignment.reason)
+    passed = assignment.fields
+    status = passed.get("status")
+    if status not in ("completed", "error", "canceled", "interrupted"):
+        return worker_panes.DispatchHoldsWorker("the assignment status is running")
+    row = record.by_id(assignment.worker_id)
+    if assignment.worker_id != checked_worker or owner.run not in checked_runs:
+        worker_name = row.name if row is not None else pass_recorder.string(passed.get("worker_name"))
+        live = detached_runs.live_runs(owner.run / worker_lifecycle.DETACHED_RUNS_DIR, worker_name,
+                                       identity=assignment.worker_id)
+        if any(not detached_runs.result_is_from_another_pass(task, owner.instance_id) for task in live):
+            return worker_panes.DispatchHoldsWorker("a detached run is live")
+    delivery = pass_recorder.dispatch_delivery(passed)
+    completion = pass_recorder.hook_completion(passed)
+    if (status != "canceled" and delivery.line and delivery.completion_id
+            and not (isinstance(completion, pass_recorder.HookCompletion) and completion.finished)):
+        if row is None:
+            return worker_panes.DispatchHoldsWorker("the assignment reply is unavailable")
+        started = pass_recorder.number(passed.get("started_at"))
+        evidence = pass_reply_evidence(row, delivery, run=owner.run, reply_file=delivery.reply_file,
+            require_completion=False,
+            detached_results=worker_panes.PassDetachedResults(owner.instance_id, started, live_runs_checked=True))
+        if isinstance(evidence, worker_panes.Kept):
+            return worker_panes.DispatchHoldsWorker(evidence.reason)
     return worker_panes.CloseAllowed()
 
 

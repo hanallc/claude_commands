@@ -5666,7 +5666,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(len(self.agent.submitted), 1)
             input_command.assert_not_called()
 
-    def test_assignment_uses_the_newest_pass_for_a_running_status_file(self) -> None:
+    def test_assignment_uses_the_recorded_pass_for_a_running_status_file(self) -> None:
         row = self.opened().row
         availability = worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, self.run_dir)
 
@@ -5689,21 +5689,28 @@ class WorkerCommandTests(unittest.TestCase):
                 canceled = {**passed, **path_field}
                 state["pass"] = {"impl": canceled}
                 atomic_file.write_text_atomic(state_path, json.dumps(state))
+                atomic_file.write_text_atomic(status, "running\n")
+                for requested in ("", str(status)):
+                    self.assertEqual(check(requested),
+                                     worker_panes.DispatchHoldsWorker("the assignment status is running"))
+
+                owner = pass_recorder.AssignmentStatusOwner(self.run_dir.resolve(), "canceled-pass")
+                pass_recorder.write_running_assignment(status, owner)
                 for requested in ("", str(status)):
                     self.assertIsInstance(check(requested), worker_panes.CloseAllowed)
 
-                state["pass"] = {"impl": {**canceled, "instance_id": "active-pass", "status": "active"}}
+                state["pass"] = {"impl": {**canceled, "status": "refused"}}
                 atomic_file.write_text_atomic(state_path, json.dumps(state))
                 self.assertIsInstance(check(str(status)), worker_panes.DispatchHoldsWorker)
 
                 state["pass"] = {"newer": {**canceled, "instance_id": "newer-pass",
                                           "started_at": 20, "status": "completed"}, "impl": canceled}
                 atomic_file.write_text_atomic(state_path, json.dumps(state))
-                self.assertEqual(check(str(status)), worker_panes.DispatchHoldsWorker("the assignment status is running"))
+                self.assertIsInstance(check(str(status)), worker_panes.CloseAllowed)
 
         state["pass"] = {}
         atomic_file.write_text_atomic(state_path, json.dumps(state))
-        self.assertEqual(check(str(status)), worker_panes.DispatchHoldsWorker("the assignment status is running"))
+        self.assertIsInstance(check(str(status)), worker_panes.DispatchHoldsWorker)
 
     def test_cancel_assignment_with_only_a_pass_status_file(self) -> None:
         row = self.opened().row
@@ -5716,11 +5723,13 @@ class WorkerCommandTests(unittest.TestCase):
         passed = progress_history.pass_for_finalization(self.run_dir, instance)
         self.assertEqual(passed["assign_status_file"], str(status))
         self.assertNotIn("delivery", passed)
+        owner = pass_recorder.AssignmentStatusOwner(self.run_dir.resolve(), instance)
+        self.assertEqual(pass_recorder.read_assignment_status_owner(status), owner)
 
         self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
         self.assertEqual(status.read_text(), "error\n")
 
-        atomic_file.write_text_atomic(status, "running\n")
+        pass_recorder.write_running_assignment(status, owner)
         availability = worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, self.run_dir)
         check = replace(availability, status_file=str(status))
         with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
@@ -6375,19 +6384,19 @@ class WorkerCommandTests(unittest.TestCase):
                 status = self.run_dir / f"{name}_status"
                 atomic_file.write_text_atomic(status, "error\n")
                 submitted = len(self.agent.submitted)
-                write = atomic_file.write_text_atomic
+                write = pass_recorder.write_running_assignment
                 status_attempts = 0
 
-                def fail_first_status_write(path: Path, text: str) -> None:
+                def fail_first_status_write(path: Path, owner: pass_recorder.AssignmentStatusOwner) -> None:
                     nonlocal status_attempts
-                    if path == status and text == "running\n":
+                    if path == status:
                         status_attempts += 1
                         if status_attempts == 1:
                             raise OSError("status write failed")
-                    write(path, text)
+                    write(path, owner)
 
                 rename = self.rename_at_worker_lock(row, "renamed-review") if renamed else nullcontext()
-                with (rename, patch.object(progress_history, "write_text_atomic", side_effect=fail_first_status_write),
+                with (rename, patch.object(pass_recorder, "write_running_assignment", side_effect=fail_first_status_write),
                       redirect_stderr(io.StringIO()) as errors):
                     result = self.finish(name, turn_end.EventKind.STAGE_READY)
 

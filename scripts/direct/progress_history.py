@@ -303,6 +303,7 @@ class RunArtifactWriter(Protocol):
     def append(self, path: Path) -> AbstractContextManager[TextIO]: ...
     def read(self, path: Path) -> str: ...
     def write(self, path: Path, text: str, *, create_only: bool = False) -> None: ...
+    def write_running_assignment(self, path: Path, owner: pass_recorder.AssignmentStatusOwner) -> None: ...
     def unlink(self, path: Path) -> None: ...
     def authorized_path(self, path: Path) -> Path: ...
 
@@ -364,6 +365,15 @@ def _write_run_artifact(path: Path, text: str) -> None:
         write_text_atomic(path, text)
     else:
         artifacts.write(path, text)
+
+
+def _write_running_assignment(path: Path, run: Path, instance: str) -> None:
+    owner = pass_recorder.AssignmentStatusOwner(run.resolve(), instance)
+    artifacts = _recorder_artifacts.get()
+    if isinstance(artifacts, OrdinaryRecorderRun):
+        pass_recorder.write_running_assignment(path, owner)
+    else:
+        artifacts.write_running_assignment(path, owner)
 
 
 def _read_run_artifact(path: Path) -> str:
@@ -1053,66 +1063,35 @@ def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
                             pass_recorder.string(latest.get("instance_id")) or missing, pass_recorder.string(latest.get("status")) or missing)
 
 
-def _legacy_assignment_launcher(event: dict[str, object], run: Path, slot: str, phase: str) -> bool:
-    raw = event.get("launcher_command")
-    command = pass_recorder.string_list(raw)
-    if (raw != command or len(command) < 2 or command[0] != "bash" or not Path(command[1]).is_absolute()
-            or not command[1].endswith("/scripts/direct/assign.sh")):
-        return False
-    arguments = command[2:]
-    if len(arguments) % 2:
-        return False
-    options = dict(zip(arguments[::2], arguments[1::2], strict=True))
-    allowed = {"--role", "--to", "--phase", "--session-dir", "--cwd", "--prompt", "--paths", "--model",
-               "--effort", "--fix-cause", "--pass", "--reply-file", "--early-ready"}
-    role = {"implement": "impl", "fix": "fix", "test": "test"}.get(options.get("--role", ""))
-    return (role is not None and role == event.get("pass_kind") and len(options) * 2 == len(arguments)
-            and options.keys() <= allowed and options.get("--to") == slot and options.get("--phase") == phase
-            and options.get("--session-dir") == str(run))
+@dataclass(frozen=True)
+class RecordedAssignmentStatusPass:
+    worker_id: staff.StaffId
+    fields: dict[str, object]
 
 
-def canceled_assignment_status_in_history(run: Path, state: dict[str, object], row: staff.StaffRow,
-                                          status: Path, modified_at: float) -> bool:
-    """Prove a legacy status file belongs to a canceled assignment."""
-    from scripts.direct import phase_reservation
-
-    if (not isinstance(row.parent, staff.ReportsTo) or state.get(unit_runs.OWNER_FIELD) != row.parent.id
-            or state.get("run_id") != run.name or state.get("history_file") != str(plan_history.run_events_path(run))
-            or status.parent.parent != run / phase_reservation.PHASES_DIR or status.name != f"{row.name}_status"):
-        return False
-    reads = _dispatch_reads.get()
-    path = pass_recorder.state_path(run)
+def assignment_status_pass(owner: pass_recorder.AssignmentStatusOwner, record: staff.StaffSnapshot
+                           ) -> RecordedAssignmentStatusPass | DispatchHistoryUnknown:
+    """Read the exact pass in the recorder named by the status file."""
     try:
-        cached = reads.events.get(path) if isinstance(reads, DispatchReads) and reads.states.get(path) == state else None
-        if isinstance(cached, DispatchHistoryUnknown):
-            return False
-        events = _recorded_run_events(state, require_complete=True) if cached is None else cached
-    except (OSError, ValueError):
-        return False
-    passes = [event for event in events if event.get("event_type") in ("pass_started", "pass_finished")
-              and (event.get("worker_id") == row.id or (event.get("team_slot") == row.name
-                   and phase_reservation.phase_directory(run, pass_recorder.string(event.get("phase_id"))) == status.parent))]
-    if not passes:
-        return False
-    ended = passes[-1]
-    phase = pass_recorder.string(ended.get("phase_id"))
-    instance = pass_recorder.string(ended.get("pass_instance_id"))
-    started_at = pass_recorder.number(ended.get("pass_started_at"), float("nan"))
-    finished_at = pass_recorder.number(ended.get("timestamp_epoch"), float("nan"))
-    if (ended.get("event_type") != "pass_finished" or ended.get("status") != "canceled" or not instance or not phase
-            or not 0 < started_at <= modified_at <= finished_at < float("inf") or ended.get("team_slot") != row.name
-            or ended.get("worker_id") != row.id or ended.get(unit_runs.OWNER_FIELD) != row.parent.id
-            or ended.get("run_id") != run.name or not ended.get("phase_instance_id")
-            or phase_reservation.phase_directory(run, phase) != status.parent
-            or ended.get("reply_file") != str(status.with_name(f"{row.name}_reply.txt"))
-            or not _legacy_assignment_launcher(ended, run, row.name, phase)):
-        return False
-    starts = [event for event in passes[:-1] if event.get("pass_instance_id") == instance]
-    fields = ("run_id", unit_runs.OWNER_FIELD, "worker_id", "team_slot", "phase_id", "phase_instance_id",
-              "pass_started_at", "pass_kind", "launcher_command")
-    return (len(starts) == 1 and starts[0] is passes[-2] and starts[0].get("event_type") == "pass_started"
-            and starts[0].get("timestamp_epoch") == started_at
-            and all(starts[0].get(field) == ended.get(field) for field in fields))
+        token = _recorder_artifacts.set(_protected_recorder(owner.run))
+        try:
+            state = _read_state(owner.run, resolve_staff=False)
+        finally:
+            _recorder_artifacts.reset(token)
+        saved = [*pass_recorder.pass_slots(state).values(), *pass_recorder.retained_passes(state).values()]
+        passed = next((entry for entry in saved if entry.get("instance_id") == owner.instance_id), dict[str, object]())
+        if not passed:
+            for event in reversed(_recorded_run_events(state, record=record, require_complete=True)):
+                if (event.get("event_type") == "pass_finished" and event.get("pass_instance_id") == owner.instance_id
+                        and event.get("run_id") == pass_recorder.string(state.get("run_id"))
+                        and event.get(unit_runs.OWNER_FIELD) == state.get(unit_runs.OWNER_FIELD)):
+                    passed = {**event, "instance_id": owner.instance_id}
+                    break
+    except (OSError, ValueError, SystemExit, recorder_state.OldRecorderState) as error:
+        return DispatchHistoryUnknown(str(error))
+    if worker_id := staff.StaffId(pass_recorder.string(passed.get("worker_id"))):
+        return RecordedAssignmentStatusPass(worker_id, passed)
+    return DispatchHistoryUnknown(f"{owner.run}: assignment pass {owner.instance_id} is unavailable")
 
 
 def _last_finished_phase(state: dict[str, object]) -> dict[str, object] | None:
@@ -1449,7 +1428,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         if closed is not None:
             _close_active_activity(session_dir, state, closed, "interrupted", "", now)
         for passed in pass_recorder.pass_slots(state).values():
-            pass_recorder.retain_replaced_pass(state, passed, read_status=_read_run_artifact)
+            pass_recorder.retain_replaced_pass(state, passed)
         state["pass"] = {}
     phase: dict[str, object] = {
         "instance_id": str(uuid.uuid4()),
@@ -1880,7 +1859,7 @@ def _start_pass(args: argparse.Namespace,
         current_pass["assign_status_file"] = status_file
     slots = pass_recorder.pass_slots(state)
     if previous := slots.get(team_slot):
-        pass_recorder.retain_replaced_pass(state, previous, read_status=_read_run_artifact)
+        pass_recorder.retain_replaced_pass(state, previous)
     slots[team_slot] = current_pass
     _write_state(session_dir, state)
     worker_id = staff.StaffId(pass_recorder.optional_arg(args, "worker_id"))
@@ -1900,7 +1879,7 @@ def _start_pass(args: argparse.Namespace,
     event["team_slot"] = team_slot
     _append_event(state, event)
     if status_file:
-        _write_run_artifact(Path(status_file), "running\n")
+        _write_running_assignment(Path(status_file), session_dir, instance_id)
     if early_id:
         opened = pass_recorder.open_phase_named(state, pass_recorder.string(phase.get("id")))
         if opened is not None:
@@ -2196,7 +2175,7 @@ def confirm_assignment_submission(run: Path, instance_id: str, completion_id: st
             _write_state(run, state)
         if status_file:
             try:
-                _write_run_artifact(Path(status_file), "running\n")
+                _write_running_assignment(Path(status_file), run, instance_id)
             except OSError as error:
                 print(f"Unable to restore running status in {status_file}. {error}", file=sys.stderr)
 
