@@ -1285,14 +1285,13 @@ class AssignmentStatusWithoutOwner(Enum):
 
 
 _STATUS_OWNER_ATTRIBUTE = b"user.claude.assignment-owner"
-_MISSING_STATUS_OWNER_ATTRIBUTE = {errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)}
+_UNSUPPORTED_STATUS_OWNER_ATTRIBUTE = {errno.ENOTSUP, errno.EOPNOTSUPP}
+_MISSING_STATUS_OWNER_ATTRIBUTE = _UNSUPPORTED_STATUS_OWNER_ATTRIBUTE | {
+    errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA),
+}
 
 
-def attach_assignment_status_owner(descriptor: int, owner: AssignmentStatusOwner) -> None:
-    """Attach ownership to the staged status file before publication."""
-    info = os.fstat(descriptor)
-    value = json.dumps({"run": str(owner.run), "pass": owner.instance_id,
-                        "device": info.st_dev, "inode": info.st_ino}).encode()
+def _write_assignment_status_attribute(descriptor: int, value: bytes) -> None:
     if sys.platform == "darwin":
         set_attribute = ctypes.CDLL(None, use_errno=True).fsetxattr
         set_attribute.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
@@ -1302,6 +1301,18 @@ def attach_assignment_status_owner(descriptor: int, owner: AssignmentStatusOwner
             raise OSError(failure, os.strerror(failure))
     else:
         os.setxattr(descriptor, _STATUS_OWNER_ATTRIBUTE, value)
+
+
+def attach_assignment_status_owner(descriptor: int, owner: AssignmentStatusOwner) -> None:
+    """Attach ownership to the staged status file before publication."""
+    info = os.fstat(descriptor)
+    value = json.dumps({"run": str(owner.run), "pass": owner.instance_id,
+                        "device": info.st_dev, "inode": info.st_ino}).encode()
+    try:
+        _write_assignment_status_attribute(descriptor, value)
+    except OSError as error:
+        if error.errno not in _UNSUPPORTED_STATUS_OWNER_ATTRIBUTE:
+            raise
 
 
 def _assignment_status_attribute(descriptor: int) -> bytes:

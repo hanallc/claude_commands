@@ -308,6 +308,34 @@ class TurnEndTests(unittest.TestCase):
         progress_history.complete_dispatch(run, peer.name, instance, status="error")
         self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.CloseAllowed)
 
+    def test_assignment_checks_the_status_owners_detached_work_in_a_sibling_run(self) -> None:
+        row = self.case.fixture.worker("impl")
+        showrunner = self.case.fixture.parent.parent
+        assert isinstance(showrunner, staff.ReportsTo)
+        parent = fixture_member("unit", name="peer-unit", parent=showrunner)
+        peer = fixture_worker("impl", parent.id)
+        peer_run = self.case.fixture.root / "peer-unit" / "original"
+        sibling = peer_run.with_name("sibling")
+        _ = staff.set_run(parent.id, staff.OpenRun(sibling))
+        state = worker_panes.run_state(self.case.run_dir)
+        state.update(owner_staff_id=parent.id,
+                     history_file=str(prepare_recorder_history(peer_run / "history.jsonl")))
+        atomic_file.write_text_atomic(peer_run / unit_runs.STATE_FILE, json.dumps(state))
+        status = self.case.run_dir / "shared-status"
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(peer_run, slot=peer.name, phase="8", role="impl",
+                worker_name=peer.name, worker_id=peer.id, launcher_command=["assign.sh"],
+                prompt=self.case.prompt, kind="assign", lens="")
+        self.assertTrue(pass_recorder.close_slot_pass(peer_run, pass_recorder.read_state(peer_run), peer.name,
+                                                     "canceled", pass_recorder.now_epoch()))
+        self.assertEqual(pass_recorder.read_assignment_status_owner(status),
+                         pass_recorder.AssignmentStatusOwner(peer_run.resolve(), instance))
+        self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.CloseAllowed)
+        with live_detached_run(sibling, peer):
+            self.assertEqual(self.check_assignment_status(row, status),
+                             worker_panes.DispatchHoldsWorker("a detached run is live"))
+        self.assertIsInstance(self.check_assignment_status(row, status), worker_panes.CloseAllowed)
+
     def test_assignment_checks_a_replaced_status_owners_pending_reply(self) -> None:
         run = self.case.run_dir
         status = run / "phases/8/impl_status"

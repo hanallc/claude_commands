@@ -2485,9 +2485,14 @@ def _assignment_status_hold(owner: pass_recorder.AssignmentStatusOwner, checked_
         return worker_panes.DispatchHoldsWorker("the assignment status is running")
     row = record.by_id(assignment.worker_id)
     if assignment.worker_id != checked_worker or owner.run not in checked_runs:
+        runs = (owner.run,)
+        if row is not None and isinstance(row.parent, staff.ReportsTo):
+            directories = _assignment_runs(record, row.parent.id, row, additional=runs)
+            runs = directories.by_worker.get(row.id, runs)
         worker_name = row.name if row is not None else pass_recorder.string(passed.get("worker_name"))
-        live = detached_runs.live_runs(owner.run / worker_lifecycle.DETACHED_RUNS_DIR, worker_name,
-                                       identity=assignment.worker_id)
+        identities = frozenset({assignment.worker_id})
+        live = detached_runs.live_run_evidence_in_folders(
+            {run.resolve(): identities for run in runs}, staff_names={assignment.worker_id: worker_name}).require_readable()
         if any(not detached_runs.result_is_from_another_pass(task, owner.instance_id) for task in live):
             return worker_panes.DispatchHoldsWorker("a detached run is live")
     delivery = pass_recorder.dispatch_delivery(passed)

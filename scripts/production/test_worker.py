@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 
+import errno
 import io
 import fcntl
 import json
@@ -5665,6 +5666,39 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), state_before)
             self.assertEqual(len(self.agent.submitted), 1)
             input_command.assert_not_called()
+
+    def test_running_assignment_survives_unsupported_owner_attributes(self) -> None:
+        row = self.opened().row
+        unit = self.fixture.parent
+        review_run = self.fixture.root / "review-run"
+        paths = EnrolledPaths(self.fixture.root / "main", self.fixture.root / "production-live.md",
+                             self.fixture.root / "LOG.md", self.fixture.root / "notes",
+                             self.fixture.root / "integration")
+        showrunner = fixture_member("showrunner", name="review-owner", doc=staff.LiveDoc("natedev", paths.live_doc))
+        showrunner = staff.set_run(showrunner.id, staff.OpenRun(review_run))
+        atomic_file.write_text_atomic(review_run / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": showrunner.id}))
+        unsupported = OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+        for owner, run in ((unit, self.run_dir), (showrunner, review_run)):
+            with (self.subTest(owner=owner.kind),
+                  patch.object(worker_panes, "resolve_production_paths", return_value=paths),
+                  patch("scripts.direct.pass_record._write_assignment_status_attribute", side_effect=unsupported),
+                  patch("scripts.direct.pass_record._assignment_status_attribute", side_effect=unsupported)):
+                writer = worker.CompletionArtifacts(owner, run)
+                self.assertEqual(writer.protected, owner.kind == "showrunner")
+                status = run / "impl_status"
+                atomic_file.write_text_atomic(status, "done\n")
+                writer.write_running_assignment(status, pass_recorder.AssignmentStatusOwner(run.resolve(), "pass"))
+                self.assertEqual(status.read_text(), "running\n")
+                self.assertIs(pass_recorder.read_assignment_status_owner(status),
+                              pass_recorder.AssignmentStatusWithoutOwner.LEGACY_RUNNING)
+
+        status = self.run_dir / "impl_status"
+        record = staff.snapshot()
+        check = replace(worker.CheckAssignmentAvailability.for_worker(record, row, self.run_dir), status_file=str(status))
+        with worker_panes.worker_lock(unit.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertEqual(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
+                             worker_panes.DispatchHoldsWorker("the assignment status is running"))
 
     def test_assignment_uses_the_recorded_pass_for_a_running_status_file(self) -> None:
         row = self.opened().row
