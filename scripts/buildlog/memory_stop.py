@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 import re
 
@@ -25,6 +26,10 @@ class MemoryStop:
     source: str
     command: str
     pid: int
+
+
+class QueueHistoryUnreadable(Enum):
+    VALUE = "unreadable"
 
 
 def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
@@ -82,7 +87,7 @@ def sample_boundaries(root: Path, host: str, start: float, now: float) -> list[f
         if first <= path.name <= last:
             for row in store.locked_rows_in_order(path, reached, lambda _line: True):
                 at = row.get("at")
-                if isinstance(at, str) and lower < at < upper:
+                if row.get("kind") == "sample" and isinstance(at, str) and lower < at < upper:
                     try:
                         boundaries.append(datetime.fromisoformat(at).timestamp())
                     except ValueError:
@@ -91,8 +96,11 @@ def sample_boundaries(root: Path, host: str, start: float, now: float) -> list[f
 
 
 def join_killed_steps(root: Path, host: str, start: float, now: float,
-                      stops: list[MemoryStop]) -> dict[str, list[str]]:
-    killed = killed_steps(root / "admission", start, now)
+                      stops: list[MemoryStop]) -> dict[str, list[str]] | QueueHistoryUnreadable:
+    try:
+        killed = killed_steps(root / "admission", start, now)
+    except OSError:
+        return QueueHistoryUnreadable.VALUE
     joined: dict[str, list[str]] = {}
     if not killed:
         return joined
@@ -128,7 +136,7 @@ def queue_lines(snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueS
         return ["Queue reading unavailable."]
     at = snapshot.written_at
     relation = ("last reading before the stop" if at < stop_at
-                else "first reading after the stop received by this watch" if at > stop_at
+                else "reading after the stop" if at > stop_at
                 else "reading at the stop")
     lines = [f"Running queue steps from the {relation} ({store.utc_iso(at)})."]
     for step in snapshot.inputs.running:
@@ -145,7 +153,7 @@ def queue_lines(snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueS
 
 
 def send_stop(host: str, stop: MemoryStop, snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueSnapshot,
-              killed: list[str]) -> bool:
+              killed: list[str] | QueueHistoryUnreadable) -> bool:
     from scripts.build_queue.admission_service import send_admission_alert
 
     entry = stop.entry
@@ -153,10 +161,13 @@ def send_stop(host: str, stop: MemoryStop, snapshot: queue_snapshot.QueueSnapsho
         raise ValueError("Memory stop journal entry has no boot ID.")
     text = [f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.",
             f"{stop.source} killed {display_field(stop.command)} (pid {stop.pid})."]
-    text.extend(queue_lines(snapshot, entry.at.timestamp(), host))
-    if killed:
-        text.append("Queue steps that ended as killed in this sample window:")
-        text.extend(f"- {step}" for step in killed)
+    if isinstance(killed, QueueHistoryUnreadable):
+        text.append("Queue history was not readable.")
+    else:
+        text.extend(queue_lines(snapshot, entry.at.timestamp(), host))
+        if killed:
+            text.append("Queue steps that ended as killed in this sample window:")
+            text.extend(f"- {step}" for step in killed)
     message = "\n".join(text)
     # The sender reserves once-per-key keys across all recipients.
     accepted = [send_admission_alert(recipient, message, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{recipient}")
@@ -189,7 +200,9 @@ def watch_once(host: str, now: float) -> None:
         if stops:
             snapshot = queue_snapshot.read_queue_snapshot(root / "admission")
             joined = join_killed_steps(root, host, entries[0].at.timestamp(), now, stops)
-            accepted = [send_stop(host, stop, snapshot, joined.get(stop.entry.cursor, [])) for stop in stops]
+            accepted = [send_stop(host, stop, snapshot,
+                                  joined.get(stop.entry.cursor, []) if isinstance(joined, dict) else joined)
+                        for stop in stops]
             if not all(accepted):
                 return
     write_text_atomic(path, entries[-1].cursor + "\n")

@@ -84,7 +84,7 @@ class MemoryStopTests(unittest.TestCase):
         self.assertEqual(cli.main(["sample"]), 0)
 
     def take_sample(self) -> sample.SampleTaken:
-        store.append_line(store.sample_file("natedev", self.at), {"at": store.utc_iso(self.at)})
+        store.append_line(store.sample_file("natedev", self.at), {"kind": "sample", "at": store.utc_iso(self.at)})
         return sample.SampleTaken(self.at, "natedev")
 
     def start(self) -> None:
@@ -171,6 +171,27 @@ class MemoryStopTests(unittest.TestCase):
         self.assert_notice("earlyoom killed rustc")
         self.assertNotIn("fixture-test", self.sent[0][2])
 
+    def test_manual_and_hourly_readings_do_not_split_a_sample_window(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, EARLY, early=True)
+        for at, kind in ((START + 11, "memory_snapshot"), (START + 12, "sccache_sample")):
+            store.append_line(store.sample_file("natedev", at), {"kind": kind, "at": store.utc_iso(at)})
+        self.queue_end(START + 13)
+        self.check_sample()
+        self.assert_notice("nextest in fixture-test")
+
+    def test_unreadable_queue_history_sends_the_notice_and_advances_the_cursor(self) -> None:
+        self.start()
+        self.queue_reading(START + 9)
+        (self.root / "admission/queue_times.jsonl").mkdir()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("Queue history was not readable.")
+        self.assert_notice("Kernel global OOM killed cargo")
+        for _, _, message in self.sent:
+            self.assertNotIn("fixture-check", message)
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
     def test_the_first_pass_skips_old_events(self) -> None:
         self.add_journal("old-stop", START - 1, EARLY, early=True)
         self.check_sample()
@@ -201,7 +222,7 @@ class MemoryStopTests(unittest.TestCase):
         self.queue_reading(START + 11)
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.check_sample()
-        self.assert_notice("first reading after the stop")
+        self.assert_notice("reading after the stop")
 
     def test_replaying_the_same_cursor_sends_each_key_once(self) -> None:
         self.start()
@@ -227,3 +248,21 @@ class MemoryStopTests(unittest.TestCase):
         self.assertEqual(set(self.attempts), attempts)
         self.assertEqual(sum(recipient == "builds" for recipient, _ in self.attempts), 2)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_retry_labels_a_newer_snapshot_by_its_time(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.queue_reading(START + 11)
+        self.refuse.add("builds")
+        self.check_sample()
+        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        self.assertIn(store.utc_iso(START + 11), self.sent[0][2])
+
+        self.queue_reading(START + 70, empty=True)
+        self.refuse.clear()
+        self.at += 60
+        self.check_sample()
+        self.assert_notice("reading after the stop")
+        self.assertIn(store.utc_iso(START + 70), self.sent[1][2])
+        self.assertIn("No running queue steps.", self.sent[1][2])
+        self.assertNotIn("first reading after the stop", self.sent[1][2])
