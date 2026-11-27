@@ -113,7 +113,8 @@ A failed write prints `buildlog sample: machine facts not saved: <error>` and th
 
 The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
 Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
-The kernel limit must name `builds.slice` in `oom_memcg`. A child scope or another cgroup does not qualify.
+The kernel limit must give the full path of the queue slice in `oom_memcg`.
+The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
 
 Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.

@@ -48,7 +48,7 @@ def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
     if "global_oom" in fields:
         source = "Kernel global OOM"
     elif ("constraint=CONSTRAINT_MEMCG" in fields and (limit := memory.OOM_MEMCG.search(message)) is not None
-          and limit.group(1).rsplit("/", 1)[-1] == "builds.slice"):
+          and f"/sys/fs/cgroup{limit.group(1)}" == str(memory.builds_path())):
         source = "builds.slice MemoryMax"
     else:
         return None

@@ -21,6 +21,7 @@ START = 1_800_000_000
 BOOT = "0123456789abcdef0123456789abcdef"
 EARLY = 'sending SIGKILL to process 123 uid 1000 "rustc": memory low'
 GLOBAL = "oom-kill:constraint=CONSTRAINT_NONE,global_oom,task_memcg=/builds.slice/run.scope,task=cargo,pid=234,uid=1000"
+QUEUE_CGROUP = "/user.slice/user-1000.slice/user@1000.service/builds.slice"
 
 
 class MemoryStopTests(unittest.TestCase):
@@ -39,7 +40,8 @@ class MemoryStopTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cursor = self.root / "memory-stop.cursor"
-        self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / "config"), "USER_ZONE": "UTC"}))
+        self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / "config"), "USER_ZONE": "UTC",
+                                                       "BUILDLOG_BUILDS_CGROUP": f"/sys/fs/cgroup{QUEUE_CGROUP}"}))
         _ = self.enterContext(mock.patch.object(store, "root", return_value=self.root))
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
         _ = self.enterContext(mock.patch.object(sample, "sample", side_effect=self.take_sample))
@@ -131,7 +133,17 @@ class MemoryStopTests(unittest.TestCase):
     def test_a_kill_in_another_cgroup_sends_nothing(self) -> None:
         self.start()
         self.add_journal("stop", START + 10,
-                         "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/builds.slice/child.scope,task=rustc,pid=123",
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={QUEUE_CGROUP}/child.scope,task=rustc,pid=123",
+                         kernel=True)
+        self.check_sample()
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_kill_in_another_users_builds_slice_sends_nothing(self) -> None:
+        self.start()
+        other_cgroup = "/user.slice/user-1001.slice/user@1001.service/builds.slice"
+        self.add_journal("stop", START + 10,
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={other_cgroup},task=rustc,pid=123",
                          kernel=True)
         self.check_sample()
         self.assertEqual(self.attempts, [])
@@ -140,7 +152,7 @@ class MemoryStopTests(unittest.TestCase):
     def test_a_builds_slice_memory_max_kill_sends_a_notice(self) -> None:
         self.start()
         self.add_journal("stop", START + 10,
-                         "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/builds.slice,task=rustc,pid=123",
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={QUEUE_CGROUP},task=rustc,pid=123",
                          kernel=True)
         self.check_sample()
         self.assert_notice("builds.slice MemoryMax killed rustc (pid 123)")
