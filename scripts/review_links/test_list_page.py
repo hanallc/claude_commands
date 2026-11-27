@@ -36,7 +36,7 @@ from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
 from scripts.lib.process_group import run_process_group, stop_process_group
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
@@ -766,6 +766,7 @@ document.body.append(result);
         saved: list[send_hold.HeldResponse] = []
         recovered: list[tuple[str, send_hold.HeldResponse]] = []
         delivery = Future[threading.Thread | None]()
+        request_threads: list[threading.Thread] = []
         probe = r"""<script>
 (async()=>{
  const result=document.createElement('p');
@@ -854,15 +855,24 @@ document.body.append(result);
                     recovered.append((self.path.removeprefix(send_hold.HOLD_PATH + "/"), response))
                 super().write_send_response(response, hold=hold, resolved=resolved)
 
+        @final
+        class ProbeServer(serve.ReviewLinksServer):
+            @override
+            def process_request(self, request: socket.socket | tuple[bytes, socket.socket],
+                                client_address: tuple[str, int]) -> None:
+                handler = threading.Thread(target=self.process_request_thread, args=(request, client_address),
+                                           daemon=True)
+                handler.start()
+                request_threads.append(handler)
+
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               new_item_notice_log(self.root, MORTY.id) as log):
             try:
-                with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
+                with ProbeServer(("127.0.0.1", 0), root) as server:
                     server.RequestHandlerClass = Probe
-                    server.daemon_threads = False  # Close the server after the request handlers finish.
                     start_delivery = server.start_new_item_delivery
 
                     def record_delivery(send: Callable[[], object], *,
@@ -878,12 +888,18 @@ document.body.append(result);
                         url = f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}"
                         result = self.chrome().dom(url, "probe-results", reduced_motion=True, window_size=(1280, 900))
                     finally:
-                        server.shutdown()
-                        thread.join()
+                        guard = LauncherHangGuard("List test server shutdown")
+                        shutdown = threading.Thread(target=server.shutdown, daemon=True)
+                        shutdown.start()
+                        guard.join(shutdown)
+                        guard.join(thread)
+                        for handler in request_threads:
+                            guard.join(handler)
             finally:
-                sender = delivery.result() if delivery.done() else None
+                notice_guard = LauncherHangGuard("New item notice")
+                sender = notice_guard.result(delivery) if delivery.done() else None
                 if sender is not None:
-                    sender.join()
+                    notice_guard.join(sender)
             marker = '<p id="probe-results">'
             self.assertIn(marker, result.stdout, result.stderr)
             failures = cast(list[str], json.loads(html.unescape(result.stdout.split(marker, 1)[1].split("</p>", 1)[0])))
