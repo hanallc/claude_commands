@@ -140,6 +140,10 @@ class GuestUnavailable(RuntimeError):
     """The guest cannot return a completed gate."""
 
 
+class GuestProbeBackoff(GuestUnavailable):
+    """Backoff stopped the probe before SSH."""
+
+
 class GuestArmNotSent(GuestUnavailable):
     """The guest received no arm command."""
 
@@ -175,6 +179,12 @@ class GuestCheckoutIdentity:
 @dataclass(frozen=True)
 class GuestCheckoutUnrecorded:
     """The call has no saved guest checkout identity."""
+
+
+@dataclass(frozen=True)
+class GuestSshIdentity:
+    ssh_hops: tuple[str, str]
+    account: str
 
 
 @dataclass(frozen=True)
@@ -232,20 +242,25 @@ esac
         return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
-def read_settings(registry: conf.ConfigRead) -> GuestSettings:
-    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+def read_ssh_identity(settings: conf.ConfigRead) -> GuestSshIdentity:
     hops = settings.value('ssh.hops', str.split, recover_invalid=False)
     user = settings.text('guest.user', recover_invalid=False)
-    jobs = settings.value('test.jobs', int, recover_invalid=False)
-    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
-    proof_wait = target_config.unreachable_wait_seconds(registry)
     if len(hops) != 2 or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', host) for host in hops):
         raise GuestUnavailable('ssh.hops must name two SSH aliases')
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*', user):
         raise GuestUnavailable('guest.user must name a Linux user')
+    return GuestSshIdentity((hops[0], hops[1]), user)
+
+
+def read_settings(registry: conf.ConfigRead) -> GuestSettings:
+    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+    identity = read_ssh_identity(settings)
+    jobs = settings.value('test.jobs', int, recover_invalid=False)
+    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
     if jobs < 1 or limit < 1:
         raise GuestUnavailable('test.jobs and run.time_limit_seconds must be positive')
-    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait)
+    return GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait)
 
 
 def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,
@@ -607,7 +622,7 @@ def retry_guest_connect[Output: (bytes, str)](
             break
         sleep(CONNECT_RETRY_SECONDS)
     if not attempts:
-        raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
+        raise GuestConnectDeadlineBeforeLaunch('the guest connect deadline expired before SSH')
     suffix = 'attempt' if attempts == 1 else 'attempts'
     raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
@@ -641,7 +656,7 @@ def guest_probe() -> Generator[None]:
 
     started_ns = time_ns()
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
-        raise GuestUnavailable('guest unreachable during retry backoff')
+        raise GuestProbeBackoff('guest unreachable during retry backoff')
     try:
         yield
     except GuestConnectionFailed as error:
@@ -723,6 +738,10 @@ class GuestPermissionUnknown(GuestTookNoRun):
 
 class GuestConnectAttemptsFailed(GuestTookNoRun):
     """The command did not connect before its deadline."""
+
+
+class GuestConnectDeadlineBeforeLaunch(GuestConnectAttemptsFailed):
+    """The connect deadline elapsed before SSH started."""
 
 
 class GuestConnectionFailed(GuestConnectAttemptsFailed):

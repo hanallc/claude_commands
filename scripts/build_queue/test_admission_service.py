@@ -1683,6 +1683,242 @@ class PlacementStatusTests(unittest.TestCase):
                             for path in fixture.state_dir.rglob("*") if path.is_file()}, files)
 
 
+class GuestPlacementProbeTests(unittest.TestCase):
+    def waiting_guest(self, *, enabled: str = "on"
+                      ) -> tuple[PlacementFixture, wire.PlacementRequest]:
+        from scripts.build_queue.test_placement import (
+            ManualEvidenceWorker, PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture,
+            placement_request,
+        )
+        from scripts.build_targets import mac_linux
+
+        _ = self.enterContext(mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker))
+        fixture = self.enterContext(PlacementFixture())
+        _ = mac_linux_fixture(fixture, enabled=enabled)
+        _ = self.enterContext(mock.patch.object(mac_linux, "time", fixture.clock.now))
+        request = placement_request(fixture)
+        request = replace(request, constraints=replace(request.constraints,
+            candidates=(mac_linux_candidate(), local_candidate(fixture))))
+        evidence = fixture.server.system_evidence
+        assert isinstance(evidence, service.SystemEvidence)
+        fixture.server.system_reader = FixedSystemReader(replace(evidence, host=records.HostMemory(0, 60 * GIB),
+            pressure=records.MemoryPressure(99, condition="full"), processes=fixture.proc.processes()))
+
+        def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if service.is_mac_linux_guest(key.destination):
+                return fixture.read_host_evidence(key)
+            return fixture.read_provider(key)
+
+        fixture.server.host_probe = probe
+        return fixture, request
+
+    def update_processes(self, fixture: PlacementFixture) -> None:
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, processes=fixture.proc.processes())
+
+    def probe(self, fixture: PlacementFixture, reply: subprocess.CompletedProcess[str]) -> None:
+        from scripts.build_queue.test_placement import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        with mock.patch.object(mac_linux, "run_guest_ssh", return_value=reply) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+
+    def guest_choice(self, fixture: PlacementFixture, request: wire.PlacementRequest) -> placement.HostEligibility:
+        reply, = fixture.connect(request).replies()
+        assert isinstance(reply, wire.PlacementWait), reply
+        return reply.eligibility[0].eligibility
+
+    def test_fast_refusal_keeps_natedev_after_backoff(self) -> None:
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        refused = subprocess.CompletedProcess(["ssh"], 255, "", "ssh: connect to host fixture port 22: Connection refused")
+        self.probe(fixture, refused)
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_backoff"))
+
+        backoff = conf.read("mac_test").number("unreachable_backoff_s")
+        fixture.clock.advance(backoff + mac_linux.GUEST_REF_TIMEOUT_SECONDS + 1)
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, host=records.HostMemory(40 * GIB, 60 * GIB),
+                                pressure=records.NoPressureHold())
+        _ = fixture.run_pass()
+        grant, = fixture.connect(request).replies()
+        assert isinstance(grant, wire.LocalPlacementGranted), grant
+        self.assertEqual(grant.assignment.destination, request.constraints.candidates[1].destination)
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+
+    def test_an_answer_during_a_busy_slot_is_kept_after_expiry(self) -> None:
+        from scripts.build_queue.test_placement import assignment_for, placement_request, publish_candidate
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "invalid", ""))
+
+        holder = placement_request(fixture, session=OwningSession("guest-holder"))
+        holder = replace(holder, constraints=replace(holder.constraints, candidates=request.constraints.candidates[:1]))
+        self.update_processes(fixture)
+        _ = publish_candidate(fixture, holder)
+        _ = assignment_for(fixture, holder)
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "", ""))
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.server.handle_request(wire.CancelPlacement("close-guest", holder.episode, holder.owner, "test ended"))
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_off_and_blocked_readings_keep_the_last_answer(self) -> None:
+        from scripts.build_queue.test_placement import ManualEvidenceWorker, mac_linux_fixture
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import mac_test
+
+        for reason in ("mac_linux_off", "blocked"):
+            with self.subTest(reason=reason):
+                fixture, request = self.waiting_guest()
+                self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+                self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+                worker = fixture.server.host_targets["ssh", "mac-linux"]
+                assert isinstance(worker, ManualEvidenceWorker)
+                guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+                answered = worker.guest_probes[guest]
+                self.assertIs(answered.last_probe_result, service.GuestProbeResult.ANSWERED)
+
+                paths = mac_test.state_paths()
+                if reason == "mac_linux_off":
+                    _ = mac_linux_fixture(fixture, enabled="off")
+                else:
+                    paths.block.parent.mkdir(parents=True, exist_ok=True)
+                    since = datetime.fromtimestamp(fixture.clock.now(), UTC)
+                    mac_test.write_block(paths.block, mac_test.ActiveMacBlock(
+                        "fixture", "private hold", since, since + timedelta(hours=1),
+                        mac_test.RecordedSession("guest-block-holder", "fixture"), mac_test.NO_SHOWRUNNER,
+                        "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
+                with mock.patch.object(mac_linux, "run_guest_ssh") as ssh:
+                    _ = worker.probe_next()
+                ssh.assert_not_called()
+                _ = fixture.run_pass()
+                self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(reason))
+                self.assertEqual(worker.guest_probes[guest], answered)
+
+                if reason == "mac_linux_off":
+                    _ = mac_linux_fixture(fixture)
+                else:
+                    paths.block.unlink()
+                fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS
+                                      + records.read_memory_config().waiting_pass_seconds + 1)
+                _ = fixture.run_pass()
+                self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_a_probe_completion_replaces_the_result_after_the_pending_deadline(self) -> None:
+        from scripts.build_queue.test_placement import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+
+        def answer_after_deadline(_command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
+            fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+            _ = fixture.run_pass()
+            self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+            fixture.clock.epoch -= 2 * mac_linux.GUEST_REF_TIMEOUT_SECONDS
+            return subprocess.CompletedProcess(["ssh"], 0, "a" * 40, "")
+
+        with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=answer_after_deadline) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        self.assertIs(worker.guest_probes[guest].last_probe_result, service.GuestProbeResult.ANSWERED)
+
+    def test_time_off_before_the_first_probe_does_not_count(self) -> None:
+        from scripts.build_queue.test_placement import mac_linux_fixture
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest(enabled="off")
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_off"))
+        self.assertNotIn(("ssh", "mac-linux"), fixture.server.host_targets)
+        fixture.clock.advance(2 * mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+        _ = mac_linux_fixture(fixture)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS - 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        self.assertIs(worker.guest_probes[guest].last_probe_result, service.GuestProbeResult.NEVER_PROBED)
+
+    def test_a_skipped_probe_keeps_the_result_and_pending_request(self) -> None:
+        from scripts.build_queue.test_placement import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        pending = worker.guest_probes[guest]
+        self.assertIs(pending.last_probe_result, service.GuestProbeResult.ANSWERED)
+        with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=OSError("fixture SSH start failed")) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+        self.assertEqual(worker.guest_probes[guest], pending)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_the_guest_probe_walk_preserves_the_natedev_place(self) -> None:
+        from scripts.build_queue.test_placement import placement_request, publish_candidate
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        local = request.constraints.candidates[1]
+        later = placement_request(fixture, since=fixture.clock.now() + 1)
+        later = replace(later, constraints=replace(later.constraints, candidates=(local,)))
+        self.update_processes(fixture)
+        _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+        self.assertIsInstance(fixture.connect(later).replies()[0], wire.PlacementWait)
+        owner = records.run_owner(request.owner.pid, request.owner.start_time)
+        place = fixture.server.run_places[owner]
+        expected_pids = [request.owner.pid, later.owner.pid]
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "invalid", ""))
+        _ = fixture.run_pass()
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+        _ = fixture.run_pass()
+        assignment, = fixture.connect(request).replies()
+        assert isinstance(assignment, wire.Assignment), assignment
+        self.assertEqual(assignment.assignment.destination, request.constraints.candidates[0].destination)
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+
 class EndedPlacementPruneTests(unittest.TestCase):
     def test_a_dead_owner_close_prunes_other_episodes_without_stopping_the_pass(self) -> None:
         from scripts.build_queue.test_placement import placement_request
