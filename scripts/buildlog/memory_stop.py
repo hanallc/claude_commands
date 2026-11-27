@@ -28,13 +28,14 @@ class MemoryStop:
     pid: int
 
 
-class QueueHistoryUnreadable(Enum):
-    VALUE = "unreadable"
+class HistoryUnreadable(Enum):
+    QUEUE = "Queue history was not readable."
+    SAMPLE = "Sample history was not readable."
 
 
 def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
     message = entry.message
-    if message is None:
+    if message is None or not entry.boot_id:
         return None
     if entry.unit == "earlyoom.service":
         kill = memory.parse_earlyoom_kill(entry.at, message)
@@ -76,35 +77,39 @@ def killed_steps(directory: Path, start: float, end: float) -> list[tuple[float,
 def sample_boundaries(root: Path, host: str, start: float, now: float) -> list[float]:
     """Use the existing samples to keep a retry in its original window."""
     first, last = store.sample_file(host, start).name, store.sample_file(host, now).name
-    lower, upper = store.utc_iso(start), store.utc_iso(now)
-
-    def reached(row: dict[str, object]) -> bool:
-        at = row.get("at")
-        return not isinstance(at, str) or at >= lower
+    lower = datetime.fromisoformat(store.utc_iso(start))
+    upper = datetime.fromisoformat(store.utc_iso(now))
 
     boundaries: list[float] = []
-    for path in (root / host).glob("samples-*.jsonl"):
-        if first <= path.name <= last:
-            for row in store.locked_rows_in_order(path, reached, lambda _line: True):
-                at = row.get("at")
-                if row.get("kind") == "sample" and isinstance(at, str) and lower < at < upper:
-                    try:
-                        boundaries.append(datetime.fromisoformat(at).timestamp())
-                    except ValueError:
-                        continue
+    for path in (root / host).iterdir():
+        if not path.match("samples-*.jsonl") or not first <= path.name <= last:
+            continue
+        for row in store.locked_rows(path):
+            at = row.get("at")
+            if row.get("kind") != "sample" or not isinstance(at, str):
+                continue
+            try:
+                sample_at = datetime.fromisoformat(at)
+            except ValueError:
+                continue
+            if sample_at.tzinfo is not None and lower < sample_at < upper:
+                boundaries.append(sample_at.timestamp())
     return sorted(boundaries)
 
 
 def join_killed_steps(root: Path, host: str, start: float, now: float,
-                      stops: list[MemoryStop]) -> dict[str, list[str]] | QueueHistoryUnreadable:
+                      stops: list[MemoryStop]) -> dict[str, list[str]] | HistoryUnreadable:
     try:
         killed = killed_steps(root / "admission", start, now)
     except OSError:
-        return QueueHistoryUnreadable.VALUE
+        return HistoryUnreadable.QUEUE
     joined: dict[str, list[str]] = {}
     if not killed:
         return joined
-    boundaries = sample_boundaries(root, host, start, now)
+    try:
+        boundaries = sample_boundaries(root, host, start, now)
+    except OSError:
+        return HistoryUnreadable.SAMPLE
     windows: dict[int, list[tuple[float, MemoryStop]]] = {}
     for stop in stops:
         at = stop.entry.at.timestamp()
@@ -135,10 +140,14 @@ def queue_lines(snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueS
     if isinstance(snapshot, queue_snapshot.NoQueueSnapshot):
         return ["Queue reading unavailable."]
     at = snapshot.written_at
+    try:
+        written_at = store.utc_iso(at)
+    except (OSError, OverflowError, ValueError):
+        return ["Queue reading unavailable."]
     relation = ("last reading before the stop" if at < stop_at
                 else "reading after the stop" if at > stop_at
                 else "reading at the stop")
-    lines = [f"Running queue steps from the {relation} ({store.utc_iso(at)})."]
+    lines = [f"Running queue steps from the {relation} ({written_at})."]
     for step in snapshot.inputs.running:
         if (records.execution_host(step, host) != host
                 or isinstance(step.measured, (records.CompilerServiceMemory, records.UnownedSliceMemory))):
@@ -153,21 +162,19 @@ def queue_lines(snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueS
 
 
 def send_stop(host: str, stop: MemoryStop, snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueSnapshot,
-              killed: list[str] | QueueHistoryUnreadable) -> bool:
+              killed: list[str] | HistoryUnreadable) -> bool:
     from scripts.build_queue.admission_service import send_admission_alert
 
     entry = stop.entry
-    if not entry.boot_id:
-        raise ValueError("Memory stop journal entry has no boot ID.")
     text = [f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.",
             f"{stop.source} killed {display_field(stop.command)} (pid {stop.pid})."]
-    if isinstance(killed, QueueHistoryUnreadable):
-        text.append("Queue history was not readable.")
-    else:
+    if killed is not HistoryUnreadable.QUEUE:
         text.extend(queue_lines(snapshot, entry.at.timestamp(), host))
-        if killed:
-            text.append("Queue steps that ended as killed in this sample window:")
-            text.extend(f"- {step}" for step in killed)
+    if isinstance(killed, HistoryUnreadable):
+        text.append(killed.value)
+    elif killed:
+        text.append("Queue steps that ended as killed in this sample window:")
+        text.extend(f"- {step}" for step in killed)
     message = "\n".join(text)
     # The sender reserves once-per-key keys across all recipients.
     accepted = [send_admission_alert(recipient, message, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{recipient}")

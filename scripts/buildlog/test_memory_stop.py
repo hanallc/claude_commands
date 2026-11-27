@@ -180,6 +180,34 @@ class MemoryStopTests(unittest.TestCase):
         self.check_sample()
         self.assert_notice("nextest in fixture-test")
 
+    def test_a_late_manual_snapshot_does_not_hide_a_minute_boundary(self) -> None:
+        self.start()
+        self.queue_end(START + 10)
+        self.check_sample()
+        store.append_line(store.sample_file("natedev", self.at),
+                          {"kind": "memory_snapshot", "at": store.utc_iso(START - 20)})
+        self.at += 60
+        self.add_journal("stop", START + 75, EARLY, early=True)
+        self.check_sample()
+        self.assert_notice("earlyoom killed rustc")
+        self.assertNotIn("fixture-test", self.sent[0][2])
+
+    def test_unreadable_sample_history_sends_the_notice_without_the_join(self) -> None:
+        self.start()
+        self.queue_end(START + 11)
+        self.queue_reading(START + 9)
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        path = store.sample_file("natedev", self.at)
+        path.mkdir(parents=True)
+        with mock.patch.object(sample, "sample", return_value=sample.SampleTaken(self.at, "natedev")):
+            self.check_sample()
+        self.assert_notice("Sample history was not readable.")
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assert_notice("check in fixture-check")
+        for _, _, message in self.sent:
+            self.assertNotIn("fixture-test", message)
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
     def test_unreadable_queue_history_sends_the_notice_and_advances_the_cursor(self) -> None:
         self.start()
         self.queue_reading(START + 9)
@@ -208,6 +236,25 @@ class MemoryStopTests(unittest.TestCase):
         self.queue_reading(START + 9, empty=True)
         self.check_sample()
         self.assert_notice("No running queue steps.")
+
+    def test_an_invalid_queue_snapshot_time_does_not_stop_the_notice(self) -> None:
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.queue_reading(10**20)
+        self.queue_end(START + 11)
+        self.check_sample()
+        self.assert_notice("Queue reading unavailable.")
+        self.assert_notice("nextest in fixture-test")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_journal_record_without_a_boot_id_does_not_hide_a_valid_stop(self) -> None:
+        self.start()
+        self.add_journal("no-boot", START + 10, EARLY, early=True)
+        del self.journal[-1]["_BOOT_ID"]
+        self.add_journal("stop", START + 11, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
 
     def test_the_step_list_names_a_reading_before_the_stop(self) -> None:
         self.start()
