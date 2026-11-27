@@ -7542,7 +7542,8 @@ class ServiceTests(unittest.TestCase):
                   mock.patch.object(service, "send_admission_alert", return_value=True) as send):
                 value = "fixture-private-session-id"
                 environment = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
-                               "BUILDLOG_OWNER_STAFF_ID": "", "CLAUDE_SESSION_NAME": ""}
+                               "BUILDLOG_OWNER_STAFF_ID": "", "CLAUDE_SESSION_NAME": "",
+                               "CLAUDE_SESSION_FOLDER": ""}
                 environment[key] = value
                 request = fixture.request(need=GIB)
                 with mock.patch.dict(os.environ, environment):

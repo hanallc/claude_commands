@@ -38,7 +38,7 @@ from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
-from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli
 from scripts.test_times.gate_record import GateRunRecord
 from scripts.buildlog import index
@@ -488,7 +488,8 @@ class MergeGateFixture(unittest.TestCase):
             # The calling showrunner is found from these update timers, never the live ones.
             "NOTIFIER_STATE_DIR": str(home / "notifier"),
             "SHOWRUNNER_STATE_DIR": str(home / ".local/state/showrunner"),
-            **build_fixture_sessions("fixture-showrunner"),
+            **dict.fromkeys(admission_records.OWNER_VARIABLES, ""),
+            "CLAUDE_SESSION_FOLDER": "",
         }
         for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             _ = self.environment.pop(key, None)
