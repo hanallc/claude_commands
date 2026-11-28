@@ -8232,9 +8232,14 @@ done
         moved = self.checkout_code.moved()
         revision = self.checkout_code.revision() if moved or pending_move else self.checked_revision
         now = self.clock.monotonic()
-        if revision and revision != self.checked_revision:
-            self.checked_revision = revision
-            print(f"memory admission: checkout moved to {revision} at monotonic {now:.3f}", file=sys.stderr)
+        revision_changed = bool(revision and revision != self.checked_revision)
+        if revision_changed or (moved and not pending_move):
+            if revision_changed:
+                self.checked_revision = revision
+                change = f"checkout moved to {revision}"
+            else:
+                change = f"left move marker is gone for Git revision {self.checked_revision}"
+            print(f"memory admission: {change} at monotonic {now:.3f}", file=sys.stderr)
             self.source_change_at = now
         elif (isinstance(configuration, records.MemoryConfig)
               and not isinstance(self.source_change_at, SourcesUnchanged)

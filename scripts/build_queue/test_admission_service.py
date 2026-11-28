@@ -7935,11 +7935,12 @@ class ServiceTests(unittest.TestCase):
             self.assertFalse(socket_path.exists())
 
     def test_a_source_change_under_systemd_runs_the_new_code_in_place_on_the_same_socket(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.server.close()
-            fixture.configure(source_check_seconds=1, source_settle_seconds=1)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, \
-                    socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notices:
+        for left_marker in (False, True):
+            with (self.subTest(left_marker=left_marker), AdmissionFixture() as fixture,
+                  socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+                  socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notices):
+                fixture.server.close()
+                fixture.configure(source_check_seconds=1, source_settle_seconds=1, running_pass_seconds=60)
                 listener.bind(str(fixture.socket_path))
                 listener.listen()
                 inherited = os.dup(listener.fileno())
@@ -7949,6 +7950,19 @@ class ServiceTests(unittest.TestCase):
 
                 source = "scripts/loaded-source.py"
                 move = CheckoutMove(fixture.root / "checkout", before={source: "old"}, after={source: None})
+                marker = move.checkout / ".git" / "waiting-rows.move"
+                if left_marker:
+                    _ = marker.write_text("{}")
+                    with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(fixture.root / "state")}),
+                          mock.patch.object(sys, "meta_path", list(sys.meta_path))):
+                        checkout_code = live_code.start(move.checkout)
+                    self.assertFalse(checkout_code.moved())
+                    revision = move.before
+                    change = f"left move marker is gone for Git revision {revision}"
+                else:
+                    checkout_code = move.code
+                    revision = move.after
+                    change = f"checkout moved to {revision}"
                 ready_revision = f"memory admission: ready with git revision {move.before}"
                 state_root = fixture.root / ".local/state/build-targets"
                 state_ready = f"memory admission: Mac Linux state root ready at {state_root}"
@@ -7959,12 +7973,18 @@ class ServiceTests(unittest.TestCase):
                     nonlocal original_watch
                     original_watch = f"memory admission: checkout check first at monotonic {server.next_source_check:.3f}"
                     server.start()
-                    move.move()
+                    if left_marker:
+                        marker.unlink()
+                    else:
+                        move.move()
                     server.next_source_check = fixture.clock.monotonic()
-                    for _turn in range(3):
-                        if not server.stopped:
-                            server.run_once(0)
-                            fixture.clock.advance(1)
+                    server.run_once(0)
+                    self.assertEqual(server.source_change_at, changed_at)
+                    self.assertFalse(server.stopped)
+                    fixture.clock.advance(1)
+                    with mock.patch.object(server, "persist", wraps=server.persist) as persist:
+                        server.run_once(0)
+                        persist.assert_called_once_with()
                     self.assertTrue(server.stopped)
 
                 execve = mock.Mock(side_effect=OSError("stop before replacement"))
@@ -7977,16 +7997,16 @@ class ServiceTests(unittest.TestCase):
                      mock.patch.object(service, "SystemProc", return_value=fixture.proc), \
                      mock.patch.object(service.AdmissionServer, "serve_forever", serve), \
                      mock.patch.object(os, "execve", execve), \
-                     mock.patch.object(live_code, "start", return_value=move.code) as guard, \
+                     mock.patch.object(live_code, "start", return_value=checkout_code) as guard, \
                      mock.patch.object(sys, "argv", ["admission_service", "--state-dir", str(fixture.state_dir), "serve"]):
                     with self.assertRaisesRegex(OSError, "stop before replacement"):
                         _ = service.main()
                     reload_marker = os.environ.get(service.ADMISSION_SOURCE_RELOAD, "")
                 self.assertEqual(journal.getvalue().splitlines(),
                     [state_ready, original_watch, ready_revision,
-                     f"memory admission: checkout moved to {move.after} at monotonic {changed_at:.3f}",
+                     f"memory admission: {change} at monotonic {changed_at:.3f}",
                      "memory admission: checkout settled, will reload",
-                     f"memory admission: reload for Git revision {move.after}"])
+                     f"memory admission: reload for Git revision {revision}"])
                 self.assertTrue(reload_marker)
                 guard.assert_called_once_with(Path(service.__file__).resolve().parents[2], keep_fds=(inherited,))
                 execve.assert_called_once_with(sys.executable, sys.orig_argv, mock.ANY)
@@ -8020,12 +8040,13 @@ class ServiceTests(unittest.TestCase):
                             replacement.start()
                         self.assertEqual(notices.recv(4096).decode(), "READY=1")
                         self.assertEqual(journal.getvalue().splitlines(),
-                            [state_ready, replacement_watch, f"memory admission: reload ready, Git revision {move.after}",
-                             f"memory admission: ready with git revision {move.after}"])
+                            [state_ready, replacement_watch, f"memory admission: reload ready, Git revision {revision}",
+                             f"memory admission: ready with git revision {revision}"])
                         self.assertNotIn(service.ADMISSION_SOURCE_RELOAD, os.environ)
                     finally:
                         replacement.close()
-            self.assertTrue(fixture.socket_path.exists())
+                listener.close()
+                self.assertTrue(fixture.socket_path.exists())
 
     def test_each_pass_matches_the_shared_rule_and_view_uses_its_frozen_limits(self) -> None:
         for free in (0, 10 * GIB, 60 * GIB):

@@ -1369,7 +1369,7 @@ If a move holds the settings journal lock, the service waits for it and replaces
 If a marker remains without a live move, the service logs the marker path and starts.
 `live_code` then loads late Python imports from the HEAD commit it read at startup.
 Removal of that marker makes `CheckoutCode.moved()` return true, even if HEAD is unchanged.
-The admission service starts its restart interval when it sees a new revision.
+The admission service starts its restart interval when it detects marker removal or a new revision.
 After startup, `live_code` loads late Python imports from the start commit if the checkout moves.
 Each new revision restarts the `source_settle_seconds` interval.
 The service saves its state when the interval ends.
