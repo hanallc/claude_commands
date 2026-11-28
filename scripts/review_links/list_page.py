@@ -29,7 +29,7 @@ from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
-from scripts.review_links import search_fold, staff_names, studio_page
+from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
 from scripts.statusline import counts_row, rebuild_row
 
@@ -2571,14 +2571,15 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
 
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
-           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
+           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
+           version_item: ListRecord | None = None) -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     items: list[ListRecord] = []
     closed_keys: list[str] = []
-    for entry in records(include_closed=True):
-        if entry.item.state == the_list.ItemState.CLOSED:
+    for entry in (version_item,) if version_item is not None else records(include_closed=True):
+        if version_item is None and entry.item.state == the_list.ItemState.CLOSED:
             closed_keys.append(entry.key)
         else:
             items.append(entry)
@@ -2695,7 +2696,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
     request_timeout = settings.whole("page_request_timeout_seconds")
-    undo_enabled = settings.whole("undo_seconds") > 0
+    undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
     park_retry = settings.number("frame_retry_seconds")
     card_motion = page_frame.CardMotion.read(settings)
@@ -2709,14 +2710,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
         else:
             counts = counts_strip(members, names)
+    version_attr = ' data-version-item' if version_item is not None else ''
     content = (STYLE + studio_page.STYLE + page_frame.title(studio_page.TITLE, "studio")
                + '<p data-review-refresh-error role="status" hidden></p>'
-               + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
+               + f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr} data-refresh-seconds="{seconds}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
-               + f' data-undo-enabled="{str(undo_enabled).lower()}"'
-               + f' data-tag-undo-seconds="{settings.whole("undo_seconds")}"'
+               + f' data-undo-enabled="{str(undo_seconds > 0).lower()}"'
+               + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-closed-keys="{html.escape(json.dumps(closed_keys), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
@@ -2865,6 +2867,16 @@ max-height:calc(100dvh - 98px - var(--page-window-top,0px));border:0}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{height:100%;max-height:none}
+:root:has([data-version-list-dialog]),body:has([data-version-list-dialog]){background:transparent}
+main:has([data-version-list-dialog])>:not(dialog){visibility:hidden}
+[data-version-list-dialog]{max-height:calc(100dvh - 32px);overflow:auto}
+[data-version-list-dialog]>header{position:sticky;top:0;z-index:2;display:flex;justify-content:flex-end;
+padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+[data-version-list-dialog] .list-review-close{position:static}
+[data-version-list-dialog] [data-list]{opacity:1!important}
+[data-version-list-dialog] [data-list]>.list-table{margin:0}
+[data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
+@media(max-width:520px){[data-version-list-dialog]{width:calc(100% - 24px)}}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -3434,6 +3446,8 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
+const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
+const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
@@ -3481,7 +3495,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  };
  schedule();
 }
-const drafts=new Map();
+const drafts=versionHost?.listDrafts ?? new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -3751,6 +3765,7 @@ const tableView=createRecordTable({content:()=>content,
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
+  if(versionHost && data.state==='Closed') return 'all';
   return chipFor(data);
  },
  filterFacets,
@@ -4309,7 +4324,10 @@ function bindFeedbackForm(form){
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
-   const closeSavedCard=()=>tableView.closeCard(key,{focusShow:parkForDelivery});
+   const closeSavedCard=()=>{
+    tableView.closeCard(key,{focusShow:parkForDelivery});
+    versionHost?.dispatchEvent(new Event('version-card-closed'));
+   };
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
@@ -4986,7 +5004,10 @@ async function refresh(_supersede=false,current=()=>true){
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
- const query=delivery ? '?'+new URLSearchParams({delivery:delivery.delivery}) : '';
+ const params=new URLSearchParams();
+ if(delivery) params.set('delivery',delivery.delivery);
+ if(versionHost){params.set('item',versionItem);params.set('version-card','1');params.set('reveal','1');}
+ const query=params.size ? '?'+params : '';
  const requestStarted=performance.now();
  const response=await fetch(location.pathname+query,{cache:'no-store',signal});
  if(!response.ok) throw new Error('HTTP '+response.status);
@@ -5027,6 +5048,7 @@ function applyListSnapshot(fresh){
  restoreEvidenceDetails(fresh);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
+ if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
  const links=nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
@@ -5128,6 +5150,10 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function versionListBusy(){
+ return Boolean(saving || tagUndos.size || reviewDialog.querySelector('iframe[data-saving]') ||
+  document.querySelector('dialog[open]:not([data-version-list-dialog])'));
+}
 function closeReviewCard(){
  const card=activeReview;
  if(!card || card.frame.hasAttribute('data-saving')) return;
@@ -5137,6 +5163,7 @@ function closeReviewCard(){
  card.frame.remove();
  reviewClose.disabled=false;
  reopenReturnedReview();
+ if(versionHost && !versionListBusy()) versionHost.dispatchEvent(new Event('version-card-closed'));
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -5214,6 +5241,33 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
+if(versionHost && tableView.openItem?.dataset.key===versionItem){
+ const dialog=document.createElement('dialog'),header=document.createElement('header'),close=document.createElement('button');
+ dialog.dataset.listReviewDialog='';dialog.dataset.versionListDialog='';
+ dialog.setAttribute('aria-label','List item');
+ close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
+ header.append(close);content.before(dialog);dialog.append(header,content);
+ const dismiss=()=>{if(!versionListBusy()) versionHost.dispatchEvent(new Event('version-card-closed'));};
+ bindConsoleDialog(dialog,dismiss);
+ dialog.addEventListener('keydown',event=>{
+  if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
+ });
+ dialog.addEventListener('click',event=>{
+  const link=event.target.closest('a[data-record-jump]');
+  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const key=new URLSearchParams(link.hash.slice(1)).get('item');
+  if(!key) return;
+  event.preventDefault();
+  versionHost.dispatchEvent(new CustomEvent('version-card-target',{detail:key}));
+ },{capture:true});
+ document.versionListBusy=versionListBusy;
+ const publish=()=>versionHost.dispatchEvent(new CustomEvent('version-card-item',{
+  detail:reviewDialog.open ? '' : versionItem}));
+ new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
+ const toggle=tableView.openItem.querySelector('.list-toggle');
+ toggle.disabled=true;
+ dialog.showModal();publish();
+}
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
