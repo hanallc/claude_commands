@@ -2226,7 +2226,9 @@ async (find, whenPageShows, check) => {
             with self.subTest(removed=removed):
                 if removed:
                     images.delete(self.root, identity)
-                fresh = json.dumps(images.render(self.status).decode()).replace("<", r"\u003c")
+                rendered = images.render(self.status).decode()
+                self.assertNotIn(identity, rendered)
+                fresh = json.dumps(rendered).replace("<", r"\u003c")
                 script = f"<script>{self.question_probe(probe.replace('ERROR_BODY', error).replace('FRESH_PAGE', fresh))}</script>"
                 self.assertEqual(firefox_probe_results(old_page.replace(b"</body>", script.encode() + b"</body>")), [[]])
 
@@ -2819,6 +2821,7 @@ async (find, whenPageShows, check) => {
 }'''
         requests = self.run_question_browser(self.question_probe(probe), fail_first_refresh=True)
         self.assertEqual([request.get('action') for request in requests], [None])
+        self.assertNotIn('answer_request', requests[0])
 
     @staticmethod
     def question_probe(check_page: str) -> str:

@@ -42,6 +42,8 @@ ANSWERS = {"approved": "your image is approved.", "feedback": "your image is not
 ACTIONS = frozenset(("delete", "question", "retry", *ANSWERS))
 ANSWER_PREFIX = "From the user (via the Images page): "
 STALE_ANSWER = "This page is stale. Review the new answer and try again."
+ANSWERED_ROUND_NOTICE = "Feedback for this round was already sent."
+STALE_ANSWERED_ROUND = "This page is stale. " + ANSWERED_ROUND_NOTICE
 _DECISION_FILE = re.compile(r"([0-9a-f]{12})-[0-9a-f]{64}\.json")
 
 
@@ -418,11 +420,10 @@ def _answer_delivered(answer: image_store.ImageAnswer) -> bool:
     return bool(answer["recipients"]) and set(answer["recipients"]) <= set(answer["confirmed"])
 
 
-def _removed_image_reviews(root: Path, token: str) -> tuple[list[str], set[str]]:
-    """Return the pending cards and the images with confirmed feedback for the last round."""
+def _removed_image_reviews(root: Path, token: str) -> list[str]:
+    """Return the pending cards for removed images."""
     directory = images_root(root)
     cards: list[str] = []
-    answered: set[str] = set()
     for identity in image_store.deleted_answer_ids(directory):
         try:
             saved = image_store.read_answers(directory, identity)
@@ -435,10 +436,6 @@ def _removed_image_reviews(root: Path, token: str) -> tuple[list[str], set[str]]
                    else _card_heading({"title": removed, "look_for": []}))
         for key, answer in saved["attempts"].items():
             if _answer_delivered(answer):
-                proof = answer.get("signed_answer")
-                round_id = proof["round_id"] if proof is not None else feedback_round(set(answer["answered"]))
-                if round_id == saved.get("deleted_feedback_round"):
-                    answered.add(identity)
                 continue
             words = html.escape(answer.get("words", answer["message"]))
             cards.append(f'<article>{details}'
@@ -450,7 +447,7 @@ def _removed_image_reviews(root: Path, token: str) -> tuple[list[str], set[str]]
                          + '<span role="status" data-image-status>Not sent yet</span>'
                          + '<div><button type="submit" name="action" value="retry">Retry</button></div>'
                          + '</form></article>')
-    return cards, answered
+    return cards
 
 
 def render(status: change_page.DeliveryStatus) -> bytes:
@@ -463,22 +460,16 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     rows = settings.whole("feedback_rows")
     card_motion = page_frame.CardMotion.read(settings)
     waiting: list[str] = []
-    answered: set[str] = set()
     cards: list[str] = []
     refresh_needed = False
     for record in records(root):
         review = image_review(status, record)
         if review.visible():
             cards.append(card(record, token, members, rows, names, open_questions=review.open_questions))
-        else:
-            if review.open_questions:
-                waiting.append(record["id"])
-            if "feedback_at" in record:
-                answered.add(record["id"])
+        elif review.open_questions:
+            waiting.append(record["id"])
         refresh_needed |= review.refresh()
-    removed_cards, removed_answered = _removed_image_reviews(root, token)
-    cards.extend(removed_cards)
-    answered.update(removed_answered)
+    cards.extend(_removed_image_reviews(root, token))
     answer_refresh_seconds = settings.number("page_refresh_seconds")
     refresh_seconds = answer_refresh_seconds if refresh_needed else 0
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
@@ -490,8 +481,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-script="{SCRIPT_VERSION}" data-refresh-seconds="{refresh_seconds}"'
                + f' {card_motion.attributes()}'
-               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}"'
-               + f' data-answered-images="{" ".join(sorted(answered))}">'
+               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}">'
                + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-stale-draft><section><p data-draft-reason role="status"></p>'
                + '<p class="image-answer-words" data-draft-words></p><div class="answer-actions">'
@@ -748,6 +738,18 @@ def _existing_answer_attempt(folder: Path, saved: image_store.ImageAnswers, draf
     return _AnswerAttemptLookup.NEW
 
 
+def _stale_answer_reason(saved: image_store.ImageAnswers, record: image_store.ImageRecord | None) -> str:
+    if record is not None:
+        return STALE_ANSWERED_ROUND if "feedback_at" in record else STALE_ANSWER
+    for attempt in saved["attempts"].values():
+        if _answer_delivered(attempt):
+            proof = attempt.get("signed_answer")
+            round_id = proof["round_id"] if proof is not None else feedback_round(set(attempt["answered"]))
+            if round_id == saved.get("deleted_feedback_round"):
+                return STALE_ANSWERED_ROUND
+    return STALE_ANSWER
+
+
 def _picture_answer(directory: Path, identity: str, draft: _AnswerDraft, retry_key: str | None,
                     origin: _ImageAnswerOrigin) -> tuple[str, image_store.ImageAnswers]:
     """Save the words, proof, and List recipient before the first send."""
@@ -775,7 +777,7 @@ def _picture_answer(directory: Path, identity: str, draft: _AnswerDraft, retry_k
     if retry_key is not None and (record is not None or existing is _AnswerAttemptLookup.REFUSED):
         raise question_record.AnswerRefused("no saved answer for this removed picture")
     if existing is _AnswerAttemptLookup.REFUSED:
-        raise question_record.AnswerRefused(STALE_ANSWER)
+        raise question_record.AnswerRefused(_stale_answer_reason(saved, record))
     if isinstance(existing, str):
         key = existing
         attempt = attempts[key]
@@ -784,7 +786,7 @@ def _picture_answer(directory: Path, identity: str, draft: _AnswerDraft, retry_k
             if form_key:
                 saved.setdefault("stale_form_request_keys", []).append(form_key)
                 image_store.write_answers(directory, saved)
-            raise question_record.AnswerRefused(STALE_ANSWER)
+            raise question_record.AnswerRefused(_stale_answer_reason(saved, record))
         key = form_key or draft.new_decision_key(folder, saved, round_id, len(attempts))
         previous = answered
         if record is None:
@@ -997,7 +999,8 @@ let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
 const staleAnswerReason = __STALE_ANSWER__;
-const answeredRoundNotice = 'Feedback for this round was already sent.';
+const staleAnsweredRound = __STALE_ANSWERED_ROUND__;
+const answeredRoundNotice = __ANSWERED_ROUND_NOTICE__;
 const refreshSeconds = () => list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
 function apply() {
@@ -1119,7 +1122,6 @@ function showStaleNotice(state, reason) {
 }
 function restoreForms(root, previous = []) {
   const editable = new Map(), attempts = new Set(), previousEdits = new Map();
-  const answered = new Set(root.dataset.answeredImages.split(' '));
   staleDrafts.replaceChildren();
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
@@ -1164,7 +1166,7 @@ function restoreForms(root, previous = []) {
       if (draft) form.elements.feedback.value = draft.words;
       showActionFailure(formStatus(form), draft?.needsCurrentForm ? 'Not sent: ' + staleAnswerReason : state.draftError);
     } else if (draft?.needsCurrentForm) {
-      showStaleNotice(state, answered.has(image) ? answeredRoundNotice : 'This image has no feedback form.');
+      showStaleNotice(state, draft.roundAlreadyAnswered ? answeredRoundNotice : 'This image has no feedback form.');
     } else if (!state.attempts.size) {
       pictureStates.delete(image);
     }
@@ -1195,6 +1197,7 @@ async function submit(event) {
   const form = event.currentTarget, image = imageId(form), state = pictureState(image);
   if (state.active || cardSubmitBlocked(form)) return;
   const action = event.submitter?.value, key = attemptKey(form), question = action === 'question';
+  const answer = action === 'approved' || action === 'feedback';
   const edit = key ? forms(list).find(other => imageId(other) === image && !attemptKey(other)) : form;
   if (edit) readEdit(edit, state);
   const status = formStatus(form), draft = state.draft;
@@ -1204,7 +1207,7 @@ async function submit(event) {
     return;
   }
   const {retryAction, retryRound, requestId, retryDirect} = draft ?? {};
-  const replay = key ? state.attempts.get(key)?.replay : !question && retryAction === action && requestId && retryDirect;
+  const replay = key ? state.attempts.get(key)?.replay : answer && retryAction === action && requestId && retryDirect;
   const body = new URLSearchParams(new FormData(form, event.submitter));
   if (key) {
     if (draft?.retryAction) {
@@ -1215,7 +1218,7 @@ async function submit(event) {
     }
   } else {
     delete draft.needsCurrentForm;
-    if (!question) {
+    if (answer) {
       const sameDraft = draft.retryAction === action;
       if (sameDraft && draft.retryRound !== undefined) body.set('feedback_round', draft.retryRound);
       if (!sameDraft || !draft.requestId) {
@@ -1238,7 +1241,7 @@ async function submit(event) {
   saveDrafts();
   const card = form.closest('article');
   const hold = holdCard(card, hidden => { if (hidden) apply(); });
-  let postFailed = false, refused = false, staleAnswer = false;
+  let postFailed = false, refused = false, staleAnswer = '';
   try {
     const post = {method: 'POST', body};
     // Replay the saved Images request when the hold result is unavailable.
@@ -1247,7 +1250,7 @@ async function submit(event) {
     if (!response.ok) {
       const reason = await response.json().then(body => body?.reason, () => '');
       refused = [400, 403, 409].includes(response.status) && typeof reason === 'string' && reason.length > 0;
-      staleAnswer = response.status === 400 && reason === staleAnswerReason;
+      if (response.status === 400 && (reason === staleAnswerReason || reason === staleAnsweredRound)) staleAnswer = reason;
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => null);
@@ -1284,14 +1287,14 @@ async function submit(event) {
     const undone = error instanceof SendUndone;
     const message = undone ? error.message : 'Not sent: ' + error.message;
     if (staleAnswer && !request.key) {
-      state.draft = {words: field.value, needsCurrentForm: true};
+      state.draft = {words: field.value, needsCurrentForm: true, roundAlreadyAnswered: staleAnswer === staleAnsweredRound};
       saveDrafts();
       card.remove();
-      showStaleNotice(state, 'This page is stale.');
+      showStaleNotice(state, state.draft.roundAlreadyAnswered ? answeredRoundNotice : 'This page is stale.');
     } else if (request.key) state.attempts.set(request.key, {message, replay: !refused && !undone});
     else {
       state.draftError = message;
-      if (!question && state.revision === request.revision) {
+      if (answer && state.revision === request.revision) {
         if (refused || undone) {
           state.draft.retryAction = undone ? retryAction : undefined;
           state.draft.retryRound = undone ? retryRound : undefined;
@@ -1378,7 +1381,9 @@ bind(list);
 // An image link opens its image at once.
 apply();
 scrollToLinkedImage();
-})();""".replace('__STALE_ANSWER__', json.dumps(STALE_ANSWER))
+})();""".replace('__STALE_ANSWER__', json.dumps(STALE_ANSWER)).replace(
+    '__STALE_ANSWERED_ROUND__', json.dumps(STALE_ANSWERED_ROUND)).replace(
+    '__ANSWERED_ROUND_NOTICE__', json.dumps(ANSWERED_ROUND_NOTICE))
 SCRIPT_VERSION = change_page.script_version(SCRIPT + page_frame.ZOOM_SCRIPT + page_frame.ZOOM_STYLE)
 
 
