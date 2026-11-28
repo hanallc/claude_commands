@@ -824,11 +824,16 @@ def _composer_input(screen: str) -> ComposerInput | NoComposer:
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
 
 
+def _codex_answer_box_open(screen: str) -> bool:
+    lines = _prompt_screen(screen).rstrip().splitlines()
+    return bool(lines) and lines[-1].strip() == CODEX_ANSWER_BOX_FOOTER
+
+
 def _empty_codex_answer_box(screen: str) -> bool:
     # Herdr pane read --source visible --format ansi shows the Codex request_user_input overlay.
     # Codex renders the dim placeholder only when the entire draft is empty.
     lines = _prompt_screen(screen).rstrip().splitlines()
-    if not lines or lines[-1].strip() != "enter to submit answer | esc to interrupt":
+    if not _codex_answer_box_open(screen):
         return False
     typed = _typed_text(screen).splitlines()
     for index in range(len(lines) - 2, -1, -1):
@@ -1340,6 +1345,9 @@ class HerdrLaunchRefused(HerdrCommandNotStarted):
 
 
 PROGRAM_TIMEOUT_SECONDS = 10.0
+# Codex draws a held paste-buffer key within a few frames; a second draft read after this sees it.
+CODEX_PASTE_BURST_SETTLE_SECONDS = 0.2
+CODEX_ANSWER_BOX_FOOTER = "enter to submit answer | esc to interrupt"
 
 
 def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
@@ -3627,11 +3635,15 @@ class Herdr:
                 raise HerdrFailure(f"{pane}: cannot verify the target for session {target}")
 
         try:
-            script_prompts.record(pane, text)
             require_open()
             require_target()
+            # Codex holds fast typed keys in its paste buffer before it draws them, so read twice.
             if not _empty_codex_answer_box(self._visible_screen(pane)):
                 return AnswerDidNotSubmit(f"{pane}: the Codex box draft is not empty or cannot be read")
+            time.sleep(CODEX_PASTE_BURST_SETTLE_SECONDS)
+            if not _empty_codex_answer_box(self._visible_screen(pane)):
+                return AnswerDidNotSubmit(f"{pane}: the Codex box draft is not empty or cannot be read")
+            script_prompts.record(pane, text)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             return AnswerDidNotSubmit(str(error))
 
@@ -3644,6 +3656,8 @@ class Herdr:
         try:
             require_target()
             require_open()
+            if not _codex_answer_box_open(self._visible_screen(pane)):
+                raise HerdrFailure(f"{pane}: the Codex box closed before Enter; the text stays in the draft")
             self._send_keys(pane, "enter")
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             return AnswerDeliveryUnknown(str(error))

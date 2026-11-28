@@ -4359,9 +4359,11 @@ class HerdrTests(unittest.TestCase):
             yield
 
     @contextmanager
-    def question_box(self, client: herdr.Herdr, pane: str, session: str, *, draft: str | OSError = ""
-                     ) -> Generator[list[tuple[str, ...]]]:
+    def question_box(self, client: herdr.Herdr, pane: str, session: str, *,
+                     draft: str | OSError | tuple[str | None, ...] = "") -> Generator[list[tuple[str, ...]]]:
+        """Show the box; a tuple gives each read in turn, and None shows the normal composer."""
         commands: list[tuple[str, ...]] = []
+        reads = iter(draft) if isinstance(draft, tuple) else None
 
         def run(*arguments: str, deadline: float = math.inf) -> str:
             del deadline
@@ -4369,7 +4371,10 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(arguments, ("pane", "read", pane, "--source", "visible", "--format", "ansi"))
                 if isinstance(draft, OSError):
                     raise draft
-                text = draft or "\x1b[2mType your answer (optional)\x1b[0m"
+                shown = draft if reads is None else next(reads)
+                if shown is None:
+                    return "› Use JSON.\n\n  ? for shortcuts\n"
+                text = shown or "\x1b[2mType your answer (optional)\x1b[0m"
                 return (f"  Question 1/1 (1 unanswered)\n  Share details.\n\n  › {text}\n\n"
                         "  enter to submit answer | esc to interrupt\n")
             commands.append(arguments)
@@ -4452,6 +4457,47 @@ class HerdrTests(unittest.TestCase):
                                                 require_open=lambda: None)
                 self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
                 self.assertEqual(commands, [])
+
+    def test_answer_question_refuses_a_key_drawn_after_the_first_empty_read(self) -> None:
+        from scripts.lib import script_prompts
+
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+        with (self.question_box(client, pane, session, draft=("", "x")) as commands,
+              patch.object(script_prompts, "record") as evidence):
+            result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                            require_open=lambda: None)
+        self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
+        self.assertEqual(commands, [])
+        evidence.assert_not_called()
+
+    def test_answer_question_records_no_script_text_when_it_refuses(self) -> None:
+        from scripts.lib import script_prompts
+
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+
+        def closed() -> None:
+            raise herdr_types.HerdrFailure("the selected box is not open")
+
+        for draft, require_open in (("Unsent answer", lambda: None), ("", closed)):
+            with (self.subTest(draft=draft), self.question_box(client, pane, session, draft=draft) as commands,
+                  patch.object(script_prompts, "record") as evidence):
+                result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                                require_open=require_open)
+                self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
+                self.assertEqual(commands, [])
+                evidence.assert_not_called()
+
+    def test_answer_question_presses_no_enter_after_the_box_closes(self) -> None:
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+        with self.question_box(client, pane, session, draft=("", "", None)) as commands:
+            result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                            require_open=lambda: None)
+        assert isinstance(result, herdr.AnswerDeliveryUnknown)
+        self.assertIn("box closed before Enter", result.reason)
+        self.assertEqual(commands, [("pane", "send-text", pane, text)])
 
     def test_answer_question_rechecks_the_target_before_enter(self) -> None:
         client = self.herdr
