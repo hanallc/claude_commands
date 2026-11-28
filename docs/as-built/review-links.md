@@ -2412,7 +2412,6 @@ When Remove reports Closed in the reply or readback, Studio removes the item's b
 Studio also updates the row and blocks form submissions when the panel reopened during Remove.
 Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
-The List refuses new Tell requests for Closed items and can deliver saved requests.
 After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
