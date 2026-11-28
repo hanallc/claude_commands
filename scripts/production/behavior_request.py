@@ -96,7 +96,7 @@ def typed_turn(row: object) -> Iterator[NateWords]:
 
 def transcript_words(path: Path) -> Iterator[NateWords]:
     source = transcripts.transcript_source(path).resolve()
-    if not any(source.parent.parent == (config / "projects").resolve() for config in transcripts.config_dirs()):
+    if not transcripts.is_claude_transcript(source, transcripts.claude_project_roots()):
         return
     if not source.is_file():
         return

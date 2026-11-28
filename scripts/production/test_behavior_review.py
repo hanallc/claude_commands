@@ -22,7 +22,7 @@ from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.notify import review
 from scripts.production import (
-    behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
+    behavior_check, behavior_review, nate_turns, record_store, session_staff, staff, the_list, update_registration, worker,
 )
 from scripts.review_links import list_draft, question_record, review_events
 
@@ -160,6 +160,21 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("/scripts/lib/py ", prompt)
         self.assertIn("/scripts/production/nate_turns.py -- 'PATTERN'`", prompt)
         self.assertIn("Do not write a transcript parser or loop over transcript batches in a tool cell.", prompt)
+
+    def test_behavior_check_refreshes_the_index_before_dispatch(self) -> None:
+        args, _ = self.changed_range()
+        source = self.transcript(self.typed_turn(MOVE_QUOTE))
+        self.reply(CLEAR_REPLY)
+
+        def start_reviewer(*_args: object, **_kwargs: object) -> int:
+            snapshot = nate_turns.read_index(Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "nate-turns.json")
+            assert snapshot is not None
+            self.assertEqual([turn.words.text for turn in snapshot[source].turns], [MOVE_QUOTE])
+            return 0
+
+        with mock.patch.object(astra_review, "run_review", side_effect=start_reviewer):
+            code, output = self.cli("run", *args)
+        self.assertEqual(code, 0, output)
 
     def test_reviewer_prompt_requires_a_quote_from_one_source_message(self) -> None:
         args, _ = self.changed_range()

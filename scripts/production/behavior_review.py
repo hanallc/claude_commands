@@ -22,7 +22,7 @@ from scripts.direct import pass_record, progress_history, recorder_state
 from scripts.lib import conf, file_lock, unit_runs, urgency
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
-from scripts.production import behavior_check, behavior_request, staff, update_registration, worker
+from scripts.production import behavior_check, behavior_request, nate_turns, staff, update_registration, worker
 from scripts.production.production_doc import Refusal
 from scripts.review_links import review_events
 
@@ -735,6 +735,10 @@ def run(change: behavior_check.GitRange, tests: behavior_check.ChangedTests, key
         if saved is not behavior_check.NoReview.MISSING:
             return report(key, saved)
         plan = review_plan(change, tests)
+        try:
+            nate_turns.refresh_index()
+        except OSError as error:
+            print(f"behavior_check: cannot refresh the transcript index: {error}", file=sys.stderr)
         results = collect_reviews(change, key, plan, path, lock)
         failed = [result for result in results if isinstance(result, ReviewFailure)]
         for failure in failed:

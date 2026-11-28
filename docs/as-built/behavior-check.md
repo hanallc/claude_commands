@@ -23,11 +23,13 @@ The reviewer searches Claude transcripts in one tool call.
 Run `scripts/lib/py scripts/production/nate_turns.py -- 'PATTERN'` from the repository.
 The command matches a case-insensitive regular expression against typed turns.
 Each JSON row gives the transcript path, line number, timestamp, and text.
-The search shares the gate's typed turn filter. It indexes plain and compressed transcripts in `nate-turns.json` in the showrunner state folder.
+The search shares the gate's typed turn filter and checks the same Claude project roots.
+Before reviewer dispatch, `behavior_check.py` refreshes `nate-turns.json` in the showrunner state folder.
 The index stores the typed turns for each path with its file size and modification time.
-The search reads new and changed transcripts and removes entries for deleted transcripts.
-A lock protects index refreshes. The command replaces the private index in one atomic write.
-The search rebuilds an unreadable format or an older format from the transcripts.
+A lock protects refreshes. The writer replaces the private index in one atomic write.
+The search reads a complete index without a lock. It reads new and changed transcripts into memory.
+If the index is missing, corrupt, or old, the search reads the transcripts into memory. It never writes the index.
+The refresh and search skip deleted transcripts and retry the compressed file if retention removed the plain file.
 For a `requested` finding, the reviewer quotes one source message.
 If several messages contain relevant words, the reviewer quotes the newest message that sets the behavior.
 The gate checks the finding for each changed test.

@@ -2,29 +2,32 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import closing
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime
 import json
 import multiprocessing
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 import os
 from pathlib import Path
 import re
+import stat
 import sys
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.production.behavior_request import NateWords, typed_turn
 
+if TYPE_CHECKING:
+    from multiprocessing.connection import PipeConnection
 
-# Native Claude JSON uses literal ASCII for these fields. Skip tool output before decoding JSON.
-HUMAN_ORIGIN = re.compile(rb'"turnOrigin"[ \t\r]*:[ \t\r]*"human"')
+
 INTERRUPTIONS = frozenset({"[Request interrupted by user]", "[Request interrupted by user for tool use]"})
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -47,10 +50,12 @@ class TranscriptStamp:
     size: int
     mtime_ns: int
 
-    @classmethod
-    def read(cls, path: Path) -> TranscriptStamp:
-        status = path.stat()
-        return cls(status.st_size, status.st_mtime_ns)
+
+@dataclass(frozen=True)
+class LiveTranscript:
+    logical: Path
+    path: Path
+    stamp: TranscriptStamp
 
 
 @dataclass(frozen=True)
@@ -61,9 +66,10 @@ class TranscriptTurns:
 
 def read_transcript_turns(path: Path) -> list[NateTurn]:
     turns: list[NateTurn] = []
-    with closing(transcripts.transcript_lines(path)) as lines:
+    with closing(transcripts.transcript_source_lines(path)) as lines:
         for number, line in enumerate(lines, 1):
-            if not HUMAN_ORIGIN.search(line):
+            # JSON can escape the key or encode the row as UTF-16 or UTF-32.
+            if b'"turnOrigin"' not in line and b"\\u" not in line and b"\x00" not in line[:4]:
                 continue
             try:
                 row = cast(object, json.loads(line))
@@ -125,44 +131,129 @@ def write_index(index: Path, entries: dict[Path, TranscriptTurns]) -> None:
     write_bytes_atomic(index, json.dumps(data, separators=(",", ":")).encode("utf-8"), mode=0o600)
 
 
-def refresh_index(index: Path) -> dict[Path, TranscriptTurns]:
-    cached = read_index(index)
-    previous = cached if cached is not None else {}
-    paths = transcripts.distinct_files(
-        path for folder in transcripts.config_dirs()
-        for path in transcripts.transcript_paths(folder / "projects", "*/*.jsonl")
-    )
-    current: dict[Path, TranscriptTurns] = {}
-    changed: dict[Path, TranscriptStamp] = {}
-    for path in paths:
+def live_sources(logical_paths: Iterable[Path], roots: set[Path]) -> dict[Path, LiveTranscript]:
+    sources: dict[Path, LiveTranscript] = {}
+    for logical in logical_paths:
+        for candidate in (logical, logical.with_suffix(".jsonl.zst")):
+            path = candidate.resolve()
+            if (transcripts.uncompressed_path(path).suffix != ".jsonl"
+                    or not transcripts.is_claude_transcript(path, roots)):
+                continue
+            try:
+                status = path.stat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(status.st_mode):
+                stamp = TranscriptStamp(status.st_size, status.st_mtime_ns)
+                _ = sources.setdefault(path, LiveTranscript(logical, path, stamp))
+                break
+    return sources
+
+
+def scan(source: LiveTranscript) -> TranscriptTurns | None:
+    try:
+        return TranscriptTurns(source.stamp, read_transcript_turns(source.path))
+    except FileNotFoundError:
+        return None
+
+
+def scan_batch(sources: list[LiveTranscript], receive: Connection | PipeConnection,
+               send: Connection | PipeConnection) -> None:
+    receive.close()
+    with send:
         try:
-            stamp = TranscriptStamp.read(path)
-        except FileNotFoundError:
-            continue
-        if (entry := previous.get(path)) is not None and entry.stamp == stamp:
-            current[path] = entry
+            entries = [(source.path, entry) for source in sources if (entry := scan(source)) is not None]
+        except OSError as error:
+            send.send(error)
         else:
-            changed[path] = stamp
-    # Read the largest changed transcripts first. Keep the stamp from before the read.
-    pending = sorted(changed, key=lambda path: changed[path].size, reverse=True)
+            send.send(entries)
+
+
+def finish_scan(process: BaseProcess) -> None:
+    if process.is_alive():
+        process.terminate()
+    process.join()
+    process.close()
+
+
+def parallel_scan(pending: list[LiveTranscript], workers: int) -> Iterator[tuple[Path, TranscriptTurns]]:
+    """Use pipes so the workers need no writable semaphore files."""
+    pending.sort(key=lambda source: source.stamp.size, reverse=True)
+    context = multiprocessing.get_context("fork")
+    with ExitStack() as cleanup:
+        readers: list[tuple[Connection | PipeConnection, BaseProcess]] = []
+        for offset in range(workers):
+            receive, send = context.Pipe(duplex=False)
+            _ = cleanup.enter_context(receive)
+            with send:
+                process = context.Process(target=scan_batch, args=(pending[offset::workers], receive, send))
+                process.start()
+            _ = cleanup.callback(finish_scan, process)
+            readers.append((receive, process))
+        for receive, process in readers:
+            try:
+                entries = cast(list[tuple[Path, TranscriptTurns]] | OSError, receive.recv())
+            except EOFError as error:
+                raise OSError("A transcript scan ended without a result") from error
+            process.join()
+            if isinstance(entries, OSError):
+                raise entries
+            yield from entries
+
+
+def read_entries(sources: Iterable[LiveTranscript], previous: dict[Path, TranscriptTurns]) -> dict[Path, TranscriptTurns]:
+    current: dict[Path, TranscriptTurns] = {}
+    pending: list[LiveTranscript] = []
+    for source in sources:
+        if (entry := previous.get(source.path)) is not None and entry.stamp == source.stamp:
+            current[source.path] = entry
+        else:
+            pending.append(source)
     workers = min(len(pending), os.cpu_count() or 1, 12)
     if workers > 1:
-        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as executor:
-            for path, turns in zip(pending, executor.map(read_transcript_turns, pending), strict=True):
-                current[path] = TranscriptTurns(changed[path], turns)
+        current.update(parallel_scan(pending, workers))
     else:
-        for path in pending:
-            current[path] = TranscriptTurns(changed[path], read_transcript_turns(path))
-    if cached is None or pending or current.keys() != previous.keys():
-        write_index(index, current)
+        for source in pending:
+            if (entry := scan(source)) is not None:
+                current[source.path] = entry
     return current
+
+
+def available(path: Path) -> bool:
+    return path.is_file() and path.resolve() == path
+
+
+def current_entries(previous: dict[Path, TranscriptTurns]) -> dict[Path, TranscriptTurns]:
+    roots = transcripts.claude_project_roots()
+    paths = (transcripts.uncompressed_path(path) for root in sorted(roots)
+             for path in transcripts.transcript_paths(root, "*/*.jsonl"))
+    sources = live_sources(paths, roots)
+    current = read_entries(sources.values(), previous)
+    retry: list[Path] = []
+    for path, source in sources.items():
+        if path not in current or not available(path):
+            _ = current.pop(path, None)
+            retry.append(source.logical)
+    # Retry the logical path once if retention removed the selected file.
+    recovered = read_entries(live_sources(retry, roots).values(), previous)
+    current.update((path, entry) for path, entry in recovered.items() if available(path))
+    return current
+
+
+def refresh_index() -> None:
+    """Publish the index before the behavior check starts the reviewer."""
+    index = state_root() / "nate-turns.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(index.with_suffix(".lock")):
+        cached = read_index(index)
+        entries = current_entries(cached or {})
+        if entries != cached:
+            write_index(index, entries)
 
 
 def find_turns(pattern: re.Pattern[str]) -> list[NateTurn]:
     index = state_root() / "nate-turns.json"
-    index.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(index.with_suffix(".lock")):
-        entries = refresh_index(index)
+    entries = current_entries(read_index(index) or {})
     return [turn for path in sorted(entries) for turn in entries[path].turns if pattern.search(turn.words.text)]
 
 
