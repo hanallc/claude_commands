@@ -342,7 +342,7 @@ class ExecLaunchShellTests(unittest.TestCase):
         account = {"CLAUDE_CONFIG_DIR": str(self.home / ".claude7"), "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
                    "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(self.home / ".claude"), "CODEX_HOME": str(self.home / ".codex7")}
         shell = {**os.environ, "CLAUDE_CONFIG_DIR": "project-account", "CODEX_HOME": "project-home",
-                 "CLAUDE_CODE_REMOTE_MEMORY_DIR": "project-memory"}
+                 "CLAUDE_CODE_REMOTE_MEMORY_DIR": "project-memory", "CLAUDE_CODE_SESSION_ID": "stale-session"}
         for tool, arguments in (("claude", ["--print", "hello"]), ("codex", ["update", "--force"])):
             program = fixtures.installed_program(self.home, tool)
             with (self.subTest(tool=tool), patch.dict(os.environ, account),
@@ -352,6 +352,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                 launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
                 self.assertEqual((launched, argv), (program, [program, *arguments]))
                 self.assertEqual({key: environment[key] for key in account}, account)
+                self.assertEqual(environment.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
     def test_bare_claude_resume_on_a_terminal_starts_claude_directly(self) -> None:
         program = fixtures.installed_program(self.home, "claude")
