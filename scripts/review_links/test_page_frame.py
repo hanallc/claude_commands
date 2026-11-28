@@ -365,7 +365,7 @@ class PageStatusTests(unittest.TestCase):
   result={outcome:'unknown'};
   await restored.flush();
   check(visible.join(',')===newer && checks.includes(retry),'Reload hides the old words and checks the retry.');
-  queue.add(retry,makeReport(retry,'The old words.',original),{outcome:'refused',reason:'The item is still locked.'});
+  await queue.add(retry,makeReport(retry,'The old words.',original),{outcome:'refused',reason:'The item is still locked.'});
   check(JSON.parse(localStorage.getItem(prefix+retry))?.discarded,'A late refusal keeps the Discard marker.');
   result=refusal;
   await queue.flush();
@@ -407,8 +407,8 @@ class PageStatusTests(unittest.TestCase):
  }finally{Storage.prototype.setItem=store;}
  studio.discard(source);
  visible.length=0;
- review.confirm(retry,receipt);
- review.add(original,make(original),receipt);
+ await review.add(retry,make(retry,original),receipt);
+ await review.add(original,make(original),receipt);
  check(await until(()=>discarded.includes(original) && discarded.includes(retry)),
   'Discard notifies the other window about both attempts.');
  check(!visible.includes(original) && !visible.includes(retry),'A late reply in the other queue cannot restore words.');
@@ -437,7 +437,7 @@ class PageStatusTests(unittest.TestCase):
  queue.add(first,make(first),refused);
  await queue.flush();
  queue.stage(make(next,first),true);
- queue.confirm(next,{outcome:'saved',words_saved:true});
+ await queue.add(next,make(next,first),{outcome:'saved',words_saved:true});
  check(localStorage.getItem(prefix+first),'A confirmed retry keeps an unfinished predecessor report.');
  checked.length=0;
  published=true;
@@ -557,6 +557,72 @@ class PageStatusTests(unittest.TestCase):
   await two.endDelivery(next,admission,saved);
   check(await until(()=>!localStorage.getItem(key)),'The owner can finish the new admission and clean up.');
  }finally{Date.now=oldNow;}
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check receipt recovery.')
+    def test_receipt_applies_when_indexeddb_cannot_open(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),scope='unavailable-admission',key='review-save-report:'+scope+':'+attempt;
+ const body=new URLSearchParams({page:'studio',action:'read',item:request.item,token:'proof',
+  words_kind:'words',words:request.words.text,failure_attempt:attempt});
+ const withheld={outcome:'missing',retry:'save',bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ let receipt={outcome:'unknown'},posts=0;
+ const visible=[],forgotten=[];
+ const queue=createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),(_report,result)=>visible.push(result),{
+  scope,send:async()=>Response.json(receipt),forget:id=>forgotten.push(id)
+ });
+ const original=localStorage.getItem(key);
+ check(original===null,'The test starts without a saved report.');
+ queue.stage(pageSaveReport(body),true);
+ const stored=localStorage.getItem(key);
+ const open=owner.indexedDB.open;
+ try{
+  owner.indexedDB.open=()=>{throw new DOMException('Database unavailable.','InvalidStateError');};
+  receipt=withheld;
+  await queue.retry(attempt,()=>true,{save:async(source,valid)=>{
+   const nextBody=new URLSearchParams(source.body);
+   nextBody.set('failure_attempt','b'.repeat(32));
+   if(await queue.beginRetry({...pageSaveReport(nextBody),retryOf:source.attempt},valid)) posts++;
+  }});
+  check(visible.at(-1)?.outcome==='missing' && posts===0,'Apply the receipt and admit no retry.');
+  receipt={outcome:'saved',words_saved:true};
+  await queue.flush();
+  check(visible.at(-1)?.outcome==='saved' && forgotten.includes(attempt),
+   'A confirmed save clears the unknown draft.');
+  check(localStorage.getItem(key)===stored,'Receipt recovery leaves the shared report alone.');
+ }finally{owner.indexedDB.open=open;}
+ await queue.flush();
+ check(!localStorage.getItem(key),'After IndexedDB recovers, the queue can remove the settled report.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check receipt recovery.')
+    def test_response_receipt_applies_after_indexeddb_fails_during_delivery(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),scope='failed-release',key='review-save-report:'+scope+':'+attempt;
+ const failure={outcome:'saved',words_saved:true,send_failure:'The owner is offline.',retry_delivery:true,
+  bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ let receipt=failure;
+ const visible=[];
+ const queue=createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),(_report,result)=>visible.push(result),{
+  scope,send:async()=>Response.json(receipt)
+ });
+ const body=new URLSearchParams({row:request.item,token:'proof',failure_attempt:attempt,feedback:request.words.text});
+ const report=pageSaveReport(body,'read');
+ await queue.add(attempt,report,failure);
+ const admission=await queue.beginDelivery(report,()=>true);
+ if(!admission) throw new Error('Delivery did not reserve an admission.');
+ const stored=localStorage.getItem(key),database=owner.saveRetryDatabase;
+ owner.saveRetryDatabase=Promise.resolve({transaction(){throw new DOMException('Database closed.','InvalidStateError');}});
+ try{
+  receipt={outcome:'saved',words_saved:true};
+  await queue.endDelivery(report,admission).catch(()=>{});
+  await queue.flush();
+  check(visible.at(-1)?.outcome==='saved' && !visible.at(-1)?.send_failure,
+   'Check the receipt after the local POST ends and apply its result.');
+  check(localStorage.getItem(key)===stored,'Receipt recovery keeps the persisted admission.');
+ }finally{owner.saveRetryDatabase=database;}
+ await queue.flush();
+ check(!localStorage.getItem(key),'After IndexedDB recovers, the owner can complete cleanup.');
 ''')
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check simultaneous retries.')

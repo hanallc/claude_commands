@@ -79,21 +79,27 @@ Register generic page adapters with `savePageAction.registerRestore(page, action
 The handler receives `retry({page, action, item, attempt, words, body}, kind, retrySave)` after a receipt check.
 Return `false` if preparation fails. Keep the draft and the existing status.
 For a Review save retry from Studio, load the current card and check its action and recipients.
-A Review delivery retry uses the saved request and requires no form.
+Use the saved request for delivery retries.
+Review sends optional words through the card's send callback, including from the Review draft list.
+Use the existing card controls, status, and completion for these retries.
+Bind Retry to the latest attempt for the original delivery. Keep a newer edit separate.
+Studio delivery retries and Response delivery retries from the Review draft list require no form.
 Send response feedback through `/console/review-delivery-retry`.
 Send optional action words through the original Review route with `feedback_retry=1`.
 Keep the original signed request fields for optional action words, including the revision and applicable Later value.
 Recognize `feedback_retry=1` in stored `reviewDraft.feedbackRetry` when a receipt reports `missing` or `refused`.
-Use the existing card busy, status, and completion callbacks for a delivery retry from a live card.
 
 Use IndexedDB to serialize retry admission across windows. Store the successor before its POST.
 Response delivery reuses the attempt ID. Store a separate admission ID for each POST.
 Release a Response delivery admission only when its ID matches. Check the stored version before receipt writes and cleanup.
+When IndexedDB fails, apply a receipt to the current view and keep the shared report and admission intact.
+Admit no retries until IndexedDB recovers. On recovery, recheck the receipt before writing the result or releasing the lease.
 Restore an attempt from the current stored report or a receipt.
 Keep staged attempts hidden until the POST ends or a receipt confirms their state.
 Keep the earlier draft while the successor is unknown. Check the successor before another native send.
 Use a confirmed result to transfer the draft to the successor. Keep an earlier attempt's unfinished Bug report.
-Apply the same result checks to native replies and receipt replies.
+Keep the native HTTP status for card errors. A successful native Review reply requires an answer and a words result.
+Use a server receipt to resolve an uncertain native reply.
 Stop automatic checks for each attempt when its own result needs no Bug or identifies a published, closed, or removed Bug.
 Check unfinished reports on reload and reconnect. Use a delay of at most 30 seconds between checks.
 Keep the draft after Undo or a save that leaves its words unsent. Open an unsent draft in its card.
