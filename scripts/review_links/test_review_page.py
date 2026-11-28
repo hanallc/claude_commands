@@ -3871,7 +3871,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
   check(visibleKeys()===keys.join(),'The filter shows the expected rows after refresh.');
 """
         fixture = json.dumps({'selected': selected, 'expected': expected, 'keys': sorted(keys)})
-        self.assertEqual(firefox_probe_results(snapshot_probe_page(
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -3911,7 +3911,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
   check(visibleKeys()===keys.join(),'Refresh keeps both rows in the filter.');
 """
         fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': sorted((question.key, action.key))})
-        self.assertEqual(firefox_probe_results(snapshot_probe_page(
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
 
         members = staff.snapshot()
@@ -7827,7 +7827,7 @@ window.fetch=async(url,options={})=>{
             with self.subTest(address=address):
                 setup = '<script>history.replaceState(null,"",'+json.dumps(address)+');</script>'
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind, *, matches_filters: bool = False) -> bytes:
         owner = self.ready_submission_recipient()
@@ -8965,7 +8965,7 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
         request_script = '<script>'+review_page.CARD_REQUEST_SCRIPT
         page = page.replace('<head>', '<head>'+setup, 1).replace(request_script, before_index+request_script, 1)
         page = page.replace('</body>', probe+'</body>', 1)
-        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_links_retry_only_marked_displayed_ids(self) -> None:
@@ -9035,7 +9035,7 @@ node.textContent=JSON.stringify(indexWithoutTarget);
                 markup = page.replace('<head>', '<head>'+script, 1)
                 markup = markup.replace(request_script, before_index+request_script, 1)
                 markup = markup.replace('</body>', probe.replace('LINK', json.dumps(link))+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_back_during_a_save_keeps_the_link_for_a_change_and_question(self) -> None:

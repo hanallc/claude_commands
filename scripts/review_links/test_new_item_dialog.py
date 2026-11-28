@@ -169,7 +169,7 @@ async function sendSaved() {
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 9, 'The nine types support keyboard selection.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -374,7 +374,8 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all seven types.');
+    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Feature,Job,Scheduled',
+          'The dialog shows all nine types.');
    }
    async function sendOwner() {
     selectType('feedback');
@@ -750,7 +751,8 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'All seven types appear in order.');
+  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Feature,Job,Scheduled',
+        'All nine types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -840,13 +842,18 @@ OWNER_OPTIONS_PROBE = r"""
    check(dialog.querySelector('#new-item-saved').textContent.includes('Producer: morty.'),
          'The confirmation names the mapped producer.');
   } else {
-   dialog.querySelector('[data-kind="enhancement"] input').click();
+   const [kind, icon, color] = __PREFIXED_ITEM__;
+   const chip = dialog.querySelector('[data-kind="' + kind + '"]');
+   const svg = chip.querySelector('svg.lucide-' + icon);
+   check(svg?.getBoundingClientRect().width === 16 && getComputedStyle(svg).color === color,
+         'The type chip shows its icon and color.');
+   chip.querySelector('input').click();
    words.value = 'Show the next check in the row.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const saved = new Promise(resolve => document.addEventListener('review-item-saved', resolve, {once:true}));
    send.click();
    check(!dialog.open && document.activeElement === buttons[0], 'Send closes the dialog and restores focus at once.');
-   check((await saved).detail.id === 'I1', 'Send reports the saved Enhancement.');
+   check((await saved).detail.id === 'I1', 'Send reports the saved item.');
   }
  } catch (error) { failures.push(String(error)); }
  await fetch('/results', {method:'POST', body:JSON.stringify(failures)});
@@ -2363,7 +2370,7 @@ window.fetch = (path, options) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_all_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}
@@ -2414,29 +2421,40 @@ window.fetch = (path, options) => {
         self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_selects_the_owner_and_sends_an_enhancement(self) -> None:
+    def test_owner_button_shows_the_icons_and_files_prefixed_items(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         alternate = staff.StaffRow(OTHER_RECIPIENT, "producer", "cargo-liner", staff.StaffRoot(),
                                    current_session=OTHER_RECIPIENT)
+        cases: dict[int, tuple[new_item_dialog.PrefixedItemKind, str, str]] = {
+            1440: ("enhancement", "sparkles", "rgb(239, 189, 99)"),
+            390: ("enhancement", "sparkles", "rgb(239, 189, 99)"),
+            1400: ("feature", "zap", "rgb(120, 184, 250)"),
+            1280: ("job", "list-checks", "rgb(155, 204, 116)"),
+        }
         fixtures = {width: DialogFixture(temporary / str(width), reject_first_send=False, owner_reason=OWNER_REASON)
-                    for width in (1440, 390)}
+                    for width in cases}
         for fixture in fixtures.values():
             configuration = fixture.root / "config"
             configuration.mkdir(parents=True)
             _ = (configuration / "console.conf").write_text(f"page.builds.owner={OWNER}\n")
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, alternate))):
             probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "false")
-            capture_dialogs(temporary / "options.png", fixtures,
-                            pages={width: fixture_page(width, photo=False, script=probe) for width in fixtures})
+            capture_dialogs(temporary / "options.png", fixtures, pages={
+                width: fixture_page(width, photo=False, script=probe.replace("__PREFIXED_ITEM__", json.dumps(case)))
+                for width, case in cases.items()
+            })
         for width, fixture in fixtures.items():
-            with self.subTest(width=width), patch.dict(os.environ, fixture.environment()):
+            kind, _, _ = cases[width]
+            with self.subTest(width=width, kind=kind), patch.dict(os.environ, fixture.environment()):
                 self.assertEqual(fixture.results, [])
                 post, = fixture.wire_posts
                 self.assertEqual((post["kind"], post["recipient_id"], post["words"]),
-                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row."))
+                                 (kind, OTHER_RECIPIENT, "Show the next check in the row."))
                 record, = investigation.records(OTHER_RECIPIENT)
-                self.assertEqual(record.title, "Enhancement: Show the next check in the row.")
+                self.assertEqual(record.title, f"{kind.capitalize()}: Show the next check in the row.")
+                assert isinstance(record.submission, new_item_dialog.ReviewSubmission)
+                self.assertEqual(record.submission.notice, new_item_dialog.SubmissionNotice(kind))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
@@ -2470,16 +2488,20 @@ window.fetch = (path, options) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
+    def test_render_mounts_one_dialog_with_nine_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
-        self.assertEqual(markup.count('<span data-button-face>'), 7)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 9)
+        self.assertEqual(markup.count('<span data-button-face>'), 9)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
         self.assertIn('class="lucide lucide-sparkles"', markup)
+        self.assertIn('data-kind="feature"', markup)
+        self.assertIn('class="lucide lucide-zap"', markup)
+        self.assertIn('data-kind="job"', markup)
+        self.assertIn('class="lucide lucide-list-checks"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)

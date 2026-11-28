@@ -45,20 +45,19 @@ class ItemType(StrEnum):
     EFFICIENCY = "efficiency"
     FEEDBACK = "feedback"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
+    JOB = "job"
 
 
-type _NewItemRequestKind = new_item_dialog.SubmissionKind | Literal["enhancement"]
-
-
-# The server files Feedback, Efficiency and Enhancement as investigations.
-FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
+# The server files Feedback, Efficiency and prefixed items as investigations.
+FILED_KINDS: dict[ItemType, new_item_dialog.ReviewNewItemKind] = {
     ItemType.BUG: new_item_dialog.SubmissionKind.BUG,
     ItemType.QUESTION: new_item_dialog.SubmissionKind.QUESTION,
     ItemType.INVESTIGATION: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.FEEDBACK: new_item_dialog.SubmissionKind.INVESTIGATION,
-    ItemType.ENHANCEMENT: "enhancement",
+    **{ItemType(kind): kind for kind in new_item_dialog.PREFIXED_ITEM_ICONS},
 }
 
 
