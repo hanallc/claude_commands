@@ -966,7 +966,7 @@ def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: sta
                             + body + '<p role="status" data-send-status hidden></p></section>')
             continue
         identity = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
-        if isinstance(answer, list_exchange.ExchangeAnswer) and (native or identity not in returned):
+        if isinstance(answer, list_exchange.ExchangeAnswer) and identity not in returned:
             actor = exchange.answerer
             answerer = html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer) else names.html(actor, owner_name(names.members, staff.StaffId(actor)))
             answered = time_html(answer.time, today) if isinstance(answer.time, datetime) else ""
