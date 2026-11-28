@@ -36,7 +36,7 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 7. Exit 1 or 2: show nate the error line and stop.
 8. If the result line says "this session", do the work now. Send no "On deck" line.
    Else return to the open point. Name it in one full sentence in nate's words.
-   Ask one question with one answer word, for example, "Say show it."
+   Ask one question with one answer word. For example, say "show it".
    Do not repeat the choice words of an item that is not on the screen.
 
 The owner receives the private reply command through Review delivery. Keep it in the owner session.
