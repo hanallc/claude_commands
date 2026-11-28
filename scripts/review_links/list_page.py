@@ -3838,10 +3838,14 @@ function clearItemPriorityDisplay(item,keeper){
   if(focused) content.querySelector('#list-search').focus({preventScroll:true});
  }
  item.querySelector('.list-top-mark')?.remove();
+ rowIn(content,item.dataset.key)?.querySelector('.list-top-mark')?.remove();
+}
+function listOverlayBlocksRefresh(){
+ return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
 }
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
- if(saving || activeListCard) return;
+ if(saving || listOverlayBlocksRefresh()) return;
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
@@ -5665,7 +5669,7 @@ function keepRowBelowHeader(update){
  },{topInset:stuckPageActionsBottom});
 }
 async function refresh(_supersede=false,current=()=>true){
- if(activeListCard) return;
+ if(listOverlayBlocksRefresh()) return;
  if(!_supersede && document.activeElement?.closest('[data-studio-question-card]')) return;
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
  const signal=listRequestSignal();
@@ -5684,7 +5688,7 @@ async function refresh(_supersede=false,current=()=>true){
  const facts=pageRefreshFacts(page);
  decodeListKeys(fresh);
  await tableView.settled();
- if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || activeListCard || !current()) return;
+ if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || !current()) return;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  reviewRefreshError.textContent='';
@@ -5732,6 +5736,9 @@ function applyListSnapshot(fresh){
  closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
  bindListControls();tableView.replace();
  controls.scrollTop=filterScroll;
+ const clearingOverlay=activeListCard?.item;
+ const clearingKey=clearingOverlay?.dataset.key;
+ const overlaySnapshot=clearsAwaitingSnapshot.has(clearingKey) && rowIn(content,clearingKey);
  for(const key of clearsAwaitingSnapshot){
   const detail=recordDetails(rowIn(content,key));
   const form=detail?.querySelector('[data-feedback-form][data-sending]');
@@ -5740,6 +5747,11 @@ function applyListSnapshot(fresh){
   form.syncRepair?.();
  }
  clearsAwaitingSnapshot.clear();
+ if(overlaySnapshot){
+  const view=activeListCard.view;
+  view.presentItemRevision(clearingOverlay,overlaySnapshot.dataset.detailRevision,
+   renderListDetail(overlaySnapshot.dataset.detailRevision,recordDetails(overlaySnapshot).innerHTML,{view}));
+ }
  const openItem=tableView.openItem;
  if(links && openItem?.dataset.key===resolveListKey(content,key)) presentReviewLinks(openItem,links);
  tableView.restoreLog();
@@ -6133,7 +6145,7 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
   if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
  });
  dialog.addEventListener('click',event=>{
-  const link=event.target.closest('a[data-record-jump]');
+  const link=event.target.closest('a[data-record-jump],a[data-list-linked-card]');
   if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
   if(!key) return;

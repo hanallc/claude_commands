@@ -7247,7 +7247,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_version_notice_keeps_the_review_send_available_for_undo(self) -> None:
         with capture_sender("send_message") as send:
             _ = self.check_version_notice_browser(version_card_probe(br"""
-  const dialog=page.querySelector('dialog[aria-label="Review card"]');
+  const dialog=page.querySelector('[data-list-review-dialog]:not([data-version-list-dialog])');
   item(504).querySelector('a[data-list-review-card]').click();
   const review=()=>dialog.querySelector('iframe');
   const form=()=>review()?.contentDocument.querySelector('[data-review-form]');
@@ -7307,7 +7307,7 @@ addEventListener('DOMContentLoaded', async () => {
   const list=()=>document.querySelector('iframe[data-console-page="studio"]');
   const underlying=list().contentDocument;
   const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
-   .querySelector('a[data-record-jump][href$="L'+target+'"]').click();
+   .querySelector('a:is([data-record-jump],[data-list-linked-card])[href$="L'+target+'"]').click();
   check(!banner(492) && !banner(491),'Neither linked item is in the notice.');
   follow(504,492);
   check(new URL(card.src).searchParams.get('item')?.endsWith('/L492'),'The Related link requests List 492.');
@@ -7331,7 +7331,7 @@ addEventListener('DOMContentLoaded', async () => {
   const source=wordsBox(504);
   source.value=words;
   source.dispatchEvent(new page.defaultView.Event('input',{bubbles:true}));
-  details(504).querySelector('a[data-record-jump][href$="L492"]').click();
+  details(504).querySelector('a[data-list-linked-card][href$="L492"]').click();
   await until(()=>item(492),'The Related link did not open List 492.');
   check(wordsBox(492).value==='','The related item has its own draft.');
   banner(504).click();

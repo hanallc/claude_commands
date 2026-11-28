@@ -1496,6 +1496,29 @@ if(example.filterOn){
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_overlay_clear_refreshes_the_form_and_keeps_the_draft(self) -> None:
+        source = self.linked_overlay_fixture()
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(2))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": source.key}))
+            self.studio_review_check(r"""
+ const original=row(18),words='Keep the draft while Clear saves.';
+ await until(()=>recordIsOpen(original));
+ recordDetails(original).querySelector('[data-list-linked-card]').click();
+ const opened=()=>dialog.querySelector('[data-list-item]');
+ const form=()=>recordDetails(opened()).querySelector('[data-feedback-form]');
+ const initial=form();
+ initial.elements.words.value=words;
+ initial.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ initial.querySelector('[value="clear-top"]').click();
+ await until(()=>form().querySelector('[value="top"]:enabled'));
+ check(dialog.open && opened().dataset.number==='2','Clear keeps the linked item open.');
+ check(form().elements.words.value===words,'The new form keeps the draft.');
+ check(!opened().querySelector('.list-top-mark') && !row(2).querySelector('.list-top-mark'),
+  'Clear removes both priority flags.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
         _ = self.linked_overlay_fixture()
         with self.studio_review_server() as origin:

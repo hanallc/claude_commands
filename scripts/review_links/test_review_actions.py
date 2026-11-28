@@ -138,6 +138,7 @@ class WaitingActionTests(unittest.TestCase):
             self.assertIsInstance(restarted.slots(stored, page.rows[0]).verdict, change_page.NoDelivery)
             result = review_page.submit_snapshot(root, snapshot, fields, restarted)
             self.assertEqual(result.answer, 'marked read')
+            assert isinstance(result.delivery, change_page.MessageDelivery)
             change_page.deliver(result.delivery, restarted)
             change_page.recover_review_messages(change_page.DeliveryStatus(root))
             send.assert_called_once()

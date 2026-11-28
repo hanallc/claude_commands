@@ -1528,7 +1528,7 @@ class AnswerSourceTests(unittest.TestCase):
         second = the_list.add(KEEPER.id, "Duplicate link", owner=OWNER.id, source="nate", changes={})
         current = review_items.question_record_key(record)
         second = the_list.link(KEEPER.id, second.id, (key, current), source="nate")
-        entry = list_page.ListRecord(KEEPER.id, second)
+        entry = the_list.ScannedListRow(KEEPER.id, second)
         links = answer_sources.ReviewListLinks(current={current: [entry]}, created={current: [entry]})
         origin = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}")
         destination = investigation.ListDestination(KEEPER.id, number)
@@ -1550,7 +1550,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(row.reviews, ())
         record = update_registration.read_review_question(record_store.default_question_folder(OWNER.id) / "unlinked-first.md", OWNER.id)
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}")
-        links = answer_sources.ReviewListLinks(created={key: [list_page.ListRecord(KEEPER.id, row)]})
+        links = answer_sources.ReviewListLinks(created={key: [the_list.ScannedListRow(KEEPER.id, row)]})
         self.assertEqual(answer_sources.resolve_legacy_question_destination(native, links, record=record),
             answer_sources.ResolvedQuestionDestination(investigation.ListDestination(KEEPER.id, number), native))
         self.assertEqual(self.migrate(apply=True)[0], 0)
@@ -1585,7 +1585,7 @@ class AnswerSourceTests(unittest.TestCase):
         row = the_list.link(KEEPER.id, row.id, (key,), source="nate")
         record = update_registration.read_review_question(path, OWNER.id)
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}")
-        links = answer_sources.ReviewListLinks(current={key: [list_page.ListRecord(KEEPER.id, row)]})
+        links = answer_sources.ReviewListLinks(current={key: [the_list.ScannedListRow(KEEPER.id, row)]})
         self.assertIs(answer_sources.resolve_legacy_question_destination(native, links, record=record),
                       answer_sources.QuestionRoute.UNRESOLVED)
         status, output = self.migrate(apply=True)
@@ -1635,7 +1635,7 @@ class AnswerSourceTests(unittest.TestCase):
         record = update_registration.read_review_question(
             record_store.default_question_folder(ASKER.id) / "question-after-transfer.md", ASKER.id)
         original = the_list.load(KEEPER.id, f"L{number}")
-        links = answer_sources.ReviewListLinks(created={key: [list_page.ListRecord(KEEPER.id, original)]})
+        links = answer_sources.ReviewListLinks(created={key: [the_list.ScannedListRow(KEEPER.id, original)]})
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}")
         self.assertEqual(answer_sources.resolve_legacy_question_destination(native, links, record=record),
             answer_sources.ResolvedQuestionDestination(investigation.ListDestination(KEEPER.id, number), native))
@@ -1769,7 +1769,7 @@ class AnswerSourceTests(unittest.TestCase):
         record = update_registration.read_review_question(path, OWNER.id)
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, key)
         other = replace(item, number=item.number + 1)
-        wrong = answer_sources.ReviewListLinks(current={physical: [list_page.ListRecord(KEEPER.id, other)]})
+        wrong = answer_sources.ReviewListLinks(current={physical: [the_list.ScannedListRow(KEEPER.id, other)]})
         self.assertIs(answer_sources.resolve_legacy_question_destination(native, wrong, record=record),
                       answer_sources.QuestionRoute.UNRESOLVED)
         inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)

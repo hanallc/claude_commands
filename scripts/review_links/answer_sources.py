@@ -25,7 +25,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, images, list_page, new_item_dialog, question_path, question_record,
+    image_store, images, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog
@@ -1404,8 +1404,8 @@ _REVIEW_SOURCE_KINDS = (*review_items.QUESTION_TYPES, *review_items.INVESTIGATIO
 
 @dataclass
 class ReviewListLinks:
-    current: dict[str, list[list_page.ListRecord]] = field(default_factory=lambda: defaultdict(list))
-    created: dict[str, list[list_page.ListRecord]] = field(default_factory=lambda: defaultdict(list))
+    current: dict[str, list[the_list.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
+    created: dict[str, list[the_list.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
     keyless: dict[investigation.ListDestination, the_list.KeylessQuestionItem] = field(default_factory=dict)
     filed_sources: set[str] = field(default_factory=set)
 
@@ -1658,7 +1658,7 @@ def resolve_legacy_question_destination(
     return QuestionRoute.UNRESOLVED if current else studio_route
 
 
-def _list_exchanges(entry: list_page.ListRecord, members: staff.StaffSnapshot, zone: ZoneInfo) -> Iterator[Exchange]:
+def _list_exchanges(entry: the_list.ScannedListRow, members: staff.StaffSnapshot, zone: ZoneInfo) -> Iterator[Exchange]:
     item = entry.item
     unread = the_list.unread_answer_ids(item)
     answerers = {event.what.question_id: event.source for event in item.log
@@ -1675,7 +1675,7 @@ def _list_exchanges(entry: list_page.ListRecord, members: staff.StaffSnapshot, z
                 member = matches[0] if len(matches) == 1 else None
             answerer = member.id if member is not None else RecordedAnswerer(name)
         state = AnswerRead.UNREAD if question.question_id in unread else AnswerRead.READ
-        yield Exchange(Source.LIST, f"list/{entry.key}", question.question_id, Direction.ANSWER_TO_NATE,
+        yield Exchange(Source.LIST, f"list/{entry.keeper}/{item.id}", question.question_id, Direction.ANSWER_TO_NATE,
                        question.words, review_items.moment(question.asked_at, zone), Nate.USER, answerer,
                        ExchangeAnswer(answer.text, review_items.moment(answer.answered_at, zone), state), (link,),
                        binding=ExchangeBinding(QuestionRecord(question.question_id), ReplyWithoutEvent.NATIVE_RECORD))
@@ -1731,7 +1731,7 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
         item = the_list.load(keeper, identity)
     except FileNotFoundError:
         return
-    yield from _list_exchanges(list_page.ListRecord(keeper, item), members, zone)
+    yield from _list_exchanges(the_list.ScannedListRow(keeper, item), members, zone)
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
@@ -1954,7 +1954,7 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str) 
                 print(f"List exchange {key}: {result}", file=sys.stderr)
 
 
-def _list_review_links(entries: Iterable[list_page.ListRecord]) -> ReviewListLinks:
+def _list_review_links(entries: Iterable[the_list.ScannedListRow]) -> ReviewListLinks:
     links = ReviewListLinks()
     for entry in entries:
         links.filed_sources.update(exchange.source_key for exchange in entry.item.filed_exchanges)
@@ -1970,11 +1970,11 @@ def _list_review_links(entries: Iterable[list_page.ListRecord]) -> ReviewListLin
     return links
 
 
-def _strict_list_entries() -> list[list_page.ListRecord]:
-    return [list_page.ListRecord(row.keeper, row.item) for row in the_list.scan_list_records()]
+def _strict_list_entries() -> list[the_list.ScannedListRow]:
+    return list(the_list.scan_list_records())
 
 
-def _migration_list_records() -> tuple[list[list_page.ListRecord], ReviewListLinks]:
+def _migration_list_records() -> tuple[list[the_list.ScannedListRow], ReviewListLinks]:
     entries = _strict_list_entries()
     links = _list_review_links(entries)
     links.keyless.update({investigation.ListDestination(entry.keeper, entry.item.number):
@@ -2049,7 +2049,7 @@ def _keyless_question_origin(destination: investigation.ListDestination, links: 
     return _resolved_question_origin(destination, links, records, row.candidate_origins)
 
 
-def _linked_destinations(links: dict[str, list[list_page.ListRecord]],
+def _linked_destinations(links: dict[str, list[the_list.ScannedListRow]],
                          keys: Iterable[str]) -> tuple[investigation.ListDestination, ...]:
     return the_list.unique_destinations(investigation.ListDestination(entry.keeper, entry.item.number)
                                         for key in keys for entry in links.get(key, ()))
@@ -2171,7 +2171,7 @@ def file_saved_picture(root: Path, identity: str) -> None:
         _file_live(partial(_reload_picture, root, identity, user_zone()), staff.snapshot(), f"image/{identity}")
 
 
-def _moved_report(item: review_items.ReviewItem, candidates: Iterable[list_page.ListRecord],
+def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.ScannedListRow],
                   handoff: review_items.FiledReviewExchange | review_items.NoFiledReviewExchange,
                   sources: list[Path] | None) -> investigation.ListDestination | investigation.NoListDestination:
     absent = investigation.NoListDestination.ABSENT
@@ -2238,9 +2238,10 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
         return items
     members = staff.snapshot() if members is None else members
     by_key = set(keys.values())
-    index: dict[str, list[list_page.ListRecord]] = defaultdict(list)
-    reports: dict[str, list[list_page.ListRecord]] = defaultdict(list)
-    for entry in list_page.records(include_closed=True, sources=sources):
+    index: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+    reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+    entries = the_list.display_list_records(include_closed=True, sources=sources)
+    for entry in sorted(entries, key=lambda row: the_list.order(row.item)):
         for key in {exchange.source_key for exchange in entry.item.filed_exchanges} & by_key:
             index[key].append(entry)
         if isinstance(report := entry.item.report, the_list.ListReport):
