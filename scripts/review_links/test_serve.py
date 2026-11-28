@@ -8308,7 +8308,7 @@ addEventListener('DOMContentLoaded', async () => {
         page, action = saves.PageId('example'), saves.ActionKind('read')
         self.server.review_attempts.register(
             page, action, lambda item, token: item == 'keeper/L1' and token == 'report-proof',
-            lambda _attempt: saves.SaveState.UNKNOWN,
+            lambda _attempt: saves.SaveState.UNKNOWN, word_limit=40,
         )
         fields = {'page': page, 'action': action, 'item': 'keeper/L1', 'token': 'report-proof', 'words_kind': 'no_words'}
         first, second = secrets.token_hex(16), secrets.token_hex(16)
@@ -8341,7 +8341,7 @@ addEventListener('DOMContentLoaded', async () => {
         item = saves.ItemIdentity('keeper/L1')
         attempts = self.server.review_attempts
         refused = saves.Refused('The item was locked.', 'save')
-        attempts.register(page, action, lambda _item, token: token == 'report-proof', lambda _attempt: refused)
+        attempts.register(page, action, lambda _item, token: token == 'report-proof', lambda _attempt: refused, word_limit=40)
         attempt = saves.SaveAttempt(
             page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.SubmittedWords('Keep these words.\nSecond line.'),
             saves.NativeReceipt('read-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
@@ -8365,10 +8365,11 @@ addEventListener('DOMContentLoaded', async () => {
     def test_page_save_report_identifies_a_failed_screenshot_for_the_new_item(self) -> None:
         morty, _, _ = self.review_save_bug_fixture()
         page, action = saves.PageId('studio'), saves.ActionKind('new-item')
-        item = saves.ItemIdentity('keeper/L123')
+        item = saves.ItemIdentity('draft-123')
+        saved_item = saves.ItemIdentity('keeper/L123')
         attempts = self.server.review_attempts
         attempts.register(page, action, lambda key, token: key == item and token == 'report-proof',
-                          lambda _attempt: saves.SaveState.UNKNOWN)
+                          lambda _attempt: saves.SaveState.UNKNOWN, word_limit=40)
         origin = f'http://127.0.0.1:{self.port}'
         for retry in ('none', 'delivery'):
             with self.subTest(retry=retry):
@@ -8377,7 +8378,8 @@ addEventListener('DOMContentLoaded', async () => {
                     saves.NativeReceipt('new-item-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(),
                     saves.SaveState.PENDING,
                 )
-                failure = saves.DeliveryFailed(True, 'The screenshot could not save.', retry, saves.SavedPart.SCREENSHOT)
+                failure = saves.DeliveryFailed(True, 'The server could not save the screenshot.', retry,
+                                              saves.SavedPart.SCREENSHOT, saved_item=saves.SavedItem(saved_item))
                 with attempts.processing(attempt) as admission:
                     self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
                     attempts.finish(attempt, failure)
@@ -8390,7 +8392,79 @@ addEventListener('DOMContentLoaded', async () => {
                     'reason': failure.reason, 'retry': retry, 'bug': self.review_bug_link(bug),
                 }))
                 self.assertIn('Action: new-item\nItem: "keeper/L123"', bug.question)
-                self.assertTrue(bug.question.endswith('Keep these words.'))
+                self.assertNotIn('Keep these words.', bug.question)
+                self.assertNotIn('draft-123', bug.question)
+                self.assertNotIn('Keep these words.', ' '.join(event.words for event in bug.log))
+
+    def test_page_save_report_uses_the_registered_word_limit(self) -> None:
+        _, _, _ = self.review_save_bug_fixture()
+        page, action = saves.PageId('example'), saves.ActionKind('read')
+        self.server.review_attempts.register(page, action, lambda _key, token: token == 'proof',
+                                             lambda _attempt: saves.SaveState.UNKNOWN, word_limit=4)
+        fields = {'page': page, 'action': action, 'item': 'keeper/L1', 'token': 'proof',
+                  'failure_attempt': secrets.token_hex(16), 'words_kind': 'words'}
+        origin = f'http://127.0.0.1:{self.port}'
+        for words, expected in (('five!', 400), ('four', 200)):
+            status, _ = self.post(review_page.SAVE_FAILURE_PATH, urlencode({**fields, 'words': words}), origin=origin)
+            self.assertEqual(status, expected)
+
+    def test_shared_hold_records_the_attempt_before_admission(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        _ = self.enterContext(patch.object(self.server, 'verified_tailscale_address', self.server.bound_address))
+        page, action, item = saves.PageId('studio'), saves.ActionKind('tell'), saves.ItemIdentity('keeper/L1')
+        words, receipt = saves.SubmittedWords('Send these words.'), saves.NativeReceipt('tell-1')
+        attempts = self.server.review_attempts
+        attempts.register(page, action, lambda key, token: key == item and token == 'proof',
+                          lambda _attempt: saves.SaveState.UNKNOWN, word_limit=40)
+        attempts.register_hold(studio_page.PAGE_PATH, lambda _body, _content_type: saves.HeldSaveRequest(
+            page, action, item, words, receipt, 'proof'))
+        attempt = saves.AttemptId(secrets.token_hex(16))
+        hold_id = send_hold.new_hold_id()
+        body = b'tell=1'
+        original = self.server.send_holds.hold
+
+        def hold(path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
+                 request_id: str = '') -> send_hold.HeldFields:
+            record = attempts.folder / attempt[:2] / f'{attempt}.json'
+            self.assertTrue(record.is_file(), 'The attempt exists before the hold admits it.')
+            saved = cast(dict[str, object], json.loads(record.read_text()))
+            self.assertEqual((saved['hold'], saved['outcome']), (hold_id, {'state': 'pending'}))
+            return original(path, headers, body, seconds, request_id=request_id)
+
+        def post_hold() -> tuple[int, str, dict[str, object]]:
+            return self.held_http('POST', studio_page.PAGE_PATH, body, headers={
+                send_hold.HOLD_HEADER: '1', send_hold.REQUEST_HEADER: hold_id, send_hold.SAVE_ATTEMPT_HEADER: attempt,
+                'Content-Type': 'application/x-www-form-urlencoded',
+            })
+
+        with patch.object(self.server.send_holds, 'hold', side_effect=hold):
+            status, state, reply = post_hold()
+        self.assertEqual((status, state, reply.get('hold')), (202, 'held', hold_id))
+        self.assertIs(attempts.outcome(page, action, item, attempt, words), saves.SaveState.PENDING)
+        self.assertEqual(self.held_http('POST', f'{send_hold.HOLD_PATH}/{hold_id}/undo')[0], 200)
+        self.assertIs(attempts.outcome(page, action, item, attempt, words), saves.SaveState.UNDONE)
+
+        attempt, hold_id = saves.AttemptId(secrets.token_hex(16)), send_hold.new_hold_id()
+
+        def replay(handler: serve.ReviewLinksHandler) -> None:
+            self.assertEqual(handler.headers[send_hold.REPLAY_HEADER], '1')
+            self.assertEqual(handler.headers[send_hold.SAVE_ATTEMPT_HEADER], attempt)
+            self.assertEqual(handler.headers[send_hold.REQUEST_HEADER], hold_id)
+            replayed = handler.rfile.read(int(handler.headers['Content-Length']))
+            saved = saves.SaveAttempt(page, action, item, attempt, words, receipt,
+                                      saves.AdmittedPayloadDigest(hashlib.sha256(replayed).hexdigest()),
+                                      saves.HeldSend(hold_id), saves.SaveState.PENDING)
+            with attempts.processing(saved, from_hold=True) as admission:
+                self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+                attempts.finish(saved, saves.Saved(True))
+            handler.json_response(200, {'outcome': 'saved', 'words_saved': True})
+
+        with patch.object(serve.ReviewLinksHandler, 'list_post', replay):
+            self.assertEqual(post_hold()[0], 202)
+            self.assertIs(attempts.outcome(page, action, item, attempt, words), saves.SaveState.PENDING)
+            self.assertEqual(self.held_http('POST', f'{send_hold.HOLD_PATH}/{hold_id}/send')[0], 200)
+            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+        self.assertEqual(attempts.outcome(page, action, item, attempt, words), saves.Saved(True))
 
     def test_page_save_report_refuses_a_partial_branch_delete_with_save_retry(self) -> None:
         morty, _, _ = self.review_save_bug_fixture()
@@ -8403,7 +8477,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(attempt.receipt, receipt)
             return refused
 
-        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof', read_receipt)
+        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof', read_receipt, word_limit=40)
         attempt = saves.SaveAttempt(
             page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.NoWords(), receipt,
             saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
@@ -8555,6 +8629,22 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, json.loads(reply)), (400, {'reason': reason, 'failure_attempt': attempt}))
             self.assertEqual(self.review_save_report(form, attempt, reason), (200, {'outcome': 'refused', 'reason': reason}))
         self.assertEqual(investigation.records(morty.id), [])
+
+    def test_save_reports_share_a_bug_before_its_list_item_publishes(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        reason = 'The save reply was lost.'
+        with patch.object(the_list, 'add_review_item', side_effect=OSError('The List store is unavailable.')):
+            for attempt in (first, second):
+                self.assertEqual(self.review_save_report(form, attempt, reason),
+                                 (200, {'outcome': 'missing', 'reason': reason}))
+        bug, = investigation.records(morty.id)
+        self.assertEqual(sum(event.words.startswith(f'Save {second}: ') for event in bug.log), 1)
+        first_report = self.review_save_report(form, first, reason)
+        self.assertEqual(first_report, self.review_save_report(form, second, reason))
+        self.assertEqual(first_report[1]['bug'], self.review_bug_link(bug))
+        self.assertEqual(investigation.records(morty.id), [bug])
 
     def test_review_save_report_recovers_the_bug_after_a_lost_refusal_reply(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

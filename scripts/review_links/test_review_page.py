@@ -1080,6 +1080,26 @@ window.fetch=(url,options)=>{
  """, card_key=self.change_with_unread_answer())
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_not_saved_list_keeps_a_wordless_mark_read_after_the_card_closes(self) -> None:
+        self.check_not_saved_list(r"""
+  form.elements.feedback.value='';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>requests.length===1,'Mark read did not submit.');
+  refuse(0,400,'The answer could not save.','b'.repeat(32));
+  await until(()=>filings.length===1,'The refusal did not reach the report.');
+  filings[0].respond(Response.json({outcome:'refused',bug:{label:'Bug 42',href:'/console/studio.html#item=keeper%2FL42'}}));
+  await until(()=>!reviewSaveReports.active,'The report did not finish.');
+  const toggle=card.querySelector('.list-toggle');
+  if(toggle.getAttribute('aria-expanded')==='true') toggle.click();
+  check(toggle.getAttribute('aria-expanded')==='false','The card is closed.');
+  check(!draftButton.closest('[hidden]'),'The wordless failure stays in the draft list.');
+  draftButton.click();
+  check(entry(key)?.querySelector('p').textContent==='Not saved. Bug 42 is filed.','The draft line links to the Bug.');
+  check(entry(key)?.querySelector('label').hidden,'The draft line has no words to display.');
+ """, card_key=self.change_with_unread_answer())
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_linked_review_card_reports_a_lost_save_after_it_reopens(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 

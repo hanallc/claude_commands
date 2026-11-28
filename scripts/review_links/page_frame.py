@@ -1445,8 +1445,22 @@ window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceive
 '''
 
 PAGE_SAVE_ACTION_SCRIPT = r'''
-function createPageSaveReports(pending,requestSignal,accept,send=(...args)=>fetch(...args)){
+function createPageSaveReports(pending,requestSignal,accept,{scope,send=(...args)=>fetch(...args)}){
  let active=false,again=false;
+ const prefix='review-save-report:'+scope+':';
+ try{
+  for(let index=0;index<localStorage.length;index++){
+   const key=localStorage.key(index);
+   if(!key?.startsWith(prefix)) continue;
+   const attempt=key.slice(prefix.length),body=new URLSearchParams(localStorage.getItem(key));
+   if(!pending.has(attempt) && /^[0-9a-f]{32}$/.test(attempt) && body.get('failure_attempt')===attempt)
+    pending.set(attempt,{body});
+  }
+ }catch{}
+ function remove(attempt){
+  pending.delete(attempt);
+  try{localStorage.removeItem(prefix+attempt);}catch{}
+ }
  async function flush(){
   if(!pending.size) return;
   if(active){again=true;return;}
@@ -1458,21 +1472,31 @@ function createPageSaveReports(pending,requestSignal,accept,send=(...args)=>fetc
      method:'POST',body:report.body,signal:requestSignal()
     });
     if(response.status>=500) break;
-    if(!response.ok){pending.delete(attempt);continue;}
+    if(!response.ok){if(pending.get(attempt)===report) remove(attempt);continue;}
     const result=await response.json();
-    if(pending.get(attempt)===report && accept(attempt,report,result)) pending.delete(attempt);
+    if(pending.get(attempt)===report && accept(attempt,report,result)) remove(attempt);
    }
   }catch{}finally{
    active=false;
    if(again) void flush();
   }
  }
- return {flush,get active(){return active;},add(attempt,report){pending.set(attempt,report);void flush();}};
+ function add(attempt,report){
+  pending.set(attempt,report);
+  try{localStorage.setItem(prefix+attempt,report.body.toString());}catch{}
+  void flush();
+ }
+ if(pending.size){
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',flush,{once:true});
+  else queueMicrotask(flush);
+ }
+ return {flush,remove,add,get active(){return active;}};
 }
 window.savePageAction ??= (()=>{
  const header='X-Review-Save-Attempt';
  const validPart=result=>result?.outcome!=='delivery_failed' || ['delivery','screenshot'].includes(result.part);
  const complete=result=>validPart(result) && ['saved','refused','missing','undone','delivery_failed'].includes(result?.outcome);
+ const reportComplete=result=>complete(result) && (!('bug' in result) || Boolean(result.bug));
  const parse=async response=>{
   if(!response.ok) return {outcome:'unknown'};
   const result=await response.json();
@@ -1491,11 +1515,13 @@ window.savePageAction ??= (()=>{
   if(!owner.pageSaveReports){
    const reports=createPageSaveReports(new Map(),()=>owner.AbortSignal.timeout(30000),(_id,report,result)=>{
     if(!complete(result)) return false;
-    report.publish(result);
-    return !('bug' in result) || Boolean(result.bug);
-   },(...args)=>owner.fetch(...args));
+    report.publish?.(result);
+    return reportComplete(result);
+   },{scope:'page',send:(...args)=>owner.fetch(...args)});
    owner.pageSaveReports=reports;
-   for(const event of ['online','pageshow','focus']) owner.addEventListener(event,()=>void reports.flush());
+   for(const event of ['online','pageshow','focus']) owner.addEventListener(event,event=>{
+    if(owner.pageSaveReports===reports && (event.type!=='pageshow' || event.persisted)) void reports.flush();
+   });
   }
   return window.pageSaveReports=owner.pageSaveReports;
  }
@@ -1513,6 +1539,7 @@ window.savePageAction ??= (()=>{
   dialog.append(close,frame);doc.body.append(dialog);dialog.showModal();
   event.preventDefault();
  }
+ queue();
  return async function savePageAction(request,view){
   const attempt=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
   const notice=view.notice,noticeKey=Symbol();
@@ -1563,6 +1590,7 @@ window.savePageAction ??= (()=>{
     try{checked=await parse(await fetch('/console/review-save-failure',{method:'POST',body,signal:signal()}));}
     catch{checked={outcome:'unknown'};}
     if(notice.pageSaveNotice!==noticeKey) return;
+    if(reportComplete(checked)) reports.remove(attempt);
     if(checked.retry==='save' || checked.retry==='delivery'){
      try{await request.retry(checked.retry,attempt);}finally{button.disabled=false;}
     }else{
