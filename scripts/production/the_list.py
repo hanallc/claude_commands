@@ -4039,6 +4039,40 @@ def make_top_priority(keeper: staff.StaffId, identity: str, *,
         return item
 
 
+@dataclass(frozen=True)
+class ObservedTopPriority:
+    producer: staff.StaffId
+    revision: staff.PriorityRevision | staff.LegacyTopPriority
+
+
+class ReadCurrentPriority(Enum):
+    AT_COMMAND = "read the current priority for a List command"
+
+
+def clear_top_priority(keeper: staff.StaffId, identity: str, *,
+                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND) -> ListItem:
+    """Clear the observed priority while the List assignment stays locked."""
+    with _store(keeper).locked():
+        item = load(keeper, identity)
+        if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
+            raise ListError(f"{item.id} is assigned to another producer")
+        if isinstance(observed, ObservedTopPriority):
+            if observed.producer != item.producer:
+                raise ListError(f"{item.id}: The producer changed. Open the item again.")
+            expected = staff.TopItem(item.number, observed.revision)
+        else:
+            producer = staff.authority_snapshot().by_id(item.producer)
+            current = producer.top_item if producer is not None else staff.NoTopItem()
+            revision = current.revision if isinstance(current, staff.TopItem) else staff.LegacyTopPriority.UNVERSIONED
+            expected = staff.TopItem(item.number, revision)
+        try:
+            _ = staff.clear_producer_top_item(item.producer, expected)
+        except (staff.StaffRefused, staff.StaffNotFound) as error:
+            raise ListError(f"{item.id}: {error}") from error
+        return item
+
+
 def _without_evidence_block(evidence: str, start: int, end: int) -> str:
     before = re.sub(r"(?:\r?\n[ \t]*)+\Z", "", evidence[:start])
     if not before.strip():
@@ -6409,8 +6443,9 @@ def main(argv: list[str] | None = None) -> int:
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
-    top = commands.add_parser("top-priority", help="make an open item the top priority item of its producer")
+    top = commands.add_parser("top-priority", help="set or clear the top priority item of its producer")
     _ = top.add_argument("--id", required=True, help="the List item ID, such as L1")
+    _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
     _ = tag.add_argument("--source")
@@ -6596,9 +6631,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "top-priority":
-            item = make_top_priority(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
+            clear = cast(bool, args.clear)
+            write_top_item = clear_top_priority if clear else make_top_priority
+            item = write_top_item(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
             producer = record.by_id(item.producer)
-            print(f"{item.id} is the top priority item of {producer.name if producer is not None else item.producer}")
+            producer_name = producer.name if producer is not None else item.producer
+            if clear:
+                print(f"{producer_name} has no top priority item.")
+            else:
+                print(f"{item.id} is the top priority item of {producer_name}")
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")

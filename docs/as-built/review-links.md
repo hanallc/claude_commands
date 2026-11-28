@@ -1937,9 +1937,11 @@ On refresh, the List restores focus to an available action button with the same 
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
-The panel shows each open question with its asked time and the linked review cards.
+The panel shows each open question with its asked time.
+The panel also shows item links and linked Review cards.
+An item with a waiting question uses the same form as other open items.
 An actively parked waiting row shows the parking condition and Unpark.
-A waiting row with an unread answer or delivery release shows Mark read.
+A waiting row with an unread update shows Mark read.
 The waiting row keeps its log after Ask saves.
 A link opens a filtered-out question or read item in a separate section and preserves the current filters.
 The section does not change the results count.
@@ -2419,15 +2421,24 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
-Each producer has one top priority item: the `top_item` List number in its staff row.
+Each producer can name one top priority item with the `top_item` List number in its staff row.
+`top_item_revision` identifies the current assignment.
+A tool call that sets the current item keeps its revision.
 `list_page.top_priority_mark` reads the mark at render time.
 An item is the top item when it is open, its producer is an active producer row, and that row names its number.
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
 A flag before the title marks the top item in its row, also on the All tab.
-Each other open item of an active producer has the button **Make top priority** in its panel. An item of a retired or unknown producer shows neither the flag nor the button.
-`list_page.top_button` gives the button to both panel forms: beside Remove, or beside Mark read and Unpark when the item waits for an answer.
-The button posts the action `top`. `the_list.make_top_priority` names the item as the top item of its producer, so it takes the place of the old one.
-The List path refuses `top`. The refresh after the save moves the flag and the band.
+The top item has the **Clear top priority** button.
+Each other open item of an active producer has the **Make top priority** button.
+An item of a retired or unknown producer has no priority button or flag.
+`list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
+**Make top priority** posts `top` and replaces the producer's top item.
+The refresh after the save moves the flag and the band.
+**Clear top priority** posts `clear-top` and keeps the unsent words.
+The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+The Studio form signs the producer and the priority revision it displays.
+The List writer checks the signed producer while the item is locked.
+The staff writer checks the item number and revision under its record lock.
 
 The band appears on a producer tab and stays hidden on All.
 It shows the Top priority label with the flag, a link with the item number and title, the next step, the state, and the ETA.
@@ -2436,6 +2447,18 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
+The Studio snapshot supplies the bands and row flags.
+When Remove reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+Studio also updates the row and blocks form submissions when the panel reopened during Remove.
+Studio keeps the reopened panel's draft.
+A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
+After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+The next accepted snapshot shows later changes.
+Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
+A save makes earlier snapshot replies stale.
+Clear keeps the form disabled until Studio applies a snapshot.
+Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.

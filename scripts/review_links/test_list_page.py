@@ -8,9 +8,7 @@ import json
 import os
 import re
 import shlex
-import select
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -18,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +33,7 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock
-from scripts.lib.process_group import run_process_group, stop_process_group
+from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -48,7 +46,7 @@ from scripts.review_links import (browser_test_support, console, go_ledger, list
                                   studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import Chrome, Firefox, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -176,334 +174,12 @@ def _private_firefox_command(profile: Path, width: int, height: int, *, dark: bo
     return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
 
 
-class _Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        self.process: subprocess.Popen[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        _ = self.resources.callback(stop_process_group, process)
-
-    def close(self) -> None:
-        if not self.closed:
-            self.closed = True
-            self.resources.close()
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
-
-
-class _ChromeCommandError(RuntimeError):
-    def __init__(self, method: str, error: dict[str, object]) -> None:
-        super().__init__(f"{method}: {error}")
-        self.error: dict[str, object] = error
-
-
-class _Chrome(_Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
-
-    def __init__(self, root: Path) -> None:
-        self.root: Path = root
-        self.pending: bytearray = bytearray()
-        self.loaded: set[tuple[str, str]] = set()
-        self.origins: set[str] = set()
-        self.sequence: int = 0
-        self.blank: bool = True
-        self.session_storage_written: bool = False
-        with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
-                 "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
-        with self.stop_on_error():
-            writer = process.stdin
-            assert writer is not None
-            os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
-            self.target: str
-            self.session: str
-            self.open_fixture_tab()
-            # The fixture tab keeps Chrome open after the startup tab closes.
-            for tab in self.tabs():
-                if tab["targetId"] != self.target:
-                    self.close_tab(tab["targetId"])
-
-    def open_fixture_tab(self) -> None:
-        target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": self.context})
-        self.target = cast(str, target["targetId"])
-        self.session = cast(str, self.command("Target.attachToTarget",
-            {"targetId": self.target, "flatten": True})["sessionId"])
-        _ = self.command("Page.enable", {}, self.session)
-        _ = self.command("Page.setLifecycleEventsEnabled", {"enabled": True}, self.session)
-        _ = self.command("DOMStorage.enable", {}, self.session)
-        self.blank = True
-
-    def tabs(self) -> list[dict[str, str]]:
-        targets = cast(list[dict[str, str]], self.command("Target.getTargets", {})["targetInfos"])
-        return [target for target in targets if target["type"] == "page"]
-
-    def close_tab(self, target: str) -> None:
-        try:
-            _ = self.command("Target.closeTarget", {"targetId": target})
-        except _ChromeCommandError as error:
-            if error.error.get("code") != -32602 or error.error.get("message") != "No target with given id found":
-                raise
-
-    def close_test_pages(self) -> None:
-        if self.closed:
-            return
-        with self.stop_on_error():
-            for opened in self.tabs():
-                if opened["targetId"] != self.target:
-                    self.close_tab(opened["targetId"])
-            if not self.blank:
-                self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
-                old_target = self.target
-                self.open_fixture_tab()
-                self.close_tab(old_target)
-            _ = self.command("Page.resetNavigationHistory", {}, self.session)
-            _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
-            _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
-            _ = self.command("Network.clearBrowserCookies", {}, self.session)
-            _ = self.command("Network.clearBrowserCache", {}, self.session)
-            for origin in sorted(self.origins):
-                _ = self.command("Storage.clearDataForOrigin",
-                                 {"origin": origin, "storageTypes": "all"}, self.session)
-            self.origins.clear()
-            self.loaded.clear()
-            self.session_storage_written = False
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
-            end = self.pending.find(b"\0")
-            if end >= 0:
-                reply = cast(dict[str, object], json.loads(self.pending[:end]))
-                del self.pending[:end + 1]
-                method = reply.get("method")
-                if method == "Page.lifecycleEvent":
-                    lifecycle = cast(dict[str, str], reply["params"])
-                    if lifecycle["name"] == "DOMContentLoaded":
-                        self.loaded.add((cast(str, reply["sessionId"]), lifecycle["loaderId"]))
-                elif method == "Page.frameNavigated":
-                    navigation = cast(dict[str, dict[str, str]], reply["params"])
-                    origin = navigation["frame"]["securityOrigin"]
-                    if urlsplit(origin).scheme in {"http", "https", "file"}:
-                        self.origins.add(origin)
-                elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
-                    storage = cast(dict[str, dict[str, bool]], reply["params"])
-                    if not storage["storageId"]["isLocalStorage"]:
-                        self.session_storage_written = True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
-                return reply
-            if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
-            self.pending.extend(chunk)
-
-    def command(self, method: str, parameters: dict[str, object], session: str = "", *,
-                timeout: float = 20) -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        deadline = time.monotonic() + timeout
-        while data:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
-            try:
-                written = os.write(writer.fileno(), data)
-            except BlockingIOError:
-                continue
-            data = data[written:]
-        while True:
-            reply = self.read(deadline)
-            if reply.get("id") == self.sequence:
-                if "error" in reply:
-                    raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
-
-    def navigate(self, destination: str) -> None:
-        self.blank = False
-        self.loaded.clear()
-        navigation = self.command("Page.navigate", {"url": destination}, self.session)
-        if "errorText" in navigation:
-            raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-        load = (self.session, cast(str, navigation["loaderId"]))
-        deadline = time.monotonic() + 20
-        while load not in self.loaded:
-            _ = self.read(deadline)
-        self.blank = destination == "about:blank"
-
-    def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
-            window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
-        with self.stop_on_error():
-            session = self.session
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, session)
-            else:
-                _ = self.command("Emulation.clearDeviceMetricsOverride", {}, session)
-            features = [{"name": "prefers-reduced-motion", "value": "reduce"}] if reduced_motion else []
-            _ = self.command("Emulation.setEmulatedMedia", {"features": features}, session)
-            destination = page.as_uri() if isinstance(page, Path) else page
-            # Evaluate the promise in the new document, after the navigation.
-            marker_literal = json.dumps(marker)
-            clear_storage = "" if keep_storage else (
-                "try { sessionStorage.clear(); localStorage.clear(); }"
-                "catch (error) { if (error.name !== 'SecurityError') throw error; }"
-            )
-            script = clear_storage + (
-                "globalThis.fixtureDOM = new Promise(resolve => {"
-                "const observer = new MutationObserver(() => {"
-                f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
-                "});"
-                "observer.observe(document, {childList: true, subtree: true});"
-                "});"
-            )
-            hook = self.command("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session)
-            self.navigate(destination)
-            try:
-                response = self.command("Runtime.evaluate",
-                    {"expression": "globalThis.fixtureDOM", "awaitPromise": True, "returnByValue": True}, session,
-                    timeout=TEST_HANG_GUARD_SECS)
-            except TimeoutError as error:
-                raise TimeoutError(f"Chrome did not find {marker} in {destination}") from error
-            result = cast(dict[str, object], response["result"])
-            _ = self.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
-            self.navigate("about:blank")
-            return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
-
-
-class _Firefox(_Browser):
-    """Keep Firefox open and control its private profile through Marionette."""
-
-    def __init__(self, root: Path) -> None:
-        profile = root / "firefox"
-        profile.mkdir()
-        _ = (profile / "user.js").write_text(
-            'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
-            process = subprocess.Popen(
-                ["firefox", "--headless", "--no-remote", "--profile", str(profile),
-                 "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, start_new_session=True)
-        super().__init__(process)
-        with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + 30
-            while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
-            self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
-            _ = self.read()
-            self.sequence: int = 0
-            _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
-            initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
-            self.initial: str = initial["value"]
-
-    def read(self) -> object:
-        size = bytearray()
-        while (byte := self.stream.read(1)) != b":":
-            if not byte or not byte.isdigit():
-                raise RuntimeError("Firefox closed the Marionette connection")
-            size.extend(byte)
-        return cast(object, json.loads(self.stream.read(int(size))))
-
-    def command(self, method: str, parameters: dict[str, object] | None = None) -> object:
-        self.sequence += 1
-        message = json.dumps([0, self.sequence, method, parameters or {}]).encode()
-        self.connection.sendall(str(len(message)).encode() + b":" + message)
-        kind, sequence, error, result = cast(list[object], self.read())
-        if kind != 1 or sequence != self.sequence or error is not None:
-            raise RuntimeError(f"{method}: {error}")
-        return result
-
-    def script(self, source: str, arguments: list[object]) -> object:
-        result = cast(dict[str, object], self.command("WebDriver:ExecuteScript", {"script": source, "args": arguments}))
-        return result["value"]
-
-    @contextmanager
-    def page(self, destination: str, width: int, height: int, *, dark: bool = False,
-             reduced_motion: bool = False) -> Generator[None]:
-        with self.stop_on_error():
-            _ = self.command("Marionette:SetContext", {"value": "chrome"})
-            cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
-                "script": """
-Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
-Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
-const flags = Ci.nsIClearDataService;
-Services.clearData.deleteData(
-    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[2]);
-""", "args": [int(dark), int(reduced_motion)],
-            }))
-            if cleared["value"] != 0:
-                raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
-            _ = self.command("Marionette:SetContext", {"value": "content"})
-            window = cast(dict[str, str], self.command("WebDriver:NewWindow", {"type": "tab", "focus": True}))
-            # If the switch fails, close the group to close the new tab.
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
-            dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
-            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
-            _ = self.command("WebDriver:Navigate", {"url": destination})
-            yield
-            _ = self.command("WebDriver:CloseWindow")
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": self.initial})
-
-    def screenshot(self, path: Path) -> None:
-        result = cast(dict[str, str], self.command("WebDriver:TakeScreenshot", {"full": False}))
-        _ = path.write_bytes(base64.b64decode(result["value"]))
-
-    def wait_for_load(self, destination: str) -> None:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if self.script("""
-// The console can change the query with history.replaceState.
-const navigation = performance.getEntriesByType('navigation')[0];
-return navigation?.name.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
-""", [destination.partition("#")[0]]) is True:
-                return
-            time.sleep(0.02)
-        raise TimeoutError(f"Firefox did not load {destination}")
-
-
 class ListPageTests(unittest.TestCase):
     root: Path = Path()
     browser_root: ClassVar[Path]
-    _chrome: ClassVar[_Chrome | None] = None
-    _test_chrome: _Chrome | None = None
-    _firefox: ClassVar[_Firefox | None] = None
+    _chrome: ClassVar[Chrome | None] = None
+    _test_chrome: Chrome | None = None
+    _firefox: ClassVar[Firefox | None] = None
 
     @classmethod
     @override
@@ -550,14 +226,14 @@ class ListPageTests(unittest.TestCase):
             + "# range: 0.001..86400\nstatus.list.age_limit_seconds=45\n"
             + "# range: 0.001..86400\nstatus.review.age_limit_seconds=45\n")
 
-    def chrome(self) -> _Chrome:
+    def chrome(self) -> Chrome:
         cls = type(self)
         browser = cls._chrome
         if browser is None or browser.closed or browser.process.poll() is not None:
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
-            browser = _Chrome(root)
+            browser = Chrome(root)
             cls._chrome = browser
             cls.addClassCleanup(browser.close)
         if self._test_chrome is not browser:
@@ -566,13 +242,13 @@ class ListPageTests(unittest.TestCase):
         return browser
 
     @classmethod
-    def firefox(cls) -> _Firefox:
+    def firefox(cls) -> Firefox:
         if cls._firefox is not None:
             if not cls._firefox.closed and cls._firefox.process.poll() is None:
                 return cls._firefox
             cls._firefox.close()
         root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="firefox-"))
-        cls._firefox = _Firefox(root)
+        cls._firefox = Firefox(root)
         cls.addClassCleanup(cls._firefox.close)
         return cls._firefox
 
@@ -2004,12 +1680,12 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
-        self.assertIn(f':not([data-filter-value="all"],[data-filter-value="staff:{DWIGHT.id}"])) '
-                      + '[data-top-band="none"]{display:flex}', bands)
+        self.assertIn(':not([data-filter-value="all"])) [data-top-band="none"]{display:flex}', bands)
+        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) [data-top-band="none"]' + '{display:none}', dwight)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = list_page.render(self.root / "reviews").decode()
-        self.assertNotIn('class="list-top-mark"', retired)
+        self.assertNotRegex(retired, r'<tr class="list-row">[^\n]*?class="list-top-mark"')
 
     def test_studio_waiting_item_has_the_make_top_priority_button(self) -> None:
         _ = self.studio_avatars(MORTY.id)
@@ -2024,8 +1700,8 @@ window.fetch=()=>new Promise(resolve=>{
             studio = list_page.render(root, include_counts=False, status=status).decode()
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
-        self.assertIn('<form method="post" data-feedback-form data-waiting-actions>', waiting_row())
-        self.assertIn('<div class="list-actions"><button name="action" value="top">Make top priority</button>'
+        self.assertIn('<form method="post" data-feedback-form data-recipient-name="morty">', waiting_row())
+        self.assertIn('<button name="action" value="top">Make top priority</button>'
                       + '<div class="list-parking-actions">', waiting_row())
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         top = waiting_row()
@@ -2460,7 +2136,631 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_row_expansion(probe.replace("TAG", json.dumps(tag.text)))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_tag_editor_saves_on_a_waiting_row_without_feedback_actions(self) -> None:
+    def test_browser_studio_remove_clears_the_top_band_after_refresh(self) -> None:
+        self.check_studio_remove_snapshot("clear")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_shows_the_current_priority_after_refresh(self) -> None:
+        self.check_studio_remove_snapshot("replacement")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_keeps_focus_on_the_same_priority_link(self) -> None:
+        self.check_studio_remove_snapshot("focus")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_late_remove_uses_the_snapshot_band(self) -> None:
+        self.check_studio_remove_snapshot("stale")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_readback_without_a_receipt_refreshes_the_band(self) -> None:
+        self.check_studio_remove_snapshot("readback")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_saved_remove_keeps_the_band_empty_after_a_failed_refresh(self) -> None:
+        self.check_studio_remove_snapshot("failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_receipt_keeps_the_reopened_priority(self) -> None:
+        self.check_studio_remove_state("receipt")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_reply_keeps_the_reopened_priority(self) -> None:
+        self.check_studio_remove_state("reply")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_without_item_state_keeps_the_priority(self) -> None:
+        self.check_studio_remove_state("missing-state")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_scoped_remove_receipt_keeps_the_scheduled_priority(self) -> None:
+        self.check_studio_remove_state("scoped")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_of_the_last_run_clears_the_priority_after_reopening_the_panel(self) -> None:
+        self.check_studio_remove_state("last-run")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_closed_remove_updates_the_reopened_row_and_keeps_the_draft(self) -> None:
+        self.check_studio_remove_state("last-run-state")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_closed_readback_clears_priority_without_a_scoped_receipt(self) -> None:
+        self.check_studio_remove_state("no-scoped-receipt")
+
+    def check_studio_remove_state(self, case: Literal["receipt", "reply", "missing-state", "scoped", "last-run",
+                                                   "last-run-state", "no-scoped-receipt"]) -> None:
+        last_run = case in ("last-run", "last-run-state")
+        if case in ("scoped", "no-scoped-receipt") or last_run:
+            start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
+            rule = repeat_rule.parse("FREQ=DAILY;COUNT=1" if last_run else "FREQ=DAILY")
+            series = the_list.ScheduledSeries(start, rule, the_list.series_run_limit())
+            item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
+                                changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+        else:
+            item = self.add("Check the figures")
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
+ const row=document.querySelector('[data-list-item]'),toggle=row.querySelector('.list-toggle');
+ const lastRun=testCase.startsWith('last-run'),noReceipt=testCase==='no-scoped-receipt';
+ const lost=testCase==='receipt' || testCase==='scoped' || noReceipt,closed=lastRun || noReceipt;
+ const saved={item_state:closed ? 'Closed' : testCase==='scoped' ? 'Scheduled' : 'New'};
+ if(lost) saved.remove_request_saved=!noReceipt;
+ const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
+ let post,reply,snapshot,reads=0,posts=0;
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST'){
+   posts++;
+   post=options.body;
+   if(lost) return Promise.reject(new Error('The Remove reply was lost.'));
+   if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
+   return Promise.resolve(Response.json(testCase==='missing-state' ? {detail_unavailable:true} : saved));
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('item-state')){
+   reads++;
+   if(query.get('park-request')!==post.get('request'))
+    failures.push('Readback uses the original Remove request.');
+   return Promise.resolve(Response.json(saved));
+  }
+  return new Promise(resolve=>{snapshot=resolve;});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  toggle.click();
+  await new Promise(requestAnimationFrame);
+  const band=document.querySelector('.list-top-link').closest('[data-top-band]');
+  const mark=row.querySelector('.list-top-mark');
+  const checkPriority=stage=>{
+   const empty=document.querySelector('[data-top-band="none"]');
+   const correct=closed ? !band.isConnected && !mark.isConnected && empty.getClientRects().length
+    : band.getClientRects().length && mark.isConnected && !empty.getClientRects().length;
+   if(!correct) failures.push('The priority band and flag reflect the Remove reply '+stage+'.');
+  };
+  const draft='Keep these words.';
+  if(noReceipt || testCase==='last-run-state'){
+   form().elements.words.value=draft;
+   form().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  form().querySelector('[value="remove"]').click();
+  if(testCase==='scoped' || closed){
+   const scope=closed ? 'this' : 'all';
+   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   dialog.querySelector('[value="'+scope+'"]').click();
+   dialog.querySelector('[data-done]').click();
+   await studioUntil(()=>post,'Remove sends the chosen scope.');
+   if(post.get('scope')!==scope) failures.push('Remove uses the chosen scope.');
+  }
+  if(lastRun){
+   await studioUntil(()=>reply,'The last run has a pending Remove.');
+   toggle.click();
+   toggle.click();
+   if(!recordIsOpen(row)) failures.push('The panel reopens while Remove is pending.');
+   reply();
+  }
+  await studioUntil(()=>snapshot,'Remove requests a snapshot.');
+  if(lost && (reads!==1 || (!noReceipt && recordIsOpen(row))))
+   failures.push('The Remove receipt confirms the action and closes the panel.');
+  if(testCase==='last-run-state' && (row.dataset.state!=='Closed' ||
+      row.querySelector('.list-state').textContent!=='Closed' || !row.hidden || form().elements.words.value!==draft))
+   failures.push('The Closed reply updates the reopened row and keeps its draft.');
+  if(noReceipt){
+   const notice=document.querySelector('[data-hidden-action-status]');
+   if(row.dataset.state!=='Closed' || form().elements.words.value!==draft ||
+      !notice.textContent.includes('Save not confirmed:'))
+    failures.push('Readback confirms closure and keeps the unconfirmed draft.');
+  }
+  checkPriority('before the snapshot');
+  snapshot(new Response('',{status:503}));
+  await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
+  checkPriority('after the failed snapshot');
+  if(testCase==='last-run'){
+   const reopened=form(),tell=reopened.querySelector('[value="tell"]');
+   if(!tell.disabled) failures.push('Closure keeps Tell disabled after cleanup.');
+   reopened.elements.words.value='Words after closure.';
+   reopened.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+   if(!tell.disabled) failures.push('New words cannot enable Tell after closure.');
+   toggle.click();
+   toggle.click();
+   if(row.dataset.state!=='Closed' || !tell.disabled)
+    failures.push('Opening the panel again cannot restore the old state or controls.');
+   reopened.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:tell}));
+   if(posts!==1) failures.push('The closed item sends no Tell request.');
+  }
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("TEST_CASE", json.dumps(case)))
+
+    def check_studio_remove_snapshot(self, case: Literal["clear", "replacement", "focus", "stale", "readback", "failure"]) -> None:
+        previous = self.add("Previous priority", number=263)
+        item = self.add("Remove this item", number=264)
+        replacement = self.add("Current priority", number=265)
+        root = self.root / "reviews"
+        top = previous if case in ("focus", "stale") else item
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(top.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        status = change_page.DeliveryStatus(root)
+        result = list_page.action_state(MORTY.id, closed, status=status, include_detail=True,
+                                        top_priority=list_page.TopPriority.SHOWN, park_request=uuid4().hex)
+        if case == "replacement":
+            _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(replacement.number))
+        if case == "stale":
+            _ = the_list.update(MORTY.id, previous.id, {"producer": DWIGHT.id}, source="nate")
+            _ = the_list.close(MORTY.id, previous.id, "Done", source="nate")
+        fresh = list_page.render(root, include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
+ const row=document.querySelector('[data-number="264"]');
+ const band=()=>[...document.querySelectorAll('[data-top-band]')].find(node=>node.getClientRects().length);
+ const cleared=()=>band()?.dataset.topBand==='none' && band().textContent.includes('No top priority item') &&
+  !row.querySelector('.list-top-mark');
+ let restore,reads=0;
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST'){
+   if(testCase==='readback') return Promise.reject(new Error('The Remove reply was lost.'));
+   return Promise.resolve(Response.json(SAVED_STATE));
+  }
+  if(new URL(url,location.href).searchParams.has('item-state')){
+   reads++;
+   return Promise.resolve(Response.json(SAVED_STATE));
+  }
+  return new Promise(resolve=>{restore=resolve;});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  row.querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  const original=band().querySelector('.list-top-link');
+  const originalBand=original.closest('[data-top-band]');
+  if(testCase==='focus') original.focus();
+  recordDetails(row).querySelector('[value="remove"]').click();
+  await studioUntil(()=>restore,'Remove requests a snapshot.');
+  if(testCase==='focus' || testCase==='stale'){
+   if(band().querySelector('.list-top-link')!==original ||
+      !document.querySelector('[data-number="263"] .list-top-mark'))
+    failures.push('Removing another item keeps the priority link and flag.');
+  }else if(originalBand.isConnected || !cleared()){
+   failures.push('Confirmed Remove clears the band and flag before the snapshot.');
+  }
+  if(testCase==='readback' && reads!==1) failures.push('A readback finds the closed item.');
+  if(testCase==='failure'){
+   restore(new Response('',{status:503}));
+   await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
+   if(!cleared()) failures.push('The failed refresh keeps the confirmed removal visible.');
+   return;
+  }
+  restore(new Response(FRESH_PAGE));
+  await studioUntil(()=>!row.isConnected,'Studio applies the snapshot.');
+  const link=band().querySelector('.list-top-link');
+  if(testCase==='replacement'){
+   if(!link?.textContent.includes('#265 Current priority') ||
+      !document.querySelector('[data-number="265"] .list-top-mark'))
+    failures.push('The snapshot shows the current band and flag.');
+  }else if(testCase==='focus'){
+   if(link===original || link?.href!==original.href || document.activeElement!==link)
+    failures.push('The same priority link keeps focus after refresh.');
+  }else if(link || !band().textContent.includes('No top priority item')){
+   failures.push('The snapshot shows the empty band.');
+  }
+  if(document.querySelector('[data-number="264"]')) failures.push('The closed item leaves Studio.');
+ }catch(error){failures.push(String(error));}
+ finally{await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});}
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("TEST_CASE", json.dumps(case)).replace(
+            "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_clear_priority_empties_the_top_band_after_refresh(self) -> None:
+        self.check_stale_clear_form("saved")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_saved_clear_keeps_the_band_empty_after_a_failed_refresh(self) -> None:
+        self.check_stale_clear_form("saved-failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_reloads_the_form_after_a_stale_clear(self) -> None:
+        self.check_stale_clear_form("stale")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_refreshes_bands_after_a_reassigned_clear(self) -> None:
+        self.check_stale_clear_form("reassign")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_keeps_empty_words_actions_disabled_after_a_stale_clear(self) -> None:
+        self.check_stale_clear_form("empty")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_keeps_clear_disabled_after_a_failed_refresh(self) -> None:
+        self.check_stale_clear_form("failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_releases_a_retained_clear_form_after_refresh(self) -> None:
+        self.check_stale_clear_form("retained")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_retries_the_signed_clear_after_a_lost_reply(self) -> None:
+        self.check_stale_clear_form("lost-reply")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_clear_stops_after_one_lost_reply_retry(self) -> None:
+        self.check_stale_clear_form("lost-twice")
+
+    def check_stale_clear_form(self, case: Literal["saved", "saved-failure", "stale", "reassign", "empty", "failure",
+                                                 "retained", "lost-reply", "lost-twice"]) -> None:
+        item = self.add("Clear this priority", number=264)
+        root = self.root / "reviews"
+        named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        assert isinstance(named.top_item, staff.TopItem)
+        if case == "reassign":
+            item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
+            _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
+        elif case != "retained":
+            _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
+            if case not in ("saved", "saved-failure", "lost-reply"):
+                _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+        if case == "saved-failure":
+            _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        fresh = markup if case == "retained" else list_page.render(root, include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
+ const row=()=>document.querySelector('[data-number="264"]');
+ const form=()=>recordDetails(row()).querySelector('[data-feedback-form]');
+ const top=id=>document.querySelector('[data-top-band="staff:'+id+'"] .list-top-link');
+ const emptyBand=()=>document.querySelector('[data-top-band="none"]');
+ const cleared=id=>!top(id) && !row().querySelector('.list-top-mark') && emptyBand().getClientRects().length &&
+  emptyBand().textContent.includes('No top priority item');
+ const lost=testCase.startsWith('lost-'),saved=testCase==='saved' || testCase==='saved-failure' || testCase==='lost-reply';
+ const draft=testCase==='empty' ? '' : 'Keep my words.';
+ const snapshots=[],posts=[];
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST'){
+   posts.push(options.body);
+   if(lost && (posts.length===1 || testCase==='lost-twice'))
+    return Promise.reject(new Error('The Clear reply was lost.'));
+   if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
+   return Promise.resolve(saved ? Response.json(SAVED_STATE) :
+    Response.json({reason:'The top priority changed.'},{status:400}));
+  }
+  if(new URL(url,location.href).searchParams.has('item-state')){
+   failures.push('The snapshot supplies the signed form.');
+   return Promise.resolve(Response.json({}));
+  }
+  return new Promise(resolve=>snapshots.push(resolve));
+ };
+ try{
+  const initial=document.querySelector('[data-list]'),producer=row().dataset.producer;
+  if(saved) initial.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+producer+'"]').click();
+  const original=top(producer),originalBand=original.closest('[data-top-band]');
+  row().querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  const old=form(),token=old.elements.token.value,clear=old.querySelector('[value="clear-top"]');
+  old.elements.words.value=draft;
+  old.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  clear.click();
+  await studioUntil(()=>snapshots.length===1,'Clear requests a snapshot.');
+  if(!clear.disabled || form()!==old) failures.push('Clear stays disabled until the snapshot applies.');
+  if(saved){
+   if(originalBand.isConnected || !cleared(producer))
+    failures.push('Confirmed Clear clears the band and flag before the snapshot.');
+  }else if(top(producer)!==original || !row().querySelector('.list-top-mark')){
+   failures.push('A refused Clear keeps the priority link and flag.');
+  }
+  if(posts[0].get('words')!=='') failures.push('Clear does not submit the draft.');
+  clear.click();
+  if(posts.length!==(lost ? 2 : 1)) failures.push('Clear sends one retry only after a lost reply.');
+  if(lost && posts[0].toString()!==posts[1]?.toString())
+   failures.push('Clear retries with its original request and signature.');
+  if(testCase==='failure' || testCase==='saved-failure' || lost){
+   snapshots[0](new Response('',{status:503}));
+   await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
+   if(!clear.disabled || !initial.isConnected) failures.push('A failed refresh keeps Clear disabled.');
+   if(saved && !cleared(producer)) failures.push('The failed refresh keeps the confirmed Clear visible.');
+   studioRefresh();
+   await studioUntil(()=>snapshots.length===2,'Studio retries the snapshot.');
+   if(!clear.disabled) failures.push('Clear stays disabled during recovery.');
+  }
+  snapshots.at(-1)(new Response(FRESH_PAGE));
+  await studioUntil(()=>!initial.isConnected,'Studio applies the snapshot.');
+  const updated=form();
+  if(!recordIsOpen(row()) || updated.elements.words.value!==draft)
+   failures.push('The refreshed form keeps the item open and keeps its draft.');
+  if(testCase==='saved' || testCase==='lost-reply'){
+   if(updated.querySelector('[value="clear-top"]') || !updated.querySelector('[value="top"]:enabled') ||
+      top(producer) || row().querySelector('.list-top-mark'))
+    failures.push('The snapshot clears the band and flag and enables Make top priority.');
+  }else{
+   const retry=updated.querySelector('[value="clear-top"]');
+   if(!retry || retry.disabled) failures.push('Clear is enabled after snapshot application.');
+   if(testCase==='retained'){
+    if(updated!==old || updated.elements.token.value!==token) failures.push('Studio keeps the form at the same revision.');
+   }else if(updated===old || updated.elements.token.value===token){
+    failures.push('A changed revision gives Clear a new signature.');
+   }
+   if(testCase==='reassign' && (top(producer) || !top(row().dataset.producer)))
+    failures.push("The snapshot shows both producers' current bands.");
+   if(testCase==='saved-failure' && (!top(producer) || !row().querySelector('.list-top-mark')))
+    failures.push('The next snapshot restores the priority selected again on the server.');
+   if(testCase==='empty'){
+    const actions=[...updated.querySelectorAll('[value="tell"], [value="question"]')];
+    if(actions.length!==2 || actions.some(button=>!button.disabled))
+     failures.push('Tell and Ask require words.');
+    updated.elements.words.value='New words.';
+    updated.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+    if(actions.some(button=>button.disabled)) failures.push('New words enable Tell and Ask.');
+   }
+   if(testCase==='stale'){
+    retry.click();
+    if(posts.at(-1).get('token')!==updated.elements.token.value || posts.length!==2)
+     failures.push('The next Clear submits the new signature.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("TEST_CASE", json.dumps(case)).replace(
+            "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_applies_the_latest_of_two_snapshot_replies(self) -> None:
+        self.check_studio_snapshot_order()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_save_invalidates_an_earlier_snapshot(self) -> None:
+        self.check_studio_snapshot_order(save=True)
+
+    def check_studio_snapshot_order(self, *, save: bool = False) -> None:
+        older = self.add("Old priority", number=263)
+        newer = self.add("New priority", number=264)
+        root = self.root / "reviews"
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(older.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(newer.number))
+        result = list_page.action_state(MORTY.id, newer, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+        fresh = list_page.render(root, include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),save=SAVE_FIRST;
+ const requests=[];
+ let finishSave;
+ const priority=()=>document.querySelector('.list-top-link')?.textContent.trim();
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST') return new Promise(resolve=>{finishSave=()=>resolve(Response.json(SAVED_STATE));});
+  if(new URL(url,location.href).searchParams.has('item-state')) return Promise.resolve(Response.json({}));
+  return new Promise(resolve=>requests.push(resolve));
+ };
+ try{
+  studioRefresh();
+  await studioUntil(()=>requests.length===1,'The first snapshot starts.');
+  if(save){
+   const row=document.querySelector('[data-number="264"]');
+   row.querySelector('.list-toggle').click();
+   await new Promise(requestAnimationFrame);
+   recordDetails(row).querySelector('[value="top"]').click();
+   await studioUntil(()=>finishSave,'Make starts saving.');
+   finishSave();
+  }else studioRefresh();
+  await studioUntil(()=>requests.length===2,'The second snapshot starts.');
+  requests[1](new Response(NEW_PAGE));
+  await studioUntil(()=>priority()==='#264 New priority','The new snapshot applies.');
+  const accepted=document.querySelector('[data-list]');
+  let readOld;
+  const oldRead=new Promise(resolve=>{readOld=resolve;});
+  requests[0]({ok:true,text:async()=>{readOld();return OLD_PAGE;}});
+  await oldRead;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  if(!accepted.isConnected || priority()!=='#264 New priority')
+   failures.push('The late snapshot cannot replace the accepted snapshot.');
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("SAVE_FIRST", json.dumps(save)).replace(
+            "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace(
+            "NEW_PAGE", json.dumps(fresh).replace("</", "<\\/")).replace("OLD_PAGE", json.dumps(markup).replace("</", "<\\/")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_make_after_reassignment_refreshes_the_band_and_flag(self) -> None:
+        self.check_studio_make_snapshot()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_lost_make_words_reply_refreshes_the_band_on_readback(self) -> None:
+        self.check_studio_make_snapshot(lost_reply=True)
+
+    def check_studio_make_snapshot(self, *, lost_reply: bool = False) -> None:
+        previous = self.add("Previous priority", number=263)
+        item = self.add("New priority", number=264)
+        root = self.root / "reviews"
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(previous.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
+        _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
+        result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+        fresh = list_page.render(root, include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),lost=LOST_REPLY;
+ const row=()=>document.querySelector('[data-number="264"]');
+ const band=()=>[...document.querySelectorAll('.list-top-link')].find(link=>link.textContent.includes('#264'));
+ let readbacks=0,confirmReadback,confirmed=false,replyAt,reportedMs;
+ window.fetch=(path,options)=>{
+  if(path==='/results') return serverFetch(path,options);
+  const url=new URL(path,location.href);
+  if(url.searchParams.has('words-status')){
+   readbacks++;
+   return new Promise(resolve=>{confirmReadback=()=>{
+    confirmed=true;
+    resolve(Response.json({priority_request:url.searchParams.get('request'),
+     priority_outcome:'saved',words_receipt:true,words_delivery:'delivered'}));
+   };});
+  }
+  if(options?.method==='POST'){
+   if(lost) return Promise.reject(new Error('The Make reply was lost.'));
+   replyAt=performance.now();
+   return Promise.resolve(Response.json(SAVED_STATE));
+  }
+  if(url.searchParams.has('item-state')) return Promise.resolve(Response.json({}));
+  if(lost && !confirmed) return Promise.resolve(new Response(OLD_PAGE));
+  if(band()) failures.push('Only the snapshot can show the new band.');
+  return serverFetch('/snapshot',options);
+ };
+ try{
+  row().querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  const form=recordDetails(row()).querySelector('[data-feedback-form]');
+  if(lost){
+   form.elements.words.value='Check this item.';
+   form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  form.querySelector('[value="top"]').click();
+  if(lost){
+   const initial=document.querySelector('[data-list]');
+   await studioUntil(()=>confirmReadback && !initial.isConnected,'The first snapshot applies before the readback.');
+   if(band()) failures.push('The first snapshot has no new priority.');
+   confirmReadback();
+  }
+  await studioUntil(()=>band() && row().querySelector('.list-top-mark'),'The snapshot shows the band and flag together.');
+  if(lost && readbacks!==1) failures.push('One readback confirms the saved priority.');
+  if(!lost) reportedMs=performance.now()-replyAt;
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify({failures,ms:reportedMs})});
+})();
+</script>'''.replace("LOST_REPLY", json.dumps(lost_reply)).replace(
+            "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace("OLD_PAGE", json.dumps(markup).replace("</", "<\\/"))
+        self.check_studio_probe(markup, probe, snapshot=fresh)
+
+    def check_studio_probe(self, markup: str, probe: str, *, snapshot: str = "") -> None:
+        helpers = r"""<script>
+function studioRefresh(){
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+}
+async function studioUntil(condition,message){
+ const deadline=performance.now()+5000;
+ while(!condition()){
+  if(performance.now()>deadline) throw new Error(message);
+  await new Promise(requestAnimationFrame);
+ }
+}
+</script>"""
+        page = markup.replace("</body>", helpers + probe + "</body>").encode()
+        results: list[list[str]] = []
+        complete = threading.Event()
+
+        class StudioProbe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                _ = self.wfile.write(snapshot.encode() if self.path == "/snapshot" else page)
+
+            def do_POST(self) -> None:
+                result = cast(list[str] | dict[str, list[str] | float],
+                              json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if isinstance(result, dict):
+                    results.append(cast(list[str], result["failures"]))
+                    if "ms" in result:
+                        print(f"Make reply to Studio band: {result['ms']} ms")
+                else:
+                    results.append(result)
+                self.send_response(204)
+                self.end_headers()
+                complete.set()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), StudioProbe) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                _ = self.firefox_view(f"http://127.0.0.1:{server.server_port}/", None, 1440, 900, complete)
+                self.assertEqual(results, [[]])
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_waiting_item_shows_the_full_panel(self) -> None:
+        blocker = self.add("Wait for the guard tests", number=256)
+        item = self.add("Check design changes", the_list.ItemState.WAITING_FOR_NATE, number=262)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = the_list.update(MORTY.id, item.id, {
+            "blocked_by": (the_list.ItemDependency(blocker.number, "The guard tests pass."),),
+        }, source="morty")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(root, urlencode(
+                self.fields(item, "question", words="What does item 548 have to do with this one?")), status))
+        waiting = replace(the_list.load(MORTY.id, item.id), related_to=(548,), unread_since=NOW)
+        waiting = replace(waiting, questions=tuple(replace(question, question_id="Q6", asked_at=NOW.isoformat())
+                                                   for question in waiting.questions))
+        with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
+              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+            markup = list_page.render(root, include_counts=False, status=status).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=document.querySelector('[data-number="262"]');
+ row.querySelector('.list-toggle').click();
+ const panel=recordDetails(row);
+ const visible=selector=>Boolean(panel.querySelector(selector)?.getClientRects().length);
+ check(visible('[data-waiting-note]') && panel.querySelector('[data-waiting-note]').textContent==='morty will answer.',
+  'The panel names the person who will answer.');
+ check(visible('[data-question="Q6"]'),'The panel shows the waiting question.');
+ check(panel.querySelector('[data-linked-items] [data-list-linked-card]')?.textContent==='#548 not found',
+  'The panel shows the related item link.');
+ check(panel.querySelector('.item-links:not([data-linked-items])')?.textContent.includes('The guard tests pass.'),
+  'The panel shows the blocking condition.');
+ check(panel.querySelectorAll('[data-feedback-form]').length===1,'The panel has one action form.');
+ for(const selector of ['textarea[name="words"]','[value="question"]','[value="tell"]','[value="read"]',
+  '[data-later-toggle]','[value="remove"]','[value="top"]']){
+  check(visible(selector),'The waiting panel shows '+selector+'.');
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_list_tag_editor_saves_on_a_waiting_row_with_feedback_actions(self) -> None:
         item = self.add("Wait for an answer", number=1)
         root = self.root / "reviews"
         with patch.object(change_page, "send_question", return_value=question_outcome()):
@@ -2474,16 +2774,16 @@ window.fetch=()=>new Promise(resolve=>{
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
             markup = list_page.render(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
-        self.assertEqual(markup.count('name="token"'), 0)
+        self.assertEqual(markup.count('name="token"'), 320)
         _ = staff.set_producer_top_item(waiting.producer, staff.TopItem(waiting.number))
         self.check_list_tag_editor(r"""
  const detail=recordDetails(row());
- check(!detail.querySelector('[data-feedback-form]'),'The waiting item has no feedback controls.');
+ check(detail.querySelector('[data-feedback-form] textarea[name="words"]'),'The waiting item has feedback controls.');
  enter('waiting tag');
  await wait(()=>tags().join()==='waiting tag');
  const requests=performance.getEntriesByType('resource').filter(entry=>
   new URL(entry.name).searchParams.has('tag-fields'));
- check(requests.length===1,'The opened item requests its signed fields once.');
+ check(requests.length===0,'The tag editor reuses the signed fields from the shared form.');
 """)
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("waiting tag"),))
 
@@ -9126,8 +9426,9 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  check(!item().hidden && item().dataset.waitingForAnswer==='true','The waiting item appears in Parked.');
  item().querySelector('.list-toggle').click();
- check(document.querySelector('[data-record-inline-view]') && recordDetails(item()).querySelector('[data-waiting-actions]'),
-  'Reopening the item shows the waiting form.');
+ check(document.querySelector('[data-record-inline-view]') &&
+  recordDetails(item()).querySelector('[data-feedback-form] textarea[name="words"]'),
+  'Reopening the waiting item shows the words box.');
  document.querySelector('[data-list-item] .list-toggle[aria-expanded=true]').click();
  await refresh(fixture.answered);
  show('all');item().querySelector('.list-toggle').click();
@@ -9161,8 +9462,8 @@ window.fetch=async(_path,options={})=>{
  };
  if(!parks){
   editOther();prior.querySelector('.list-toggle').click();
-  const unpark=recordDetails(prior).querySelector('[data-waiting-actions] [value="unpark"]');
-  check(getComputedStyle(unpark).paddingInlineStart==='12px','The waiting row keeps its control padding.');
+  const unpark=recordDetails(prior).querySelector('[data-feedback-form] [value="unpark"]');
+  check(unpark?.getClientRects().length,'The waiting row shows Unpark in the shared form.');
  }
  const methods=[];
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
@@ -11015,7 +11316,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  await flush();
  check(!row.hidden && row.closest('[data-linked-item]:not([hidden])') && recordIsOpen(row) &&
   recordDetails(row).querySelector('[data-waiting-note]').textContent==='morty will answer.' &&
-  !recordDetails(row).querySelector('[value="question"]'),'A direct link opens only the waiting row without Ask');
+  recordDetails(row).querySelector('[value="question"]'),'A direct link opens the waiting row with Ask.');
  check(count.textContent.startsWith('1 of 2'),'The linked row counts in All and stays outside Working.');
  for(const savedShow of ['waiting-answer','morty-answering']){
   location.hash=new URLSearchParams({show:savedShow,item:row.dataset.key}).toString();
@@ -13126,7 +13427,7 @@ const change=async path=>{
   await open('all',key);
   check(!row().hidden && recordIsOpen(row()) &&
    recordDetails(row()).querySelector('[data-waiting-note]')?.textContent==='morty will answer.' &&
-   !recordDetails(row()).querySelector('[value="question"]'),'a direct link shows the waiting line without Ask');
+   recordDetails(row()).querySelector('[value="question"]'),'A direct link shows the waiting line with Ask.');
   const waitingQuestion=recordDetails(row()).querySelector('[data-waiting-questions] [data-question="Q1"]');
   check(/(?:EST|EDT)$/.test(waitingQuestion?.querySelector('time[datetime]')?.textContent),
    'the waiting question shows the asked time in the user zone');
@@ -14381,7 +14682,8 @@ async function until(condition,message){
             self.assertTrue(send.call_args_list[0] == send.call_args_list[1])
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number if mode == "reload" else item.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number if mode == "reload" else item.number)
 
     def test_replaying_top_priority_preserves_the_newer_item(self) -> None:
         root = self.root / "reviews"
@@ -14407,7 +14709,8 @@ async function until(condition,message){
         send.assert_called_once()
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_recover_after_the_priority_write_and_preserve_the_newer_item(self) -> None:
         root = self.root / "reviews"
@@ -14427,7 +14730,8 @@ async function until(condition,message){
                 _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(first.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, first.number)
         prepared = the_list.action_words_notice(the_list.load(MORTY.id, first.id), fields["request"])
         assert isinstance(prepared, the_list.PageFeedback)
         assert isinstance(prepared.priority, the_list.PriorityWordsRequest)
@@ -14446,7 +14750,8 @@ async function until(condition,message){
         self.assertTrue(fields["words"] in send.call_args.args[2])
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_retry_cannot_apply_a_refused_priority_write(self) -> None:
         root = self.root / "reviews"
@@ -14482,7 +14787,8 @@ async function until(condition,message){
         self.assertIsInstance(retry, change_page.NoMessageDelivery)
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_resolve_a_lost_remote_writer_response(self) -> None:
         root = self.root / "reviews"

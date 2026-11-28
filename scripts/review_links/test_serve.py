@@ -16,6 +16,7 @@ import ipaddress
 import json
 import gzip
 import os
+import queue
 import re
 import secrets
 import select
@@ -41,10 +42,11 @@ from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, Literal, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -58,6 +60,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
+from scripts.review_links.browser_test_support import Chrome, Firefox
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -67,14 +70,14 @@ from scripts.production import (
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import test_change_page
+from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions,
 )
 from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
-    placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, studio_page, test_review_page,
+    placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
 from scripts.lib.process_group import run_process_group
@@ -90,6 +93,140 @@ ROLE_COLOR_CONFIG = (
     "role.producer=#90fe42\n"
     "role.worker=#ff0404\n"
 )
+
+
+def version_probe(actions: bytes) -> bytes:
+    return br"""<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const step=async message=>{
+  const response=await fetch('/version-step',{method:'POST',body:message});
+  check(response.ok,'The fixture could not record the probe step.');
+ };
+ const until=async(test,message)=>{
+  await step(message);
+  while(!test()) await new Promise(resolve=>requestAnimationFrame(resolve));
+ };
+ const publish=async()=>{
+  await step('Publish the notice.');
+  check((await fetch('/version-publish')).ok,'The fixture could not publish the notice.');
+  window.dispatchEvent(new Event('focus'));
+ };
+ try{
+""" + actions + br"""
+ }catch(error){failures.push(String(error));}
+ finally{await fetch('/version-results',{method:'POST',body:JSON.stringify(failures)});}
+})();
+</script>"""
+
+
+VERSION_BROWSER_PROBE = version_probe(br"""
+ const notice=document.querySelector('.version-notice');
+ const links=()=>[...notice.querySelectorAll('li a')];
+ const list=()=>document.querySelector('iframe[data-console-page="studio"]');
+ const frame=()=>document.querySelector('iframe[data-version-card]');
+ const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+  await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
+  const page=list().contentDocument;
+  const proof=new URLSearchParams(location.search).has('shot');
+  if(!proof){
+   check(notice.hidden,'The notice starts hidden.');
+   await publish();
+  }
+  await until(()=>links().length===3,'The open page did not show the three changes.');
+  check(list().contentDocument===page,'The live update preserves the open page.');
+  check(links().map(link=>link.textContent).join(',')==='#504,#499,#493','The notice shows the List numbers.');
+  check(!notice.hidden && matchMedia('(prefers-color-scheme:dark)').matches &&
+        innerWidth===1440 && innerHeight===900,'The notice shows in a 1440 by 900 dark console.');
+  if(proof) return;
+  links()[0].click();
+  check(links()[0].getAttribute('aria-expanded')==='false','The link waits for the item to open.');
+  await until(()=>overlay()?.querySelector('[data-number="504"]'),'The List 504 overlay did not open.');
+  const card=frame();
+  const close=card.contentDocument.querySelector('dialog[open] [data-close]');
+  check(close?.textContent==='Close','The shared List overlay shows Close.');
+  check(new URL(card.src).pathname==='/console/studio.html','The overlay uses the Studio route.');
+  check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
+        'The Close button is above the List row.');
+  check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
+  await until(relatedReview,'The List item did not show its Review link.');
+  relatedReview().click();
+  await until(()=>card.contentDocument.querySelector('dialog[open] iframe[title="Review card"]')
+   ?.contentDocument.querySelector('[data-review-body]'),'The linked Review card did not open.');
+  const review=card.contentDocument.querySelector('dialog[open] iframe[title="Review card"]').contentDocument;
+  links()[1].click();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(frame()===card && card.contentDocument.querySelector('dialog[open] iframe')?.contentDocument===review,
+        'The notice keeps the open Review card.');
+  check(notice.querySelector('a[aria-expanded="true"]')===null,'The notice selects no link over a Review card.');
+  card.contentDocument.querySelector('dialog[aria-label="Review card"][open] [data-close]').click();
+  await until(()=>!frame(),'Close did not close the Review card.');
+  links()[0].click();
+  await until(()=>overlay()?.querySelector('[data-number="504"]'),'List 504 did not reopen.');
+  const listCard=frame();
+  links()[1].click();
+  await until(()=>overlay()?.querySelector('[data-number="499"]'),'List 499 did not replace List 504.');
+  check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
+        'One overlay shows the selected item.');
+  check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  const dialog=listCard.contentDocument.querySelector('dialog[open]');
+  const realm=listCard.contentWindow;
+  dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  await until(()=>!frame(),'Escape did not close the overlay.');
+  check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
+  links()[2].click();
+  await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
+  frame().contentDocument.querySelector('dialog[open] [data-close]').click();
+  await until(()=>!frame(),'Close did not close the overlay.');
+  const send=window.fetch;
+  const refuseClear=()=>{
+   window.fetch=(url,options)=>{
+    if(url.endsWith('/version-notice') && options?.method==='POST') options.body.set('token','bad-token');
+    return send(url,options);
+   };
+  };
+  refuseClear();
+  notice.querySelector('li button').click();
+  const failure=notice.querySelector('[role=alert]');
+  await until(()=>!failure.hidden,'The refusal did not show the failure line.');
+  check(links().length===3,'A refused Clear keeps the lines.');
+  window.fetch=send;
+  notice.querySelector('li button').click();
+  await until(()=>links().length===2,'Clear did not remove the first line.');
+  check(failure.hidden && links()[0].textContent==='#499','Clear removes only its line.');
+  refuseClear();
+  notice.querySelector('header button').click();
+  await until(()=>!failure.hidden,'The refused Clear all did not show the failure line.');
+  window.fetch=send;
+  const endpoint=notice.querySelector('form').action;
+  const {revision,token}=await (await fetch(endpoint)).json();
+  const response=await fetch(endpoint,{method:'POST',body:new URLSearchParams({revision,token,clear:'all'})});
+  check(response.ok,'Clear all from a second request removes the remaining lines.');
+  window.dispatchEvent(new Event('focus'));
+  await until(()=>links().length===0,'The notice did not read the other clear.');
+  check(!notice.hidden && !failure.hidden,'The notice keeps the failure line after the other clear.');
+  notice.querySelector('header button').click();
+  await until(()=>notice.hidden,'The retry did not hide the empty notice.');
+  await publish();
+  await until(()=>!notice.hidden && links().length===3,'The notice did not show the fixture lines again.');
+  notice.querySelector('header button').click();
+  await until(()=>notice.hidden && links().length===0,'Clear all did not remove the populated notice.');
+  check(list().contentDocument===page,'Clear all leaves Studio open.');
+""")
+
+
+def version_card_probe(actions: bytes) -> bytes:
+    return version_probe(br"""
+ const banner=number=>document.querySelector('.version-notice a[data-version-item$="/L'+number+'"]');
+ const frame=()=>document.querySelector('iframe[data-version-card]');
+ const item=number=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="'+number+'"]');
+  await publish();
+  await until(()=>banner(504),'The notice did not load.');
+  banner(504).click();
+  await until(()=>item(504),'The notice item did not open.');
+  const card=frame(),page=card.contentDocument;
+""" + actions)
 
 
 def png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -1391,6 +1528,476 @@ addEventListener('DOMContentLoaded', async () => {
         """Return the state of each saved hold file."""
         return [cast(send_hold.HoldFile, json.loads(path.read_text(encoding="utf-8")))["state"]
                 for path in sorted((self.root / send_hold.HOLD_FOLDER).glob("*.json"))]
+
+    def post_undo_time(self, seconds: str, *, token: str) -> tuple[int, str, dict[str, object]]:
+        body = urlencode({"seconds": seconds, "token": token}).encode()
+        return self.held_http("POST", settings_page.PAGE_PATH, body,
+                              headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            status, held, saved = self.post_undo_time("20", token=self.server.new_item_token)
+            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 20, 10))
+            config = conf.read("review_links")
+            self.assertEqual(config.whole("undo_seconds"), 10)
+            self.assertEqual(settings_page.undo_seconds(self.root, config), 20)
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertIn(b'value="20" aria-pressed="true">20 s', page.body)
+            self.assertEqual(self.request("/" + settings_page.SETTINGS_FILE).status, 404)
+            status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
+                                               headers={send_hold.HOLD_HEADER: "1"})
+            self.assertEqual((status, held, send["seconds"]), (202, "held", 20))
+            self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{send["hold"]}/undo')[0], 200)
+            self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo')[0], 200)
+            self.assertEqual(settings_page.undo_seconds(self.root, config), 10)
+
+    def test_settings_refuses_an_unlisted_time_and_a_bad_token(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post_undo_time("15", token=self.server.new_item_token)[0], 400)
+            self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
+            self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
+
+    def test_studio_tag_undo_uses_the_saved_settings_time(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            status, held, saved = self.post_undo_time("30", token=self.server.new_item_token)
+            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 30, 10))
+            self.assertEqual(conf.read("review_links").whole("undo_seconds"), 10)
+            page = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(page.status, 200)
+            self.assertIn(b'data-undo-enabled="true"', page.body)
+            self.assertIn(b'data-tag-undo-seconds="30"', page.body)
+
+    def test_settings_undo_restores_the_previous_choice(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            token = self.server.new_item_token
+            _, _, first = self.post_undo_time("20", token=token)
+            _, _, second = self.post_undo_time("30", token=token)
+            stale = f'{send_hold.HOLD_PATH}/{first["hold"]}/undo'
+            recent = f'{send_hold.HOLD_PATH}/{second["hold"]}/undo'
+            self.assertEqual(self.held_http("POST", stale)[0], 404)
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+
+    def test_settings_confirms_visible_state_after_folder_sync_failure(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        token = self.server.new_item_token
+        sync_folder = atomic_file.sync_folder
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(atomic_file, "sync_folder", side_effect=OSError("Directory sync failed.")) as sync):
+            status, _, saved = self.post_undo_time("20", token=token)
+            self.assertEqual((status, saved["seconds"], saved["previous"]), (503, 20, 10))
+            sync.assert_called_once_with(self.root)
+            self.assertIn(b'value="20" aria-pressed="true"', self.request(settings_page.PAGE_PATH).body)
+            status, _, retry = self.post_undo_time("20", token=token)
+            self.assertEqual((status, retry["hold"], retry["previous"]), (503, saved["hold"], 10))
+            self.assertEqual(sync.call_count, 2)
+            undo = f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo'
+            status, _, reply = self.held_http("POST", undo)
+            self.assertEqual((status, reply["outcome"]), (503, "undone"))
+            self.assertIn("could not confirm the save", str(reply["reason"]))
+            self.assertEqual(sync.call_count, 3)
+            self.assertIn(b'value="10" aria-pressed="true"', self.request(settings_page.PAGE_PATH).body)
+            self.assertEqual(self.held_http("POST", undo)[0], 503)
+            self.assertEqual(sync.call_count, 4)
+            sync.side_effect = sync_folder
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(sync.call_count, 5)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        sync_folder = atomic_file.sync_folder
+        failures = 2
+
+        def sync(folder: Path) -> None:
+            nonlocal failures
+            if failures:
+                failures -= 1
+                raise OSError("Directory sync failed.")
+            sync_folder(folder)
+
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
+ const pick=form.querySelector('button[value="20"]'), attempts=[];
+ const nativeFetch=window.fetch;
+ window.fetch=(...args)=>{
+  const response=nativeFetch(...args);
+  if(args[0]===form.action) attempts.push(response.then(reply=>reply.clone().json()));
+  return response;
+ };
+ const choose=()=>new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!form.dataset.saving){observer.disconnect();resolve();}
+  });
+  observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
+  pick.click();
+ });
+ for(let attempt=0;attempt<2;attempt++){
+  await choose();
+  const toast=document.querySelector('[data-send-undo]');
+  if(pick.getAttribute('aria-pressed')!=='true' || !error.hidden ||
+     !toast?.textContent.includes('The server could not confirm the save.') ||
+     toast.querySelector('button')?.textContent!=='Undo')
+   throw new Error('Settings shows the active choice and the sync error.');
+ }
+ await choose();
+ const replies=await Promise.all(attempts);
+ if(!replies[0].hold || !replies.every(reply=>reply.hold===replies[0].hold))
+  throw new Error('The retries return the original Undo receipt.');
+ const toast=document.querySelector('[data-send-undo]');
+ if(!error.hidden || toast?.querySelector('span').textContent!=='Saved.' ||
+    toast.querySelector('button')?.textContent!=='Undo')
+  throw new Error('The confirmed sync clears the error and shows Saved with Undo.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            self.assertEqual(sync_mock.call_count, 3)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        failure = OSError("Directory sync failed.")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
+ const pick=seconds=>form.querySelector(`button[value="${seconds}"]`);
+ const message='The server could not confirm the save.';
+ const removed=(target,done)=>new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(done()){observer.disconnect();resolve();}
+  });
+  observer.observe(target,{attributes:true,childList:true});
+ });
+ const choose=async seconds=>{
+  const saved=removed(form,()=>!form.dataset.saving);
+  pick(seconds).click();
+  await saved;
+  const toast=document.querySelector('[data-send-undo]');
+  if(pick(seconds).getAttribute('aria-pressed')!=='true' || !error.hidden ||
+     !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
+     toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
+   throw new Error('The sync error and Undo appear in the same message.');
+  return toast;
+ };
+ const first=await choose(20);
+ const undone=removed(first.parentElement,()=>!first.isConnected);
+ first.querySelector('button').click();
+ await undone;
+ if(pick(10).getAttribute('aria-pressed')!=='true' || !error.hidden)
+  throw new Error('Undo restores the previous choice and clears the error.');
+ const second=await choose(5);
+ const expired=removed(second.parentElement,()=>!second.isConnected);
+ second.getAnimations()[0].finish();
+ await expired;
+ if(error.hidden || !error.textContent.includes(message) || document.querySelector('[data-send-undo]'))
+  throw new Error('The sync error stays visible after Undo expires.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            self.assertEqual(sync.call_count, 3)
+        self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
+
+    def test_invalid_settings_choices_keep_held_sends_and_undo_available(self) -> None:
+        path = conf.path("review_links")
+        _ = write_config_fixture(path, "undo_seconds=10\n")
+        config = "".join(line for line in path.read_text().splitlines(keepends=True)
+                         if not line.startswith("undo_seconds_choices="))
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            token = self.server.new_item_token
+            for invalid in ("", "undo_seconds_choices=5,5\n", "undo_seconds_choices=5,no\n"):
+                with self.subTest(invalid=invalid):
+                    _ = write_config_fixture(path, "undo_seconds_choices=5,10,20,30\n")
+                    status, _, saved = self.post_undo_time("20", token=token)
+                    self.assertEqual(status, 200, saved)
+                    _ = path.write_text(config + invalid, encoding="utf-8")
+                    page = self.request(settings_page.PAGE_PATH)
+                    self.assertEqual(page.status, 200)
+                    self.assertIn(b'The undo_seconds_choices setting is missing or invalid.', page.body)
+                    self.assertNotIn(b'name="seconds"', page.body)
+                    self.assertEqual(self.post_undo_time("20", token=token)[0], 400)
+                    status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
+                                                       headers={send_hold.HOLD_HEADER: "1"})
+                    self.assertEqual((status, held, send["seconds"]), (202, "held", 10))
+                    self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{send["hold"]}/undo')[0], 200)
+                    self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo')[0], 200)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the sidebar label test.")
+    def test_collapsed_labels_are_visible_beside_the_scrolling_sidebar(self) -> None:
+        pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
+                                          console.UnavailablePage()) for index in range(16))
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "read_pages", return_value=pages),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const sidebar=document.querySelector('.sidebar');
+ const toggle=document.getElementById('nav-toggle');
+ const settings=document.querySelector('[data-page=settings]');
+ const label=document.getElementById('nav-tooltip');
+ check(innerWidth===1440 && innerHeight===700,'The desktop viewport is 1440 x 700.');
+ if(toggle.getAttribute('aria-expanded')==='true') toggle.click();
+ check(sidebar.scrollHeight>sidebar.clientHeight,'The sidebar scrolls.');
+ settings.focus();
+ await frame();
+ const bounds=label.getBoundingClientRect(), icon=settings.getBoundingClientRect();
+ check(sidebar.scrollTop>0 && !label.hidden && label.textContent==='Settings',
+  'Focus scrolls to Settings and shows its label.');
+ label.style.pointerEvents='auto';
+ check(bounds.left>sidebar.getBoundingClientRect().right && bounds.top<icon.bottom &&
+  document.elementFromPoint(bounds.left+bounds.width/2,bounds.top+bounds.height/2)===label,
+  'The label is visible outside the sidebar.');
+ label.style.removeProperty('pointer-events');
+ const first=document.querySelector('[data-page=page0]');
+ first.focus();
+ await frame();
+ first.blur();
+ settings.dispatchEvent(new PointerEvent('pointerenter'));
+ check(label.hidden,'The label is hidden when its icon is outside the scroll area.');
+ settings.dispatchEvent(new PointerEvent('pointerleave'));
+ first.focus();
+ check(!label.hidden && label.textContent==='Page 0 · Not available','The label returns to the focused icon.');
+ toggle.click();
+ check(label.hidden,'Expanding the sidebar hides the floating label.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the sidebar label test.")
+    def test_collapsed_keyboard_focus_replaces_the_pointer_label(self) -> None:
+        pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
+                                          console.UnavailablePage()) for index in range(4))
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "read_pages", return_value=pages),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/")
+            session = browser.session
+            setup = browser.command("Runtime.evaluate", {"expression": r"""
+(()=>{
+ const toggle=document.getElementById('nav-toggle');
+ if(toggle.getAttribute('aria-expanded')==='true') toggle.click();
+ const first=document.querySelector('[data-page=page0]');
+ first.focus();
+ const center=entry=>{
+  const bounds=entry.getBoundingClientRect();
+  return {x:(bounds.left+bounds.right)/2,y:(bounds.top+bounds.bottom)/2};
+ };
+ return {first:center(first),last:center(document.querySelector('[data-page=page3]'))};
+})();
+""", "returnByValue": True}, session)
+            points = cast(dict[str, dict[str, dict[str, float]]], setup["result"])["value"]
+            _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", **points["first"]}, session)
+            keys = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}
+            _ = browser.command("Input.dispatchKeyEvent", {"type": "rawKeyDown", **keys}, session)
+            _ = browser.command("Input.dispatchKeyEvent", {"type": "keyUp", **keys}, session)
+            result = browser.command("Runtime.evaluate", {"expression": r"""
+(()=>{
+ const first=document.querySelector('[data-page=page0]');
+ const focused=document.activeElement, label=document.getElementById('nav-tooltip');
+ if(!first.matches(':hover') || !focused.matches('[data-page=page1]:focus-visible') ||
+    label.hidden || label.textContent!=='Page 1 · Not available')
+  throw new Error('Tab replaces the label of the icon under the pointer.');
+})();
+"""}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+            _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", **points["last"]}, session)
+            result = browser.command("Runtime.evaluate", {"expression": r"""
+(()=>{
+ const last=document.querySelector('[data-page=page3]');
+ const focused=document.activeElement, label=document.getElementById('nav-tooltip');
+ if(!last.matches(':hover') || !focused.matches('[data-page=page1]:focus-visible') ||
+    label.hidden || label.textContent!=='Page 3 · Not available')
+  throw new Error('A new pointer entry replaces the label of the focused icon.');
+})();
+"""}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+            _ = browser.command("Input.dispatchKeyEvent", {"type": "rawKeyDown", **keys}, session)
+            _ = browser.command("Input.dispatchKeyEvent", {"type": "keyUp", **keys}, session)
+            result = browser.command("Runtime.evaluate", {"expression": r"""
+(()=>{
+ const last=document.querySelector('[data-page=page3]');
+ const focused=document.activeElement, label=document.getElementById('nav-tooltip');
+ if(!last.matches(':hover') || !focused.matches('[data-page=page2]:focus-visible') ||
+    label.hidden || label.textContent!=='Page 2 · Not available')
+  throw new Error('Tab replaces the pointer label again.');
+})();
+"""}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const form=document.getElementById('undo-time');
+ const nativeFetch=window.fetch,now=performance.now.bind(performance);
+ let delay=0;
+ Object.defineProperty(performance,'now',{value:()=>now()+delay});
+ window.fetch=async(...args)=>{
+  const response=await nativeFetch(...args);
+  if(args[0]===form.action) delay=7000;
+  return response;
+ };
+ const saved=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!form.dataset.saving){observer.disconnect();resolve();}
+  });
+  observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
+ });
+ const pick=form.querySelector('button[value="5"]');
+ pick.click();
+ await saved;
+ const toast=document.querySelector('[data-send-undo]');
+ if(pick.getAttribute('aria-pressed')!=='true' || toast?.textContent!=='Saved.' ||
+    toast.querySelector('button,[data-send-undo-bar]'))
+  throw new Error('The save shows Saved without Undo after the deadline.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_undo_uses_the_time_left_after_save(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        elapsed = 0
+        sync_folder = atomic_file.sync_folder
+
+        def sync(folder: Path) -> None:
+            nonlocal elapsed
+            sync_folder(folder)
+            elapsed += 2_000_000_000
+
+        def undo_clock() -> int:
+            return time.time_ns() + elapsed
+
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
+              patch.object(atomic_file, "sync_folder", side_effect=sync)):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const form=document.getElementById('undo-time');
+ const nativeFetch=window.fetch;
+ let save,undo;
+ window.fetch=(...args)=>{
+  const response=nativeFetch(...args);
+  if(args[0]===form.action) save=response.then(answer=>answer.clone().json());
+  if(String(args[0]).endsWith('/undo')) undo=response.then(answer=>answer.clone().json());
+  return response;
+ };
+ const toastAdded=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   const toast=document.querySelector('[data-send-undo]');
+   if(toast){observer.disconnect();resolve(toast);}
+  });
+  observer.observe(document.body,{childList:true,subtree:true});
+ });
+ form.querySelector('[value="5"]').click();
+ const toast=await toastAdded, reply=await save;
+ const duration=toast.getAnimations()[0].effect.getTiming().duration;
+ if(reply.seconds!==5 || !(reply.remaining_seconds>2 && reply.remaining_seconds<=3))
+  throw new Error('The server counts down from the saved deadline.');
+ if(!(duration>1000 && duration<=reply.remaining_seconds*1000))
+  throw new Error('The toast uses the remaining time from the save response.');
+ toast.querySelector('button').click();
+ if((await undo).outcome!=='undone') throw new Error('Undo restores the original choice.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 10)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/")
+            evaluate(r"""
+(async()=>{
+ window.settingsCheck=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.settingsWhen=(root,find)=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('Settings did not update.'));},4000);
+  function check(){
+   if(!find()) return;
+   clearTimeout(timeout);observer.disconnect();resolve();
+  }
+  observer.observe(root,{attributes:true,childList:true,subtree:true});check();
+ });
+ const link=document.querySelector('[data-page=settings]');
+ link.click();
+ const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
+ settingsCheck(link.getAttribute('aria-current')==='page' && frame && !frame.hidden,'Settings opens in the main area.');
+ settingsCheck(link.parentElement.firstElementChild.matches('.for-you-slot') && link===link.parentElement.lastElementChild,
+  'Settings is below For you.');
+ if(!frame.contentDocument?.querySelector('#undo-time')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ window.settingsDocument=frame.contentDocument;
+ const choices=[...settingsDocument.querySelectorAll('#undo-time button')];
+ settingsCheck(innerWidth===1440 && innerHeight===900 && matchMedia('(prefers-color-scheme:dark)').matches,
+  'The browser uses the dark 1440 x 900 view.');
+ settingsCheck(settingsDocument.querySelector('h1').textContent==='Settings' && choices.map(button=>button.textContent).join(',')===
+  '5 s,10 s,20 s,30 s','Settings shows the four approved choices.');
+ choices[1].click();
+ await settingsWhen(document.body,()=>document.querySelector('[data-send-undo] button'));
+ settingsCheck(choices[1].getAttribute('aria-pressed')==='true','The 10 s choice is selected.');
+ const toast=document.querySelector('[data-send-undo]');
+ settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
+  'The shared Saved. message offers Undo.');
+ await settingsWhen(document.body,()=>document.querySelector('.for-you-slot button[data-state=quiet]'));
+})();
+""")
+            if proof := os.environ.get("SETTINGS_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            evaluate(r"""
+(async()=>{
+ document.querySelector('[data-send-undo] button').click();
+ await settingsWhen(settingsDocument.body,()=>settingsDocument.querySelector('#undo-time button[aria-pressed=true]').value==='20');
+ settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
+})();
+""")
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
 
     def held_new_item(self) -> tuple[test_review_page.ReviewPageTests, staff.StaffRow, bytes]:
         case = self.review_fixture()
@@ -4987,6 +5594,7 @@ addEventListener('DOMContentLoaded', async () => {
         key = self.start_page_capture(document=document)
         image = self.page_capture_preview(key)
         self.assertEqual((image.status, image.content_type), (200, "image/png"))
+        self.assertEqual(image.body[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual((int.from_bytes(image.body[16:20]), int.from_bytes(image.body[20:24])), (876, 640))
         pixels = subprocess.run(
             ["magick", "-", "-format", "%[hex:p{10,10}] %[hex:p{407,310}]", "info:"],
@@ -6534,6 +7142,348 @@ addEventListener('DOMContentLoaded', async () => {
             return HttpReply(response.status, received.get("content-type", ""), response.read(), received)
         finally:
             connection.close()
+
+    def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
+        root = self.root / "startup"
+        revision = "a" * 40
+
+        def check_notice(server: serve.ReviewLinksServer) -> None:
+            self.assertGreater(server.server_port, 0)
+            self.assertEqual(version_notice.read(root), version_notice.Notice(revision))
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(change_routing, "review_root", return_value=root),
+              patch.object(version_notice, "git", return_value=revision + "\n") as git,
+              patch.object(serve.ReviewLinksServer, "serve_forever", autospec=True, side_effect=check_notice) as run,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(serve.main(["--port", str(self.port)]), 1)
+            self.assertFalse((root / version_notice.FILE).exists())
+            git.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(serve.main(["--port", "0"]), 0)
+            git.assert_called_once()
+            run.assert_called_once()
+
+    def test_version_notice_clears_one_all_and_concurrent_requests(self) -> None:
+        self.server.verified_tailscale_address = "127.0.0.1"
+        revision = "a" * 40
+        changes = tuple(version_notice.Change(number, f"fixture/L{number}", f"Change {number}")
+                        for number in (493, 499, 504, 512))
+        record = version_notice.Notice(revision, changes)
+        state = self.root / version_notice.FILE
+        atomic_file.write_text_atomic(state, json.dumps(asdict(record)))
+        origin = f"http://127.0.0.1:{self.port}"
+
+        def clear(number: int | str, token: str = self.server.new_item_token, seen: str = revision) -> int:
+            code, _ = self.post(version_notice.PATH, urlencode(
+                {"token": token, "revision": seen, "clear": number}), origin=origin)
+            return code
+
+        self.assertEqual(clear("all", "bad-token"), 403)
+        self.assertEqual(clear("all", seen="b" * 40), 409)
+        self.assertEqual(clear(""), 400)
+        self.assertEqual(version_notice.read(self.root), record)
+        self.assertEqual(clear(493), 200)
+        self.assertEqual(version_notice.read(self.root).changes[0], replace(changes[0], cleared=True))
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertEqual(list(workers.map(clear, (499, 504))), [200, 200])
+        self.assertEqual([line.cleared for line in version_notice.read(self.root).changes], [True, True, True, False])
+        self.assertEqual(clear("all"), 200)
+        self.assertEqual(self.request(version_notice.PATH).body,
+                         json.dumps({"revision": revision, "token": self.server.new_item_token, "changes": []}).encode())
+        self.assertTrue(all(line.cleared for line in version_notice.read(self.root).changes))
+        self.assertEqual(self.request("/" + state.name).status, 404)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_clears_lines_and_opens_the_shared_overlay(self) -> None:
+        notice, root = self.check_version_notice_browser(VERSION_BROWSER_PROBE, allow_proof=True)
+        cleared = replace(notice, changes=tuple(replace(change, cleared=True) for change in notice.changes))
+        self.assertEqual(version_notice.read(root), cleared)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_scrollbars_use_the_dark_theme(self) -> None:
+        _ = self.check_version_notice_browser(version_card_probe(br"""
+  const studio=document.querySelector('iframe[data-console-page="studio"]');
+  await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
+  const studioRoot=studio.contentDocument.documentElement;
+  const studioStyle=studio.contentWindow.getComputedStyle(studioRoot);
+  const dialog=page.querySelector('[data-version-list-dialog][open]');
+  const dialogStyle=page.defaultView.getComputedStyle(dialog);
+  const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
+  check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
+  check(dialogStyle.overflowY==='auto' && dialog.scrollHeight>dialog.clientHeight,'The overlay can scroll.');
+  check(studioStyle.scrollbarColor===colors && dialogStyle.scrollbarColor===colors,
+        'Studio and the overlay use dark scrollbar colors. Found '+
+        studioStyle.scrollbarColor+' and '+dialogStyle.scrollbarColor+'.');
+"""))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_reads_again_after_focus_during_a_read(self) -> None:
+        setup = br"""<script>
+ const staleNotice=Promise.withResolvers();
+ let noticeReads=0;
+ {
+  const fetchPage=window.fetch;
+  window.fetch=(url,options)=>{
+   if(new URL(url,location.href).pathname===VERSION_PATH && ++noticeReads===1) return staleNotice.promise;
+   return fetchPage(url,options);
+  };
+ }
+</script>""".replace(b"VERSION_PATH", json.dumps(version_notice.PATH).encode())
+        _ = self.check_version_notice_browser(version_probe(br"""
+  await until(()=>noticeReads===1,'Start the first notice read.');
+  await publish();
+  window.dispatchEvent(new Event('focus'));
+  check(noticeReads===1,'Focus does not start a concurrent read.');
+  staleNotice.resolve({ok:true,json:async()=>({changes:[]})});
+  // Let refresh read the response and then its JSON.
+  await Promise.resolve();
+  await Promise.resolve();
+  check(noticeReads===2,'Focus during the first read starts one more read.');
+  await until(()=>document.querySelectorAll('.version-notice li').length===3,'Show the new notice after focus.');
+"""), setup=setup)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_keeps_the_review_send_available_for_undo(self) -> None:
+        with capture_sender("send_message") as send:
+            _ = self.check_version_notice_browser(version_card_probe(br"""
+  const dialog=page.querySelector('dialog[aria-label="Review card"]');
+  item(504).querySelector('a[data-list-review-card]').click();
+  const review=()=>dialog.querySelector('iframe');
+  const form=()=>review()?.contentDocument.querySelector('[data-review-form]');
+  await until(form,'The linked Review card did not open.');
+  const words='Keep these words after Undo.';
+  form().elements.feedback.value=words;
+  form().requestSubmit(form().querySelector('[value="feedback"]'));
+  const undo=()=>document.querySelector('[data-send-undo] button');
+  await until(()=>!dialog.open && review()?.hasAttribute('data-saving') && undo(),'The Review send did not wait for Undo.');
+  const reviewFrame=review();
+  const before=card.src;
+  banner(499).click();
+  check(card.src===before,'A second notice link must keep the Review frame during Undo.');
+  document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(frame()===card,'Escape must keep the Review frame during Undo.');
+  undo().click();
+  await until(()=>dialog.open && !reviewFrame.hasAttribute('data-saving'),'Undo did not reopen the Review card.');
+  check(review()===reviewFrame && form().elements.feedback.value===words,'Undo restores the Review draft.');
+  dialog.querySelector('[data-close]').click();
+  await until(()=>!frame(),'Close did not close the Review card after Undo.');
+  banner(499).click();
+  await until(()=>item(499),'The other notice item did not open after Undo.');
+"""), hold_review=True)
+        send.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_blocks_navigation_until_tag_undo_ends(self) -> None:
+        _ = self.check_version_notice_browser(version_card_probe(br"""
+  const details=()=>card.contentWindow.recordDetails(item(504));
+  const removeButton=()=>details()?.querySelector('[aria-label="Remove tag review flow"]');
+  const pending=()=>details().querySelector('[data-tag-pending]');
+  const undo=()=>card.contentDocument.querySelector('[aria-label="Undo removal of review flow"]');
+  const removeTag=async()=>{
+   removeButton().click();
+   await until(()=>!removeButton() && undo() && pending().hidden,'The tag removal did not finish.');
+   const before=card.src;
+   banner(499).click();
+   check(card.src===before && item(504) && undo(),'Tag Undo blocks the other notice link after the save.');
+  };
+  await removeTag();
+  undo().click();
+  await until(()=>removeButton() && !undo() && pending().hidden,'Undo did not restore the tag.');
+  banner(499).click();
+  await until(()=>item(499),'The other notice item did not open after Undo.');
+  banner(504).click();
+  await until(()=>item(504) && removeButton(),'The restored tag did not persist.');
+  await removeTag();
+  undo().closest('.list-tag-notice').getAnimations()[0].finish();
+  await until(()=>!undo(),'Tag Undo did not expire.');
+  banner(499).click();
+  await until(()=>item(499),'The other notice item did not open after expiry.');
+"""), item_tag=the_list.Tag("review flow"), undo_seconds=60)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_opens_related_and_blocking_items(self) -> None:
+        _ = self.check_version_notice_browser(version_card_probe(br"""
+  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
+  const underlying=list().contentDocument;
+  const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
+   .querySelector('a[data-record-jump][href$="L'+target+'"]').click();
+  check(!banner(492) && !banner(491),'Neither linked item is in the notice.');
+  follow(504,492);
+  check(new URL(card.src).searchParams.get('item')?.endsWith('/L492'),'The Related link requests List 492.');
+  await until(()=>item(492),'The Related link did not open List 492.');
+  check(frame()===card && list().contentDocument===underlying,'The Related link replaces the item in the same overlay.');
+  follow(492,491);
+  await until(()=>item(491),'The Blocked by link did not open closed List 491.');
+  check(frame()===card && card.contentDocument.querySelectorAll('[data-list-item]').length===1,
+        'The Blocked by link replaces the item in the same overlay.');
+  card.contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
+  await until(()=>!frame(),'Close did not close the linked item.');
+  check(list().contentDocument===underlying && document.activeElement===banner(504),'Close returns focus to the notice link.');
+"""), linked_items=True)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_keeps_the_tell_draft_after_following_a_link(self) -> None:
+        _ = self.check_version_notice_browser(version_card_probe(br"""
+  const details=number=>frame().contentWindow.recordDetails(item(number));
+  const wordsBox=number=>details(number).querySelector('textarea[name="words"]');
+  const words='Keep these words for the source item.';
+  const source=wordsBox(504);
+  source.value=words;
+  source.dispatchEvent(new page.defaultView.Event('input',{bubbles:true}));
+  details(504).querySelector('a[data-record-jump][href$="L492"]').click();
+  await until(()=>item(492),'The Related link did not open List 492.');
+  check(wordsBox(492).value==='','The related item has its own draft.');
+  banner(504).click();
+  await until(()=>item(504),'The source item did not reopen.');
+  check(wordsBox(504).value===words,'Reopening the source item restores its Tell draft.');
+  check(!wordsBox(504).form.querySelector('[value="tell"]').disabled,'The restored draft can be sent.');
+  frame().contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
+  await until(()=>!frame(),'Close did not close the overlay.');
+  banner(504).click();
+  await until(()=>item(504),'The source item did not reopen after Close.');
+  check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
+"""), linked_items=True)
+
+    def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
+        handler = self.server.RequestHandlerClass
+        failure = RuntimeError("The watcher did not start.")
+        close = Mock()
+        start = Mock(side_effect=failure)
+        join = Mock()
+        browser = Mock(spec=Firefox, close=close)
+        watcher = Mock(spec=threading.Thread, start=start, join=join)
+        with ExitStack() as patches:
+            def open_browser(*_args: object, **_kwargs: object) -> Mock:
+                _ = patches.enter_context(patch.object(threading, "Thread", return_value=watcher))
+                return browser
+
+            _ = patches.enter_context(patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser))
+            with self.assertRaises(RuntimeError) as raised:
+                _ = self.check_version_notice_browser(b"")
+
+        self.assertIs(raised.exception, failure)
+        start.assert_called_once_with()
+        close.assert_called_once_with()
+        self.assertIs(self.server.RequestHandlerClass, handler)
+        join.assert_not_called()
+
+    def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
+                                     linked_items: bool = False, item_tag: the_list.Tag | None = None,
+                                     undo_seconds: int | None = None, setup: bytes = b"") -> tuple[version_notice.Notice, Path]:
+        self.server.verified_tailscale_address = "127.0.0.1"
+        case = self.review_fixture(changes=1)
+        keeper = fixture_member("producer", name="morty")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "root", case.root))
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
+        if undo_seconds is not None:
+            _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
+        if hold_review:
+            # Keep the server hold and its Undo toast active past the result deadline.
+            _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=2 * TEST_HANG_GUARD_SECS))
+        change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
+        if linked_items:
+            blocker = the_list.add(keeper.id, "The closed blocker", number=491, owner=the_list.UnassignedOwner.NATE,
+                                   source="nate", changes={})
+            _ = the_list.close(keeper.id, blocker.id, "The blocker is closed.", source="nate")
+            _ = the_list.add(keeper.id, "The related item", number=492, owner=the_list.UnassignedOwner.NATE,
+                             source="nate", changes={"blocked_by": (the_list.ItemDependency(491, "Check the blocker."),)})
+        changes: list[version_notice.Change] = []
+        for number, title in (
+            (493, "Umbrella items show their linked items and state."),
+            (499, "The Review window shows its List item number."),
+            (504, "The Studio picture filters stay in view when you scroll."),
+        ):
+            item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
+                                changes={"next_step": "Read the change in the console."})
+            if number == 493:
+                _ = the_list.close(keeper.id, item.id, "The List item is closed.", source="nate")
+            if number == 504:
+                _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
+                if item_tag is not None:
+                    _ = the_list.add_tag(keeper.id, item.id, item_tag, source="nate")
+                if linked_items:
+                    _ = the_list.update(keeper.id, item.id, {"related_to": (492,)}, source="nate")
+            changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
+        notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
+        state = case.root / version_notice.FILE
+        results: queue.Queue[list[str] | int] = queue.Queue()
+        step = "Load the console."
+        root = case.root
+        shell = self.request("/console/").body.replace(b"</head>", setup + b"</head>", 1)
+        page = shell.replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(self.request(studio_page.PAGE_PATH + "?version-card=1&item=missing").status, 404)
+
+        class VersionBrowser(serve.ReviewLinksHandler):
+            @override
+            def send_head(self) -> BinaryIO | None:
+                route = urlsplit(self.path)
+                if route.path == "/version-browser":
+                    if parse_qs(route.query).get("shot") == ["1"]:
+                        atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
+                    self.html_response(200, page)
+                    return None
+                if route.path == "/version-publish":
+                    atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
+                    self.json_response(200, {})
+                    return None
+                return super().send_head()
+
+            @override
+            def do_POST(self) -> None:
+                nonlocal step
+                if self.path in ("/version-step", "/version-results"):
+                    payload = self.rfile.read(int(self.headers["Content-Length"]))
+                    if self.path == "/version-step":
+                        step = payload.decode("utf-8")
+                    else:
+                        results.put(cast(list[str], json.loads(payload)))
+                    self.json_response(200, {})
+                    return
+                super().do_POST()
+
+        proof = os.environ.get("VERSION_NOTICE_PROOF") if allow_proof else None
+        route = "/version-browser?page=studio"
+
+        origin = f"http://127.0.0.1:{self.port}"
+        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder:
+            handler = self.server.RequestHandlerClass
+            started_watcher: threading.Thread | None = None
+            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
+            try:
+                watcher = threading.Thread(target=lambda: results.put(browser.process.wait()), daemon=True)
+
+                def run(place: str, picture: Path | None = None) -> None:
+                    nonlocal step
+                    step = "Load the console."
+                    with browser.page(origin + place, 1440, 900, dark=True, reduced_motion=True):
+                        try:
+                            result = results.get(timeout=TEST_HANG_GUARD_SECS)
+                        except queue.Empty:
+                            self.fail(f"The version notice probe stopped at this step. {step}")
+                        if isinstance(result, int):
+                            log = (Path(folder) / "firefox.log").read_text(errors="replace")
+                            self.fail(f"Firefox exited with status {result} during this step. {step}\n{log}")
+                        self.assertEqual(result, [])
+                        if picture is not None:
+                            browser.screenshot(picture)
+
+                self.server.RequestHandlerClass = VersionBrowser
+                watcher.start()
+                started_watcher = watcher
+                if proof:
+                    run(route + "&shot=1", Path(proof))
+                    state.unlink()
+                run(route)
+            finally:
+                self.server.RequestHandlerClass = handler
+                browser.close()
+                if started_watcher is not None:
+                    started_watcher.join(TEST_HANG_GUARD_SECS)
+        return notice, root
 
     def test_console_page_gzip_matches_identity(self) -> None:
         page = b"<main><h1>The List</h1></main>"
@@ -11342,6 +12292,7 @@ addEventListener('DOMContentLoaded', async () => {
         # The Rebuilds page names no open page; the marks still follow new items.
         questions.return_value = frozenset({"q1", "q2", "q3"})
         self.assertEqual(self.post("/console/news", "open="), (200, b'{"new": ["review"]}'))
+        self.assertEqual(self.post("/console/news", "open=settings"), (200, b'{"new": ["review"]}'))
         studio_items, review_questions = {"L1"}, {"q1", "q2", "q3"}
         for body, item, question in (("open=studio", "L2", "q4"), ("open=list", "L3", "q5")):
             with self.subTest(body=body):
@@ -11561,6 +12512,147 @@ addEventListener('DOMContentLoaded', async () => {
                     link = html.escape(list_page.item_link(morty.id, item.number))
                     self.assertIn(f'<a class="list-top-link" data-record-jump href="{link}">'
                                   + f'#{item.number} {item.title}</a>', page)
+
+    def studio_clear_form(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+        query = urlencode({"item-state": item.id, "keeper": keeper})
+        response = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(response.status, 200, response.body)
+        detail = cast(dict[str, str], json.loads(response.body))["detail_html"]
+        panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail, re.S)
+        assert panel is not None
+        self.assertIn('value="clear-top">Clear top priority', panel[1])
+        return dict(re.findall(r'<input type="hidden" name="(keeper|id|request|token)" value="([^"]+)">', panel[1])) | {
+            "action": "clear-top", "words": "", "until": "",
+        }
+
+    def test_studio_remove_updates_both_producer_bands_after_reassignment(self) -> None:
+        morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
+        item = the_list.add(morty.id, "Remove the reassigned item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "deliver", return_value=None)):
+            fields = self.studio_clear_form(morty.id, item) | {"action": "remove"}
+            _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+            _ = staff.set_producer_top_item(dwight.id, staff.TopItem(item.number))
+            code, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(code, 200, body)
+            payload = cast(list_page.SavedActionState, json.loads(body))
+            self.assertEqual(payload["item_state"], "Closed")
+            self.assertNotIn("priority_bands", payload)
+            snapshot = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(snapshot.status, 200, snapshot.body)
+            self.assertNotIn(b'class="list-top-link"', snapshot.body)
+            self.assertNotIn(b'class="list-top-mark"', snapshot.body)
+            self.assertIn(b"No top priority item", snapshot.body)
+            query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": fields["request"]})
+            recovered = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(recovered.status, 200, recovered.body)
+            readback = cast(list_page.SavedActionState, json.loads(recovered.body))
+            self.assertIs(readback.get("remove_request_saved"), True)
+            self.assertNotIn("priority_bands", readback)
+
+    def test_studio_remove_confirms_the_close_with_an_unreadable_top_item(self) -> None:
+        morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
+        top = the_list.add(morty.id, "Damaged top item", owner=the_list.UnassignedOwner.NATE,
+                           source="nate", changes={})
+        item = the_list.add(morty.id, "Remove another item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = (the_list.folder(morty.id) / f"{top.id}.md").write_text("Invalid item\n", encoding="utf-8")
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        fields = self.studio_clear_form(morty.id, item) | {"action": "remove"}
+        _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(top.number))
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "deliver", return_value=None)):
+            code, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(code, 200, body)
+            saved = cast(list_page.SavedActionState, json.loads(body))
+            self.assertEqual(saved.get("item_state"), "Closed")
+            self.assertNotIn("priority_bands", saved)
+            query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": fields["request"]})
+            recovered = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(recovered.status, 200, recovered.body)
+            readback = cast(list_page.SavedActionState, json.loads(recovered.body))
+            self.assertIs(readback.get("remove_request_saved"), True)
+            self.assertNotIn("priority_bands", readback)
+
+    def test_studio_clear_replay_keeps_the_new_priority_on_the_same_item(self) -> None:
+        morty = self.configure_list_keeper()
+        item = the_list.add(morty.id, "Clear this priority", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            fields = self.studio_clear_form(morty.id, item)
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 200)
+            newer = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)
+        self.assertEqual(staff.by_id(morty.id), newer)
+
+    def test_studio_remove_readback_reports_closed_without_a_receipt(self) -> None:
+        morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
+        item = the_list.add(morty.id, "Close the reassigned item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        fields = self.studio_clear_form(morty.id, item)
+        _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+        _ = the_list.close(morty.id, item.id, "Done", source="nate")
+        query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": fields["request"]})
+        response = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(response.status, 200, response.body)
+        saved = cast(dict[str, object], json.loads(response.body))
+        self.assertEqual(saved["item_state"], "Closed")
+        self.assertIs(saved["remove_request_saved"], False)
+        self.assertNotIn("priority_bands", saved)
+        self.assertNotIn(b'class="list-top-link"', self.request(studio_page.PAGE_PATH).body)
+
+    def test_studio_clear_refuses_an_item_reassigned_after_render(self) -> None:
+        morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
+        item = the_list.add(morty.id, "Reassign this item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            fields = self.studio_clear_form(morty.id, item)
+            _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+            newer = staff.set_producer_top_item(dwight.id, staff.TopItem(item.number))
+            status, response = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(status, 400, response)
+            self.assertIn(b"The producer changed", response)
+        self.assertEqual(staff.by_id(dwight.id), newer)
+
+    def test_studio_clear_priority_checks_the_signed_item_and_saves_without_delivery(self) -> None:
+        morty = self.configure_list_keeper()
+        item = the_list.add(morty.id, "Clear this priority", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
+                             source="nate", changes={})
+        named = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            fields = self.studio_clear_form(morty.id, item) | {"words": "Leave these words in the form."}
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields | {"token": "bad"}))[0], 400)
+            old_request = uuid4().hex
+            old_token = list_page.request_token(self.root, morty.id, item.id, old_request)
+            self.assertEqual(self.post(studio_page.PAGE_PATH,
+                                       urlencode(fields | {"request": old_request, "token": old_token}))[0], 400)
+            self.assertEqual(staff.by_id(morty.id), named)
+            code, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(code, 200, body)
+            response = cast(dict[str, object], json.loads(body))
+            self.assertEqual(response["state"], "saved")
+            self.assertIs(response["delivery_pending"], False)
+            self.assertNotIn("delivery", response)
+            self.assertIn('value="top">Make top priority', cast(str, response["detail_html"]))
+            self.assertNotIn("priority_bands", response)
+            self.assertIn(b"No top priority item", self.request(studio_page.PAGE_PATH).body)
+            self.assertEqual(staff.by_id(morty.id), morty)
+            self.assertEqual(the_list.load(morty.id, item.id), item)
+            latest = staff.set_producer_top_item(morty.id, staff.TopItem(newer.number))
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)
+            self.assertEqual(staff.by_id(morty.id), latest)
 
     def test_studio_pictures_are_guarded_named_files_under_the_avatar_root(self) -> None:
         avatars = self.root.parent.resolve() / "studio-avatars"
@@ -12854,7 +13946,15 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(saved.state, the_list.ItemState.CLOSED)
             self.assertEqual(the_list.feedback_requests(saved)[request].state, "pending")
             self.assertEqual(code, 200)
-            self.assertEqual(json.loads(body)["item_state"], "Closed")
+            payload = cast(list_page.SavedActionState, json.loads(body))
+            self.assertEqual(payload["item_state"], "Closed")
+            self.assertNotIn("priority_bands", payload)
+            query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": request})
+            readback = self.request(f"{list_page.PAGE_PATH}?{query}")
+            self.assertEqual(readback.status, 200)
+            current = cast(list_page.SavedActionState, json.loads(readback.body))
+            self.assertIs(current.get("remove_request_saved"), True)
+            self.assertNotIn("priority_bands", current)
             self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             deliver.assert_called_once_with(list_page.ListFeedbackDelivery(morty.id, item.id, request))
 

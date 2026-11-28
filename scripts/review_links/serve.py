@@ -45,8 +45,9 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, staff_names, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
+from scripts.review_links import version_notice
 from scripts.whoami import usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1603,8 +1604,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
                 return None
+            content = page_frame.with_version_notice(content, version_notice.PATH)
             self.html_response(200, content, content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
                                + "style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'")
+            return None
+        if route.path == version_notice.PATH:
+            self.version_notice_request(route.query)
+            return None
+        if route.path == settings_page.PAGE_PATH:
+            if self.tailscale_refusal() or not self.same_origin():
+                self.send_error(403)
+                return None
+            try:
+                content = settings_page.render(root, conf.read("review_links"), server.new_item_token)
+            except (OSError, ValueError) as error:
+                print(f"review-links settings: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>Settings is not available.</p>", "Settings"))
+            else:
+                self.html_response(200, content, content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
+                                   + "style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
             return None
         if route.path == "/console/for-you.json":
             extra: dict[str, object] = {}
@@ -1961,9 +1979,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == kill_action.PATH:
             self.build_kill_post(route.query)
             return
+        if route.path == version_notice.PATH:
+            self.version_notice_request(route.query)
+            return
         refusal = self.tailscale_refusal()
         if refusal:
-            if route.path == console_tune.PAGE_PATH or route.path.startswith(send_hold.HOLD_PATH + "/"):
+            if route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH) or route.path.startswith(send_hold.HOLD_PATH + "/"):
                 self.json_response(403, {"reason": refusal})
             elif route.path == review_page.NEW_ITEM_PATH:
                 self.json_response(403, {"error": refusal})
@@ -1979,8 +2000,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, "The send has no valid request ID.")
                 return
             request_id = request_ids[0] if request_ids else ""
-            seconds = conf.read("review_links").whole("undo_seconds")
-            server = cast(ReviewLinksServer, self.server)
+            seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
             if seconds or (request_id and server.send_holds.has_hold(request_id)):
                 attempt = (self.review_save_attempt()
                            if route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS else '')
@@ -2004,6 +2024,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == console_tune.PAGE_PATH:
             self.tune_post(route.query)
+            return
+        if route.path == settings_page.PAGE_PATH:
+            self.settings_post(route.query)
             return
         if not self.same_origin():
             self.send_error(403)
@@ -2237,6 +2260,50 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def valid_request_token(self, token: object) -> bool:
         server = cast(ReviewLinksServer, self.server)
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
+
+    def version_notice_request(self, query: str) -> None:
+        """Read the current version notice or clear lines from it."""
+        post = self.command == "POST"
+        if self.tailscale_refusal() or not self.same_origin(required=post):
+            self.json_response(403, {"reason": "Use the console page to clear changes."})
+            return
+        if query or self.command not in ("GET", "HEAD", "POST"):
+            self.json_response(400, {"reason": "Use the console version notice."})
+            return
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            if post:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024 or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                    raise ValueError("Use the console version notice form.")
+                fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=3)
+                if set(fields) != {"token", "revision", "clear"} or any(len(values) != 1 for values in fields.values()):
+                    raise ValueError("Use the console version notice form.")
+                if not self.valid_request_token(fields["token"][0]):
+                    self.json_response(403, {"reason": "The clear token expired. Try again after the next live update."})
+                    return
+                selected = fields["clear"][0]
+                if selected == "all":
+                    scope = version_notice.ClearAll()
+                elif re.fullmatch(r"[1-9][0-9]*", selected):
+                    scope = version_notice.ClearOne(int(selected))
+                else:
+                    raise ValueError("Choose one change to clear or use Clear all.")
+                notice = version_notice.clear(server.root, fields["revision"][0], scope)
+            else:
+                notice = version_notice.read(server.root)
+        except version_notice.VersionChanged as error:
+            self.json_response(409, {"reason": str(error)})
+        except ValueError as error:
+            if post:
+                self.browser_failure(400, "Use the console version notice form.", error)
+            else:
+                self.browser_failure(503, "The version notice is unavailable.", error)
+        except OSError as error:
+            self.browser_failure(503, "The version notice could not save." if post else
+                                 "The version notice is unavailable.", error)
+        else:
+            self.json_response(200, notice.payload(server.new_item_token))
 
     def build_kill_options(self, query: str) -> None:
         if query or self.command != "GET":
@@ -2818,6 +2885,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
+                if fields.get("version-card") == ["1"] and server.mode is not ServerMode.LIST_FIXTURE:
+                    self.version_list_document(query, fields.get("item", [""])[0], delivery)
+                    return
                 live = server.mode is ServerMode.LIVE
                 reviews = server.list_review_records()
                 content = list_page.render(server.root, include_counts=live, defer_counts=True,
@@ -2830,6 +2900,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
+        self.html_response(200, content, delivery_pending=delivery)
+
+    def version_list_document(self, query: str, key: str, delivery: bool) -> None:
+        """Serve one List row for the version notice overlay."""
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        server = cast(ReviewLinksServer, self.server)
+        keeper_id, _, identity = key.partition("/")
+        if not keeper_id or not identity:
+            self.send_error(404)
+            return
+        keeper = staff.StaffId(keeper_id)
+        try:
+            entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        except (FileNotFoundError, the_list.ListError):
+            self.send_error(404)
+            return
+        content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
+                                   query=query, review_records=server.list_review_records(),
+                                   version_item=entry)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -3429,6 +3520,38 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(200, {**response, "state": "saved"})
 
+    def settings_post(self, query: str) -> None:
+        """Save the selected Undo time from the console form."""
+        started = time.monotonic()
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Settings on this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use the Settings form.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("Invalid Settings request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            tokens = fields.pop("token", [])
+            if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
+                self.json_response(403, {"reason": "The Settings token expired. Reload Settings."})
+                return
+            if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
+                raise ValueError("Choose one Undo time.")
+            server = cast(ReviewLinksServer, self.server)
+            saved = settings_page.save(server.store_folder, conf.read("review_links"), fields["seconds"][0])
+        except settings_page.SaveSyncUnconfirmed as error:
+            print(f"review-links settings sync: {error.__cause__}", file=sys.stderr)
+            self.json_response(503, {**error.visible, "reason": str(error),
+                                     "processing_seconds": time.monotonic() - started})
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+        except OSError as error:
+            self.browser_failure(503, "The Undo time could not be saved.", error)
+        else:
+            self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
+
     def accounts_post(self) -> None:
         """Apply one Accounts page action."""
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
@@ -3516,7 +3639,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 (request,) = fields["tag-removal-request"]
                 (tag,) = fields.get("tag-removal", [])
                 tag_removal = list_page.TagRemoval(request, the_list.Tag(tag))
-            with server.list_store_access(), server.staff_read_scope():
+            staff_scope = nullcontext() if park_request else server.staff_read_scope()
+            with server.list_store_access(), staff_scope:
                 current = list_page.saved_action_state(keeper, identity, status=server.delivery_status,
                                                        park_request=park_request, include_detail=True,
                                                        not_fixed_request=not_fixed_request,
@@ -3527,6 +3651,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The List item cannot be read. Try again.", error)
         else:
+            if park_request and current["item_state"] == the_list.ItemState.CLOSED:
+                server.clear_staff_snapshot()
             self.json_response(200, current)
 
     def list_post(self) -> None:
@@ -3558,6 +3684,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
                          attempt: str) -> None:
         fixture = server.mode is ServerMode.LIST_FIXTURE
+        action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
@@ -3580,10 +3707,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(400, str(error), error)
             return
         except ValueError as error:
+            if action in ("top", "clear-top", "remove"):
+                server.clear_staff_snapshot()
             server.review_attempts.finish(attempt, RefusedReviewSave(400, str(error), attempt))
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:
+            if action in ("top", "clear-top", "remove"):
+                server.clear_staff_snapshot()
             if fields.get("action") == ["top"] and any(words.strip() for words in fields.get("words", ())):
                 print(f"review-links priority words save: {error}", file=sys.stderr)
                 self.json_response(503, {"priority_outcome": "unknown",
@@ -3602,6 +3733,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(409, {"priority_outcome": submission.value, "priority_request": fields["request"][0],
                                      "reason": "The priority request did not save."})
             return
+        if action in ("top", "clear-top", "remove"):
+            server.clear_staff_snapshot()
         if isinstance(submission, list_page.PriorityWordsDelivery):
             with server.item_delivery(submission.send_pending) as check:
                 try:
@@ -3615,13 +3748,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         except OSError as error:
                             print(f"review-links priority words delivery: {error}", file=sys.stderr)
             return
-        action = fields["action"][0]
         original = submission.action if isinstance(submission, list_page.ListActionWithWords) else submission
         delivery = original.delivery if isinstance(original, list_page.ListUnparkSubmission) else original
         pending = not isinstance(delivery, change_page.NoMessageDelivery)
         repair_feedback = action == the_list.ReportVerdict.NOT_FIXED
         has_words = isinstance(submission, list_page.ListActionWithWords)
-        state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved",
+        state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved", "clear-top": "saved",
                  list_page.ListTagAction.ADD: "saved", list_page.ListTagAction.REMOVE: "saved"}.get(action, "sent")
         reply = {"state": state, "delivery_pending": pending, **saved_fields}
         if action == "read":
@@ -3699,6 +3831,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(priority, the_list.PriorityWordsRequest):
                 result["priority_outcome"] = "saved"
                 result["priority_request"] = fields["request"][0]
+                server.clear_staff_snapshot()
             if not isinstance(outcome, change_page.DeliveryConfirmed):
                 item = the_list.load(delivery.keeper, delivery.identity)
                 notice = the_list.feedback_requests(item).get(delivery.request)
@@ -3857,7 +3990,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if identity == "list" and "list" not in identities and "studio" in identities:
                     identity = "studio"
                 # Rebuilds has no navigation entry, so its request uses an empty name.
-                if identity and identity not in identities:
+                if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
                 fresh = console.news(server.root, tuple(pages), identity)
         except ValueError as error:
@@ -3942,6 +4075,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         try:
             outcome = server.send_holds.undo(hold_id)
+            if outcome is send_hold.UndoResult.MISSING and server.mode is not ServerMode.LIST_FIXTURE:
+                outcome = settings_page.undo(server.store_folder, hold_id)
+        except settings_page.SettingsSyncUnconfirmed as error:
+            print(f"review-links settings sync: {error}", file=sys.stderr)
+            self.json_response(503, {"outcome": "undone",
+                                     "reason": "The previous time is active. The server could not confirm the save. "
+                                     + "Select this time again to retry."})
+            return
         except OSError as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The undo failed. The send can still leave."})
@@ -4612,6 +4753,11 @@ def main(arguments: list[str]) -> int:
             service = ReviewLinksServer(address, root, mode=ServerMode.LIST_FIXTURE)
         with service as server:
             server.verified_tailscale_address = address[0]
+            if fixture is None:
+                try:
+                    version_notice.start(root, Path(__file__).resolve().parents[2])
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"review-links version notice: {error}", file=sys.stderr)
             print(f"review-links: serving {root} on {address[0]}:{server.server_port}", flush=True)
             try:
                 server.serve_forever()
