@@ -1168,26 +1168,6 @@ def review_version(item: the_list.ListItem) -> str:
     return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews)), quote=True)
 
 
-def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, *, unread: bool,
-                          mark: TopPriorityMark) -> str:
-    top = top_button(mark)
-    repair = repair_buttons(repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
-    if not parking_label and not unread and not top and not repair:
-        return ""
-    parked = '' if parking_label else ' hidden'
-    unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
-    key = html.escape(entry.key.replace('/', '-'), quote=True)
-    note = 'Parked until ' + parking_label if parking_label else ''
-    read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return ('<form method="post" data-feedback-form data-waiting-actions>' + signed_form_fields(entry, secret)
-            + '<input type="hidden" name="words"><input type="hidden" name="until">'
-            + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + read + top
-            + '<div class="list-parking-actions">'
-            + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
-            + repair + '<span role="status" data-send-status hidden></span></form>')
-
-
 TagChipAction = Literal["all", "filter", "row", "remove", "choice", "create"]
 
 
@@ -1248,30 +1228,20 @@ def tag_filter(counts: Counter[str], all_count: int, selected: frozenset[str]) -
         chip_classes="list-tag-filter", chip_id="list-tag")
 
 
-def waiting_details(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                    unread_answers: frozenset[str], secret: str,
-                    reviews: ReviewDisplay, parking_label: str, mark: TopPriorityMark, progress: ListProgress) -> str:
-    sections = (waiting_note(entry, names) + '<div data-waiting-questions>'
-                + panel_questions(entry.item, today, unread_answers) + '</div>'
-                + review_links(entry.item, reviews, today) + waiting_feedback_form(
-                    entry, secret, parking_label, unread=bool(unread_answers) or the_list.unread_delivery(entry.item),
-                    mark=mark) + saved_words_retry_source(entry, secret))
-    return detail_panel(entry, sections, today, names, unread_answers, progress, ask_boxes(entry, secret, names))
-
-
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
             unread_answers: frozenset[str], *, parking_label: str,
             schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress) -> str:
     item = entry.item
-    if isinstance(visibility, the_list.WaitingForAnswer) and item.state != the_list.ItemState.REPAIRED:
-        return waiting_details(entry, today, names, unread_answers, secret, reviews, parking_label, mark, progress)
-    sections = review_links(item, reviews, today)
-    failed: frozenset[str] = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else frozenset()
+    waiting = isinstance(visibility, the_list.WaitingForAnswer) and item.state != the_list.ItemState.REPAIRED
+    sections = review_links(item, reviews, today) + waiting_note(entry, names, hidden=not waiting)
+    failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = panel_questions(item, today, unread_answers, failed) if isinstance(schedule, the_list.NoSchedule) else ''
+    if waiting:
+        questions = '<div data-waiting-questions>' + questions + '</div>'
     form = feedback_form(entry, secret, members=names.members, parking_label=parking_label,
                          schedule=schedule, today=today, mark=mark)
-    return waiting_note(entry, names, hidden=True) + detail_panel(
+    return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today,
         names, unread_answers, progress, ask_boxes(entry, secret, names))
 
@@ -2933,7 +2903,7 @@ background:var(--ink-2);border-radius:50%}
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
 }
 [data-list-item][data-parked]:not([data-parked="false"])
- [data-feedback-form]:not([data-waiting-actions]):has([value="read"]):has([value="top"])
+ [data-feedback-form]:has([value="read"]):has([value="top"])
  :is(.list-actions:not(.list-repair-actions)>button,.list-parking-actions>button,.list-park [data-later-toggle]){
  padding-inline:8px
 }
@@ -3015,7 +2985,7 @@ font-weight:600;cursor:pointer}
 .page-question time{color:var(--ink-3);font-size:13px}
 .list-table small[data-new-answer]{color:var(--accent)}
 .page-question .question-unread{margin-inline-start:6px;color:var(--accent);text-transform:none}
-.list-panel:has([data-waiting-note]){min-height:12rem}
+.list-panel:has([data-waiting-note]:not([hidden])){min-height:12rem}
 .list-panel [data-waiting-note]{margin-top:16px}
 .list-table td[data-label="State"]{color:var(--ink)}
 .list-table td[data-label="Producer"],.list-table td[data-label="ETA"]{color:var(--ink-2)}
@@ -3464,6 +3434,14 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
+function clearTopBand(item){
+ const band=content.querySelector('[data-top-band="staff:'+CSS.escape(item.dataset.producer)+'"]');
+ const link=band?.querySelector('.list-top-link');
+ if(!link || new URLSearchParams(link.hash.slice(1)).get('item')!==item.dataset.key) return;
+ const empty=content.querySelector('[data-top-band="none"]');
+ band.replaceChildren(...[...empty.children].map(child=>child.cloneNode(true)));
+ item.querySelector('.list-top-mark')?.remove();
+}
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
 function parkPickerBlocksRefresh(){
@@ -3667,15 +3645,10 @@ function syncUnread(item,form,unread,unreadSort){
   if(!dot){const mark=document.createElement('span');mark.className='list-dot';mark.setAttribute('role','img');
    mark.setAttribute('aria-label','Unread update');update.prepend(mark);}
   if(!form) return;
-  const canRead=!form.hasAttribute('data-waiting-actions') ||
-   item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true';
-  if(!canRead) read?.remove();
-  if(canRead && !read){
+  if(!read){
    const button=document.createElement('button');button.name='action';button.value='read';
    button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
-   const remove=form.querySelector('[value="remove"]');
-   if(remove) remove.after(button);
-   else form.querySelector('.list-actions').prepend(button);
+   form.querySelector('[value="remove"]').after(button);
   }
  }else{
   dot?.remove();read?.remove();
@@ -4143,7 +4116,6 @@ function bindFeedbackForm(form){
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
   showActionFailure(notice,tableView.actionNotice(item));
-  const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,parked:item.dataset.parked,
    unread:item.dataset.unread==='true',unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
@@ -4165,6 +4137,7 @@ function bindFeedbackForm(form){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(confirmed.state==='Closed'){
+    clearTopBand(item);
     closedKeys.add(key);
     if(!metadataOnly) tableView.closeCard(key);
    }
@@ -4241,7 +4214,6 @@ function bindFeedbackForm(form){
     }
     const note=detail.querySelector('[data-waiting-note]');
     note.hidden=false;
-    detail.querySelector('[data-list-item-content]').replaceChildren(note);
    }
   };
   const words=form.elements.words,until=form.elements.until;
@@ -4272,12 +4244,12 @@ function bindFeedbackForm(form){
    ...signed,
    request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
   });
-  const draft=drafts.get(key);if(draft && !waitingForm) words.value=draft.words;
+  const draft=drafts.get(key);if(draft) words.value=draft.words;
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
   const edit=()=>{draftStamp++;retain();persistDraft();};
-  const scheduleEditor=waitingForm ? null : bindScheduleFields(form,until,zone,draft?.schedule,edit);
+  const scheduleEditor=bindScheduleFields(form,until,zone,draft?.schedule,edit);
   const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
@@ -4286,8 +4258,7 @@ function bindFeedbackForm(form){
   let retiredDraft=false;
   const retainDraft=()=>{
    if(retiredDraft) return;
-   drafts.set(key,{words:waitingForm ? draft?.words ?? '' : words.value,
-    stamp:draftStamp,unconfirmed,schedule:waitingForm ? draft?.schedule : scheduleEditor.draft()});
+   drafts.set(key,{words:words.value,stamp:draftStamp,unconfirmed,schedule:scheduleEditor.draft()});
    identity(matching() ?? fresh);
   };
   const retain=()=>{retainDraft();syncTell();};
@@ -4303,7 +4274,7 @@ function bindFeedbackForm(form){
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
   const formatParkingTime=listPickerSummary(zone);
-  if(!waitingForm) bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
+  bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
    prepareMenu:scheduleEditor.attach,openCustom:scheduleEditor.scheduled,
    formatSummary:at=>(scheduleEditor.words() ? 'Starts ' : 'Parks until ')+formatParkingTime(at),
    retryTime:()=>Date.parse((scheduleEditor.words() ?
@@ -4363,11 +4334,10 @@ function bindFeedbackForm(form){
      parkingTime=new Date(at).toISOString();
     }
    }
-   if(!waitingForm && changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
+   if(changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
    const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
-   if(waitingForm && ['read','unpark','top'].includes(action)) data.set('words',drafts.get(key)?.words ?? '');
    if(parks || scheduleWrite) data.set('until',parks ? parkingTime : '');
    if(action==='schedule') data.set('words','');
    if(schedule?.scope){data.set('scope',schedule.scope);data.set('run',schedule.number);}

@@ -1908,9 +1908,11 @@ On refresh, the List restores focus to an available action button with the same 
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
-The panel shows each open question with its asked time and the linked review cards.
+The panel shows each open question with its asked time.
+The panel also shows item links and linked Review cards.
+An item with a waiting question uses the same form as other open items.
 An actively parked waiting row shows the parking condition and Unpark.
-A waiting row with an unread answer or delivery release shows Mark read.
+A waiting row with an unread update shows Mark read.
 The waiting row keeps its log after Ask saves.
 A link opens a filtered-out question or read item in a separate section and preserves the current filters.
 The section does not change the results count.
@@ -2385,7 +2387,7 @@ An item is the top item when it is open, its producer is an active producer row,
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
 A flag before the title marks the top item in its row, also on the All tab.
 Each other open item of an active producer has the button **Make top priority** in its panel. An item of a retired or unknown producer shows neither the flag nor the button.
-`list_page.top_button` gives the button to both panel forms: beside Remove, or beside Mark read and Unpark when the item waits for an answer.
+`list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 The button posts the action `top`. `the_list.make_top_priority` names the item as the top item of its producer, so it takes the place of the old one.
 The List path refuses `top`. The refresh after the save moves the flag and the band.
 
@@ -2396,6 +2398,7 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
+After Studio confirms that Remove closed the top item, the band shows the empty state before the refresh returns.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.

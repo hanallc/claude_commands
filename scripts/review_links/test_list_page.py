@@ -1141,8 +1141,8 @@ if(example.filterOn){
             studio = list_page.render(root, include_counts=False, status=status).decode()
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
-        self.assertIn('<form method="post" data-feedback-form data-waiting-actions>', waiting_row())
-        self.assertIn('<div class="list-actions"><button name="action" value="top">Make top priority</button>'
+        self.assertIn('<form method="post" data-feedback-form data-recipient-name="morty">', waiting_row())
+        self.assertIn('<button name="action" value="top">Make top priority</button>'
                       + '<div class="list-parking-actions">', waiting_row())
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         top = waiting_row()
@@ -1577,7 +1577,115 @@ if(example.filterOn){
         self.browser_row_expansion(probe.replace("TAG", json.dumps(tag.text)))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_tag_editor_saves_on_a_waiting_row_without_feedback_actions(self) -> None:
+    def test_browser_studio_remove_clears_the_top_band_before_refresh(self) -> None:
+        item = self.add("Remove the top item", number=264)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=document.querySelector('[data-number="264"]');
+ const band=()=>[...document.querySelectorAll('[data-top-band]')].find(node=>node.getClientRects().length);
+ let refreshing;
+ const refreshStarted=new Promise(resolve=>{refreshing=resolve;});
+ const fetchFromServer=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if(url==='/results') return fetchFromServer(url,options);
+  if(options?.method==='POST') return Promise.resolve(Response.json({item_state:'Closed',detail_closed:true}));
+  refreshing();
+  return new Promise(()=>{});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  check(band()?.textContent.includes('#264 Remove the top item'),'The producer tab shows item 264.');
+  row.querySelector('.list-toggle').click();
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!form.retainDraft) throw new Error('The item form did not open.');
+  form.querySelector('[value="remove"]').click();
+  await Promise.race([refreshStarted,new Promise(resolve=>setTimeout(resolve,3000))]);
+  check(row.dataset.state==='Closed','Studio confirms the Remove.');
+  check(band()?.textContent.includes('No top priority item'),'The empty band appears before the refresh returns.');
+ }catch(error){failures.push(String(error));}
+ await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe)
+
+    def check_studio_probe(self, markup: str, probe: str) -> None:
+        page = markup.replace("</body>", probe + "</body>").encode()
+        results: list[list[str]] = []
+        complete = threading.Event()
+
+        class StudioProbe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                _ = self.wfile.write(page)
+
+            def do_POST(self) -> None:
+                results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(204)
+                self.end_headers()
+                complete.set()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), StudioProbe) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                _ = self.firefox_view(f"http://127.0.0.1:{server.server_port}/", None, 1440, 900, complete)
+                self.assertEqual(results, [[]])
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_waiting_item_shows_the_full_panel(self) -> None:
+        blocker = self.add("Wait for the guard tests", number=256)
+        item = self.add("Check design changes", the_list.ItemState.WAITING_FOR_NATE, number=262)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = the_list.update(MORTY.id, item.id, {
+            "blocked_by": (the_list.ItemDependency(blocker.number, "The guard tests pass."),),
+        }, source="morty")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(root, urlencode(
+                self.fields(item, "question", words="What does item 548 have to do with this one?")), status))
+        waiting = replace(the_list.load(MORTY.id, item.id), related_to=(548,), unread_since=NOW)
+        waiting = replace(waiting, questions=tuple(replace(question, question_id="Q6", asked_at=NOW.isoformat())
+                                                   for question in waiting.questions))
+        with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
+              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+            markup = list_page.render(root, include_counts=False, status=status).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=document.querySelector('[data-number="262"]');
+ row.querySelector('.list-toggle').click();
+ const panel=recordDetails(row);
+ const visible=selector=>Boolean(panel.querySelector(selector)?.getClientRects().length);
+ check(visible('[data-waiting-note]') && panel.querySelector('[data-waiting-note]').textContent==='morty will answer.',
+  'The panel names the person who will answer.');
+ check(visible('[data-question="Q6"]'),'The panel shows the waiting question.');
+ check(panel.querySelector('.item-links')?.textContent.includes('Related: #548') &&
+  panel.querySelector('.item-links')?.textContent.includes('The guard tests pass.'),'The panel shows the item links.');
+ check(panel.querySelectorAll('[data-feedback-form]').length===1,'The panel has one action form.');
+ for(const selector of ['textarea[name="words"]','[value="question"]','[value="tell"]','[value="read"]',
+  '[data-later-toggle]','[value="remove"]','[value="top"]']){
+  check(visible(selector),'The waiting panel shows '+selector+'.');
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_list_tag_editor_saves_on_a_waiting_row_with_feedback_actions(self) -> None:
         item = self.add("Wait for an answer", number=1)
         root = self.root / "reviews"
         with patch.object(change_page, "send_question", return_value=question_outcome()):
@@ -1591,16 +1699,16 @@ if(example.filterOn){
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
             markup = list_page.render(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
-        self.assertEqual(markup.count('name="token"'), 0)
+        self.assertEqual(markup.count('name="token"'), 320)
         _ = staff.set_producer_top_item(waiting.producer, staff.TopItem(waiting.number))
         self.check_list_tag_editor(r"""
  const detail=recordDetails(row());
- check(!detail.querySelector('[data-feedback-form]'),'The waiting item has no feedback controls.');
+ check(detail.querySelector('[data-feedback-form] textarea[name="words"]'),'The waiting item has feedback controls.');
  enter('waiting tag');
  await wait(()=>tags().join()==='waiting tag');
  const requests=performance.getEntriesByType('resource').filter(entry=>
   new URL(entry.name).searchParams.has('tag-fields'));
- check(requests.length===1,'The opened item requests its signed fields once.');
+ check(requests.length===0,'The tag editor reuses the signed fields from the shared form.');
 """)
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("waiting tag"),))
 
@@ -6939,8 +7047,9 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  check(!item().hidden && item().dataset.waitingForAnswer==='true','The waiting item appears in Parked.');
  item().querySelector('.list-toggle').click();
- check(document.querySelector('[data-record-inline-view]') && recordDetails(item()).querySelector('[data-waiting-actions]'),
-  'Reopening the item shows the waiting form.');
+ check(document.querySelector('[data-record-inline-view]') &&
+  recordDetails(item()).querySelector('[data-feedback-form] textarea[name="words"]'),
+  'Reopening the waiting item shows the words box.');
  document.querySelector('[data-list-item] .list-toggle[aria-expanded=true]').click();
  await refresh(fixture.answered);
  show('all');item().querySelector('.list-toggle').click();
@@ -6974,8 +7083,8 @@ window.fetch=async(_path,options={})=>{
  };
  if(!parks){
   editOther();prior.querySelector('.list-toggle').click();
-  const unpark=recordDetails(prior).querySelector('[data-waiting-actions] [value="unpark"]');
-  check(getComputedStyle(unpark).paddingInlineStart==='12px','The waiting row keeps its control padding.');
+  const unpark=recordDetails(prior).querySelector('[data-feedback-form] [value="unpark"]');
+  check(unpark?.getClientRects().length,'The waiting row shows Unpark in the shared form.');
  }
  const methods=[];
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
@@ -8736,7 +8845,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  await flush();
  check(!row.hidden && row.closest('[data-linked-item]:not([hidden])') && recordIsOpen(row) &&
   recordDetails(row).querySelector('[data-waiting-note]').textContent==='morty will answer.' &&
-  !recordDetails(row).querySelector('[value="question"]'),'A direct link opens only the waiting row without Ask');
+  recordDetails(row).querySelector('[value="question"]'),'A direct link opens the waiting row with Ask.');
  check(count.textContent.startsWith('1 of 2'),'The linked row counts in All and stays outside Working.');
  for(const savedShow of ['waiting-answer','morty-answering']){
   location.hash=new URLSearchParams({show:savedShow,item:row.dataset.key}).toString();
@@ -10741,7 +10850,7 @@ const change=async path=>{
   await open('all',key);
   check(!row().hidden && recordIsOpen(row()) &&
    recordDetails(row()).querySelector('[data-waiting-note]')?.textContent==='morty will answer.' &&
-   !recordDetails(row()).querySelector('[value="question"]'),'a direct link shows the waiting line without Ask');
+   recordDetails(row()).querySelector('[value="question"]'),'A direct link shows the waiting line with Ask.');
   const waitingQuestion=recordDetails(row()).querySelector('[data-waiting-questions] [data-question="Q1"]');
   check(/(?:EST|EDT)$/.test(waitingQuestion?.querySelector('time[datetime]')?.textContent),
    'the waiting question shows the asked time in the user zone');
