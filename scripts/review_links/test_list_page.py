@@ -3106,6 +3106,238 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                         owner=OWNER.id, members=members)
 
+    def studio_question_with_followup(self) -> the_list.ListItem:
+        asked = NOW - timedelta(minutes=18)
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/updates", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width should the Review page use?", asked, list_exchange.Nate.USER,
+            OWNER.id, list_exchange.ExchangeAnswer("Use 800 pixels.", NOW - timedelta(minutes=4),
+                                                   list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), "Check the Review layout",
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=staff.snapshot())
+        identity = f"L{destination.number}"
+        question = question_record.Question("Q1", (NOW - timedelta(minutes=10)).isoformat(),
+                                            "Do the controls fit at that width?")
+        path = the_list.folder(destination.keeper) / f"{identity}.md"
+        stored = path.read_text().replace("\n---\n", "\nquestions: "
+                                         + json.dumps(json.dumps([question_record.stored(question)])) + "\n---\n", 1)
+        _ = path.write_text(stored)
+        item = the_list.load(destination.keeper, identity)
+        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        self.assertEqual(item.questions, (question,))
+        return item
+
+    def answer_studio_followup(self, item: the_list.ListItem) -> None:
+        moment = NOW - timedelta(minutes=2)
+        clock = Mock(wraps=datetime)
+        clock.configure_mock(**{"now.return_value": moment})
+        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+              patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text",
+                                            "Yes. All controls fit at 800 pixels."]), 0)
+
+    def browser_studio_question_updates(self, scenario: Literal["refresh", "second update", "stale read"]) -> None:
+        item = self.studio_question_with_followup()
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        answered = list_page.render(root, include_counts=False).decode()
+        latest = ""
+        if scenario == "second update":
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "The narrow layout also fits."}, source="morty")
+            latest = list_page.render(root, include_counts=False).decode()
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const field=()=>detail().querySelector('textarea[name="words"]');
+ const read=()=>detail().querySelector('[value="read"]');
+ const toast=()=>detail().querySelector('[data-studio-question-update]:not([hidden])');
+ const originalQuestion=detail().querySelector('[data-question="Q1"]');
+ const oldText=originalQuestion.textContent,oldLog=detail().querySelector('.list-log').textContent;
+ const originalToggle=row.querySelector('.list-row').textContent;
+ const words='Please check the narrow layout too.';
+ const secondUpdate=SECOND_UPDATE,staleRead=STALE_READ;
+ field().value=words;field().dispatchEvent(new Event('input'));
+ scrollTo({top:120,behavior:'instant'});
+ const top=scrollY;
+ const snapshotReplaced=()=>{
+  const list=document.querySelector('[data-list]');
+  return new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!list.isConnected){observer.disconnect();resolve();}
+   });
+   observer.observe(list.parentElement,{childList:true});
+  });
+ };
+ const refresh=async markup=>{
+  const replaced=snapshotReplaced();
+  refreshMarkup=markup;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await replaced;
+ };
+ if(staleRead){
+  const replaced=snapshotReplaced();
+  refreshMarkup=ANSWERED;
+  read().click();
+  finishPost({reason:'The question changed. Check it again before marking it read.'});
+  await flush();
+  if(pageReads) await replaced;
+  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
+ }else await refresh(ANSWERED);
+ const offered=toast();
+ if(secondUpdate){
+  await refresh(secondUpdate);
+  check(offered && toast()===offered && detail().querySelectorAll('[data-studio-question-update]').length===1,
+   'A second update keeps the same toast.');
+ }
+ check(offered?.textContent==='New updatesShow','The open question offers New updates and Show.');
+ check(read()?.disabled && !detail().querySelector('[value="question"]').disabled,
+  'Only Mark read is disabled.');
+ read()?.click();
+ check(requests.length===(staleRead ? 1 : 0),'Mark read sends no request while updates are pending.');
+ check(detail().querySelector('[data-question="Q1"]')===originalQuestion && originalQuestion.textContent===oldText &&
+  detail().querySelector('.list-log').textContent===oldLog && row.querySelector('.list-row').textContent===originalToggle,
+  'The open item and its log stay unchanged.');
+ check(field().value===words && scrollY===top,'The pending update keeps the draft and scroll position.');
+ offered?.querySelector('button').click();
+ const question=detail().querySelector('[data-question="Q1"]');
+ check(question?.textContent.includes('Yes. All controls fit at 800 pixels.') &&
+  question.querySelector('.question-unread')?.textContent==='New' &&
+  question.querySelector('time:last-of-type')?.textContent==='Nov 16 12:58 EST',
+  'Show draws the new answer with its mark and time.');
+ check(!toast() && read()?.disabled===false,'Show hides the toast and enables Mark read.');
+ check(field().value===words && scrollY===top,'Show keeps the draft and scroll position.');
+ if(secondUpdate) check(detail().textContent.includes('The narrow layout also fits.'),'Show draws the latest update.');
+""".replace('ANSWERED', json.dumps(answered).replace('<', r'\u003c')).replace(
+            'SECOND_UPDATE', json.dumps(latest).replace('<', r'\u003c')).replace(
+            'STALE_READ', json.dumps(scenario == "stale read"))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
+                                     window_size=(1440, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
+        self.browser_studio_question_updates("refresh")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_one_toast_for_two_question_updates(self) -> None:
+        self.browser_studio_question_updates("second update")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_offers_updates_after_a_stale_mark_read(self) -> None:
+        self.browser_studio_question_updates("stale read")
+
+    def browser_studio_filed_reply(self, scenario: Literal["first answer", "stale read", "new mark"]) -> None:
+        key = "submission/question/filed-update"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW - timedelta(minutes=5),
+            list_exchange.Nate.USER, OWNER.id, list_exchange.QuestionWithoutAnswer.OPEN)
+        first = replace(exchange, answer=list_exchange.ExchangeAnswer(
+            "Use 800 pixels.", NOW - timedelta(minutes=4), list_exchange.AnswerRead.UNREAD))
+        second = replace(exchange, exchange_id="followup:2", question="What about mobile?",
+            answer=list_exchange.ExchangeAnswer(
+                "Use the compact layout.", NOW - timedelta(minutes=2), list_exchange.AnswerRead.UNREAD))
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(key) as source:
+            shown = exchange if scenario == "first answer" else first
+            destination = the_list.file_exchanges(source, (shown,), exchange.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        identity = f"L{destination.number}"
+        self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        with the_list.lock_exchange_source(key) as source:
+            incoming = first if scenario == "first answer" else second
+            _ = the_list.file_exchanges(source, (incoming,), exchange.question, linked=destination,
+                                        owner=OWNER.id, members=members)
+        self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
+        updated = list_page.render(root, include_counts=False).decode()
+        assert isinstance(incoming.answer, list_exchange.ExchangeAnswer)
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const reply=()=>[...detail().querySelectorAll('.page-question p')].find(p=>p.textContent===NEW_WORDS);
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const oldLog=detail().querySelector('.list-log').textContent;
+ const previousMark=detail().querySelector('.question-unread');
+ const content=document.querySelector('[data-list]');
+ const replaced=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!content.isConnected){observer.disconnect();resolve();}
+  });
+  observer.observe(content.parentElement,{childList:true});
+ });
+ refreshMarkup=UPDATED_PAGE;
+ if(STALE_READ){
+  detail().querySelector('[value="read"]').click();
+  finishPost({reason:'A new answer arrived. Read it, then press Mark read again.'});
+  await flush();
+  if(pageReads) await replaced;
+  check(!document.body.innerText.includes('Read it, then press Mark read again.'),'The old refusal stays hidden.');
+ }else{
+  document.dispatchEvent(new Event('visibilitychange'));
+  await replaced;
+ }
+ check(toast()?.textContent==='New updatesShow','A filed reply offers Show.');
+ check(!reply() && detail().querySelector('.list-log').textContent===oldLog,'Show controls when the reply and log appear.');
+ toast()?.querySelector('button').click();
+ check(reply(),'Show reveals the filed reply.');
+ if(CHECK_MARK){
+  check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
+   'Show marks the new filed reply New.');
+  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
+   'Show keeps the mark on the earlier answer.');
+ }
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
+            'NEW_WORDS', json.dumps(incoming.answer.text)).replace('STALE_READ', json.dumps(scenario == "stale read")).replace(
+            'CHECK_MARK', json.dumps(scenario == "new mark"))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_defers_the_first_filed_reply(self) -> None:
+        self.browser_studio_filed_reply("first answer")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_offers_a_filed_reply_after_a_stale_mark_read(self) -> None:
+        self.browser_studio_filed_reply("stale read")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_marks_a_new_filed_reply_new(self) -> None:
+        self.browser_studio_filed_reply("new mark")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_shows_the_update_before_asking_a_followup(self) -> None:
+        item = self.studio_question_with_followup()
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        updated = list_page.render(root, include_counts=False).decode()
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const words='Do the controls fit on mobile?';
+ form.elements.words.value=words;form.elements.words.dispatchEvent(new Event('input'));
+ refreshMarkup=UPDATED_PAGE;
+ const updated=new DOMParser().parseFromString(refreshMarkup,'text/html').querySelector('[data-feedback-form]');
+ const content=document.querySelector('[data-list]');
+ await new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!content.isConnected){observer.disconnect();resolve();}
+  });
+  observer.observe(content.parentElement,{childList:true});
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ const ask=detail().querySelector('[value="question"]');
+ check(toast() && !ask.disabled,'Ask a follow-up stays enabled while the toast shows.');
+ ask.click();
+ const sent=requests[0];
+ check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
+  'Ask a follow-up submits the draft once.');
+ check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
+  sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
+ check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
+  detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
+ if(sent) finishPost({item_state:'Answered',parked:'false'});
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c'))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
         _ = self.studio_team_question()
