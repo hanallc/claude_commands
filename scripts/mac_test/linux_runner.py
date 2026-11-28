@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Execute trusted source in a cached Linux development shell."""
+"""Run leased Linux commands and read process ownership."""
 
 from __future__ import annotations
 try:
@@ -7,7 +7,6 @@ try:
 except FileNotFoundError:
     pass
 
-import argparse
 from array import array
 from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -41,12 +40,10 @@ from scripts.mac_test import floor_claims
 from scripts.mac_test.abandoned_sessions import removal_script
 
 if TYPE_CHECKING:
-    from scripts.copies import copies
     from scripts.lib import build_copies, build_folders
     from scripts.lib.boot_identity import boot_identity as boot_identity
     from scripts.lib.cargo_output import CargoOutputUnavailable, read_cargo_output_roots
 else:
-    from scripts.copies import copies
     from scripts.lib import build_folders
     from scripts.lib.boot_identity import boot_identity as boot_identity
     from scripts.lib.cargo_output import CargoOutputUnavailable, read_cargo_output_roots
@@ -261,27 +258,6 @@ def tool_version_filter() -> str:
         "print(normalize_tool_version(sys.stdin.read()))",
     ))
     return f'"$HOME/.claude/scripts/lib/py" -c {shlex.quote(code)}'
-
-
-def probe_script(mirror: str, *, shell_environment: bool = False) -> str:
-    """Read Linux disk capacity and the public tool versions."""
-    absolute = Path(mirror).is_absolute()
-    path = shlex.quote(mirror) if absolute else '"$HOME"/' + shlex.quote(mirror)
-    return '\n'.join((
-        ':' if shell_environment else 'export PATH="$HOME/.cargo/bin:$PATH"',
-        ':' if absolute else copies.mirror_probe_setup(mirror),
-        f'checkout={path}',
-        'disk_usage=$(df -Pk "$checkout") || exit 1',
-        'free_gib=$(printf \'%s\\n\' "$disk_usage" | awk \'NR > 1 {if (!seen || $4 < free) free=$4; seen=1} END {printf "%.6f", free / 1048576}\') || exit 1',
-        'printf \'free_gib=%s\\nhost=%s\\n\' "$free_gib" "$(hostname -s)"',
-        'nextest_version=$(cargo-nextest nextest --version) || exit 1',
-        'mend_version=$(cargo-mend mend --version) || exit 1',
-        f'nextest_version=$(printf \'%s\' "$nextest_version" | {tool_version_filter()}) || exit 1',
-        f'mend_version=$(printf \'%s\' "$mend_version" | {tool_version_filter()}) || exit 1',
-        'scripts_commit=$(cat "$HOME/.claude/.build-target-script-commit") || exit 1',
-        'printf \'nextest=%s\\nmend=%s\\nscripts_commit=%s\\nrc=0\\n\' '
-        + '"$nextest_version" "$mend_version" "$scripts_commit"',
-    ))
 
 
 class SlotRun(TypedDict):
@@ -557,51 +533,11 @@ def nextest_words_with_skip(
     return tuple(updated)
 
 
-def command_script(mirror: str, values: dict[str, str], repository: str, verb: str,
-                   words: tuple[str, ...], call_id: str, tree_key: str, repo_identity: str,
-                   test_environment: tuple[tuple[str, str], ...] = (),
-                   clear_environment: str = '') -> str:
-    arguments = ['.claude/scripts/lib/py', '.claude/scripts/mac_test/linux_runner.py', 'run',
-                 '--mirror', mirror, '--values', json.dumps(values), '--repository', repository,
-                 '--verb', verb, '--call-id', call_id, '--tree-key', tree_key]
-    if repo_identity:
-        arguments.extend(['--repo-identity', repo_identity])
-    for name, value in test_environment:
-        arguments.extend(['--env', name + '=' + value])
-    if clear_environment:
-        arguments.extend(['--clear-environment', clear_environment])
-    arguments.extend(['--', *words])
-    return shlex.join(arguments)
-
-
-def probe_command_script(mirror: str, values: dict[str, str], repository: str) -> str:
-    return shlex.join(['.claude/scripts/lib/py', '.claude/scripts/mac_test/linux_runner.py', 'probe',
-                       '--mirror', mirror, '--values', json.dumps(values), '--repository', repository])
-
-
-def probe_shell(mirror: Path, values: dict[str, str], repository: str) -> int:
-    """Read parity inside the same cached environment as the work."""
-    try:
-        fixed = values.get('fixed_folder') == '1'
-        with slot_run(mirror, require_boot_identity=fixed):
-            shell = prepare_shell(mirror, Path.home() / values['shell_cache'],
-                                  policy_setting(values, 'devshell', repository),
-                                  positive_setting(values, 'shell_timeout_s'),
-                                  pass_fds=execution_descriptors())
-            command = (shell_environment_script(shell)
-                       + f'cd -- {shlex.quote(str(mirror))} || exit 75\n'
-                       + probe_script(str(mirror if fixed else mirror.relative_to(Path.home())), shell_environment=True))
-            return subprocess.run(['bash', '-c', command], cwd=mirror, check=False,
-                                   pass_fds=execution_descriptors()).returncode
-    except SlotStartupRefused:
-        print(STARTUP_REFUSAL_RECORD, flush=True)
-        return 75
-
-
 def run(mirror: Path, values: dict[str, str], repository: str, verb: str,
         words: tuple[str, ...], call_id: str, tree_key: str, repo_identity: str = '',
         test_environment: tuple[tuple[str, str], ...] = (),
         clear_environment: str = '') -> int:
+    """Run a command in an existing local Linux slot."""
     try:
         with slot_run(mirror, require_boot_identity=values.get('fixed_folder') == '1'):
             return execute_slot(mirror, values, repository, verb, words, call_id, tree_key, repo_identity, test_environment, clear_environment)
@@ -653,17 +589,6 @@ def trim_build_folder(target: Path, environment: dict[str, str]) -> int:
     return subprocess.run([str(Path.home() / '.claude/scripts/lib/py'), '-c', code, str(target)],
                           env={**os.environ, **environment}, check=False,
                           pass_fds=execution_descriptors()).returncode
-
-
-def version_mismatch(target: str, actual: Mapping[str, str], expected: Mapping[str, str], pin_file: str) -> str:
-    """Name each tool mismatch and the configured file that controls its version."""
-    differences = [f"{name} box={actual.get(name, 'unavailable')} natedev={expected[name]}"
-                   for name in ('rustc', 'nextest', 'mend')
-                   if expected.get(name) and actual.get(name) != expected[name]]
-    if not differences:
-        return ''
-    hint = f'; move the box pins in {pin_file}' if pin_file else ''
-    return f'{target} version mismatch: ' + '; '.join(differences) + hint
 
 
 def toolchain_install_script(expected_rustc: str, target: str = 'linux') -> str:
@@ -825,55 +750,3 @@ def execute_slot(mirror: Path, values: dict[str, str], repository: str, verb: st
         print(f'mac_exit={status}', flush=True)
     print(f'mac_cleanup={cleanup}', flush=True)
     return status
-
-
-class RunnerArguments(argparse.Namespace):
-    def __init__(self) -> None:
-        super().__init__()
-        self.command: str = ''
-        self.mirror: str = ''
-        self.values: str = ''
-        self.repository: str = ''
-        self.verb: str = ''
-        self.call_id: str = ''
-        self.tree_key: str = ''
-        self.repo_identity: str = ''
-        self.environment: list[str] = []
-        self.clear_environment: str = ''
-        self.words: list[str] = []
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest='command', required=True)
-    runner = commands.add_parser('run')
-    probe = commands.add_parser('probe')
-    for command in (runner, probe):
-        _ = command.add_argument('--mirror', required=True)
-        _ = command.add_argument('--values', required=True)
-        _ = command.add_argument('--repository', required=True)
-    _ = runner.add_argument('--verb', required=True)
-    _ = runner.add_argument('--call-id', required=True)
-    _ = runner.add_argument('--tree-key', default='')
-    _ = runner.add_argument('--repo-identity', default='')
-    _ = runner.add_argument('--clear-environment', default='')
-    _ = runner.add_argument('--env', dest='environment', action='append', default=[])
-    _ = runner.add_argument('words', nargs=argparse.REMAINDER)
-    arguments = parser.parse_args(namespace=RunnerArguments())
-    values = cast(object, json.loads(arguments.values))
-    if not isinstance(values, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in cast(dict[object, object], values).items()):
-        raise ValueError('target settings must contain strings')
-    if arguments.command == 'probe':
-        return probe_shell(Path.home() / arguments.mirror, cast(dict[str, str], values), arguments.repository)
-    words = arguments.words
-    return run(Path.home() / arguments.mirror, cast(dict[str, str], values),
-               arguments.repository, arguments.verb,
-               tuple(words[1:] if words[:1] == ['--'] else words),
-               arguments.call_id, arguments.tree_key, arguments.repo_identity,
-               tuple((name, value) for entry in arguments.environment
-                     for name, _, value in (entry.partition('='),)),
-               arguments.clear_environment)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
