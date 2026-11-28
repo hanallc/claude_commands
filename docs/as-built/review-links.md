@@ -1508,6 +1508,9 @@ The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.
 The title uses at most 120 characters from the first line with words.
+When the notice goes to the row's producer, it asks for a summary title of at most 60 characters.
+It names the `the_list.py update --id L<n> --title` command.
+The Scheduled producer notice carries the same request (`the_list.summary_title_request`).
 Latest status holds the words.
 Evidence links to the Review item.
 The server saves the row and its Review link in one write.

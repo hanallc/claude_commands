@@ -630,17 +630,33 @@ def ensure_submission_list_item(address: review_submissions.SubmissionAddress) -
             _ensure_list_filing(filing.saved())
 
 
+def _filed_list_row(address: review_submissions.SubmissionAddress) -> the_list.ListItem | the_list.NoListReport:
+    """Read the List row that a New item filed, if it exists."""
+    with review_submissions.submission_for_delivery(address) as located:
+        if not isinstance(located, review_submissions.LocatedSubmission):
+            return the_list.NoListReport.ABSENT
+        saved = located.saved()
+        record = saved.record
+        if isinstance(record, investigation.Investigation) and record.belongs_on_list:
+            destination = record.list_destination
+            if isinstance(destination, investigation.ListDestination):
+                return the_list.load(destination.keeper, f"L{destination.number}")
+            return the_list.NoListReport.ABSENT
+        number = the_list.reserved_review_number(review_submissions.list_filing_reservation(saved))
+        route = review_submissions.list_filing_route(saved)
+        if isinstance(number, int) and not isinstance(
+                route, (review_submissions.NoListFiling, review_submissions.ListFilingUnavailable)):
+            return the_list.load(route["keeper"], f"L{number}")
+    return the_list.NoListReport.ABSENT
+
+
 def submission_report_row(saved: review_submissions.SavedSubmission) -> the_list.ListItem | the_list.NoListReport:
     """Read the published List row for a filed report."""
     if not isinstance(saved.record, investigation.Investigation) or not saved.record.belongs_on_list:
         return the_list.NoListReport.ABSENT
-    with review_submissions.submission_for_delivery(saved.address) as located:
-        if isinstance(located, review_submissions.LocatedSubmission):
-            record = located.record
-            if isinstance(record, investigation.Investigation) and isinstance(
-                    record.list_destination, investigation.ListDestination):
-                destination = record.list_destination
-                return the_list.load(destination.keeper, f"L{destination.number}")
+    row = _filed_list_row(saved.address)
+    if isinstance(row, the_list.ListItem):
+        return row
     raise OSError(f"Cannot read the List filing for {saved.id}.")
 
 
@@ -718,6 +734,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                                claims: ExitStack, *, words: str = "", evidence_page: str = "") -> SubmissionDeliveries:
     # Finish the List row under the recipient locks before taking the delivery lock.
     ensure_submission_list_item(address)
+    filed = _filed_list_row(address)
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):
@@ -774,7 +791,10 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 assignment_line = f"\n{name} is the assignee."
             elif (recipient := staff.by_id(saved.owner)) is not None and recipient.kind == "producer":
                 assignment_line = "\nYou assign it."
-            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}\n\n'
+            title = ""
+            if isinstance(filed, the_list.ListItem) and filed.producer == saved.owner:
+                title = "\n\n" + the_list.summary_title_request(filed.id)
+            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}{title}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,

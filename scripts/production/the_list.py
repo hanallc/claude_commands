@@ -3654,6 +3654,12 @@ _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in _PR
 PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field for field in _PRODUCER_SCHEDULE_FIELDS))
 
 
+def summary_title_request(identity: str) -> str:
+    """Ask the producer of a new item to write its summary title."""
+    return ("Write a succinct, representative, understandable summary title now (at most 60 characters): "
+            + f'`{_LAUNCHER} update --id {identity} --title "<title>"`.')
+
+
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
     refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS)
     refused = sorted("--" + field.replace("_", "-") for field in refused_fields)
