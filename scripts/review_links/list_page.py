@@ -4412,6 +4412,7 @@ function bindFeedbackForm(form){
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let removeConfirmedClosed=false;
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords,unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const releasesLink=action==='read' || parks || scheduleWrite || action==='remove' || (action==='unpark' && heldSave);
@@ -4496,6 +4497,7 @@ function bindFeedbackForm(form){
     }
     if(item.listRequest!==request) return;
     saved=true;
+    removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
@@ -4628,6 +4630,7 @@ function bindFeedbackForm(form){
        restore=!confirmedByReadback && confirmed.state!=='Closed';
        if(confirmedByReadback){
         saved=true;
+        removeConfirmedClosed=action==='remove' && current.item_state==='Closed';
         if(action!=='remove' || receipt===true) clearConfirmedDraft();
        }
        if(!stale){
@@ -4656,8 +4659,7 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     const removedItem=action==='remove' && (schedule?.scope!=='this' || confirmed.state==='Closed');
-     if(saved && item.listRequest===request && (clearsPriority || removedItem))
+     if(saved && item.listRequest===request && (clearsPriority || removeConfirmedClosed))
       clearItemPriorityDisplay(item,data.get('keeper'));
      if(!clearsAwaitingSnapshot.has(key)){
       const controls=stale ? form : recordDetails(item);

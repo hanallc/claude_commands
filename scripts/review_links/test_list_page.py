@@ -1600,6 +1600,103 @@ if(example.filterOn){
     def test_browser_studio_saved_remove_keeps_the_band_empty_after_a_failed_refresh(self) -> None:
         self.check_studio_remove_snapshot("failure")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_receipt_keeps_the_reopened_priority(self) -> None:
+        self.check_studio_remove_state("receipt")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_reply_keeps_the_reopened_priority(self) -> None:
+        self.check_studio_remove_state("reply")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_without_item_state_keeps_the_priority(self) -> None:
+        self.check_studio_remove_state("missing-state")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_scoped_remove_receipt_keeps_the_scheduled_priority(self) -> None:
+        self.check_studio_remove_state("scoped")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_of_the_last_run_clears_the_priority_after_reopening_the_panel(self) -> None:
+        self.check_studio_remove_state("last-run")
+
+    def check_studio_remove_state(self, case: Literal["receipt", "reply", "missing-state", "scoped", "last-run"]) -> None:
+        if case in ("scoped", "last-run"):
+            start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
+            rule = repeat_rule.parse("FREQ=DAILY;COUNT=1" if case == "last-run" else "FREQ=DAILY")
+            series = the_list.ScheduledSeries(start, rule, the_list.series_run_limit())
+            item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
+                                changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+        else:
+            item = self.add("Check the figures")
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
+ const row=document.querySelector('[data-list-item]'),toggle=row.querySelector('.list-toggle');
+ const lost=testCase==='receipt' || testCase==='scoped',closed=testCase==='last-run';
+ const saved={item_state:closed ? 'Closed' : testCase==='scoped' ? 'Scheduled' : 'New'};
+ if(lost) saved.remove_request_saved=true;
+ let post,reply,snapshot,reads=0;
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST'){
+   post=options.body;
+   if(lost) return Promise.reject(new Error('The Remove reply was lost.'));
+   if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
+   return Promise.resolve(Response.json(testCase==='missing-state' ? {detail_unavailable:true} : saved));
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('item-state')){
+   reads++;
+   if(query.get('park-request')!==post.get('request'))
+    failures.push('Readback uses the original Remove request.');
+   return Promise.resolve(Response.json(saved));
+  }
+  return new Promise(resolve=>{snapshot=resolve;});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  toggle.click();
+  await new Promise(requestAnimationFrame);
+  const band=document.querySelector('.list-top-link').closest('[data-top-band]');
+  const mark=row.querySelector('.list-top-mark');
+  const checkPriority=stage=>{
+   const empty=document.querySelector('[data-top-band="none"]');
+   const correct=closed ? !band.isConnected && !mark.isConnected && empty.getClientRects().length
+    : band.getClientRects().length && mark.isConnected && !empty.getClientRects().length;
+   if(!correct) failures.push('The priority band and flag reflect the Remove reply '+stage+'.');
+  };
+  recordDetails(row).querySelector('[value="remove"]').click();
+  if(testCase==='scoped' || closed){
+   const scope=closed ? 'this' : 'all';
+   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   dialog.querySelector('[value="'+scope+'"]').click();
+   dialog.querySelector('[data-done]').click();
+   await studioUntil(()=>post,'Remove sends the chosen scope.');
+   if(post.get('scope')!==scope) failures.push('Remove uses the chosen scope.');
+  }
+  if(closed){
+   await studioUntil(()=>reply,'The last run has a pending Remove.');
+   toggle.click();
+   toggle.click();
+   if(!recordIsOpen(row)) failures.push('The panel reopens while Remove is pending.');
+   reply();
+  }
+  await studioUntil(()=>snapshot,'Remove requests a snapshot.');
+  if(lost && (reads!==1 || recordIsOpen(row)))
+   failures.push('The Remove receipt confirms the action and closes the panel.');
+  checkPriority('before the snapshot');
+  snapshot(new Response('',{status:503}));
+  await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
+  checkPriority('after the failed snapshot');
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe.replace("TEST_CASE", json.dumps(case)))
+
     def check_studio_remove_snapshot(self, case: Literal["clear", "replacement", "focus", "stale", "readback", "failure"]) -> None:
         previous = self.add("Previous priority", number=263)
         item = self.add("Remove this item", number=264)

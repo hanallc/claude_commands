@@ -2408,7 +2408,9 @@ The title keeps its usual color and weight and uses the same hover and focus sty
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
 The Studio snapshot supplies the bands and row flags.
-When Remove closes an item or Clear succeeds, Studio removes its bands and flag before requesting a snapshot.
+When Remove reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+The next accepted snapshot shows later changes.
 Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
 Clear keeps the form disabled until Studio applies a snapshot.
