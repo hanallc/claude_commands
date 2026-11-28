@@ -33,16 +33,19 @@ Release the attempt lock during a native receipt read. Check the attempt again b
 | Outcome tag | Meaning |
 | --- | --- |
 | `saved` | The receipt confirms the requested write. `words_saved` states if it confirms the submitted words. |
-| `refused` | The handler or receipt proves the write failed. The result carries a safe `reason` and the native retry policy. |
+| `refused` | The handler or receipt proves that some or all of the write failed. The result carries a safe `reason` and the native retry policy. |
 | `missing` | No request can still write under this attempt ID. Store a missing mark before reporting this result. |
 | `pending` | A live write, hold, or delivery can still resolve. Keep the attempt and check again. |
 | `unknown` | The receipt cannot yet prove a result. Keep the attempt and check again. |
 | `undone` | `send_hold` confirms Undo. Restore the draft. |
-| `delivery_failed` | The save is confirmed and its delivery failed. Keep the receipt and retry only the saved delivery. |
+| `delivery_failed` | The receipt confirms the save. `part` is `SavedPart` with value `delivery` or `screenshot`. |
 
 Report `missing` only after the admission check and an authoritative absence check. A missing mark blocks a late POST for that ID.
 An admitted attempt with no live writer and no proof stays `unknown`. A receipt read error also leaves it `unknown`.
 For a partial save, the receipt must identify the committed work. Restrict retry to the remaining work.
+Branches Delete uses one attempt and a fixed page-wide item key. Return `saved` if all branches are deleted.
+Return `refused` if the receipt confirms that no branches were deleted. A partial delete returns `refused` with `retry=save`.
+Name the kept branches in the server reason and Bug evidence. Retry only those branches with a new attempt.
 
 ## 3. Browser API
 
@@ -52,7 +55,7 @@ Call `savePageAction(request, view)`, which returns `Promise<SaveOutcome>` for t
 - `words` is `{kind: "words", text}` or `{kind: "no_words"}`. `token` authorizes reports for this target and action.
 - `post(url, headers) -> Promise<Response>` sends the captured payload. Use `fetch` or the existing `heldFetch`.
 - `readReply(response)` returns a validated `SaveOutcome` or `{kind: "check_receipt"}`. An unreadable reply requires a receipt check.
-- `retry(kind, attempt)` runs the page's retry for `save` or `delivery`. It uses the original draft or the saved delivery key.
+- `retry(kind, attempt)` runs the page's retry for `save` or `delivery`. It uses the original draft or the saved receipt key.
 - `view` has `{notice, onOutcome}`. Render in `notice` and call `onOutcome(result)` when the result changes.
 
 Set `X-Review-Save-Attempt` on the native POST. Keep the same ID through transport retries and hold replay.
@@ -67,10 +70,12 @@ Show `Not saved.` on confirmed failure. With a Bug, show `Not saved. Bug N is fi
 Link the Bug number to its Studio item and use the console overlay where available. Keep the reason with the draft.
 Use `Not saved: The save outcome is not known yet.` after an uncertain reply while the check remains unresolved.
 Keep the existing Undo display while a hold is pending.
-Use `Saved. Delivery failed.` for a confirmed save with failed delivery. Add the same Bug sentence when available.
+Use `Saved. Delivery failed.` for `part=delivery` and `Saved. Screenshot failed.` for `part=screenshot`.
+Add the same Bug sentence when available. For a New item screenshot failure, report against the new item.
 Show `Retry` only when the result permits it. Check the prior receipt again on Retry and follow its current result.
 For a save retry, call `savePageAction` again with the retained draft and a valid form. This call makes a new attempt ID.
-A delivery retry uses the existing page route and delivery key. It cannot repeat the write.
+A delivery retry uses the existing page route and saved receipt key. It cannot repeat the write.
+Set `retry=delivery` for a screenshot only if the page can retry the screenshot without a second save. Otherwise use `retry=none`.
 Successful saves stay silent. Undo keeps the existing Undo feedback and files no Bug.
 
 ## 4. Server API
@@ -88,13 +93,14 @@ Return JSON with the following fields. The `bug` field is either `{label, href}`
 | --- | --- |
 | 200 | `outcome=saved`, `words_saved` |
 | 200 | `outcome=refused` or `missing`, `reason`, `retry` (`save` or `none`), `bug` |
-| 200 | `outcome=delivery_failed`, `words_saved`, `reason`, `retry` (`delivery` or `none`), `bug` |
+| 200 | `outcome=delivery_failed`, `part` (`delivery` or `screenshot`), `words_saved`, `reason`, `retry` (`delivery` or `none`), `bug` |
 | 200 | `outcome=unknown` or `undone` |
 | 202 | `outcome=pending` |
 | 400, 403, 409, 503 | `reason` for bad fields, denied access, mismatched attempt, or unavailable report. No Bug. |
 
 Accept the old Review fields `row`, `token`, `failure_attempt`, `feedback`, and `reason` on the same route during adoption.
 Keep the old Review reply format for those callers, including delivery errors in a `saved` reply.
+Record `part=delivery` for Review delivery failures.
 
 At server setup call `SaveAttempts.register(page, action, authorize, read_receipt)` once for each action.
 The page issues the report token. Reuse a native token if its authorization covers this report scope.

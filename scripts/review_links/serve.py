@@ -2551,7 +2551,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {'outcome': 'saved', 'words_saved': outcome.words_saved})
             return
         if isinstance(outcome, save_attempts.DeliveryFailed):
-            result: dict[str, object] = {'outcome': 'delivery_failed', 'words_saved': outcome.words_saved}
+            result: dict[str, object] = {'outcome': 'delivery_failed', 'words_saved': outcome.words_saved,
+                                         'part': outcome.part.value}
             reason, retry = outcome.reason, outcome.retry
         elif isinstance(outcome, save_attempts.Refused):
             result = {'outcome': 'refused'}

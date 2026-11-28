@@ -1471,7 +1471,8 @@ function createPageSaveReports(pending,requestSignal,accept,send=(...args)=>fetc
 }
 window.savePageAction ??= (()=>{
  const header='X-Review-Save-Attempt';
- const complete=result=>['saved','refused','missing','undone','delivery_failed'].includes(result?.outcome);
+ const validPart=result=>result?.outcome!=='delivery_failed' || ['delivery','screenshot'].includes(result.part);
+ const complete=result=>validPart(result) && ['saved','refused','missing','undone','delivery_failed'].includes(result?.outcome);
  const parse=async response=>{
   if(!response.ok) return {outcome:'unknown'};
   const result=await response.json();
@@ -1523,7 +1524,7 @@ window.savePageAction ??= (()=>{
    outcome={outcome:error?.name==='SendUndone' || (typeof SendUndone==='function' && error instanceof SendUndone)
     ? 'undone' : 'unknown'};
   }
-  if(outcome?.kind==='check_receipt' || !outcome) outcome={outcome:'unknown'};
+  if(outcome?.kind==='check_receipt' || !outcome || !validPart(outcome)) outcome={outcome:'unknown'};
   if(view.reviewTransport){view.reviewTransport(transportError);return outcome;}
   const body=reportBody(request,attempt);
   const reports=queue();
@@ -1540,8 +1541,9 @@ window.savePageAction ??= (()=>{
    notice.hidden=!failed && !delivery && !uncertain;
    if(notice.hidden) return;
    notice.setAttribute('role','status');
-   notice.textContent=failed ? 'Not saved.' : delivery ? 'Saved. Delivery failed.' :
-    'Not saved: The save outcome is not known yet.';
+   if(failed) notice.textContent='Not saved.';
+   else if(delivery) notice.textContent=result.part==='screenshot' ? 'Saved. Screenshot failed.' : 'Saved. Delivery failed.';
+   else notice.textContent='Not saved: The save outcome is not known yet.';
    notice.title=result.reason || '';
    if(typeof result.bug?.label==='string' && typeof result.bug?.href==='string'){
     const url=new URL(result.bug.href,location.href);

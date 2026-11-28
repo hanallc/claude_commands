@@ -77,6 +77,11 @@ class SaveState(StrEnum):
     UNDONE = 'undone'
 
 
+class SavedPart(StrEnum):
+    DELIVERY = 'delivery'
+    SCREENSHOT = 'screenshot'
+
+
 @dataclass(frozen=True)
 class Saved:
     words_saved: bool
@@ -93,6 +98,7 @@ class DeliveryFailed:
     words_saved: bool
     reason: str
     retry: Literal['delivery', 'none']
+    part: SavedPart
 
 
 type SaveOutcome = SaveState | Saved | Refused | DeliveryFailed
@@ -136,8 +142,9 @@ def _encode_attempt(attempt: SaveAttempt) -> dict[str, object]:
             outcome = {'state': 'saved', 'words_saved': words_saved}
         case Refused(reason, retry):
             outcome = {'state': 'refused', 'reason': reason, 'retry': retry}
-        case DeliveryFailed(words_saved, reason, retry):
-            outcome = {'state': 'delivery_failed', 'words_saved': words_saved, 'reason': reason, 'retry': retry}
+        case DeliveryFailed(words_saved, reason, retry, part):
+            outcome = {'state': 'delivery_failed', 'words_saved': words_saved, 'reason': reason, 'retry': retry,
+                       'part': part.value}
         case SaveState() as state:
             outcome = {'state': state.value}
     return {
@@ -154,14 +161,18 @@ def _encode_attempt(attempt: SaveAttempt) -> dict[str, object]:
 def _decode_outcome(value: object) -> SaveOutcome:
     if not isinstance(value, dict):
         raise ValueError('Invalid save outcome.')
-    match cast(dict[str, object], value):
+    fields = cast(dict[str, object], value)
+    match fields:
         case {'state': 'saved', 'words_saved': bool(words_saved)}:
             return Saved(words_saved)
         case {'state': 'refused', 'reason': str(reason), 'retry': ('save' | 'none') as retry}:
             return Refused(reason, 'save' if retry == 'save' else 'none')
         case {'state': 'delivery_failed', 'words_saved': bool(words_saved), 'reason': str(reason),
               'retry': ('delivery' | 'none') as retry}:
-            return DeliveryFailed(words_saved, reason, 'delivery' if retry == 'delivery' else 'none')
+            part = fields.get('part', SavedPart.DELIVERY)
+            if not isinstance(part, str):
+                raise ValueError('Invalid saved part.')
+            return DeliveryFailed(words_saved, reason, 'delivery' if retry == 'delivery' else 'none', SavedPart(part))
         case {'state': str(state)}:
             return SaveState(state)
         case _:
@@ -224,6 +235,7 @@ class ReviewDeliveryFailureAbsent(Enum):
 class ReviewDeliveryFailure:
     message: str
     failure_attempt: str
+    part: Literal[SavedPart.DELIVERY] = SavedPart.DELIVERY
 
 
 @dataclass(frozen=True)
@@ -571,7 +583,8 @@ class SaveAttempts:
                 if isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
                     fields['delivery_running'] = receipt.delivery_outcome.failure_attempt
                 if isinstance(failure := receipt.last_failure(), ReviewDeliveryFailure):
-                    fields['delivery_failure'] = {'reason': failure.message, 'attempt': failure.failure_attempt}
+                    fields['delivery_failure'] = {'reason': failure.message, 'attempt': failure.failure_attempt,
+                                                  'part': failure.part.value}
             case RefusedReviewSave(status, reason, refused_attempt):
                 fields = {'refused': status, 'reason': reason, 'attempt': refused_attempt}
             case ReviewSaveAttemptState():

@@ -8178,6 +8178,64 @@ addEventListener('DOMContentLoaded', async () => {
         }))
         self.assertTrue(bug.question.endswith('Keep these words.\nSecond line.'))
 
+    def test_page_save_report_identifies_a_failed_screenshot_for_the_new_item(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action = saves.PageId('studio'), saves.ActionKind('new-item')
+        item = saves.ItemIdentity('keeper/L123')
+        attempts = self.server.review_attempts
+        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof',
+                          lambda _attempt: saves.SaveState.UNKNOWN)
+        origin = f'http://127.0.0.1:{self.port}'
+        for retry in ('none', 'delivery'):
+            with self.subTest(retry=retry):
+                attempt = saves.SaveAttempt(
+                    page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.SubmittedWords('Keep these words.'),
+                    saves.NativeReceipt('new-item-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(),
+                    saves.SaveState.PENDING,
+                )
+                failure = saves.DeliveryFailed(True, 'The screenshot could not save.', retry, saves.SavedPart.SCREENSHOT)
+                with attempts.processing(attempt) as admission:
+                    self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+                    attempts.finish(attempt, failure)
+                fields = {'page': page, 'action': action, 'item': item, 'token': 'report-proof',
+                          'failure_attempt': attempt.attempt, 'words_kind': 'words', 'words': 'Other words.'}
+                status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=origin)
+                bug, = investigation.records(morty.id)
+                self.assertEqual((status, json.loads(body)), (200, {
+                    'outcome': 'delivery_failed', 'words_saved': True, 'part': 'screenshot',
+                    'reason': failure.reason, 'retry': retry, 'bug': self.review_bug_link(bug),
+                }))
+                self.assertIn('Action: new-item\nItem: "keeper/L123"', bug.question)
+                self.assertTrue(bug.question.endswith('Keep these words.'))
+
+    def test_page_save_report_refuses_a_partial_branch_delete_with_save_retry(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action, item = saves.PageId('branches'), saves.ActionKind('delete'), saves.ItemIdentity('all-branches')
+        attempts = self.server.review_attempts
+        refused = saves.Refused('Kept branches: topic/locked and topic/active.', 'save')
+        receipt = saves.NativeReceipt('branch-delete-1')
+
+        def read_receipt(attempt: saves.SaveAttempt) -> saves.SaveOutcome:
+            self.assertEqual(attempt.receipt, receipt)
+            return refused
+
+        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof', read_receipt)
+        attempt = saves.SaveAttempt(
+            page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.NoWords(), receipt,
+            saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
+        )
+        with attempts.processing(attempt) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+        fields = {'page': page, 'action': action, 'item': item, 'token': 'report-proof',
+                  'failure_attempt': attempt.attempt, 'words_kind': 'no_words'}
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=f'http://127.0.0.1:{self.port}')
+        bug, = investigation.records(morty.id)
+        self.assertEqual((status, json.loads(body)), (200, {
+            'outcome': 'refused', 'reason': refused.reason, 'retry': 'save', 'bug': self.review_bug_link(bug),
+        }))
+        self.assertIn('Action: delete\nItem: "all-branches"', bug.question)
+        self.assertIn(refused.reason, bug.question)
+
     def test_a_refused_review_save_files_a_bug_for_morty(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = the_list.add(morty.id, 'An unrelated item', owner=morty.id, source='nate', changes={}, number=555)
@@ -8910,10 +8968,12 @@ addEventListener('DOMContentLoaded', async () => {
         result = cast(dict[str, object], json.loads(reply))
         self.assertEqual(result['send_failure'], 'Delivery failed: The owner is offline.')
         self.assertIs(result['retry_delivery'], True)
+        self.assertNotIn('part', result)
         bug, = investigation.records(morty.id)
         self.assertTrue(bug.question.endswith(words))
         _, report = self.review_save_report(form, attempt, 'The reply was lost.')
         self.assertEqual(report['bug'], self.review_bug_link(bug))
+        self.assertNotIn('part', report)
         self.assertEqual(investigation.records(morty.id), [bug])
 
     def test_lost_held_response_reply_reports_the_delivery_failure_after_expiry(self) -> None:
