@@ -260,6 +260,12 @@ class DispatchAgent:
             "arguments": json.dumps({"questions": [{"id": "format", "header": "Format", "question": "Which format?"}]}),
         }})
 
+    def question_output(self, pane: str, call: str, text: str) -> None:
+        self.append_codex_record(pane, {"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": call,
+            "output": json.dumps({"answers": {"format": {"answers": [f"user_note: {text}"]}}}),
+        }})
+
     def append_codex_record(self, pane: str, record: dict[str, object]) -> None:
         row = self.row(pane)
         backend = staff.backend(row)
@@ -4249,7 +4255,8 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(reported=reported):
                 if index == 2:
                     self.agent.append(opened.pane, "assistant", "Which output format must I use?")
-                self.agent.question_record(opened.pane, f"question-{index}")
+                call = f"question-{index}"
+                self.agent.question_record(opened.pane, call)
                 self.agent.questions[opened.pane] = "Which output format must I use?"
                 self.fixture.world.locations[opened.pane]["agent_status"] = "blocked"
                 if not reported:
@@ -4257,7 +4264,8 @@ class WorkerCommandTests(unittest.TestCase):
                     pid = self.fixture.world.foreground[opened.pane][0]
                     process = self.fixture.world.processes[pid]
                     self.fixture.world.processes[pid] = replace(process, identity=herdr.UnreportedResume(opened.row.current_session))
-                self.assertEqual(self.command("answer", "impl", "--text", answer_text), (0, "done\n", ""))
+                request = ("--request-id", call) if index == 2 else ()
+                self.assertEqual(self.command("answer", "impl", "--text", answer_text, *request), (0, "done\n", ""))
                 self.assertEqual(len(self.agent.answers), index)
                 self.assertEqual(self.agent.answers[-1][0], opened.pane)
                 self.assertIn(answer_text, self.agent.answers[-1][1])
@@ -4877,6 +4885,60 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(pending.read_bytes(), saved)
         prompt.assert_not_called()
         box.assert_not_called()
+
+    def test_answer_does_not_send_a_prompt_after_a_manual_box_answer(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        world = self.fixture.world
+        self.agent.question_record(opened.pane, "first-format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = pending.read_bytes()
+
+        self.agent.question_output(opened.pane, "first-format", "Use JSON.")
+        self.agent.question_record(opened.pane, "second-format")
+        self.agent.question_output(opened.pane, "second-format", "Use Markdown.")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        world.locations[opened.pane]["agent_status"] = "idle"
+        with (patch.object(world, "prompt", wraps=world.prompt) as prompt,
+              patch.object(world, "answer_question", wraps=world.answer_question) as box):
+            for _ in range(2):
+                code, output, error = self.command(*answer)
+                self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+                self.assertIn("box answer request is closed", error)
+            prompt.assert_not_called()
+            box.assert_not_called()
+        self.assertEqual(pending.read_bytes(), saved)
+        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+
+    def test_answer_requires_the_current_request_id_for_a_follow_up_box(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        world = self.fixture.world
+        self.agent.question_record(opened.pane, "first-format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = pending.read_bytes()
+
+        self.agent.question_record(opened.pane, "second-format")
+        self.agent.questions[opened.pane] = "Which format must I use next?"
+        world.locations[opened.pane]["agent_status"] = "blocked"
+        with (patch.object(world, "prompt", wraps=world.prompt) as prompt,
+              patch.object(world, "answer_question", wraps=world.answer_question) as box):
+            code, _, error = self.command(*answer)
+            self.assertEqual(code, worker.ExitCode.BUSY)
+            self.assertIn("--request-id second-format", error)
+            code, _, error = self.command(*answer, "--request-id", "first-format")
+            self.assertEqual(code, worker.ExitCode.BUSY)
+            self.assertIn("the requested question box is not open", error)
+            box.assert_not_called()
+            prompt.assert_not_called()
+        self.assertEqual(pending.read_bytes(), saved)
+
+        with patch.object(world, "answer_question", side_effect=herdr.HerdrCommandNotStarted("not started")) as send:
+            self.assertEqual(self.command(*answer, "--request-id", "second-format")[0], worker.ExitCode.UNCERTAIN)
+        send.assert_called_once()
+        self.assertEqual(pending.read_bytes(), saved)
 
     def test_answer_uses_a_normal_prompt_for_an_idle_open_call(self) -> None:
         opened = self.answerable_worker()

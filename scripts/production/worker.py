@@ -2641,19 +2641,46 @@ class PendingAnswer:
 
 class AnswerBlocked(Enum):
     PENDING = "an answer is pending for this input request"
+    BOX_CLOSED = "the box answer request is closed"
+    WRONG_REQUEST = "the requested question box is not open for input"
     UNAVAILABLE = "the transcript cannot verify the pending answer"
+
+
+class AnswerTarget(Enum):
+    CURRENT = "use the current input request"
+
+
+@dataclass(frozen=True)
+class BoxAnswerTarget:
+    call_id: str
+
+
+@dataclass(frozen=True)
+class OpenQuestionCall:
+    call_id: str
+    record_number: int
+
+
+class QuestionCallState(Enum):
+    CLOSED = "no question call is open"
+
+
+@dataclass(frozen=True)
+class FollowUpNeedsRequestId:
+    call_id: str
 
 
 def _answer_digest(text: str) -> str:
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
-                    status: herdr.AgentStatus, text: str) -> PendingAnswer | AnswerBlocked:
-    saved = worker_lifecycle.read_json_object(path)
+def _answer_request(saved: dict[str, object], row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
+                    status: herdr.AgentStatus, text: str,
+                    target: AnswerTarget | BoxAnswerTarget) -> PendingAnswer | AnswerBlocked | FollowUpNeedsRequestId:
     session = str(row.current_session)
     boundary = saved.get("record_number", 0)
-    if not isinstance(boundary, int) or isinstance(boundary, bool):
+    saved_call = saved.get("question_call", "")
+    if not isinstance(boundary, int) or isinstance(boundary, bool) or not isinstance(saved_call, str):
         return AnswerBlocked.UNAVAILABLE
     if saved and (saved.get("session") != session or boundary < 1):
         return AnswerBlocked.UNAVAILABLE
@@ -2661,9 +2688,9 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
     source = worker_admission.transcript_source(row, backend)
     number = 0
     last: dict[str, object] = {}
-    question_call = ""
-    accepted = False
-    next_request = False
+    question: OpenQuestionCall | QuestionCallState = QuestionCallState.CLOSED
+    prompt_accepted = False
+    next_prompt = False
     records = worker_admission.transcript_records(
         source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
     for number, fields in enumerate(records, start=1):
@@ -2679,36 +2706,46 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
         payload = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
         kind = payload.get("type")
         turn_started = fields.get("type") == "event_msg" and kind == "task_started"
-        if isinstance(backend, staff.CodexBackend) and (turn_ended or turn_started):
-            question_call = ""
-        call = payload.get("call_id")
-        if kind == "function_call" and payload.get("name") == "request_user_input" and isinstance(call, str):
-            if number > boundary and accepted and status is herdr.AgentStatus.BLOCKED and call != saved.get("question_call"):
-                next_request = True
-            question_call = call
-        elif kind == "function_call_output" and question_call and call == question_call:
-            if number > boundary and call == saved.get("question_call"):
-                accepted = True
-            question_call = ""
-        if not saved or number <= boundary:
+        if isinstance(backend, staff.CodexBackend):
+            call = payload.get("call_id")
+            if turn_ended or turn_started:
+                question = QuestionCallState.CLOSED
+            elif kind == "function_call" and payload.get("name") == "request_user_input":
+                question = OpenQuestionCall(call, number) if isinstance(call, str) and call else QuestionCallState.CLOSED
+            elif kind == "function_call_output" and isinstance(question, OpenQuestionCall) and call == question.call_id:
+                question = QuestionCallState.CLOSED
+        if not saved or saved_call or number <= boundary:
             continue
         entry = worker_admission.transcript_entry(fields, set())
         if entry.startswith("user:\n"):
             body = entry.removeprefix("user:\n")
-            accepted |= _answer_digest(script_prompt(body)) == saved.get("answer_digest")
-        elif accepted and (entry.startswith("assistant:\n") or turn_ended):
-            next_request = True
+            prompt_accepted |= _answer_digest(script_prompt(body)) == saved.get("answer_digest")
+        elif prompt_accepted and (entry.startswith("assistant:\n") or turn_ended):
+            next_prompt = True
     if not number or number < boundary:
         return AnswerBlocked.UNAVAILABLE
-    if saved and not next_request:
+    box = question if status is herdr.AgentStatus.BLOCKED else QuestionCallState.CLOSED
+    if isinstance(target, BoxAnswerTarget) and (not isinstance(box, OpenQuestionCall) or box.call_id != target.call_id):
+        return AnswerBlocked.WRONG_REQUEST
+    if isinstance(box, OpenQuestionCall):
+        if saved:
+            if box.record_number <= boundary or box.call_id == saved_call or (not saved_call and not prompt_accepted):
+                return AnswerBlocked.PENDING
+            if isinstance(target, AnswerTarget):
+                return FollowUpNeedsRequestId(box.call_id)
+    elif saved_call:
+        # Keep the saved box record as evidence against a retry through the prompt path.
+        return AnswerBlocked.BOX_CLOSED if question is QuestionCallState.CLOSED else AnswerBlocked.PENDING
+    elif saved and not next_prompt:
         return AnswerBlocked.PENDING
     return PendingAnswer(session, number, _answer_digest(json.dumps(last, sort_keys=True)),
-                         _answer_digest(script_prompt(text)), question_call if status is herdr.AgentStatus.BLOCKED else "")
+                         _answer_digest(script_prompt(text)), box.call_id if isinstance(box, OpenQuestionCall) else "")
 
 
 def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staff.StaffSnapshot,
                    hold: worker_panes.WorkerLockHold, passed: dict[str, object], instance: str,
-                   completion_id: str, text: str, *, ask_for_done: bool = True) -> ExitCode:
+                   completion_id: str, text: str, *, target: AnswerTarget | BoxAnswerTarget,
+                   ask_for_done: bool = True) -> ExitCode:
     name = WorkerName.parse(row.name)
     backend = record.backends.get(row.id, staff.BACKEND_UNAVAILABLE)
     if isinstance(backend, staff.BackendUnavailable):
@@ -2732,10 +2769,13 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     blocked_codex = state.status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
     scope = _answer_digest(json.dumps((row.id, instance, completion_id)))
     path = run / f".{scope}.pending-answer.json"
-    request = _answer_request(path, row, backend, state.status, text)
+    saved = worker_lifecycle.read_json_object(path)
+    request = _answer_request(saved, row, backend, state.status, text, target)
     if isinstance(request, AnswerBlocked):
-        code = ExitCode.BUSY if request is AnswerBlocked.PENDING else ExitCode.UNCERTAIN
+        code = ExitCode.UNCERTAIN if request is AnswerBlocked.UNAVAILABLE else ExitCode.BUSY
         return _refuse_answer(name, request.value, code)
+    if isinstance(request, FollowUpNeedsRequestId):
+        return _refuse_answer(name, f"answer the new box with --request-id {shlex.quote(request.call_id)}", ExitCode.BUSY)
     if owner is None:
         return _refuse_answer(name, "the owner is unavailable")
     use_box = blocked_codex and bool(request.question_call)
@@ -2745,11 +2785,18 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
         request = replace(request, answer_digest=_answer_digest(script_prompt(submitted)))
     artifacts = CompletionArtifacts(owner, run)
     artifacts.write(path, json.dumps(asdict(request)))
+
+    def restore_previous_answer() -> None:
+        if saved:
+            artifacts.write(path, json.dumps(saved))
+        else:
+            artifacts.unlink(path)
+
     if use_box:
         try:
             client.answer_question(state.pane, submitted, target=str(row.current_session))
         except herdr.HerdrCommandNotStarted:
-            artifacts.unlink(path)
+            restore_previous_answer()
             raise
         return ExitCode.OK
     submission = herdr.TrackedPromptSubmission(lambda: None)
@@ -2760,7 +2807,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
             isinstance(error, herdr_types.HerdrFailure)
             and error.code in ("agent_not_found", "agent_not_ready", "wrong_target"))
         if refused_before_input or not submission.may_have_submitted:
-            artifacts.unlink(path)
+            restore_previous_answer()
             return _refuse_answer(name, f"answer did not submit: {error}")
         return _refuse_answer(name, f"answer delivery unknown: {error}", ExitCode.UNCERTAIN)
     return ExitCode.OK
@@ -2768,7 +2815,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
 
 def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object],
                        record: staff.StaffSnapshot, after_unlock: ExitStack,
-                       hold: worker_panes.WorkerLockHold, text: str) -> ExitCode:
+                       hold: worker_panes.WorkerLockHold, text: str, target: AnswerTarget | BoxAnswerTarget) -> ExitCode:
     name = WorkerName.parse(row.name)
     instance = pass_recorder.string(passed.get("instance_id"))
     delivery = pass_recorder.dispatch_delivery(passed)
@@ -2795,7 +2842,9 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
         runs = ", ".join(sorted(unanswered))
         submitted = f"{text}\n\nReply to the detached run results below. Include each run ID in your reply.\n{runs}"
         return _submit_answer(director.id, row, run, record, hold, passed, instance, completion_id, submitted,
-                              ask_for_done=False)
+                              ask_for_done=False, target=target)
+    if isinstance(target, BoxAnswerTarget):
+        return _refuse_answer(name, AnswerBlocked.WRONG_REQUEST.value, ExitCode.BUSY)
     released = detached_runs.stage_ended_pass_results(run, row, director, instance=instance, started=started,
                                                      ids=receipt.runs, membership=record)
     if not released.count:
@@ -2810,7 +2859,8 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
     return ExitCode.OK
 
 
-def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
+def answer(parent: StaffId, name: WorkerName, text: str, *,
+           target: AnswerTarget | BoxAnswerTarget = AnswerTarget.CURRENT) -> ExitCode:
     with ExitStack() as after_unlock, worker_panes.worker_lock(parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
             return _busy_dispatch(f"{name.value}: {hold.blocker}. Use assign.sh for new work.")
@@ -2827,7 +2877,7 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
         if isinstance(active, progress_history.NoActiveDispatch):
             if not hold.owns(row):
                 return _refuse_answer(name, "the worker changed", ExitCode.UNCERTAIN)
-            return _answer_ended_pass(row, run, passed, record, after_unlock, hold, text)
+            return _answer_ended_pass(row, run, passed, record, after_unlock, hold, text, target)
         delivery = pass_recorder.dispatch_delivery(passed)
         if passed.get("instance_id") != active.instance_id or not all((delivery.line, delivery.completion_id, delivery.reply_file)):
             return _refuse_answer(name, "the active pass has no saved delivery")
@@ -2843,7 +2893,8 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
         if isinstance(receipt, DispatchNotSubmitted):
             return _refuse_answer(name, "the transcript does not show acceptance of the active pass")
 
-        return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text)
+        return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text,
+                              target=target)
 
 
 def _end_refusal(row: staff.StaffRow, record: staff.StaffSnapshot, reason: str | CompletionRecovery) -> str:
@@ -4027,6 +4078,7 @@ class Arguments(argparse.Namespace):
     name: str = ""
     prompt: str = ""
     text: str = ""
+    request_id: AnswerTarget | BoxAnswerTarget = AnswerTarget.CURRENT
     session_dir: str = ""
     slot: str = ""
     phase: str = ""
@@ -4065,6 +4117,8 @@ def main(arguments: list[str] | None = None) -> int:
     answering = commands.add_parser("answer")
     _ = answering.add_argument("name")
     _ = answering.add_argument("--text", required=True)
+    _ = answering.add_argument("--request-id", type=BoxAnswerTarget, default=AnswerTarget.CURRENT,
+                               help="Select the current question call for a follow-up answer.")
     ending = commands.add_parser("end")
     _ = ending.add_argument("name")
     _ = ending.add_argument("--session-dir", default="")
@@ -4123,7 +4177,7 @@ def main(arguments: list[str] | None = None) -> int:
         if args.command == "restore":
             return restore(owner.id)
         if args.command == "answer":
-            code = answer(owner.id, WorkerName.parse(args.name), args.text)
+            code = answer(owner.id, WorkerName.parse(args.name), args.text, target=args.request_id)
         elif args.command == "end":
             code = end(owner.id, WorkerName.parse(args.name))
         elif args.command == "add":
