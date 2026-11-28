@@ -10,6 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 import json
 import re
+import shlex
 import sys
 from textwrap import indent
 from threading import Lock
@@ -180,18 +181,17 @@ Search only for the listed behaviors. Do not make a list of other designs.
 Run each shell command to completion in one tool call.
 For exec_command, use `timeout --kill-after=1s 20s` and set `yield_time_ms` to 25000.
 Never call `write_stdin`. Do not start interactive or background commands.
-If a search times out, split its input into smaller groups and search each group.
+If the transcript search fails or times out, report the blocker.
 
 Use these sources:
 1. List records and their questions and answers in {state_root}/*/list/L*.md.
 2. Question records from scripts/production/update_registration.py and change review verdicts.
    Follow the store paths in the showrunner documents and the showrunner state root.
-3. User turns in Claude session transcripts. Do not count assistant, tool, or peer messages.
-   Use scripts/lib/transcripts.py to find distinct paths.
-   Import `transcript_lines` from `scripts.lib.transcripts`.
-   Read plain and compressed transcripts with `with contextlib.closing(transcript_lines(Path(path))) as lines:`.
-   Use `rg --search-zip --files-with-matches --hidden --no-ignore` on groups of transcript paths.
-   Select files by terms for the affected behaviors. Parse only those files for matching user turns.
+3. Nate's typed turns in Claude transcripts. Run this search in one tool call:
+   `timeout --kill-after=1s 20s {transcript_search} -- 'PATTERN'`
+   Replace PATTERN with a case-insensitive regular expression for the affected behavior.
+   Each JSON row gives the transcript path, line number, timestamp, and text.
+   Cite the transcript path from the row. Do not write a transcript parser or loop over transcript batches in a tool cell.
 4. Commit messages in {repo}.
 5. ~/.claude/docs/decision_criteria.md and memory files that quote Nate.
 
@@ -343,8 +343,10 @@ def prepare_review(change: behavior_check.GitRange, part: ReviewPart, folder: Pa
     assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(test_file),
                                      datetime.now(timezone.utc).isoformat(),
                                      str(reply), astra_work.StandaloneWork())
+    scripts = Path(__file__).resolve().parents[1]
     return astra_work.header_line(assignment) + part.instructions.format(
-        test_file=test_file, diff_file=diff_file, state_root=state_root(), repo=change.repo)
+        test_file=test_file, diff_file=diff_file, state_root=state_root(), repo=change.repo,
+        transcript_search=shlex.join([str(scripts / "lib/py"), str(scripts / "production/nate_turns.py")]))
 
 
 class ReviewNeedsDispatch:

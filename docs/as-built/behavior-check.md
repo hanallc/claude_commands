@@ -19,7 +19,11 @@ The PR script checks the range from the merge base to the PR head.
 It reads the head and base again before merge and supplies the checked head to GitHub.
 
 A clear record names the saved reviewer reply.
-The reviewer filters transcript files before parsing them and runs each command in one tool call without `write_stdin`.
+The reviewer searches Claude transcripts in one tool call.
+Run `scripts/lib/py scripts/production/nate_turns.py -- 'PATTERN'` from the repository.
+The command matches a case-insensitive regular expression against typed turns.
+Each JSON row gives the transcript path, line number, timestamp, and text.
+The search shares the gate's typed turn filter. It reads plain and compressed transcripts and keeps no index.
 For a `requested` finding, the reviewer quotes one source message.
 If several messages contain relevant words, the reviewer quotes the newest message that sets the behavior.
 The gate checks the finding for each changed test.

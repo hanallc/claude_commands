@@ -148,7 +148,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         runner.assert_not_called()
         self.assertFalse(Path(self.environment["SHOWRUNNER_STATE_DIR"]).exists())
 
-    def test_reviewer_prompt_names_the_read_only_transcript_reader(self) -> None:
+    def test_reviewer_prompt_names_the_prepared_transcript_search(self) -> None:
         args, _ = self.changed_range()
         self.reply(CLEAR_REPLY)
         with mock.patch.object(astra_review, "run_review", return_value=0) as runner:
@@ -156,8 +156,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
 
         self.assertEqual(code, 0, output)
         prompt = cast(str, runner.call_args.args[1])
-        self.assertIn("`with contextlib.closing(transcript_lines(Path(path))) as lines:`", prompt)
-        self.assertIn("Import `transcript_lines` from `scripts.lib.transcripts`.", prompt)
+        self.assertIn("`timeout --kill-after=1s 20s ", prompt)
+        self.assertIn("/scripts/lib/py ", prompt)
+        self.assertIn("/scripts/production/nate_turns.py -- 'PATTERN'`", prompt)
+        self.assertIn("Do not write a transcript parser or loop over transcript batches in a tool cell.", prompt)
 
     def test_reviewer_prompt_requires_a_quote_from_one_source_message(self) -> None:
         args, _ = self.changed_range()
@@ -184,8 +186,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("Run each shell command to completion in one tool call.", prompt)
         self.assertIn("`timeout --kill-after=1s 20s` and set `yield_time_ms` to 25000", prompt)
         self.assertIn("Never call `write_stdin`.", prompt)
-        self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
-        self.assertIn("Parse only those files for matching user turns.", prompt)
+        self.assertIn("If the transcript search fails or times out, report the blocker.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
         self.assertIn("saved question answer.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
