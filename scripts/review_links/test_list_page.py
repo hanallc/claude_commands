@@ -7374,7 +7374,7 @@ window.fetch=(url,options)=>{
                                 "attempt": "recorded", "state": "pending", "feedback": "Check it"}}))
                         forms = BrowserForms()
                         forms.feed(change_browser.render(change_page.ReviewBrowser("fixture"), status).decode())
-                        totals = list_page.change_counts(review_items.ReviewSourceStamps(None))
+                        totals = list_page.change_counts()
                         self.assertEqual(totals, forms.counts)
                         self.assertEqual(totals, {"sdlc": 2 if validation else 3, "builds": 2})
                         chips = list_page.counts_strip(members, staff_names.StaffNames(members))
