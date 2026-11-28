@@ -132,8 +132,7 @@ previous_catalog_row() {
 
 warn_missing_claude_aliases() {
     local claude_path help_text aliases alias
-    claude_path="$(command -v claude 2>/dev/null || true)"
-    [[ -n "$claude_path" ]] || return 0
+    claude_path="$(_agents_program claude 2>/dev/null)" || return 0
     help_text="$("$claude_path" --help 2>/dev/null || true)"
     aliases="$(
         awk '

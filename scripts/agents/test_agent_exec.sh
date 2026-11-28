@@ -2,7 +2,7 @@
 
 set -euo pipefail
 if [[ "${1:-}" != --fixture-environment ]]; then
-    exec env -i PATH="$PATH" bash "$0" --fixture-environment
+    exec env -i PATH="$PATH" bash "$0" --fixture-environment "$@"
 fi
 shift
 unset MODELS_CONFIG_FILE
@@ -28,7 +28,8 @@ unset CODEX_HOME
 export CLAUDE_BIN="$TEST_DIR/bin/claude"
 mkdir -p "$TEST_DIR/bin"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$CLAUDE_BIN"
-chmod +x "$CLAUDE_BIN"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_DIR/bin/codex"
+chmod +x "$CLAUDE_BIN" "$TEST_DIR/bin/codex"
 export PATH="$TEST_DIR/bin:$PATH"
 export AGENT_NOTES_DIR="$TEST_DIR/notes"
 mkdir -p "$AGENT_NOTES_DIR"
@@ -117,17 +118,35 @@ run_dry() {
 
 # Keep command discovery independent of the machine's installed Claude binary.
 claude_command="$SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec $TEST_DIR/bin/claude"
+codex_command="cd $WORKING_DIR && $SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec /usr/bin/env CODEX_HOME=$HOME/.codex1 $TEST_DIR/bin/codex"
 
-codex_write="$(run_dry codex_case.task write)"
-assert_equal "codex write command is wrong" \
-    "env CODEX_HOME=$HOME/.codex1 codex exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
-    "$codex_write"
+test_codex_dry_runs() {
+    local codex_write codex_readonly bare_command tier_command
+    codex_write="$(run_dry codex_case.task write)"
+    assert_equal "codex write command is wrong" \
+        "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
+        "$codex_write"
 
-# The readonly run also carries extra arguments, which go after the model flags.
-codex_readonly="$(AGENT_EXEC_EXTRA_ARGS='--add-dir /tmp/extra' run_dry codex_case.task readonly)"
-assert_equal "codex readonly command with extra arguments is wrong" \
-    "env CODEX_HOME=$HOME/.codex1 codex exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --add-dir /tmp/extra --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
-    "$codex_readonly"
+    codex_readonly="$(AGENT_EXEC_EXTRA_ARGS='--add-dir /tmp/extra' run_dry codex_case.task readonly)"
+    assert_equal "codex readonly command with extra arguments is wrong" \
+        "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --add-dir /tmp/extra --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
+        "$codex_readonly"
+
+    bare_command="$(run_dry bare_case.task write)"
+    assert_equal "bare pair did not omit the effort flag" \
+        "$codex_command exec -m gpt-bare --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
+        "$bare_command"
+
+    tier_command="$(run_dry tier_case.task readonly)"
+    assert_equal "codex command did not carry the function's service tier" \
+        "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" -c service_tier=\\\"fast\\\" --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
+        "$tier_command"
+}
+
+test_codex_dry_runs
+if [[ "${1:-}" == test_codex_dry_runs ]]; then
+    exit
+fi
 
 claude_write="$(run_dry claude_case.task write)"
 assert_equal "claude write command is wrong" \
@@ -159,16 +178,6 @@ assert "--dangerously-skip-permissions" not in arguments, arguments
 PYTHON
 [[ ! -e "$LOG_FILE" ]] || fail "simplify dry run wrote a log"
 [[ ! -e "${LOG_FILE}.session" ]] || fail "the agent launcher wrote a private session file"
-
-bare_command="$(run_dry bare_case.task write)"
-assert_equal "bare pair did not omit the effort flag" \
-    "env CODEX_HOME=$HOME/.codex1 codex exec -m gpt-bare --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
-    "$bare_command"
-
-tier_command="$(run_dry tier_case.task readonly)"
-assert_equal "codex command did not carry the function's service tier" \
-    "env CODEX_HOME=$HOME/.codex1 codex exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" -c service_tier=\\\"fast\\\" --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
-    "$tier_command"
 
 tier_claude_command="$(run_dry tier_case.claude_task readonly)"
 assert_equal "claude command carried a codex service tier" \

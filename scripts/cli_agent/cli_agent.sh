@@ -24,7 +24,7 @@ cli_agent_print_status() {
 # cli_agent_run <skill...> — no args launches the agent's interactive REPL;
 # args are joined into one non-interactive skill invocation.
 cli_agent_run() {
-    local task invocation skill workers_home
+    local task invocation skill workers_home program
     local -a agent_args=()
 
     if [[ $# -eq 0 ]]; then
@@ -51,10 +51,11 @@ cli_agent_run() {
             workers_home="$(agents_workers_home)" || return 1
             read -r -a agent_args <<< "$(agents_codex_args)"
             models_agent_environment
-            if [[ -z "$invocation" ]]; then
-                exec env "CODEX_HOME=$workers_home" codex "${agent_args[@]}"
+            program="$(_agents_program codex)" || return 1
+            if [[ -n "$invocation" ]]; then
+                agent_args+=("$invocation")
             fi
-            exec env "CODEX_HOME=$workers_home" codex "${agent_args[@]}" "$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" "${agent_args[@]}"
             ;;
         claude)
             source "$CLI_AGENT_DIR/../agents/claude_account.sh"
@@ -62,10 +63,11 @@ cli_agent_run() {
             AGENT_MODEL="$(_agents_model_slug claude "$AGENT_MODEL")" || return 1
             read -r -a agent_args <<< "$(agents_claude_args)"
             models_agent_environment
+            program="$(_agents_program claude)" || return 1
             if [[ -z "$invocation" ]]; then
-                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$(command -v claude)" "${agent_args[@]}"
+                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}"
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$(command -v claude)" "${agent_args[@]}" -- "/$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}" -- "/$invocation"
             ;;
     esac
 }

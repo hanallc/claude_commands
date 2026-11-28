@@ -24,7 +24,6 @@ import math
 import os
 import selectors
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +32,7 @@ from collections.abc import Generator
 from enum import Enum
 from typing import NamedTuple, cast
 
+from scripts.lib.agent_program import resolve_program
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
 
@@ -186,10 +186,7 @@ def _codex_home() -> str:
 
 def _command_binary() -> str:
     configured = os.environ.get("CODEX_BIN")
-    if configured:
-        return os.path.abspath(configured)
-    found = shutil.which("codex")
-    return os.path.abspath(found) if found else os.path.join(_home(), ".local", "bin", "codex")
+    return resolve_program("codex", override=os.path.abspath(configured) if configured else "")
 
 
 def _managed_handlers(group: object, hook: CodexHook) -> list[dict[str, object]]:

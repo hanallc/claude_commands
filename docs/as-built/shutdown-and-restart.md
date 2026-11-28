@@ -1143,8 +1143,6 @@ The direct resume API also holds the lock for starts in an existing pane.
 The `agents restart` and `agents move` commands hold the lock while they save restart or move records.
 The `agents add-producer` and `agents transfer` commands hold the lock while they change producer state.
 Dry runs can read state during a reboot.
-The Nix healer takes the shared lock before it saves a launch reservation.
-If reboot holds the lock, the healer keeps the stop record and resumes the session on its next available sweep.
 A failed stop, server stop, or restart leaves the next step in `agents/reboot/reboot.json` under the user state folder.
 Run `agents reboot` again to continue at that step.
 A retry at the server stop checks for resumed sessions. Step 1 saves and stops those sessions and keeps the earlier restart entries.
