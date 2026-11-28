@@ -374,12 +374,6 @@ def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
                   "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*"]
     push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
     sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
-    if sources and failed(
-        f"push to {peer.host}",
-        run(["rsync", "-rt", "--compress", "-e", shell, *exclusions, *sources, f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
-    ):
-        write_status(peer.host, False, peer.target)
-        return 1
     # Host-owned append files keep their paths across peers. Never replace local files.
     owned_hosts = record.synchronized_hosts() if peer.legacy_override else record.target_hosts(peer.target)
     pull = [
@@ -387,9 +381,14 @@ def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
         *(f"--include=/{name}/***" for name in owned_hosts if name != host),
         "--exclude=*", f"{peer.host}:{REMOTE_ROOT}", f"{root}/",
     ]
-    if failed(f"pull from {peer.host}", run(pull, rsync_timeout)):
-        write_status(peer.host, False, peer.target)
+    push_failed = bool(sources) and failed(
+        f"push to {peer.host}",
+        run(["rsync", "-rt", "--compress", "-e", shell, *exclusions, *sources, f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
+    )
+    pull_failed = failed(f"pull from {peer.host}", run(pull, rsync_timeout))
+    ok = not (push_failed or pull_failed)
+    write_status(peer.host, ok, peer.target)
+    if not ok:
         return 1
-    write_status(peer.host, True, peer.target)
     print(f"buildlog sync: exchanged with {peer.host}")
     return 0
