@@ -55,74 +55,68 @@ def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[st
             yield original
 
 
-def user_prompt(fields: dict[str, object]) -> str:
-    if (fields.get("origin") != {"kind": "human"} or fields.get("turnOrigin") != "human"
-            or fields.get("promptSource") not in ("typed", "queued")):
-        return ""
-    message = fields.get("message")
-    if not isinstance(message, dict):
-        return ""
-    message = cast(dict[str, object], message)
-    if message.get("role") != "user" or "source" in message:
-        return ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    parts: list[str] = []
-    for part in cast(list[object], content):
-        if not isinstance(part, dict):
-            return ""
-        block = cast(dict[str, object], part)
-        match block:
-            case {"type": "text", "text": str(text)} if len(block) == 2:
-                parts.append(text)
-            case _:
-                return ""
-    return "\n".join(parts)
-
-
-def queued_prompt(fields: dict[str, object]) -> str:
-    attachment = fields.get("attachment")
-    if fields.get("isSidechain") is not False or not isinstance(attachment, dict):
-        return ""
-    match cast(dict[str, object], attachment):
-        case {"type": "queued_command", "origin": origin, "humanTurn": True,
-              "commandMode": "prompt", "prompt": str(text)} if origin == {"kind": "human"}:
-            return text
-        case _:
-            return ""
+def _has_excluded_turn_markers(fields: dict[str, object]) -> bool:
+    return (any(fields.get(key) for key in ("isSidechain", "isMeta", "isCompactSummary",
+                                           "isSynthetic", "isVisibleInTranscriptOnly"))
+            or not fields.keys().isdisjoint({"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
+                                            "turnCompanion", "pastedContents"}))
 
 
 def typed_turn(row: object) -> Iterator[NateWords]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    stamp = fields.get("timestamp")
-    if (not isinstance(stamp, str)
-            or any(fields.get(key) for key in ("isSidechain", "isMeta", "isCompactSummary",
-                                               "isSynthetic", "isVisibleInTranscriptOnly"))
-            or fields.keys() & {"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
-                                "turnCompanion", "pastedContents"}):
-        return
-    match fields.get("type"):
-        case "user":
-            words = user_prompt(fields)
-        case "attachment":
-            words = queued_prompt(fields)
-        case _:
+    row_type = fields.get("type")
+    if row_type == "user":
+        if (fields.get("origin") != {"kind": "human"} or fields.get("turnOrigin") != "human"
+                or fields.get("promptSource") not in ("typed", "queued")):
             return
-    if not words:
+        message = fields.get("message")
+        if not isinstance(message, dict):
+            return
+        message = cast(dict[str, object], message)
+        if message.get("role") != "user" or "source" in message:
+            return
+        content, stamp = message.get("content"), fields.get("timestamp")
+    elif row_type == "attachment":
+        attachment = fields.get("attachment")
+        if not isinstance(attachment, dict):
+            return
+        attachment = cast(dict[str, object], attachment)
+        if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
+                or attachment.get("humanTurn") is not True or attachment.get("commandMode") != "prompt"
+                or _has_excluded_turn_markers(attachment)):
+            return
+        content, stamp = attachment.get("prompt"), attachment.get("timestamp")
+    else:
         return
-
-    parts: list[str] = []
+    if not isinstance(stamp, str) or _has_excluded_turn_markers(fields):
+        return
+    if isinstance(content, str):
+        words = content
+    else:
+        if not isinstance(content, list):
+            return
+        parts: list[str] = []
+        for part in cast(list[object], content):
+            if not isinstance(part, dict):
+                return
+            part_fields = cast(dict[str, object], part)
+            match part_fields:
+                case {"type": "text", "text": str(text)} if len(part_fields) == 2:
+                    parts.append(text)
+                case {"type": "image", "source": dict()} if len(part_fields) == 2:
+                    continue
+                case _:
+                    return
+        words = "\n".join(parts)
+    outside: list[str] = []
     start = 0
     for paste in PASTE_BLOCK.finditer(words):
-        parts.append(words[start:paste.start()])
+        outside.append(words[start:paste.start()])
         start = paste.end()
-    parts.append(words[start:])
-    if any(UNTRUSTED_TAG.search(part) or part.lstrip().startswith(catch_up.GENERATED_PREFIXES) for part in parts):
+    outside.append(words[start:])
+    if any(UNTRUSTED_TAG.search(part) or part.lstrip().startswith(catch_up.GENERATED_PREFIXES) for part in outside):
         return
 
     try:
@@ -130,7 +124,7 @@ def typed_turn(row: object) -> Iterator[NateWords]:
     except ValueError:
         return
     if moment.utcoffset() is not None:
-        for part in parts:
+        for part in outside:
             if part.strip():
                 yield NateWords(part, moment)
 
@@ -178,7 +172,7 @@ def question_answers(path: Path, legacy_owner: str) -> Iterator[NateWords]:
     events = review_events.decode(question.item.get("review_log", ""))
     for event in events:
         label, _, words = event.words.partition(": ")
-        if event.who == "nate" and label.casefold() == "answer":
+        if event.who == "nate" and label.casefold() in ("answer", "feedback sent"):
             yield NateWords(words, event.time)
 
 
