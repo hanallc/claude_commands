@@ -1741,7 +1741,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.redirect(location)
             return None
         try:
-            branches = branch_page.page_at(root, self.path)
+            branches = branch_page.page_at(root, self.path, allow_unavailable_rows=True)
         except FileNotFoundError:
             pass
         except branch_page.PageSubmitted:

@@ -787,9 +787,56 @@ class BranchPageTests(unittest.TestCase):
                         _ = manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
                         with self.assertRaises(ValueError):
                             _ = branch_page.page_at(root, path)
+                        if defect in ("unknown section", "extra row field"):
+                            listing = branch_page.page_at(root, path, allow_unavailable_rows=True)
+                            position = 1 if defect == "unknown section" else len(manifest_rows)
+                            self.assertEqual([row.position for row in listing.unavailable], [position])
+                            self.assertEqual(len(listing.rows), len(manifest_rows) - 1)
                 with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid5(NAMESPACE_URL, "unrecorded publisher"))}):
                     with self.assertRaisesRegex(ValueError, "the current session has no staff row"):
                         _ = branch_page.publish(fixture.repository)
+
+    def test_damaged_branch_row_keeps_the_listing_and_blocks_deletion(self) -> None:
+        with (scratch_branches() as fixture,
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            page = fixture.page()
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            manifest_path = page.folder / branch_page.MANIFEST
+            manifest = cast(dict[str, object], json.loads(manifest_path.read_text(encoding="utf-8")))
+            rows = cast(list[dict[str, object]], manifest["rows"])
+            damaged_branch = rows[-1]["name"]
+            rows[-1]["section"] = "invalid"
+            damaged_manifest = json.dumps(manifest)
+            _ = manifest_path.write_text(damaged_manifest, encoding="utf-8")
+            before = fixture.remote_names()
+            with started_review_server(("127.0.0.1", 0), page.folder.parent) as server:
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+                try:
+                    connection.request("GET", path)
+                    response = connection.getresponse()
+                    content = response.read().decode()
+                    self.assertEqual(response.status, 200)
+                    form = BranchForm()
+                    form.feed(content)
+                    self.assertIn("TEST-merged", form.offered)
+                    self.assertNotIn(damaged_branch, form.offered)
+                    self.assertIn(f"Unavailable branch rows in {branch_page.MANIFEST} · {len(rows)}.", content)
+                    self.assertIn('<a href="">Retry</a>', content)
+                    self.assertIn("<button disabled>Delete</button>", content)
+                    connection.request("POST", path, urlencode({"token": form.token, "branch": "TEST-merged"}),
+                                       {"Content-Type": "application/x-www-form-urlencoded"})
+                    response = connection.getresponse()
+                    _ = response.read()
+                    self.assertIn(response.status, (400, 404))
+                finally:
+                    connection.close()
+                    server.shutdown()
+                    thread.join(TEST_HANG_GUARD_SECS)
+            self.assertEqual(fixture.remote_names(), before)
+            self.assertEqual(manifest_path.read_text(encoding="utf-8"), damaged_manifest)
+            self.assertFalse((page.folder.parent / branch_page.KEPT).exists())
 
     def test_published_page_serves_checked_rows_and_deletes_through_the_form(self) -> None:
         with scratch_branches() as fixture:

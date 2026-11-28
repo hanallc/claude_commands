@@ -62,7 +62,7 @@ from scripts.review_links import (console_theme, image_store, new_item_dialog, p
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback,
-    change_on_list, decode_change_delivery, validation_recipients, validation_request_words,
+    change_on_list, decode_change_delivery, read_change_delivery, validation_recipients, validation_request_words,
 )
 
 MANIFEST = ".review-link-changes.json"

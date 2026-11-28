@@ -877,6 +877,7 @@ Every reader names a record by its file and row, so one failure files one Bug.
 If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
 That case can file a duplicate Bug.
 Images and Branches show readable records and name the unavailable source beside **Retry**.
+Branches refuses deletion when any row in the manifest is unreadable.
 The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
 **Send feedback** and **Does not work** file a Change on the List.
