@@ -359,7 +359,8 @@ class ReviewPageTests(unittest.TestCase):
         new_revision = review_page.record_revision(retained_question, initial.assets, staff.snapshot())
         self.assertNotEqual(old_revision, new_revision)
         refreshed = review_page.build_snapshot(self.root)
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, 'This item changed'):
+        with self.assertRaisesRegex(review_items.ReviewRecordChanged,
+                                    r'^this item changed while Review was open\.$'):
             _ = review_page.submit(self.root, original, self.status, snapshot=refreshed)
         current = self.card_body(refreshed, renamed_key, 'feedback', 'Keep this draft.')
         delivery, _ = review_page.submit(self.root, current+'&'+urlencode({'receiver': renamed.name}),
@@ -385,7 +386,8 @@ class ReviewPageTests(unittest.TestCase):
         _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
         refreshed = review_page.build_snapshot(self.root)
         self.assertEqual(initial.records[moved_key], refreshed.records[moved_key])
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, 'This item changed'):
+        with self.assertRaisesRegex(review_items.ReviewRecordChanged,
+                                    r'^this item changed while Review was open\.$'):
             _ = review_page.submit(self.root, original, self.status, snapshot=refreshed)
         self.assertEqual(source.record.path.read_bytes(), retained)
         markup = refreshed.body(moved_key).decode()
