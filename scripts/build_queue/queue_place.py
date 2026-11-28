@@ -15,7 +15,7 @@ from enum import Enum, auto
 import os
 from pathlib import Path
 import signal
-import shutil
+import shlex
 import subprocess
 import sys
 import threading
@@ -29,7 +29,6 @@ from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
 from scripts.build_queue import admission_client, admission_protocol as wire
-from scripts.direct.local_release_wait import local_release_waiter
 import uuid
 
 
@@ -42,6 +41,7 @@ class ConfiguredFirstPeak:
 
 
 CONFIGURED_FIRST_PEAK = ConfiguredFirstPeak()
+_SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
 
 
 class ProgramPurpose(Enum):
@@ -216,7 +216,7 @@ def cleanup_queue_place_folders() -> None:
             continue
         try:
             if not path.is_symlink() and path.is_dir() and path.stat().st_uid == os.getuid():
-                _ = build_folders.remove_build_folder(path, lambda: shutil.rmtree(path))
+                _ = build_folders.remove_build_folder(path)
         except FileNotFoundError:
             pass
 
@@ -365,7 +365,10 @@ class QueuePlace:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         record = directory / (uuid.uuid4().hex + ".json")
         wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
-        command = ([*prefix, *wrapper, "--scope-start", str(self.sidecar), str(holder_pid), holder_start, str(record), *argv]
+        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
+                       else startup.ScopeReservation.UNRESERVED)
+        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
+                    holder_start, str(record), *argv]
                    if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
         with cancellation.defer_cleanup_signals():
             process = subprocess.Popen(command, **popen_arguments)
@@ -485,7 +488,7 @@ def request_place(request: QueueRequest | RefreshedLaunch, output: admission_cli
 def local_context(local: wire.AdmitRequest) -> wire.LocalAdmissionContext:
     """The local part of a placement request: what a local grant admits."""
     return wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call, local.test_width,
-                                      local.fresh_test, local.token_back_at)
+                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling)
 
 
 PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatus | admission_client.LeftQueue
@@ -497,7 +500,8 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                else admission_records.INFER_FROM_ARGV)
     refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
                                               request.since, local.sidecar, request.episode, profile, run=request.run)
-    return replace(request, profile=refreshed.profile, local=local_context(refreshed))
+    return replace(request, profile=refreshed.profile,
+                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
 
 
 def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> PlacementEnd:
@@ -507,12 +511,9 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
     gives no machine, and an error, cancel the episode with cancel_reason.
     """
     output = admission_client.WaitOutput()
-    directory = store.root() / "admission"
     try:
-        with admission_client.placement_acquisition(), local_release_waiter(directory, directory,
-                wake_files=(directory / "state.json", directory / "queue.json")) as events:
+        with admission_client.placement_acquisition():
             while True:
-                events.arm()
                 answer = admission_client.acquire_placement(request)
                 if isinstance(answer, admission_client.LeftQueue):
                     break
@@ -523,7 +524,7 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
                 if isinstance(answer, wire.DispatchStatus):
                     break
                 if isinstance(answer.wait, wire.Wait):
-                    output(answer.wait)
+                    output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
                     if isinstance(cause, admission_records.HeadAdmissionStatus):
                         cause = cause.cause
@@ -531,7 +532,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
                         request = refreshed_placement(request, request.local)
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
-                events.wait(admission_records.read_memory_config().waiting_pass_seconds)
+                time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+    except admission_client.RunReplaced:
+        # The newer run holds this place now, so this run has no placement left to cancel.
+        raise
     except BaseException:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
                                                                    cancel_reason))
@@ -541,10 +545,11 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
     return answer
 
 
-def release_place(reservation: str, status: int, timing: wire.CleanupTiming) -> wire.Ok | wire.Refused:
+def release_place(reservation: str, status: int, timing: wire.CleanupTiming,
+                  ending: wire.ReleaseEnding = "result") -> wire.Ok | wire.Refused:
     """End a reservation with its holder's status. This is the one place that releases."""
     with cancellation.defer_cleanup_signals():
-        return admission_client.release(reservation, status, timing)
+        return admission_client.release(reservation, status, timing, ending)
 
 
 @dataclass
@@ -609,7 +614,8 @@ class PlaceSetup:
 
 @contextmanager
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
-                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK
+                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -654,7 +660,9 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
             owner, episode, since = wire.Owner(pid, start), uuid.uuid4().hex, time.time()
 
             def refresh() -> wire.AdmitRequest:
-                return admission_client.step_request(list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                request = admission_client.step_request(
+                    list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
 
@@ -662,10 +670,12 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 @contextmanager
 def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
-                before_check: Callable[[], None] = no_hold_wait) -> Generator[QueuePlace]:
+                before_check: Callable[[], None] = no_hold_wait,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with place_setup(program, repo, batch=batch, sizing=sizing) as setup, ExitStack() as reservation:
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling) as setup,
+          ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:
             grant = reservation.enter_context(held_reservation(RefreshedRequest(setup.request), before_check=before_check))
@@ -715,6 +725,7 @@ def shell_wait(args: ShellArguments) -> int:
                                          if args.wait_events else lambda _event: None)
     launching = args.command == "launch"
     outcome = "Refused"
+    replaced = ""
     try:
         owner_start = admission_records.process_start_time(args.pid)
         if owner_start is None:
@@ -724,9 +735,13 @@ def shell_wait(args: ShellArguments) -> int:
         since = args.since or admission_client.CLOCK.now()
         run = admission_client.parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        unit = ""
 
         def refresh() -> wire.AdmitRequest:
-            return admission_client.step_request(step_argv, os.getcwd(), owner, since, args.sidecar, episode, run=run)
+            nonlocal unit
+            request = admission_client.step_request(step_argv, os.getcwd(), owner, since, args.sidecar, episode, run=run)
+            unit = request.identity.unit
+            return request
 
         def refresh_launch() -> wire.LaunchRequest:
             request = refresh()
@@ -742,6 +757,9 @@ def shell_wait(args: ShellArguments) -> int:
             return 75
         if isinstance(grant, wire.Refused):
             output.deadline_reached = launching and grant.reason == admission_client.LAUNCH_WAIT_LIMIT_REASON
+            if (line := admission_client.replaced_line(grant.reason, unit)) is not None:
+                replaced = line
+                print(line, file=sys.stderr)
             return 2
         if args.shell_state is not None:
             try:
@@ -768,7 +786,8 @@ def shell_wait(args: ShellArguments) -> int:
             try:
                 with args.shell_state.open("a") as state:
                     _ = state.write(f"BUILDLOG_MEM_WAIT_S={output.elapsed_seconds()}\n"
-                                    + f"BUILDLOG_MEM_OUTCOME={outcome}\n")
+                                    + f"BUILDLOG_MEM_OUTCOME={outcome}\n"
+                                    + f"BUILDLOG_MEM_REPLACED={shlex.quote(replaced)}\n")
             except OSError:
                 pass
 

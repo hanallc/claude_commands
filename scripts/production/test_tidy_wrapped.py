@@ -2,6 +2,7 @@
 """Tests for tidy_wrapped.py: only a wrapped production with no update timer loses its state files."""
 from __future__ import annotations
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import remote
 
 import json
@@ -27,13 +28,15 @@ from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.production import investigation, staff, tidy_wrapped, update_registration
+from scripts.production.production_doc import production_backup_root
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport
+from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_later, review_submissions
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("tidy_wrapped.py")
 
@@ -49,13 +52,14 @@ class TidyWrappedTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         _ = self.enterContext(fake_cargo_output_roots(children=True))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = self.root / "showrunner"
         self.notifier = self.root / "notifier"
         self.notifier.mkdir()
         self.enterContext(mock.patch.dict(os.environ, {
-            **copies_environment(self.root), "HERDR_BIN": "/nonexistent/herdr",
+            **copies_environment(self.root), "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(self.root / "key-state"),
         }))
         _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
@@ -472,7 +476,10 @@ class TidyWrappedTests(unittest.TestCase):
                                           "cleanup@example.invalid", {"Cargo.toml": "[workspace]\n", "file.txt": "content"}).checkout
         doc = self.doc("done", "wrapped")
         state = self.state_files("done")
-        with registered_workspace(str(self.owner("done").id), source, "HEAD", name="damaged", branch="worker") as tree:
+        owner = self.owner("done").id
+        legacy_log = state[-1].read_bytes()
+        backup = production_backup_root() / owner / "log-backups" / "log-1.md"
+        with registered_workspace(str(owner), source, "HEAD", name="damaged", branch="worker") as tree:
             pass
         record = tree / copy_record.RECORD
         original = record.read_text()
@@ -480,11 +487,13 @@ class TidyWrappedTests(unittest.TestCase):
         refused = self.run_tidy(doc)
         self.assertEqual(refused.returncode, 1, refused.stderr)
         self.assertIn(str(record), refused.stderr)
-        self.assertTrue(all(path.exists() for path in state))
+        self.assertTrue(all(path.exists() for path in state[:-1]))
+        self.assertEqual(backup.read_bytes(), legacy_log)
         _ = record.write_text(original)
         self.assertEqual(self.run_tidy(doc).returncode, 0)
         self.assertFalse(tree.exists())
         self.assertFalse(any(path.exists() for path in state))
+        self.assertEqual(backup.read_bytes(), legacy_log)
 
     def test_wrap_accepts_production_and_unit_names_that_cannot_own_copies(self) -> None:
         doc = self.doc("Done_Name", "wrapped")
@@ -564,7 +573,7 @@ class TidyWrappedTests(unittest.TestCase):
         unrelated_before = unrelated.read_bytes(), unrelated.stat().st_mtime_ns
         reminders = self.write(self.state / "outstanding" / f"{owner.id}.json", "[]\n")
         environment = {**os.environ, **source_environment(self.root / "sources"),
-                       "HOME": str(self.root), "HERDR_BIN": "/nonexistent/herdr", "SHOWRUNNER_STATE_DIR": str(self.state),
+                       "HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN, "SHOWRUNNER_STATE_DIR": str(self.state),
                        "NOTIFIER_STATE_DIR": str(self.notifier)}
         with (mock.patch.dict(os.environ, environment), isolated_source_readers(),
               mock.patch.object(tidy_wrapped, "STATE_DIR", self.state),
@@ -612,7 +621,7 @@ class TidyWrappedTests(unittest.TestCase):
         paths = [*state, question, document, other / relative, caller / relative, self.root / "staff.json"]
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
         environment = {**os.environ, **source_environment(self.root / "sources"),
-                       "HOME": str(self.root), "HERDR_BIN": "/nonexistent/herdr", "SHOWRUNNER_STATE_DIR": str(self.state),
+                       "HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN, "SHOWRUNNER_STATE_DIR": str(self.state),
                        "NOTIFIER_STATE_DIR": str(self.notifier)}
         with (mock.patch.dict(os.environ, environment), isolated_source_readers(),
               mock.patch.object(tidy_wrapped, "STATE_DIR", self.state),
@@ -733,7 +742,7 @@ class TidyWrappedTests(unittest.TestCase):
         doc = self.doc("done", "wrapped")
         mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/done"), "done-session")
-        with local_remote_transport(self.root):
+        with local_mirror_removal_transport(self.root):
             self.assertEqual(publish_mirror(mirror), 0)
             _ = tidy_wrapped.tidy("done", doc)
         self.assertFalse(Path(mirror.path).exists())

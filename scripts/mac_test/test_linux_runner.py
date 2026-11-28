@@ -27,7 +27,7 @@ from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.copies_test_support import copies_environment
-from scripts.mac_test import eligibility, claim_state, linux_runner, mac_test, offload, test_target_slots
+from scripts.mac_test import eligibility, claim_state, floor_claims, linux_runner, mac_test, offload, test_repository_claims
 from scripts.mac_test.offload_test_commands import WORKSPACE_SWEEP_SETTINGS, WorkspaceSweepFixture
 from scripts.mac_test.offload_test_support import mirror_use_payload
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -41,6 +41,18 @@ class DiskReading(NamedTuple):
 
 MISSING_PROCESS_CWD = Path()
 BASH = shutil.which("bash") or "/bin/bash"
+
+
+def stream_remote_step(controller: offload.ProcessController, arguments: Sequence[str],
+                       output: str, status: int) -> offload.RemoteRunStatus:
+    """Give the runner merged remote output and a separate SSH diagnostic stream."""
+    with tempfile.TemporaryFile() as remote_output, tempfile.TemporaryFile() as ssh_errors:
+        _ = remote_output.write(output.encode())
+        _ = remote_output.seek(0)
+        process = mock.Mock(stdout=remote_output, stderr=ssh_errors,
+                            wait=mock.Mock(return_value=status), poll=mock.Mock(return_value=status))
+        with mock.patch.object(subprocess, "Popen", return_value=process):
+            return offload.ProcessController.stream_mac_run(controller, arguments)
 
 
 class ToolEvent(TypedDict):
@@ -203,7 +215,7 @@ class LinuxShellTests(unittest.TestCase):
         self.settings = self.root / "linux.conf"
         _ = write_config_fixture(self.root / "mac_test.conf", template="mac_test")
         _ = write_config_fixture(self.settings,
-            "offload=on\nhost=fake-linux\nkinds=test,check,doc\nslots=2\n"
+            "offload=on\nhost=fake-linux\nkinds=test,check,doc\n"
             + "free_floor_gib=10\nbuild_budget_gib=32\ntarget_budget_gib=24\n"
             + "target_budget_gib.hana=31\ntarget_budget_gib.phase-copy=2\n"
             + "devshell.hana=ci\ndevshell.phase-copy=wrong\nskip.hana=test(gpu)\n"
@@ -452,7 +464,7 @@ class LinuxShellTests(unittest.TestCase):
         self.assertNotIn("BUILDLOG_REPO_IDENTITY", event["environment"])
 
 
-    def test_unchanged_inputs_reuse_exports_and_the_slot_build_folder(self) -> None:
+    def test_unchanged_inputs_reuse_exports_and_the_build_mirror(self) -> None:
         _ = self.assert_ran(self.request())
         self.write_input("src/main.rs", "fn main() { println!(\"changed\"); }\n")
 
@@ -899,18 +911,8 @@ class LinuxShellTests(unittest.TestCase):
 
         dispatch = set_up_fixture(self.addCleanup, LinuxDispatchTests())
 
-        class CompletedRemoteStep:
-            stdout: io.StringIO = io.StringIO(wire.stdout + wire.stderr)
-
-            def wait(self) -> int:
-                return wire.returncode
-
-            def poll(self) -> int:
-                return self.wait()
-
         def stream(arguments: Sequence[str]) -> offload.RemoteRunStatus:
-            with mock.patch.object(subprocess, "Popen", return_value=CompletedRemoteStep()):
-                return offload.ProcessController.stream_mac_run(dispatch.controller, arguments)
+            return stream_remote_step(dispatch.controller, arguments, wire.stdout + wire.stderr, wire.returncode)
 
         with mock.patch.object(dispatch.controller, "stream_mac_run", side_effect=stream):
             result, _, output = dispatch.run_request(dispatch.request())
@@ -932,6 +934,8 @@ class LinuxShellTests(unittest.TestCase):
             self.write_tool(self.root / "bin" / tool)
         stamp = self.root / ".claude/.build-target-script-commit"
         _ = stamp.write_text("fixture-commit\n")
+        # Probe a registered mirror so the disk and tool checks do not start the setup helper.
+        _ = (self.mirror / floor_claims.MIRROR_MARK).write_text("registered remote mirror\n")
 
         result = subprocess.run(
             ["bash", "-c", offload.probe_script(self.identity, "linux", 2)], cwd=self.root,
@@ -1409,7 +1413,6 @@ class LinuxProcessTests(unittest.TestCase):
         run_command = subprocess.run
         open_process = subprocess.Popen
         dispatch = set_up_fixture(self.addCleanup, LinuxDispatchTests())
-        _ = dispatch.settings.write_text(dispatch.settings.read_text().replace("slots.hana=4", "slots.hana=1"))
         identity = eligibility.repository_identity(dispatch.source)
         if not isinstance(identity, eligibility.KnownRepository):
             self.fail("The fixture must have a repository identity")
@@ -1458,17 +1461,7 @@ class LinuxProcessTests(unittest.TestCase):
             self.assertNotIn("Traceback", output.getvalue())
             shutil.rmtree(self.proc / "900")
 
-            class CompletedRemoteStep:
-                stdout: io.StringIO = io.StringIO(output.getvalue())
-
-                def wait(self) -> int:
-                    return 0
-
-                def poll(self) -> int:
-                    return self.wait()
-
-            with mock.patch.object(subprocess, "Popen", return_value=CompletedRemoteStep()):
-                return offload.ProcessController.stream_mac_run(dispatch.controller, arguments)
+            return stream_remote_step(dispatch.controller, arguments, output.getvalue(), 0)
 
         with mock.patch.object(subprocess, "run", side_effect=cleanup), \
                 mock.patch.object(dispatch.controller, "stream_mac_run", side_effect=stream):
@@ -1588,17 +1581,7 @@ class LinuxProcessTests(unittest.TestCase):
             dispatch.actions.append("run")
             reply = runner(arguments)
 
-            class RemoteStartup:
-                stdout: io.StringIO = io.StringIO(reply.stdout + reply.stderr)
-
-                def wait(self) -> int:
-                    return reply.returncode
-
-                def poll(self) -> int:
-                    return self.wait()
-
-            with mock.patch.object(subprocess, "Popen", return_value=RemoteStartup()):
-                return offload.ProcessController.stream_mac_run(dispatch.controller, arguments)
+            return stream_remote_step(dispatch.controller, arguments, reply.stdout + reply.stderr, reply.returncode)
 
         shell = linux_runner.ShellEnvironment("fixture-shell", self.root / "exports", self.root / "inputs")
         with mock.patch.object(dispatch.controller, "capture", side_effect=capture), \
@@ -1936,7 +1919,7 @@ class LinuxDispatchTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.fixture: test_target_slots.RepositorySlotTests = test_target_slots.RepositorySlotTests()
+        self.fixture: test_repository_claims.RepositoryClaimTests = test_repository_claims.RepositoryClaimTests()
         self.controller: offload.ProcessController = offload.ProcessController()
 
     @override
@@ -2139,10 +2122,7 @@ class LinuxDispatchTests(unittest.TestCase):
         self.assertIn(os.getpid(), self.fixture.claims("linux"))
         self.assertNotIn("release", self.actions)
 
-    def test_copy_excludes_private_files_and_preserves_the_received_slot(self) -> None:
-        self.assertEqual(self.fixture.claim("linux", self.source, 101, remote=True)[0], 0)
-        first = self.fixture.claims("linux")[101]
-
+    def test_copy_excludes_private_files_and_uses_the_repository_mirror(self) -> None:
         result, _, _ = self.run_request(self.request())
 
         self.assertIsInstance(result, offload.PassedOnTarget)
@@ -2158,8 +2138,8 @@ class LinuxDispatchTests(unittest.TestCase):
             self.fail("The fixture must have a repository identity")
         command = next(argv[-1] for argv in self.commands if argv[0] == "ssh" and "--mirror" in argv[-1])
         words = shlex.split(command)
-        self.assertEqual(words[words.index("--mirror") + 1], offload.remote_mirror(identity, "linux", 2))
-        self.assertEqual(self.fixture.claims("linux"), {101: first})
+        self.assertEqual(words[words.index("--mirror") + 1], offload.remote_mirror(identity, "linux", 1))
+        self.assertFalse(self.fixture.claims("linux"))
 
     def assert_takeover_settles_before_release(self, old_identity: claim_state.ClaimIdentity) -> None:
         # One cleanup settles the old start and counts leftovers before the release.
@@ -2173,7 +2153,6 @@ class LinuxDispatchTests(unittest.TestCase):
         self.assertLess(settlements[0], release)
 
     def test_lost_run_keeps_ownership_until_confirmed_cleanup_and_a_fresh_claim(self) -> None:
-        _ = self.settings.write_text(self.settings.read_text().replace("slots.hana=4", "slots.hana=1"))
         self.stream_status = offload.MISSING_MAC_STATUS
         self.cleanup_reply = subprocess.CompletedProcess([], 255, "", "fixture cannot reach Linux")
 
@@ -2201,7 +2180,6 @@ class LinuxDispatchTests(unittest.TestCase):
         self.assertFalse(self.fixture.claims("linux"))
 
     def test_live_slot_children_block_new_work_until_cleanup_confirms_they_ended(self) -> None:
-        _ = self.settings.write_text(self.settings.read_text().replace("slots.hana=4", "slots.hana=1"))
         identity = eligibility.repository_identity(self.source)
         if not isinstance(identity, eligibility.KnownRepository):
             self.fail("The fixture must have a repository identity")
@@ -2215,20 +2193,10 @@ class LinuxDispatchTests(unittest.TestCase):
                 print("mac_exit=0\nmac_cleanup=kept")
         self.assertTrue((mirror / ".linux-run.json").exists())
 
-        class CompletedRemoteStep:
-            stdout: io.StringIO = io.StringIO(wire.getvalue())
-
-            def wait(self) -> int:
-                return 0
-
-            def poll(self) -> int:
-                return self.wait()
-
         def stream_child_run(arguments: Sequence[str]) -> offload.RemoteRunStatus:
             self.commands.append(list(arguments))
             self.actions.append("run")
-            with mock.patch.object(subprocess, "Popen", return_value=CompletedRemoteStep()):
-                return offload.ProcessController.stream_mac_run(self.controller, arguments)
+            return stream_remote_step(self.controller, arguments, wire.getvalue(), 0)
 
         self.cleanup_reply = subprocess.CompletedProcess([], 0, "leftovers=1\nrc=0\n", "")
         with mock.patch.object(self.controller, "stream_mac_run", side_effect=stream_child_run):
@@ -2264,29 +2232,37 @@ class LinuxDispatchTests(unittest.TestCase):
         self.assert_takeover_settles_before_release(old_identity)
         self.assertFalse(self.fixture.claims("linux"))
 
-    def test_deleted_worktree_cleanup_selects_only_the_retained_slot(self) -> None:
+    def test_offload_recovers_two_legacy_linux_claims_for_one_repository(self) -> None:
         old = self.fixture.repository("old-worktree", "https://example.com/team/hana.git", self.source)
-        self.assertEqual(self.fixture.claim("linux", old, 101, remote=True)[0], 0)
-        self.assertEqual(self.fixture.claim("linux", self.source, 102, remote=True)[0], 0)
-        before = self.fixture.claims("linux")
-        _ = self.settings.write_text(self.settings.read_text().replace("slots.hana=4", "slots.hana=2"))
+        paths = mac_test.state_paths("linux")
+        first_identity = claim_state.ClaimIdentity("claim-a", "episode-a", "attempt-a")
+        second_identity = claim_state.ClaimIdentity("claim-b", "episode-b", "attempt-b")
+        self.assertEqual(self.fixture.claim("linux", old, 101, remote=True, request_identity=first_identity)[0], 0)
+        first, = mac_test.read_claims(paths)
+        old_first = first.path.with_name(first.path.stem + ".slot-1.json")
+        mac_test.write_json(old_first, {**first.record, "slot": 1})
+        first.path.unlink()
+        self.fixture.dead.add(101)
+        self.assertEqual(self.fixture.claim("linux", self.source, 102, request_identity=second_identity)[0], 11)
+        old_second = first.path.with_name(first.path.stem + ".slot-2.json")
+        mac_test.write_json(old_second, {**first.record, "slot": 2, "pid": 102, "proc_start": "start-102",
+            "claim_id": second_identity.claim_id, "episode": second_identity.episode, "attempt": second_identity.attempt})
         (old / ".git").unlink()
         old.rmdir()
-        self.fixture.dead.add(101)
+        self.fixture.dead.add(102)
 
-        result, _, _ = self.run_request(self.request())
+        result, _, errors = self.run_request(self.request())
 
-        self.assertIsInstance(result, offload.PassedOnTarget)
-        self.assertEqual(self.actions[:4], ["claim:13", "cleanup", "release", "claim:0"])
-        cleanup = next(argv for argv in self.commands if argv[0] == "ssh" and "select_leftovers" in argv[-1])
+        self.assertIsInstance(result, offload.PassedOnTarget, errors)
+        self.assertEqual(self.actions[:7], ["claim:13", "cleanup", "release", "claim:13", "cleanup", "release", "claim:0"])
+        cleanup = [argv[-1] for argv in self.commands if argv[0] == "ssh" and "select_leftovers" in argv[-1]]
         identity = eligibility.repository_identity(self.source)
-        if not isinstance(identity, eligibility.KnownRepository):
-            self.fail("The fixture must have a repository identity")
-        self.assertIn(offload.remote_mirror(identity, "linux", 1), cleanup[-1])
-        self.assertNotIn(offload.remote_mirror(identity, "linux", 2), cleanup[-1])
-        self.assertNotIn("lsof", cleanup[-1])
-        self.assertNotIn("pgrep", cleanup[-1])
-        self.assertEqual(self.fixture.claims("linux"), {102: before[102]})
+        assert isinstance(identity, eligibility.KnownRepository)
+        for mirror_number, command in enumerate(cleanup[:2], start=1):
+            self.assertIn(offload.remote_mirror(identity, "linux", mirror_number), command)
+        self.assertFalse(old_first.exists())
+        self.assertFalse(old_second.exists())
+        self.assertFalse(self.fixture.claims("linux"))
 
     def test_unrelated_environment_does_not_gain_automatic_shell_approval(self) -> None:
         unrelated = self.fixture.repository("unrelated/project", "https://example.com/team/hana.git")

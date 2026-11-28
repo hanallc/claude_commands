@@ -5,17 +5,20 @@ import hashlib
 import importlib
 import json
 import string
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable
 from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.display_text import display_field
 from scripts.message import session_send
 from scripts.message.send_result import SEND_RETRY_EXIT as SEND_RETRY_EXIT
 
 from scripts.notify.user_action import (ActionRequired, NoActionRequired, UserAction, NotificationSession,
-                         NoSessionLine, NO_SESSION_LINE, SessionLine, first_line)
+                         NoSessionLine, NO_SESSION_LINE, SessionLine, notification_message)
 
 Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
@@ -25,6 +28,7 @@ TEMPLATE_REQUIRED = "phone pushes require --text-id: decision.choices for choice
 @dataclass(frozen=True)
 class ActionTemplate:
     text: str
+    omit_when_empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,8 +69,7 @@ class PushText:
     # One line for /nate help: when the push goes out. Not part of the approval fingerprint.
     purpose: str
     session: SessionTemplate | NoSessionLine = NO_SESSION_LINE
-    # False: the phone shows the title and body exactly as rendered, with no
-    # "No action needed." line. Only an entry with no action and no session can opt out.
+    # Only an entry with no action and no session can set header to False.
     header: bool = True
     # An agent writes the text at send time; no person approved it, so check it like free text.
     agent_written: bool = False
@@ -103,7 +106,7 @@ class RenderedPush:
     def message(self) -> str:
         if self.one_line:
             return self.title
-        return first_line(self.action, self.session) + "\n" + self.body if self.header else self.body
+        return notification_message(self.action, self.body, self.session, header=self.header)
 
 
 def catalog() -> tuple[PushText, ...]:
@@ -116,6 +119,9 @@ def catalog() -> tuple[PushText, ...]:
             raise ValueError(f"{entry.id}: examples need distinct names and must not be empty")
         if not entry.header and (isinstance(entry.action, ActionTemplate) or isinstance(entry.session, SessionTemplate)):
             raise ValueError(f"{entry.id}: an entry without a header cannot state an action or a session")
+        if (isinstance(entry.action, ActionTemplate) and entry.action.omit_when_empty
+                and isinstance(entry.session, SessionTemplate)):
+            raise ValueError(f"{entry.id}: an entry that omits an empty action cannot state a session")
         if entry.one_line and (isinstance(entry.action, ActionTemplate) or isinstance(entry.session, SessionTemplate)
                                or entry.body):
             raise ValueError(f"{entry.id}: a one-line entry cannot state an action, a session or a body")
@@ -180,11 +186,18 @@ def render_entry(entry: PushText, given: dict[str, str]) -> RenderedPush:
     values = expanded.displayed
     if fields != set(values):
         raise ValueError(f"{entry.id}: missing values {sorted(fields - set(values))}; extra values {sorted(set(values) - fields)}")
-    action = ActionRequired(entry.action.text.format(**values)) if isinstance(entry.action, ActionTemplate) else NoActionRequired()
+    action: UserAction = NoActionRequired()
+    header = entry.header
+    if isinstance(entry.action, ActionTemplate):
+        action_text = entry.action.text.format(**values)
+        if action_text or not entry.action.omit_when_empty:
+            action = ActionRequired(action_text)
+        else:
+            header = False
     return RenderedPush(entry.id, entry.sender.format(**values), entry.need,
                         entry.title.format(**values), action, entry.body.format(**values), expanded.supplied,
                         SessionLine(entry.session.text.format(**values)) if isinstance(entry.session, SessionTemplate) else NO_SESSION_LINE,
-                        entry.header, entry.one_line)
+                        header, entry.one_line)
 
 
 def render(id: str, **values: str) -> RenderedPush:
@@ -243,6 +256,24 @@ def user_send_argv(rendered: RenderedPush, *, sender: str = "", machine: str = "
     if timeout:
         command.extend(["--timeout", str(timeout)])
     return command
+
+
+def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when: str, send_timeout_s: float,
+                   options: tuple[str, ...] = ()) -> bool:
+    """Send one outage phone push to the user, with its clear check. Print the reason when send.py refuses it."""
+    from scripts.lib.process_failure import failure_detail
+
+    command = user_send_argv(rendered, sender=sender, key=key)
+    command.extend(["--clears-when", clears_when, *options, "--recipient-key", "user"])
+    try:
+        sent = subprocess.run(command, capture_output=True, text=True, timeout=send_timeout_s, check=False)
+        if sent.returncode == 0:
+            return True
+        reason = failure_detail(sent)
+    except (OSError, subprocess.SubprocessError) as error:
+        reason = str(error)
+    print(f"{sender}: phone push {key} failed: {display_field(reason)}", file=sys.stderr)
+    return False
 
 
 def user_retire_argv(sender: str, key: str) -> list[str]:
@@ -330,6 +361,8 @@ def fingerprint(entry: PushText) -> str:
              "body": entry.body, "examples": examples}
     if isinstance(entry.session, SessionTemplate):
         value["session"] = entry.session.text
+    if isinstance(entry.action, ActionTemplate) and entry.action.omit_when_empty:
+        value["action"]["omit_when_empty"] = True
     if not entry.header:
         value["header"] = False
     if entry.one_line:

@@ -18,6 +18,7 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.admission_jobs import HAND_MADE
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.build_targets import mac_linux
+from scripts.production.hand_made_limit import NO_NETWORK, OutputTail, offline_failure
 from scripts.production.hand_made_route import (Line, MachineFailed, MachineRun, Output, Placed, Program, Refused,
                                                 in_checkout, note, start_unknown, stream)
 
@@ -31,6 +32,11 @@ class GuestFailed(MachineFailed):
 
     def __init__(self, text: str) -> None:
         super().__init__(text, MAC_LINUX_NO_ANSWER)
+
+
+def took_no_run(cause: str) -> GuestFailed:
+    """The failure of a guest that took no run, as "mac-linux: <cause>"."""
+    return GuestFailed(f"{MACHINE}: {cause}")
 
 
 def linked_path(path: Path, repo: Path) -> bool:
@@ -49,9 +55,9 @@ def run_owner(repo: Path) -> str:
         mac_linux.check_repository(repo)
         unit = step_identity(HAND_MADE.step, str(repo)).unit
     except mac_linux.route_errors() as error:
-        raise GuestFailed(f"{MACHINE}: {error}") from error
+        raise took_no_run(str(error)) from error
     if not unit:
-        raise GuestFailed(f"{MACHINE}: the run has no owner unit for a numbered copy")
+        raise took_no_run("the run has no owner unit for a numbered copy")
     return unit
 
 
@@ -93,9 +99,9 @@ def run_settings() -> mac_linux.GuestSettings:
     try:
         settings = mac_linux.new_run_settings()
     except mac_linux.route_errors() as error:
-        raise GuestFailed(f"{MACHINE}: {error}") from error
+        raise took_no_run(str(error)) from error
     if isinstance(settings, mac_linux.GuestNotStarted):
-        raise GuestFailed(settings.reason)
+        raise took_no_run(settings.reason)
     if isinstance(settings, str):
         raise GuestFailed(settings)
     return settings
@@ -108,9 +114,9 @@ def mac_claim(repo: Path) -> Generator[None]:
 
     with ExitStack() as stack:
         try:
-            stack.enter_context(mac_linux.mac_linux_reservation(repo, HAND_MADE, HAND_MADE))
+            _ = stack.enter_context(mac_linux.mac_linux_reservation(repo, HAND_MADE, HAND_MADE))
         except MacRunRefused as error:
-            raise GuestFailed(f"not started: {error}") from error
+            raise took_no_run(str(error)) from error
         yield
 
 
@@ -145,11 +151,12 @@ class GuestRun:
         return found
 
     def run(self, output: Output) -> int:
-        """Send the checkout and run the argv in the guest.
+        """Send the checkout and run the argv in the guest, under the guest read limit.
 
         The guest finds the first word in its numbered copy or on its own PATH, and refuses a word that can
         start a guest file that the check did not read; that refusal ends the attempt, as on the Mac. It gives
-        the program its own variables and no input. The output is one pipe.
+        the program its own variables and no input. The output is one pipe. A cargo failure from offline mode
+        ends the attempt as the no network refusal, as on natedev.
         """
         try:
             process = self.command.start(self.program.repo, self.program.argv, work=HAND_MADE.step, unit=self.unit,
@@ -162,8 +169,11 @@ class GuestRun:
                 raise start_unknown(MACHINE, f"the guest got the command and gave no start line: {error}") from error
             raise GuestFailed(f"guest start: {error}") from error
         self.started_at = time.time()
+        tail = OutputTail(output)
         with process:
-            self.status = stream(process, output)
+            self.status = stream(process, tail)
+        if offline_failure(self.program.argv, self.status, tail.tail):
+            raise Refused(NO_NETWORK)
         return self.status
 
     def unproven(self, failure: BaseException | None) -> str:

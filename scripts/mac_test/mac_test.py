@@ -34,6 +34,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
+from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.mac_test.claim_state import (
     WaitClaimCheck,
     claim_worktree_path,
@@ -83,6 +84,8 @@ from scripts.mac_test.claim_state import (
     target_claim_scope as target_claim_scope,
     claim_files as claim_files,
     read_claims as read_claims,
+    read_lost_mac_fences as read_lost_mac_fences,
+    MAC_LINUX_CLAIM_ID_PREFIX as MAC_LINUX_CLAIM_ID_PREFIX,
     record_after_unlock as record_after_unlock,
     pending_hold_events as pending_hold_events,
     coordination_depth as coordination_depth,
@@ -103,7 +106,6 @@ if TYPE_CHECKING:
     from scripts.mac_test import eligibility, offload
 
 MESSAGE_TIMEOUT_S = 30.0
-MAC_LINUX_CLAIM_ID_PREFIX = "mac-linux-"
 
 
 @dataclass(frozen=True)
@@ -363,7 +365,6 @@ class CliArguments(argparse.Namespace):
         self.repo_root: str = ""
         self.copy: bool = False
         self.target: str = ""
-        self.leased_slots: list[int] = []
         self.assignment_file: str = ""
         self.assignment: str = ""
         self.mac_repository: str = ""
@@ -610,11 +611,14 @@ NO_ASKING_SESSION = NoAskingSession()
 
 def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
                            ) -> OffOnPurpose | MachineInUse:
-    """The one rule for every outage push: the user turned the named target off.
+    """The one rule for every machine notice and outage push: the user turned the named target off.
 
-    Each target reads enabled.<target>=off. The Mac also reads its block and offload=off. A block is a lease that
-    a showrunner gives to one session, so it does not count when its holder asks. An unreadable record or setting
-    proves nothing, so the target counts as in use and a real outage still pushes.
+    Each target reads enabled.<target>=off. The local target also reads the /build:hold holds in force. An SSH
+    target also reads the block in its own state folder and one switch in its settings file: offload=off for a
+    macOS target, and enabled=off for another target. Hana and the cloud gate keep their enabled key in their
+    settings files. A Hana GPU target also reads hana_gpu_route_enabled=off. A block is a lease that a showrunner
+    gives to one session, so it does not count when its holder asks. An unreadable record or setting proves
+    nothing, so the target counts as in use and a real outage still sends its notice.
     """
     enabled = f"enabled.{target}"
     try:
@@ -623,20 +627,55 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
             return OffOnPurpose(f"{enabled}=off")
     except ConfigError:
         pass
-    if target != "mac":
-        return MACHINE_IN_USE
     try:
-        block = read_block(state_paths().block)
+        configured = target_config.configured_ssh_target(target)
+    except ConfigError:
+        # The local target has no block and no settings switch. A hold in force turns it off.
+        return local_hold(target)
+    try:
+        block = read_claim_block(StatePaths(target_config.ssh_target_state_directory(target), target))
         if not isinstance(block, NoMacBlock) and asking_session != AskingSession(block.holder):
             return OffOnPurpose(f"{block.holder} blocks it: {block.reason}")
     except StateReadError:
         pass
+    switch = "offload" if target_config.uses_legacy_mac_layout(configured.platform) else "enabled"
     try:
-        settings = conf.read("mac_test")
         # A missing key reads the committed file, as the router does. A bad value counts as in use.
-        if not settings.value("offload", conf.on_off, recover_invalid=False):
-            return OffOnPurpose("offload=off")
+        if not conf.read(configured.settings).value(switch, conf.on_off, recover_invalid=False):
+            return OffOnPurpose(f"{switch}=off")
     except ConfigError:
+        pass
+    return gpu_route_off(configured)
+
+
+def local_hold(target: str) -> OffOnPurpose | MachineInUse:
+    """A /build:hold hold in force turns the local target off. An unreadable hold state counts as in use."""
+    from scripts.build_hold import build_hold
+
+    try:
+        if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
+                selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
+            return MACHINE_IN_USE
+        holds = build_hold.natedev_holds(build_hold.holder_directory())
+    except (ConfigError, OSError, UnicodeError, ValueError):
+        return MACHINE_IN_USE
+    if not holds.in_force:
+        return MACHINE_IN_USE
+    return OffOnPurpose("; ".join(f"{holder.name} holds it: {holder.purpose}" for holder in holds.in_force))
+
+
+def gpu_route_off(configured: target_config.SshTarget) -> OffOnPurpose | MachineInUse:
+    """The GPU route has its own switch, hana_gpu_route_enabled. Only "off" counts; another value is a setup fault."""
+    from scripts.aws_target import hana_placement
+    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+
+    switch = "hana_gpu_route_enabled"
+    try:
+        transport = hana_placement.read_execution_transport(configured)
+        if (isinstance(transport, HanaGpuNextestTransport)
+                and conf.read(transport.settings).value(switch, str, default="", recover_invalid=False) == "off"):
+            return OffOnPurpose(f"{switch}=off")
+    except (ConfigError, OSError, ValueError):
         pass
     return MACHINE_IN_USE
 
@@ -821,15 +860,11 @@ def claim_path(paths: StatePaths, scope: ClaimScope) -> Path:
     from scripts.mac_test import eligibility
 
     if isinstance(scope, RepositoryScope):
-        if paths.platform == "macos" and scope.key:
-            return paths.claims / f"{claim_state.mac_claim_stem(scope.key, scope.slot)}.json"
-        key = (eligibility.KnownRepository(scope.name, scope.key).path_key
-               if paths.platform == "linux" and scope.key else quote(scope.name, safe=""))
-        if not scope.slot:
-            return paths.claims / f"{key}.json"
-        # Quoting encodes ! in repository names and keys.
-        suffix = f"!{scope.slot}" if paths.platform == "macos" else f".slot-{scope.slot}"
-        return paths.claims / f"{key}{suffix}.json"
+        if paths.platform == "macos":
+            name = claim_state.mac_claim_stem(scope.key) if scope.key else quote(scope.name, safe="")
+            return paths.claims / f"{name}.json"
+        key = eligibility.KnownRepository(scope.name, scope.key).path_key
+        return paths.claims / f"{key}.json"
     return paths.run
 
 
@@ -871,34 +906,9 @@ def wait_claim_matches(paths: StatePaths, claim: HeldClaim, scope: ClaimScope, w
 def claim_blocks_scope(paths: StatePaths, claim: HeldClaim, scope: ClaimScope) -> bool:
     """Match a claim by scope or by the native mirror it holds."""
     return scopes_overlap(claim.scope, scope, mac=paths.platform == "macos") or (
-        paths.platform == "macos" and isinstance(claim.scope, RepositoryScope) and not claim.scope.slot
+        paths.platform == "macos" and isinstance(claim.scope, RepositoryScope)
+        and claim_kind(claim.record) is MacClaimKind.MIRROR
         and isinstance(scope, RepositoryScope) and scope.name == claim.scope.name)
-
-
-def slot_capacity(paths: StatePaths, scope: ClaimScope, *,
-                  configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> int:
-    if isinstance(scope, WholeMacScope):
-        return 1
-    if paths.platform == "macos":
-        from scripts.lib.build_slots import configured_maximum
-
-        hosts = conf.read_or_repository("machines").words("mac.hosts")
-        if not hosts:
-            raise ConfigError("machines.conf: mac.hosts needs a host name")
-        if scope.key.startswith("git-dir:"):
-            repository = Path(scope.key.removeprefix("git-dir:")).parent.name
-        else:
-            repository = scope.key.rsplit("/", 1)[-1] or scope.name
-        if repository == ".claude":
-            repository = "claude_commands"
-        maximum = configured_maximum(conf.read_or_repository("build_folders"), hosts[0], repository)
-        if maximum < 1:
-            raise ConfigError(f"build_folders.conf: {repository} on {hosts[0]} needs a positive slot limit")
-        return maximum
-    settings = conf.read(config_path(paths.target)) if isinstance(configuration, conf.UseConfiguredValue) else configuration
-    missing = (target_config.MissingSlotCapacity.REQUIRE_CONFIGURED if scope.key
-               else target_config.MissingSlotCapacity.SINGLE_SLOT)
-    return target_config.slot_capacity(settings, scope.name, missing=missing)
 
 
 class MacClaimKind(Enum):
@@ -906,65 +916,19 @@ class MacClaimKind(Enum):
     GUEST = "guest"
 
 
-@dataclass(frozen=True)
-class MacClaimSlotsBusy:
-    holders: tuple[HeldClaim, ...]
+def claim_kind(record: RunRecord) -> MacClaimKind:
+    """Read the claim kind from the claim id. Only a mac-linux guest claim id has the guest prefix."""
+    return MacClaimKind.GUEST if record["claim_id"].startswith(MAC_LINUX_CLAIM_ID_PREFIX) else MacClaimKind.MIRROR
 
 
-def mac_claim_slot(paths: StatePaths, scope: RepositoryScope, claims: tuple[HeldClaim, ...], capacity: int,
-                   *, kind: MacClaimKind, mirror_name: str = "") -> RepositoryScope | MacClaimSlotsBusy:
-    """Select a claim file within the shared repository limit."""
-    repository = RepositoryScope(scope.name, scope.key)
-    overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, repository, mac=True))
-    whole_mac = tuple(claim for claim in overlapping if isinstance(claim.scope, WholeMacScope))
-    if whole_mac:
-        return MacClaimSlotsBusy(whole_mac)
-    if kind is MacClaimKind.MIRROR:
-        mirror_holders = tuple(claim for claim in claims
-                               if not claim.record.get("slot") and isinstance(claim.scope, RepositoryScope)
-                               and claim.scope.name == (mirror_name or scope.name))
-        if mirror_holders:
-            return MacClaimSlotsBusy(mirror_holders)
-    # The native runner uses one mirror and the unnumbered claim file.
-    numbers = (0,) if kind is MacClaimKind.MIRROR else range(capacity, 0, -1)
-    has_capacity = len(overlapping) < capacity
-    if kind is MacClaimKind.GUEST and not has_capacity:
-        return MacClaimSlotsBusy(overlapping)
-    occupied_paths = {claim.path: claim for claim in claims}
-    occupied_slots = {claim.scope.slot: claim for claim in overlapping if isinstance(claim.scope, RepositoryScope)}
-    holders: list[HeldClaim] = []
-    for number in numbers:
-        candidate = RepositoryScope(scope.name, scope.key, number)
-        holder = occupied_paths.get(claim_path(paths, candidate)) or occupied_slots.get(number)
-        if holder is not None:
-            holders.append(holder)
-        elif has_capacity:
-            return candidate
-    return MacClaimSlotsBusy(tuple(holders) or overlapping)
-
-
-def affinity_path(paths: StatePaths, scope: RepositoryScope) -> Path:
-    from scripts.mac_test import eligibility
-
-    return paths.affinity / f"{eligibility.KnownRepository(scope.name, scope.key).path_key}.json"
-
-
-def preferred_slots(paths: StatePaths, scope: RepositoryScope, worktree: str, capacity: int) -> tuple[int, ...]:
-    affinity = read_json_object(affinity_path(paths, scope)) or {}
-    if any(type(slot) is not int or slot < 1 for slot in affinity.values()):
-        raise StateReadError("invalid repository slot affinity")
-    preferred = affinity.get(str(claim_worktree_path(worktree)))
-    slots = tuple(range(1, capacity + 1))
-    return (cast(int, preferred), *(slot for slot in slots if slot != preferred)) if preferred in slots else slots
-
-
-def remember_slot(paths: StatePaths, scope: RepositoryScope, record: RunRecord) -> None:
-    path = affinity_path(paths, scope)
-    affinity = {str(claim_worktree_path(worktree)): slot for worktree, slot in (read_json_object(path) or {}).items()
-                if Path(worktree).is_absolute() and Path(worktree).exists()}
-    affinity[str(claim_worktree_path(record["worktree"]))] = scope.slot
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(path, affinity)
+def mac_claim_holders(scope: RepositoryScope, claims: tuple[HeldClaim, ...], *,
+                      kind: MacClaimKind, mirror_name: str = "") -> tuple[HeldClaim, ...]:
+    """Find claims that share a repository or a native Mac mirror."""
+    return tuple(claim for claim in claims
+                 if scopes_overlap(claim.scope, scope, mac=True)
+                 or (kind is MacClaimKind.MIRROR and claim_kind(claim.record) is MacClaimKind.MIRROR
+                     and isinstance(claim.scope, RepositoryScope)
+                     and claim.scope.name == (mirror_name or scope.name)))
 
 
 def live_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
@@ -972,7 +936,8 @@ def live_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
     claims, retained = claim_state.sweep_mac_replacements(paths, read_claims(paths))
     live: list[HeldClaim] = []
     for claim in claims:
-        if claim.path in retained or run_is_live(claim.record):
+        if (claim.path in retained or run_is_live(claim.record)
+                or claim_state.has_saved_lost_mac_fence(paths, claim.path, claim.record)):
             live.append(claim)
         elif claim_state.claim_pending_start(paths, claim.path, claim.record).exists():
             release = CliArguments()
@@ -1544,22 +1509,26 @@ def watcher_is_running(paths: StatePaths) -> bool:
         return not acquired
 
 
-def start_watcher(paths: StatePaths) -> None:
-    if watcher_is_running(paths):
-        return
+def _watcher_command(paths: StatePaths, unit: str, action: Literal["watch", "watch-claim"]) -> list[str]:
+    state_overrides: list[str] = []
+    if "MAC_TEST_STATE_DIR" in os.environ:
+        state_overrides.append(f"--setenv=MAC_TEST_STATE_DIR={target_config.ssh_target_state_directory('mac')}")
+    if "BUILD_TARGETS_STATE_DIR" in os.environ:
+        state_overrides.append(f"--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}")
     environment = [
         f"{name}={value}"
         for name, value in sorted(os.environ.items())
-        if name.startswith("MAC_TEST_") or name == "BUILD_TARGETS_CONFIG"
+        if (name.startswith("MAC_TEST_") and name != "MAC_TEST_STATE_DIR") or name == "BUILD_TARGETS_CONFIG"
     ]
-    command = [
+    return [
         "systemd-run",
         "--user",
         "--collect",
         "--quiet",
         "--no-block",
         "--unit",
-        f"mac-test-watch-{os.getpid()}",
+        f"{unit}-{os.getpid()}",
+        *state_overrides,
         "--",
         "/usr/bin/env",
         f"HOME={os.environ.get('HOME', '')}",
@@ -1567,9 +1536,15 @@ def start_watcher(paths: StatePaths) -> None:
         *environment,
         str(Path(__file__).resolve().parents[1] / "lib/py"),
         str(Path(__file__).resolve()),
-        "watch",
+        action,
         *(["--target", paths.target] if paths.registry_selected or paths.target != "mac" else []),
     ]
+
+
+def start_watcher(paths: StatePaths) -> None:
+    if watcher_is_running(paths):
+        return
+    command = _watcher_command(paths, "mac-test-watch", "watch")
     try:
         result = subprocess.run(
             command,
@@ -1591,19 +1566,7 @@ def start_claim_watcher(paths: StatePaths) -> None:
     with lock_if_available(paths.claim_watch_lock) as acquired:
         if not acquired:
             return
-    environment = [
-        f"{name}={value}"
-        for name, value in sorted(os.environ.items())
-        if name.startswith("MAC_TEST_") or name == "BUILD_TARGETS_CONFIG"
-    ]
-    command = [
-        "systemd-run", "--user", "--collect", "--quiet", "--no-block",
-        "--unit", f"mac-test-claim-watch-{os.getpid()}", "--", "/usr/bin/env",
-        f"HOME={os.environ.get('HOME', '')}",
-        f"PATH={os.environ.get('PATH', '')}",
-        *environment, str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "watch-claim",
-        *(["--target", paths.target] if paths.registry_selected or paths.target != "mac" else []),
-    ]
+    command = _watcher_command(paths, "mac-test-claim-watch", "watch-claim")
     try:
         result = subprocess.run(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -1694,21 +1657,28 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig) -> bool:
-    """Check every live claim once; return whether another pass may still be needed.
-
-    One activity check serves every claim on a host. It counts all of the
-    user's Mac work, since a build process cannot be traced to a repository,
-    so a claim is idle only while the Mac runs nothing at all.
-    """
+    """Check each kept mirror and share one idle check per host."""
 
     with locked(paths.lock):
-        claims = tuple(claim for claim in read_claims(paths) if run_is_live(claim.record))
+        claim_state.recover_lost_mac_retirement(paths)
+        claims = read_claims(paths)
+        active = {claim.path: claim.record for claim in claims}
+        staged: set[Path] = set()
+        fences: list[HeldClaim] = []
+        for fence in claim_state.read_lost_mac_fences(paths):
+            path = paths.claims / fence.claim_file_name
+            if (original := active.get(path)) is not None and claim_state.same_lost_mac_fence(original, fence.record):
+                staged.add(path)
+            elif "remote_host" in fence.record:
+                fences.append(fence)
+        claims = tuple(claim for claim in claims if claim.path not in staged and run_is_live(claim.record))
+    watched = (bool(fences) and watch_lost_mac_fences(paths, tuple(fences))) or bool(staged)
     if paths.platform == "macos":
         # The Mac activity probe cannot see guest work. The guest holder releases its claim.
         claims = tuple(claim for claim in claims
-                       if "remote_host" in claim.record or not claim.record["claim_id"].startswith(MAC_LINUX_CLAIM_ID_PREFIX))
+                       if "remote_host" in claim.record or claim_kind(claim.record) is MacClaimKind.MIRROR)
     if not claims:
-        return False
+        return watched
     if paths.platform == "linux":
         # The Linux controller must confirm remote cleanup before claim removal.
         return True
@@ -1721,7 +1691,6 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig) -> bool:
             with transfer_bytes.measure_transfers(traffic[host]):
                 activity[host] = check_mac_activity(config, host)
     now = utc_now()
-    watched = False
     for claim in claims:
         host = claim_host(claim.record, config)
         with transfer_bytes.measure_transfers(traffic[host]):
@@ -1730,25 +1699,58 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig) -> bool:
     return watched
 
 
+def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...]) -> bool:
+    """Reconcile each saved fence under the lease for its original mirror."""
+    from scripts.copies import copies
+    from scripts.mac_test import offload
+
+    pending = False
+    for claim in fences:
+        run = claim.record
+        assert "remote_host" in run and "mac_watch_origin" in run
+        saved = claim_state.saved_mac_repository(run)
+        root = MacMirrorRoot(run["mac_watch_origin"]["mirror_root"])
+        try:
+            with offload.mac_cleanup_lease(saved, run["remote_host"], paths.target, mirror_root=root):
+                result = release_exact_claims(paths, run["pid"], claim_state.claim_identity(run), "",
+                                              watched_claim=claim, watched_idle=True)
+        except (OSError, ValueError, copies.CopyError):
+            pending = True
+        else:
+            pending = pending or isinstance(result, ClaimReleaseRefused)
+    return pending
+
+
 def watch_claim(
     paths: StatePaths, config: MacTestConfig, claim: HeldClaim, activity: MacActivity, now: datetime,
 ) -> bool:
     """Apply one activity answer to one claim; return whether it is still watched."""
     run = claim.record
-    if "remote_host" in run and isinstance(activity, MacIdle) and claim_idle_expired(run, claim.path, config, now):
+    if "remote_host" in run:
+        saved = claim_state.saved_mac_repository(run)
+        origin = run.get("mac_watch_origin")
+        check_mirror = (origin is not None and isinstance(saved, claim_state.MacMirrorIdentity)
+                        and recoverable_kept_claim(run))
+        idle_expired = isinstance(activity, MacIdle) and claim_idle_expired(run, claim.path, config, now)
+        if not check_mirror and not idle_expired:
+            return apply_claim_activity(paths, config, claim, activity, now, release_remote=False)
         from scripts.copies import copies
         from scripts.mac_test import offload
 
         with ExitStack() as lease:
             try:
-                lease.enter_context(offload.mac_cleanup_lease(
-                    claim_state.saved_mac_repository(run), run["remote_host"], paths.target))
+                if origin is None:
+                    lease.enter_context(offload.mac_cleanup_lease(saved, run["remote_host"], paths.target))
+                else:
+                    root = MacMirrorRoot(origin["mirror_root"])
+                    lease.enter_context(offload.mac_cleanup_lease(saved, run["remote_host"], paths.target, mirror_root=root))
             except copies.BusyRemoteMirror:
                 return True
             except (OSError, copies.CopyError, conf.Unusable) as error:
                 print(f"Mac claim cleanup lease unavailable: {error}", flush=True)
                 return True
-            return apply_claim_activity(paths, config, claim, activity, now, release_remote=True)
+            return apply_claim_activity(paths, config, claim, activity, now,
+                                        release_remote=True, check_mirror=check_mirror)
     return apply_claim_activity(paths, config, claim, activity, now, release_remote=False)
 
 
@@ -1759,7 +1761,7 @@ def claim_idle_expired(run: RunRecord, path: Path, config: MacTestConfig, now: d
 
 def apply_claim_activity(
     paths: StatePaths, config: MacTestConfig, claim: HeldClaim, activity: MacActivity, now: datetime,
-    *, release_remote: bool,
+    *, release_remote: bool, check_mirror: bool = False,
 ) -> bool:
     """Check the saved claim again before updating or releasing it."""
     run = claim.record
@@ -1794,25 +1796,38 @@ def apply_claim_activity(
             if "idle_since" in current:
                 del current["idle_since"]
                 changed = True
-            if changed:
-                write_json(claim.path, current)
-            return True
-        if "idle_since" not in current:
+        elif "idle_since" not in current:
             current["idle_since"] = timestamp(now)
-            write_json(claim.path, current)
-            return True
+            changed = True
         if changed:
             write_json(claim.path, current)
-        if not claim_idle_expired(current, claim.path, config, now):
+        idle_release = (claim_idle_expired(current, claim.path, config, now)
+                        and ("remote_host" not in current or release_remote))
+    mirror_ended = False
+    if check_mirror:
+        try:
+            result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
+                                          watched_claim=claim, watched_idle=idle_release)
+        except (OSError, ValueError) as error:
+            result = ClaimReleaseRefused(str(error))
+        if isinstance(result, ClaimReleaseRefused):
+            if not result.idle_only:
+                if not result.fence_missing:
+                    print(f"Mac claim mirror check kept the claim: {result.reason}", flush=True)
+                return True
+            check_mirror = False
+        else:
+            print_claim_release(result)
+            mirror_ended = not result.fence_missing
+    if not check_mirror:
+        if not idle_release:
             return True
-        if "remote_host" in current and not release_remote:
+        release = CliArguments()
+        release.pid, release.target = current["pid"], paths.target
+        release.claim_id = current["claim_id"]
+        release.episode, release.attempt = current["episode"], current["attempt"]
+        if command_release(release, paths) != 0:
             return True
-    release = CliArguments()
-    release.pid, release.target = current["pid"], paths.target
-    release.claim_id = current["claim_id"]
-    release.episode, release.attempt = current["episode"], current["attempt"]
-    if command_release(release, paths) != 0:
-        return True
     released_at = local_time(timestamp(now), include_zone=False)
     quoted_what = "'" + current["what"].replace("'", "'\"'\"'") + "'"
     quoted_worktree = "'" + current["worktree"].replace("'", "'\"'\"'") + "'"
@@ -1820,10 +1835,12 @@ def apply_claim_activity(
     if "remote_host" in current:
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
+    reason = ("the run left its mirror" if mirror_ended
+              else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
         + f"(since {local_time(current['since'], include_zone=False)}) was released at {released_at}: "
-        + f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes, so tests waiting for it can run. "
+        + f"{reason}, so tests waiting for it can run. "
         + "Claim it again before your next Mac command: "
         + "~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py claim --pid $$ "
         + f"--what {quoted_what} --worktree {quoted_worktree}{remote_argument} (see /build:mac)."
@@ -1846,7 +1863,8 @@ def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
             try:
                 if not claim_watch_pass(paths, config):
                     with locked(paths.lock):
-                        if not any(run_is_live(claim.record) for claim in read_claims(paths)):
+                        if (not any(run_is_live(claim.record) for claim in read_claims(paths))
+                                and not claim_state.read_lost_mac_fences(paths)):
                             # A new claimant must see the watcher lock released.
                             watcher_lock.close()
                             return 0
@@ -2087,7 +2105,8 @@ def finished_claim(args: CliArguments, record: RunRecord, path: Path, *, adopted
         lines.append("claim_fence=" + claim_state.claim_fence_scope_key(path, record))
         if "mac_repository" in record:
             lines.append("mac_repository=" + json.dumps(record["mac_repository"]))
-    slot = (f"slot: {record['slot']}",) if "slot" in record else ()
+    _, mirror_number = claim_state.legacy_linux_claim_name(path)
+    slot = (f"slot: {mirror_number}",) if mirror_number != 1 else ()
     if "remote_host" in record and record.get("cleanup_pending"):
         leftovers = f"leftovers: {record['remote_host']}"
         return ClaimFinished(13, (*lines, *slot, leftovers) if adopted else (*lines, leftovers, *slot))
@@ -2135,9 +2154,15 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
             and not claim_state.valid_mac_path_component(mac_repository.mirror_name)):
         return ClaimDenied(12, "invalid Mac repository path")
     try:
+        claim_state.recover_lost_mac_retirement(paths)
         claims = live_claims(paths)
+        fences = claim_state.read_lost_mac_fences(paths)
     except ClaimStateUnreadable as error:
         return unreadable_claim(error.path)
+    for fence in fences:
+        if claim_blocks_scope(paths, fence, scope):
+            start_claim_watcher(paths)
+            return ClaimBusy(fence.record)
     if isinstance(replaces, _VerifiedMacReservation):
         claims = tuple(claim for claim in claims if claim.path != replaces.path)
     overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope, mac=paths.platform == "macos"))
@@ -2151,58 +2176,20 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
         if ("remote_host" in record and "replaced_reservation" not in record and record.get("cleanup_pending")
                 and record["pid"] == args.pid and claim_state.claim_identity(record) == identity
                 and claim_state.cleanup_scope_is_known(paths, claim)
-                and not run_is_kept(record)
-                and (not args.leased_slots or record.get("slot", 1) in args.leased_slots)):
+                and not run_is_kept(record)):
             return finished_claim(args, record, claim.path)
     if paths.platform == "macos" and isinstance(scope, RepositoryScope) and isinstance(block, NoMacBlock):
-        try:
-            capacity = slot_capacity(paths, scope)
-        except (OSError, ConfigError) as error:
-            return ClaimDenied(12, f"state unreadable: {error}")
         mirror = mac_repository.mirror_name if isinstance(mac_repository, claim_state.MacMirrorIdentity) else ""
-        slot = mac_claim_slot(paths, scope, claims, capacity, kind=mac_kind, mirror_name=mirror)
-        if isinstance(slot, RepositoryScope):
-            if isinstance(assignment, UnassignedClaim):
-                scope = slot
-            overlapping = ()
-        else:
-            overlapping = slot.holders
-    if (isinstance(assignment, UnassignedClaim)
-            and not target_config.uses_legacy_mac_layout(paths.platform) and isinstance(scope, RepositoryScope)):
-        try:
-            capacity = slot_capacity(paths, scope)
-            slots = preferred_slots(paths, scope, args.worktree, capacity)
-            if args.leased_slots:
-                slots = tuple(slot for slot in slots if slot in args.leased_slots)
-        except (OSError, StateReadError, ConfigError) as error:
-            return ClaimDenied(12, f"state unreadable: {error}")
+        overlapping = mac_claim_holders(scope, claims, kind=mac_kind, mirror_name=mirror)
+    if paths.platform == "linux" and isinstance(block, NoMacBlock):
         for claim in overlapping:
-            if (claim.record["pid"] == args.pid and recorded_worktree_matches(claim.record["worktree"], Path(args.worktree))
-                    and claim_state.claim_identity(claim.record) == identity
-                    and not run_is_kept(claim.record) and "slot" in claim.record
-                    and (not args.leased_slots or claim.record["slot"] in args.leased_slots)
-                    and isinstance(block, NoMacBlock)):
-                if reserve_wait and "remote_host" not in claim.record:
+            record = claim.record
+            if (record["pid"] == args.pid and recorded_worktree_matches(record["worktree"], Path(args.worktree))
+                    and claim_state.claim_identity(record) == identity and not run_is_kept(record)):
+                if reserve_wait and "remote_host" not in record:
                     claim_state.save_wait_location(paths, identity,
-                                                   claim_state.WaitReservationLocation.for_claim(claim.path, claim.record))
-                return finished_claim(args, claim.record, claim.path)
-        for slot in slots:
-            selected = RepositoryScope(scope.name, scope.key, slot)
-            selected_path = claim_path(paths, selected)
-            if not any(claim.path == selected_path or scopes_overlap(claim.scope, selected) for claim in claims):
-                scope = selected
-                overlapping = ()
-                break
-        else:
-            if args.leased_slots and slots:
-                selected_slot = next((claim.record["slot"] for claim in overlapping
-                                      if run_is_kept(claim.record) and "slot" in claim.record
-                                      and claim.record["slot"] in args.leased_slots), slots[0])
-                scope = RepositoryScope(scope.name, scope.key, selected_slot)
-                overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope))
-    if (not target_config.uses_legacy_mac_layout(paths.platform) and isinstance(scope, RepositoryScope)
-            and args.leased_slots and scope.slot not in args.leased_slots):
-        return ClaimDenied(11, "the assigned claim slot is unavailable")
+                                                   claim_state.WaitReservationLocation.for_claim(claim.path, record))
+                return finished_claim(args, record, claim.path)
     if isinstance(replaces, _KeepOtherReservations) and (isinstance(args.remote, str) or reserve_wait):
         for claim in overlapping:
             record = claim.record
@@ -2213,7 +2200,7 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if not isinstance(block, NoMacBlock):
         return blocked_claim(block)
     owner = session
-    # A copy gives way to new work. It keeps the slot when the new request is a copy.
+    # A copy gives way to new work. It keeps the claim when the new request is a copy.
     if overlapping and (args.copy or not all(claim_scope_matches(paths, claim, scope) and copy_gives_way(claim.record)
                                               for claim in overlapping)):
         return ClaimBusy(overlapping[0].record)
@@ -2249,11 +2236,9 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if isinstance(scope, RepositoryScope):
         claimed["repo_name"] = scope.name
         claimed["repo_key"] = scope.key
-        if scope.slot:
-            claimed["slot"] = scope.slot
     path = claim_path(paths, scope)
     if isinstance(mac_repository, claim_state.MacMirrorIdentity) and isinstance(scope, RepositoryScope):
-        selected_repository = mac_repository.for_slot(scope.slot)
+        selected_repository = mac_repository.for_new_claim()
         if "remote_host" in claimed:
             selected_repository = selected_repository.for_remote_claim()
         claimed["mac_repository"] = selected_repository.record()
@@ -2279,8 +2264,6 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
             return ClaimDenied(12, str(error), to_stderr=True)
         del claimed["replaced_reservation"]
         write_json(path, claimed)
-    if paths.platform == "linux" and isinstance(scope, RepositoryScope) and scope.slot:
-        remember_slot(paths, scope, claimed)
     return finished_claim(args, claimed, path)
 
 
@@ -2327,7 +2310,7 @@ def replace_incomplete_wait_claim(
         proof.unlink(missing_ok=True)
         return ClaimFinished(claim_state.LEGACY_WAIT_CLAIM_RELEASED, ("legacy reservation released",))
     else:
-        scope = RepositoryScope(scope.name, repository.key, scope.slot)
+        scope = RepositoryScope(scope.name, repository.key)
     replacement = copy(args)
     replacement.claim_id, replacement.episode, replacement.attempt = "", args.retire_wait, ""
     if not isinstance(assignment, UnassignedClaim):
@@ -2396,6 +2379,7 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
             and (paths.platform == "macos" or wait_claim_matches(paths, claim, scope, worktree)))
             or recorded_worktree_matches(claim.record["worktree"], worktree)),
     )
+    all_claims = owners
     for check, matches in checks:
         owners = tuple(claim for claim in owners if matches(claim))
         if not owners:
@@ -2409,12 +2393,13 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if args.retire_wait and (paths.platform != "macos" or "remote_host" in claim.record
                              or isinstance(saved, claim_state.MacRepositoryIdentity)):
         return ClaimDenied(12, "the Mac reservation changed before retirement")
-    if (not target_config.uses_legacy_mac_layout(paths.platform) and isinstance(claim.scope, RepositoryScope)
-            and args.leased_slots and claim.scope.slot not in args.leased_slots):
-        return refuse_wait_claim(WaitClaimCheck.LEASED_SLOT, status=11)
     # A reservation grants capacity. A later block still prevents new work.
     # Retained remote work keeps its cleanup path.
     if "remote_host" not in claim.record:
+        for other in all_claims:
+            if (other.path != claim.path and scopes_overlap(other.scope, scope, mac=paths.platform == "macos")
+                    and run_is_live(other.record)):
+                return ClaimBusy(other.record)
         try:
             block = blocking_claim_block(paths, session)
         except (OSError, StateReadError):
@@ -2442,15 +2427,13 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
     write_json(claim.path, record)
-    if isinstance(claim.scope, RepositoryScope) and claim.scope.slot and not cleanup_only:
-        remember_slot(paths, claim.scope, record)
     return finished_claim(args, record, claim.path, adopted=True)
 
 
 def command_claim_wait(args: CliArguments, paths: StatePaths, *, kind: str = "",
                        session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
                        assignment: placement.PlacementAssignment | UnassignedClaim = UNASSIGNED_CLAIM) -> int:
-    """Reserve a slot for a live local wait without starting remote work."""
+    """Reserve a claim for a live local wait without starting remote work."""
     from scripts.mac_test import eligibility
     settings = Path(args.settings) if args.settings else config_path(args.target)
     config = eligibility.read_target_settings(settings)
@@ -2499,7 +2482,7 @@ def command_claim(args: CliArguments, paths: StatePaths, *, watch_claim: bool = 
         if destination.target != (args.target or "mac") or destination.provider not in ("mac", "ssh"):
             return 12
         scope = destination.scope
-        if destination.provider == "ssh" and (not isinstance(scope, RepositoryScope) or scope.slot != destination.slot):
+        if destination.provider == "ssh" and not isinstance(scope, RepositoryScope):
             return 12
         if paths.platform == "macos" and isinstance(scope, RepositoryScope) and not args.from_pid:
             if not isinstance(mac_repository, claim_state.MacMirrorIdentity):
@@ -2509,7 +2492,7 @@ def command_claim(args: CliArguments, paths: StatePaths, *, watch_claim: bool = 
                 print("the assigned Mac repository has changed", file=sys.stderr)
                 return 12
             # Keep the mirror file name for an assignment from an older client.
-            scope = RepositoryScope(scope.name, mac_repository.key, scope.slot)
+            scope = RepositoryScope(scope.name, mac_repository.key)
         if not args.from_pid:
             args.episode, args.attempt = assignment.episode, assignment.attempt
             if not args.claim_id:
@@ -2594,19 +2577,59 @@ class ClaimsReleased:
 
     count: int
     transfers: tuple[transfer_bytes.TransferBytes, ...]
+    fence_missing: bool = False
 
 
 @dataclass(frozen=True)
 class ClaimReleaseRefused:
     """The reason explains why the claim release was refused."""
     reason: str
+    fence_missing: bool = False
+    idle_only: bool = False
+
+
+def mirror_diagnostic_text(value: str, limit: int) -> str:
+    """Redact and shorten journal text."""
+    from scripts.aws_target.admin_secrets import redact
+
+    text = " ".join("".join(char if char.isprintable() else " " for char in redact(value)).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentity,
+                           observation: offload.LeftoverObservation) -> str:
+    """Report the result and protocol fields of a refused check."""
+    from scripts.mac_test import offload
+
+    lines = observation.output.splitlines()
+    fields = {"leftovers": "missing", "rc": "missing"}
+    for line in lines:
+        name, separator, value = line.partition("=")
+        if separator and name in fields:
+            digits = value.removeprefix("-")
+            fields[name] = value if len(digits) <= 12 and digits.isascii() and digits.isdecimal() else "invalid"
+    claim_id = mirror_diagnostic_text(record["claim_id"], 64)
+    what = json.dumps(mirror_diagnostic_text(record["what"], 64), ensure_ascii=False)
+    result = observation.result
+    reason = (f"claim_id={claim_id} pid={record['pid']} what={what} result={type(result).__name__} "
+              f"leftovers={fields['leftovers']} rc={fields['rc']}")
+    if isinstance(result, offload.LeftoverCheckFailed):
+        reason += " detail=" + json.dumps(mirror_diagnostic_text(result.reason, 120), ensure_ascii=False)
+    elif isinstance(result, offload.LeftoversRemain):
+        count = str(result.count) if isinstance(result.count, int) else "unresolved"
+        reason += f" count={mirror_diagnostic_text(count, 16)}"
+    if any(line.startswith(("dispatch_start_settled=", "dispatch_start_missing=", "dispatch_start_pending=",
+                            "dispatch_start_pending_mac=", "dispatch_start_holder=")) for line in lines):
+        fence_reason = offload.start_fence_reason(identity, observation.output) or "the remote start fence settled"
+        reason += " fence=" + json.dumps(mirror_diagnostic_text(fence_reason, 120), ensure_ascii=False)
+    return reason
 
 
 def same_cleanup_claim(current: RunRecord, record: RunRecord) -> bool:
     return (claim_owner(current) == claim_owner(record)
             and current.get("remote_host") == record.get("remote_host")
             and current.get("mac_repository") == record.get("mac_repository")
-            and current.get("slot") == record.get("slot"))
+            and current.get("mac_watch_origin") == record.get("mac_watch_origin"))
 
 
 def release_exact_claims(
@@ -2614,6 +2637,8 @@ def release_exact_claims(
     provider_lock_held: bool = False, remote_work: EndStoppedWork | KeepRemoteWork = KEEP_REMOTE_WORK,
     finish_wait: bool = False,
     release_deadline: offload.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+    watched_claim: HeldClaim | None = None, watched_idle: bool = False,
+    expected_owner: claim_state.ClaimProcessOwner | None = None,
 ) -> ClaimsReleased | ClaimReleaseRefused:
     """Release the claims that pid holds under identity, after their remote start fence settles."""
     from scripts.mac_test import eligibility, offload
@@ -2629,15 +2654,21 @@ def release_exact_claims(
         # Each file is read alone, so another repository's damaged record
         # cannot keep this owner's claim in place.
         owned: list[tuple[Path, RunRecord]] = []
-        for path in claim_files(paths):
+        for path in claim_files(paths) if watched_claim is None else (watched_claim.path,):
             try:
                 record = read_run(path)
             except StateReadError:
                 continue
-            if isinstance(record, dict) and record["pid"] == pid and claim_state.claim_identity(record) == identity:
+            if (isinstance(record, dict) and record["pid"] == pid and claim_state.claim_identity(record) == identity
+                    and (expected_owner is None or expected_owner.matches(record))):
+                if claim_state.has_saved_lost_mac_fence(paths, path, record):
+                    return ClaimReleaseRefused("the lost claim is pending retirement")
                 owned.append((path, record))
+        if watched_claim is not None and (not owned or not same_cleanup_claim(owned[0][1], watched_claim.record)):
+            return ClaimReleaseRefused("the exact claim changed before release")
     transfers: list[transfer_bytes.TransferBytes] = []
     retired: set[Path] = set()
+    fence_missing = False
     for path, record in owned:
         if path in retired:
             continue
@@ -2656,7 +2687,8 @@ def release_exact_claims(
             fence_pending = pending.exists()
             count_legacy = (paths.platform == "macos" and isinstance(saved, claim_state.NoSavedMacRepository)
                             and isinstance(remote_work, EndStoppedWork))
-            if "remote_host" in record and (fence_pending or count_legacy):
+            if "remote_host" in record and (fence_pending or count_legacy or watched_claim is not None):
+                scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
                     with nullcontext() if provider_lock_held else locked(paths.lock):
                         current = read_run(path)
@@ -2666,21 +2698,57 @@ def release_exact_claims(
                 if isinstance(remote_work, EndStoppedWork):
                     # Check stopped work before settling the fence it can hold.
                     mirror = offload.mac_cleanup_scope(saved) if paths.platform == "macos" else remote_work.repository
-                    command = offload.leftover_check_script(mirror, paths.target, record.get("slot", 0) or 1) + "\n"
+                    fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
+                             if fence_pending and paths.platform == "macos" else None)
+                    slot = claim_state.legacy_linux_claim_name(path)[1] if paths.platform == "linux" else 1
+                    command = (offload.leftover_check_script(mirror, paths.target, slot, fence=fence)
+                               if fence is not None else offload.leftover_check_script(mirror, paths.target, slot)) + "\n"
                 else:
                     command = ""
-                if fence_pending:
-                    command += offload.start_fence_command(identity, paths.target, settle=True,
-                        scope_key=claim_state.claim_fence_scope_key(path, record)) + "\n"
-                if isinstance(remote_work, KeepRemoteWork):
+                origin = record.get("mac_watch_origin")
+                if watched_claim is not None:
+                    if origin is None or not isinstance(saved, claim_state.MacMirrorIdentity):
+                        return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)
+                    machine_id = origin["machine_id"]
+                    root = MacMirrorRoot(origin["mirror_root"])
+                    fence = offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
+                    observation = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target,
+                                                                fence=fence, observe=True, mirror_root=root)
+                    command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
+                        report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
+                elif fence_pending:
+                    command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
+                                                         report_holders=paths.platform == "macos") + "\n"
+                if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
                 observed = offload.read_leftovers(connection, record["remote_host"], command, paths.target,
                                                   release_deadline=release_deadline)
+                if watched_claim is not None and origin is not None:
+                    machine_id = origin["machine_id"]
+                    key = claim_state.pending_start_key(identity)
+                    lines = observed.output.splitlines()
+                    identity_reply = "dispatch_mac_id="
+                    if len(lines) == 1 and lines[0].startswith(identity_reply):
+                        reported_id = lines[0].removeprefix(identity_reply)
+                        if not reported_id:
+                            return ClaimReleaseRefused("the Mac identity is unavailable", idle_only=True)
+                        actual = claim_state.mac_machine_id(reported_id)
+                        if actual is not None and actual != machine_id:
+                            return ClaimReleaseRefused("the Mac identity changed", idle_only=True)
+                    prefix = [identity_reply + machine_id, "leftovers=0", "rc=0"]
+                    fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
+                                     and lines == [*prefix, f"dispatch_start_missing={key}"])
+                    if fence_missing:
+                        if not watched_idle:
+                            return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
+                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [*prefix, f"dispatch_start_settled={key}"]:
+                        return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed))
+                elif fence_pending:
+                    reason = offload.start_fence_reason(identity, observed.output)
+                    if reason is not None:
+                        return ClaimReleaseRefused(reason)
                 if not isinstance(observed.result, offload.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
-                if fence_pending and ("dispatch_start_settled=" + offload.pending_start_key(identity)
-                                      not in observed.output.splitlines()):
-                    return ClaimReleaseRefused("the remote start fence remains unconfirmed")
             with nullcontext() if provider_lock_held else locked(paths.lock):
                 if isinstance(release_deadline, offload.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
                     return ClaimReleaseRefused("the claim release deadline expired")
@@ -2688,6 +2756,10 @@ def release_exact_claims(
                 current = read_run(path)
                 if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
                     return ClaimReleaseRefused("the exact claim changed during cleanup")
+                if watched_claim is not None and not same_cleanup_claim(current, watched_claim.record):
+                    return ClaimReleaseRefused("the exact claim changed during cleanup")
+                if claim_state.has_saved_lost_mac_fence(paths, path, current):
+                    return ClaimReleaseRefused("the lost claim is pending retirement")
                 try:
                     retired.update(claim_state.retire_replaced_reservation(paths, path, current))
                 except claim_state.ReservationRetirementError as error:
@@ -2702,7 +2774,12 @@ def release_exact_claims(
         block_present = not isinstance(read_block(paths.block), NoMacBlock)
     if block_present:
         start_watcher(paths)
-    return ClaimsReleased(len(owned), tuple(transfers))
+    return ClaimsReleased(len(owned), tuple(transfers), fence_missing=fence_missing)
+
+
+def print_claim_release(released: ClaimsReleased) -> None:
+    if released.transfers:
+        print("copy_bytes=" + json.dumps(list(released.transfers)))
 
 
 def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held: bool = False,
@@ -2720,8 +2797,7 @@ def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held
     if isinstance(released, ClaimReleaseRefused):
         print(f"cannot release: {released.reason}", file=sys.stderr)
         return 12
-    if released.transfers:
-        print("copy_bytes=" + json.dumps(list(released.transfers)))
+    print_claim_release(released)
     return 0
 
 
@@ -2737,15 +2813,15 @@ def free_now(
 ) -> FreeNowAnswer:
     """Whether a claim for repo_root's repository made now could start a Mac run.
 
-    Read local records without taking the claim lock or contacting the Mac.
+    Read local records without taking the claim lock.
     Mirror runs can replace a test copy and take over a kept claim for cleanup.
-    Guest runs use numbered claim files and skip the mirror checks.
+    Guest runs skip the mirror checks.
     """
     from scripts.mac_test import eligibility
     from scripts.buildlog import repository
 
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
-    capacity_settings = configuration
+    target_settings = configuration
     if paths.target == eligibility.MAC_LINUX_TARGET:
         if not eligibility.mac_linux_enabled(conf.read("build_targets")):
             return "off"
@@ -2753,10 +2829,10 @@ def free_now(
                                                    eligibility.ActiveBackoff):
             return "backoff"
     elif not guest:
-        if isinstance(capacity_settings, conf.UseConfiguredValue):
+        if isinstance(target_settings, conf.UseConfiguredValue):
             path = eligibility.config_path() if isinstance(settings, eligibility.DefaultMacSettings) else settings
-            capacity_settings = conf.read(path)
-        if not capacity_settings.value("offload", conf.on_off):
+            target_settings = conf.read(path)
+        if not target_settings.value("offload", conf.on_off):
             return "off"
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
@@ -2778,39 +2854,28 @@ def free_now(
         if not isinstance(block, NoMacBlock):
             return "blocked"
         claims = read_claims(paths)
+        fences = claim_state.read_lost_mac_fences(paths)
     except (OSError, StateReadError):
         return "state"
+    if any(claim_blocks_scope(paths, fence, scope) for fence in fences):
+        if recover_mac_backoff:
+            start_claim_watcher(paths)
+        return "busy"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
                        else scope.name if isinstance(scope, RepositoryScope) else None)
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
         return "busy"
-    scopes: tuple[ClaimScope, ...] = (scope,)
-    if not guest and not target_config.uses_legacy_mac_layout(paths.platform) and isinstance(scope, RepositoryScope):
-        try:
-            scopes = tuple(RepositoryScope(scope.name, scope.key, slot)
-                           for slot in range(1, slot_capacity(paths, scope, configuration=capacity_settings) + 1))
-        except (OSError, ConfigError) as error:
-            if isinstance(error, conf.Unusable) and isinstance(configuration, conf.ConfigRead):
-                raise
-            return "state"
     if paths.platform == "macos" and isinstance(scope, RepositoryScope):
-        try:
-            capacity = slot_capacity(paths, scope)
-        except (OSError, ConfigError):
-            return "state"
         active = tuple(claim for claim in claims if run_is_live(claim.record)
                        and (guest or not ((cleanup_claim_matches(paths, claim, scope)
                                           and recoverable_kept_claim(claim.record))
                                          or (not copy and claim_scope_matches(paths, claim, scope)
                                              and copy_gives_way(claim.record)))))
-        held = isinstance(mac_claim_slot(paths, scope, active, capacity, kind=mac_kind,
-                                        mirror_name=repository_name or ""), MacClaimSlotsBusy)
+        held = bool(mac_claim_holders(scope, active, kind=mac_kind, mirror_name=repository_name or ""))
     elif paths.platform == "linux":
-        held = all(any(
-            scopes_overlap(claim.scope, candidate) and run_holds_work(claim.record)
-            and (copy or not copy_gives_way(claim.record)) for claim in claims
-        ) for candidate in scopes)
+        held = any(scopes_overlap(claim.scope, scope) and run_holds_work(claim.record)
+                   and (copy or not copy_gives_way(claim.record)) for claim in claims)
     else:
         held = any(run_is_live(claim.record)
                    and not (cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record))
@@ -3187,7 +3252,6 @@ def parser() -> argparse.ArgumentParser:
     _ = claim.add_argument("--remote", type=remote_host_argument, default=NO_REMOTE_JOB)
     _ = claim.add_argument("--copy", action="store_true")
 
-    _ = claim.add_argument("--leased-slot", dest="leased_slots", type=int, action="append", default=[])
     _ = claim.add_argument("--mac-repository", default="")
     _ = claim.add_argument("--from-pid", type=int, default=0)
     _ = claim.add_argument("--retire-wait", default="", metavar="REPLACEMENT_EPISODE", help=argparse.SUPPRESS)

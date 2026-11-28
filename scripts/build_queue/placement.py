@@ -1,7 +1,8 @@
 """Placement decisions keep submitting owners separate from remote executions."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from typing import Literal
 
@@ -116,7 +117,26 @@ class AttemptOutcomeUnavailable:
     reason: str
 
 
-TerminalAttemptOutcome = AttemptCompleted | PrelaunchRefused | AttemptDeclined | execution_identity.HanaCommandAdmissionRefused | AttemptCancelled
+class MacOutage(Enum):
+    """The outage evidence identifies the missing Mac or guest result."""
+
+    MAC_STATUS_MISSING = auto()
+    GUEST_END_UNPROVEN = auto()
+
+
+@dataclass(frozen=True)
+class AttemptLost:
+    """The attempt has no verdict after the Mac outage wait."""
+
+    evidence: MacOutage
+    outage_since: float
+
+
+MAC_OUTAGE_WAIT = "the Mac must answer before the run can start"
+
+
+TerminalAttemptOutcome = (AttemptCompleted | PrelaunchRefused | AttemptDeclined
+                          | execution_identity.HanaCommandAdmissionRefused | AttemptCancelled | AttemptLost)
 AttemptOutcome = AttemptRunning | TerminalAttemptOutcome | AttemptOutcomeUnavailable
 
 
@@ -149,6 +169,7 @@ class UnknownAssignedSettingsGeneration:
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
 # The claim failure reason when the assigned Mac Linux guest took no run.
 MAC_LINUX_NO_ANSWER = "mac_linux_no_answer"
+MAC_LINUX_START_UNCONFIRMED = "mac_linux_start_unconfirmed"
 
 
 @dataclass(frozen=True)
@@ -163,6 +184,33 @@ class DispatchPathPending:
 
 
 DispatchPathState = DispatchPathSettled | DispatchPathPending
+
+
+@dataclass(frozen=True)
+class Available:
+    """The scaler can take a gate in this pass."""
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    """The scaler cannot take a gate in this pass."""
+    reason: str
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The scaler no longer holds the attempt."""
+
+
+@dataclass(frozen=True)
+class Pending:
+    """The scaler still holds the attempt."""
+    reason: str
+
+
+def scaler_attempt_number(attempt: str) -> int:
+    """Convert the queue's hexadecimal attempt ID to the scaler's integer ID."""
+    return int(attempt, 16)
 
 
 @dataclass(frozen=True)
@@ -470,6 +518,7 @@ class FreshHostEvidence:
     executions: tuple[tuple[ProviderClaimReference, execution_identity.ExecutionEvidence], ...] = ()
     holder: ResourceHolder = ResourceHolderUnknown()
     provider_diagnostic: BusyProviderDiagnostic | NoProviderDiagnostic = NO_PROVIDER_DIAGNOSTIC
+    probe_answered: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -526,8 +575,7 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
         return DoNotRetry(reason)
     if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
         return DoNotRetry(reason)
-    # A Mac Linux guest that took no run waits like a Mac decline, so the retry goes to another machine first.
-    remote_decline = destination.provider == "mac" or reason == MAC_LINUX_NO_ANSWER
+    remote_decline = destination.provider == "mac"
     delay = 180 if remote_decline and reason not in ("busy", "blocked", "disk") else 0
     return RetryAt(now + delay)
 

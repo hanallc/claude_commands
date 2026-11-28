@@ -17,8 +17,8 @@ from scripts.build_queue import placement
 from scripts.mac_test import eligibility, nextest_log, offload
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
-from scripts.mac_test.offload_test_support import HANA, OffloadCommandFixture
-from scripts.lib import test_hang_guard
+from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
+from scripts.lib import conf, test_hang_guard
 
 
 class OffloadForwardTests(OffloadCommandFixture):
@@ -76,6 +76,21 @@ class OffloadForwardTests(OffloadCommandFixture):
     def test_default_remote_command_is_byte_equal_and_fetch_alone_keeps_artifacts(self) -> None:
         request = offload.OffloadRequest(self.repository, "hana", "call-forward", offload.NO_RESULT_FILE, ("--workspace",), owner="verify", holder_session="fixture-session")
         config = eligibility.read_config(self.config_path)
+        expected_trim_program = """\
+import sys
+from scripts.lib import conf
+from scripts.lib.display_text import display_field
+from scripts.lint import sweep
+
+config = conf.read("lint")
+try:
+    recent_minutes = config.number(sweep.RECENT_KEY)
+except conf.Unusable as error:
+    reason = str(error).removeprefix(f"{config.source}: ")
+    sys.exit(display_field(f"cannot read Mac trim settings: {reason} ({config.source})"))
+sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
+                               mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
+"""
         expected = (
             'cd .local/state/mac-test/test-mirror/hana && { find "$HOME"/.local/state/mac-test/test-mirror/hana/target -maxdepth 5 -type d '
             + r"\( -name deps -o -name build -o -name .fingerprint -o -name examples \) -prune -o "
@@ -86,40 +101,40 @@ class OffloadForwardTests(OffloadCommandFixture):
             + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward BUILDLOG_SYNC=1 "
             + 'LINT_SKIP_SWEEP=1 LINT_SWEEP_BUDGET_GIB=64 MACOSX_DEPLOYMENT_TARGET=14.0 '
             + 'run_nextest_logged ~/.claude/scripts/lint/lint nextest --workspace || echo mac_nextest_setup=failed; '
-            + '{ if cd "$HOME"/.local/state/mac-test/test-mirror/hana; then trim_started=$(date +%s); '
-            + 'if LINT_SWEEP_BUDGET_GIB=64 "$HOME/.claude/scripts/lib/py" -B -c '
-            + shlex.quote('import sys; from scripts.lint import sweep; from scripts.lib import conf; '
-                          + 'config = conf.read("lint"); '
-                          + 'sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, '
-                          + 'config.number(sweep.RECENT_KEY)))')
-            + ' "$HOME"/.local/state/mac-test/test-mirror/hana/target >/dev/null 2>&1; then '
+            + """{ if cd "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'; then trim_started=$(date +%s); """
+            + 'trim_report=$( { if PYTHONUNBUFFERED=1 LINT_SWEEP_BUDGET_GIB=64 "$HOME/.claude/scripts/lib/py" -B -c '
+            + shlex.quote(f"exec({expected_trim_program!r})")
+            + """ "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'/'target'; then """
             + 'trim_status=0; else trim_status=$?; fi; '
+            + """printf '\\n%s\\n' "$trim_status"; } 2>&1 | LC_ALL=C awk '"""
+            + r'{ sub(/\r$/, "") } /[^[:space:]]/ { detail = last; last = $0 } '
+            + 'END { gsub(/[^ -~]+/, " ", detail); '
+            + 'if (length(detail) > 240) detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
+            + """printf "%s %s", last, detail }') """
+            + "|| trim_report='1 cannot read trim output'; "
+            + 'trim_status=${trim_report%% *}; trim_detail=${trim_report#* }; '
             + 'trim_elapsed=$(( $(date +%s) - trim_started )); '
-            + 'if trim_size=$(du -sk "$HOME"/.local/state/mac-test/test-mirror/hana/target 2>/dev/null); then '
+            + """if trim_size=$(du -sk "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'/'target' 2>/dev/null); then """
             + 'trim_size=${trim_size%%[[:space:]]*}; '
             + 'over_budget=$(awk -v size="$trim_size" -v budget=64 '
             + "'BEGIN { print (size > budget * 1048576) ? \"yes\" : \"no\" }'); "
-            + 'else over_budget=unknown; fi; '
-            + "printf 'mac_trim=status=%s elapsed_seconds=%s over_budget=%s\\n' "
-            + '"$trim_status" "$trim_elapsed" "$over_budget"; '
-            + 'if free_gib=$(df -g "$HOME"); then '
-            + "free_gib=$(printf '%s\\n' \"$free_gib\" | awk 'NR == 2 {print $4}'); "
-            + 'else free_gib=; fi; if awk -v free="$free_gib" -v floor=60 '
-            + "'BEGIN { exit !(free ~ /^[0-9]+([.][0-9]+)?$/ && (free + 0) < (floor + 0)) }'; then "
-            + 'if size_kib=$(du -sk "$HOME"/.local/state/mac-test/test-mirror/hana/target 2>/dev/null); then '
-            + "size_kib=${size_kib%%[[:space:]]*}; else size_kib=-; fi; "
-            + 'if rm -rf -- "$HOME"/.local/state/mac-test/test-mirror/hana/target; then '
-            + "printf 'mac_cleanup=0 %s %s\\n' \"$size_kib\" \"$free_gib\"; "
-            + 'else echo mac_cleanup=$?; fi; else echo mac_cleanup=kept; fi; '
+            + 'else trim_size=unknown; over_budget=unknown; fi; '
+            + 'if [ "$over_budget" = yes ] && [ "$trim_status" -eq 0 ]; then trim_status=1; '
+            + 'trim_detail="${trim_detail:-output above budget after trim}"; fi; '
+            + "printf 'mac_trim=status=%s elapsed_seconds=%s over_budget=%s size_kib=%s budget_gib=%s detail=%s\\n' "
+            + '"$trim_status" "$trim_elapsed" "$over_budget" "$trim_size" 64 "$trim_detail"; '
+            + 'if [ "$trim_status" -eq 0 ]; then echo mac_cleanup=kept; '
+            + 'else echo mac_cleanup="$trim_status"; fi; '
             + 'else echo mac_cleanup=$?; fi; } 2>/dev/null'
         )
-        self.assertEqual(offload.remote_test_command(config, request, HANA), expected)
+        command = offload.remote_test_command(config, request, HANA)
+        self.assertEqual(command, expected)
         fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA)
         self.assertTrue(fetch.startswith("cd .local/state/mac-test/test-mirror/hana && { find "))
         self.assertIn(" || :; } && rm -rf -- target/shots && run_nextest_logged() ", fetch)
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
         self.assertNotIn("df -g", fetch)
-        self.assertNotIn("rm -rf -- target/shots", expected)
+        self.assertNotIn("rm -rf -- target/shots", command)
 
     def test_nextest_setup_failure_declines_without_fetching(self) -> None:
         self.configure_fetch(run_status_line="mac_nextest_setup=failed")
@@ -195,16 +210,11 @@ class OffloadForwardTests(OffloadCommandFixture):
         self.assertIn("SHOT_OUTPUT=", shlex.split(self.events_for("ssh")[-1]["args"][-1]))
 
     def test_fetch_publishes_files_before_releasing_claim(self) -> None:
-        self.configure_fetch(fetch_contents="PNG bytes\n", fetch_answer="fetch_kib=12\nrc=0")
+        self.configure_fetch(fetch_contents="PNG bytes\n", fetch_answer="fetch_kib=12\nrc=0",
+                             run_cleanup_line="mac_cleanup=kept")
         stub = self.bin_directory / "command-stub"
         _ = stub.write_text(stub.read_text().replace('exit "${pull_status:-0}"',
-            'printf "Total bytes sent: 72\\nTotal bytes received: 128\\n"; exit "${pull_status:-0}"').replace(
-                'if [[ $remote == *fetch_kib=* ]]; then',
-                'if [[ $remote == *sweep.sweep_workspace* ]]; then\n'
-                + '    printf "mac_exit=0\\nmac_cleanup=kept\\n"\n'
-                + '    exit 0\n'
-                + 'fi\n'
-                + 'if [[ $remote == *fetch_kib=* ]]; then'))
+            'printf "Total bytes sent: 72\\nTotal bytes received: 128\\n"; exit "${pull_status:-0}"'))
         answer = self.command(
             "--workspace", runner_options=("--fetch", "target/shots/", "--target", "mac"), call_id="call-forward",
             subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
@@ -220,10 +230,19 @@ class OffloadForwardTests(OffloadCommandFixture):
         self.assertTrue(all(event["claimed"] for event in events))
         self.assertFalse(self.claim_file.exists())
         self.assertIn("du -sk target/shots", events[-3]["args"][-1])
-        self.assertIn("sweep.sweep_workspace", events[-1]["args"][-1])
+        self.assertIn("run_after_mac_floor_group", events[-3]["args"][-1])
+        raw = cast(CommandEvent, json.loads((self.stub_directory / "events.jsonl").read_text().splitlines()[-1]))
+        cleanup = raw["args"][-1]
+        self.assertIn("run_after_mac_floor_group", cleanup)
+        self.assertTrue(cleanup.endswith("\n) 2>&1"))
+        program = events[-1]["args"][-1]
+        self.assertIn("""cd "$HOME"/'.local'/'state'/'mac-test'/'test-mirror'/'hana'""", program)
+        self.assertIn("sweep.sweep_workspace", program)
+        self.assertRegex(program, r"^printf '%s\\n' 'dispatch_mac_verdict=[0-9a-f]{64} mac_exit=0' mac_exit=0; ")
         pull = events[-2]["args"]
         self.assertEqual(pull[:6], ["-rlp", "--stats", "--compress", "--safe-links", "-e", shlex.join(["ssh", *offload.ssh_options(eligibility.read_config(self.config_path).connection)])])
         self.assertEqual(pull[-2], "mac:.local/state/mac-test/test-mirror/hana/target/shots/")
+        self.assertTrue(any(arg.startswith("--rsync-path=") and "run_after_mac_floor_group" in arg for arg in pull))
         self.assertTrue(pull[-1].endswith("/fetched/call-forward.partial/target/shots/"))
         rows = [cast(dict[str, object], json.loads(line))
                 for path in (self.root / "buildlog").glob("*/*.jsonl")
@@ -284,6 +303,7 @@ class OffloadForwardTests(OffloadCommandFixture):
 
     def test_size_probe_uses_its_deadline_and_releases_the_claim(self) -> None:
         self.config["probe_timeout_s"] = "0.5"
+        self.config["floor_sweep_timeout_s"] = "0.2"
         self.sync_config()
         self.configure_fetch(hold_fetch_probe=True)
         answer = self.command(
@@ -347,22 +367,26 @@ class OffloadForwardTests(OffloadCommandFixture):
 
     def test_prune_removes_only_entries_older_than_fourteen_days(self) -> None:
         fetched = self.state_directory / "fetched"
-        old = time.time() - 15 * 24 * 60 * 60
-        for name in ("old-call", "old-call.partial", "recent-call"):
+        days = conf.read(self.config_path).number("fetch_retention_days")
+        now = 1_800_000_000.0
+        cutoff = now - days * 24 * 60 * 60
+        old = cutoff - 1
+        for name, modified in (("old-call", old), ("old-call.partial", old), ("cutoff-call", cutoff)):
             folder = fetched / name
             folder.mkdir(parents=True)
             _ = (folder / "keep").write_text(name)
-            if name.startswith("old-"):
-                os.utime(folder, (old, old))
+            os.utime(folder, (modified, modified))
         self.configure_fetch(fetch_answer="fetch=missing\nrc=0")
-        answer = self.command(
-            "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
-            subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
-        )
+        with mock.patch.object(offload, "time", mock.Mock(wraps=time, time=lambda: now)):
+            answer = self.command(
+                "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
+                separate_stderr=True, assigned_adapter=True,
+            )
         self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_fetch_wire("missing")
         self.assertFalse((fetched / "old-call").exists())
         self.assertFalse((fetched / "old-call.partial").exists())
-        self.assertEqual((fetched / "recent-call/keep").read_text(), "recent-call")
+        self.assertEqual((fetched / "cutoff-call/keep").read_text(), "cutoff-call")
 
     def test_signal_during_pull_removes_partial_and_checks_leftovers_before_release(self) -> None:
         self.configure_fetch(hold_pull=True)

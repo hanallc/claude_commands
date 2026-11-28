@@ -37,6 +37,7 @@ class ClaimReader(Protocol):
     def state_paths(self) -> ClaimState: ...
     def locked(self, path: Path) -> AbstractContextManager[None]: ...
     def read_claims(self, paths: ClaimState) -> Sequence[HeldMacClaim]: ...
+    def read_lost_mac_fences(self, paths: ClaimState) -> Sequence[HeldMacClaim]: ...
 
 
 MIRROR_MARK = ".mac-test-mirror"
@@ -44,6 +45,12 @@ MIRROR_RECORD = ".copy-record.json"
 MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
+MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
+
+
+def inherited_mirror_descriptors() -> tuple[int, ...]:
+    """Carry the mirror lease through a remote Python entry point."""
+    return tuple(int(value) for value in os.environ.get(MIRROR_LEASE_FDS, "").split(",") if value)
 
 
 def read_mirror_record(path: Path) -> dict[str, object]:
@@ -220,7 +227,7 @@ def serve() -> int:
             import_module("scripts.copies.copies").held_remote_mirrors)
         mirrors = [{"host": held.identity.host, "path": held.identity.path, "session": held.session}
                    for held in held_remote_mirrors()]
-        for claim in mac_test.read_claims(paths):
+        for claim in (*mac_test.read_claims(paths), *mac_test.read_lost_mac_fences(paths)):
             record = claim.record
             # A kept remote job can outlive its owner. Unreadable local liveness also keeps it.
             live = "remote_host" in record

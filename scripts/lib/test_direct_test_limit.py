@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -13,8 +14,9 @@ import unittest
 from typing import override
 from unittest import mock
 
-from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner, direct_test_fixture_environment,
-                                              run_gate_test_fixture, without_user_test_manager, write_stdlib_tool)
+from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_GATE_ANCESTRY, copy_test_runner,
+                                              direct_test_fixture_environment, run_gate_test_fixture,
+                                              without_user_test_manager, write_stdlib_tool)
 from scripts.lib.python_startup import sitecustomize as startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -22,11 +24,11 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 REPO = Path(__file__).resolve().parents[2]
 MODULE_RUN = REPO / "scripts/test_times/module_run.py"
 CASE_LIMIT = 2
-LIMIT_LINE = f"stopped at the {CASE_LIMIT}-second direct test limit; run longer tests with targeted_test.py --module"
+LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
+              "Run longer tests with copies.py run and gate.py --affected --module.")
 LIMIT_REQUEST = f"scope requested: {CASE_LIMIT}"
 FIXTURE_SCOPE = "claude-direct-test-" + "0" * 32 + ".scope"
 LIMIT_FIXTURE = STANDALONE_TEST_STARTUP + """
-startup = sys.modules["_devtools_python_startup"]
 startup._user_test_manager_available = lambda: True
 startup._adopt_direct_test_scope = lambda seconds: print(f"scope requested: {seconds}", flush=True)
 """
@@ -217,13 +219,19 @@ unittest.TextTestRunner().run(case)
         home = self.root / "installed-home"
         production = home / ".claude/scripts/production"
         production.mkdir(parents=True)
-        for name, expected in (("gate.py", True), ("merge_gate.py", True), ("targeted_test.py", True),
+        for name, expected in (("gate.py", True), ("merge_gate.py", False), ("targeted_test.py", False),
                                ("merge_checkpoint.py", True), ("other_tool.py", False)):
             entry = production / name
-            _ = entry.write_text("import sys\nsys.stdin.read()\n")
+            _ = entry.write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
             with self.subTest(entry=name):
-                process = subprocess.Popen([sys.executable, str(entry)], cwd=self.root, stdin=subprocess.PIPE)
+                process = subprocess.Popen([sys.executable, str(entry)], cwd=self.root,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 try:
+                    # Popen can return before Linux publishes the child's command line.
+                    assert process.stdout is not None
+                    readable, _, _ = select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)
+                    self.assertTrue(readable, "the gate fixture did not report readiness")
+                    self.assertEqual(process.stdout.readline(), b"ready\n")
                     with mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(home))):
                         recognized = startup._gate_command(str(process.pid))  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(recognized, expected)
@@ -289,8 +297,8 @@ class GateChild(unittest.TestCase):
         properties = f"t {CASE_LIMIT * 1_000_000}\ni {signal.SIGKILL.value}\n"
         write_stdlib_tool(self.root / "busctl", f"print({properties!r}, end='')\n")
         self.environment["PATH"] = os.pathsep.join((str(self.root), self.environment["PATH"]))
-        probe = STANDALONE_TEST_STARTUP + f"""
-sys.modules["_devtools_python_startup"]._cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
+        probe = WITHOUT_GATE_ANCESTRY + f"""
+startup._cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
 """ + NESTED_TEST_PROBE
         result = self.invoke(sys.executable, "-c", NESTED_FIXTURE + f"""
 run_nested(Path({str(self.root)!r}), {shim!r}, {probe!r}, {TEST_HANG_GUARD_SECS!r}, "direct")

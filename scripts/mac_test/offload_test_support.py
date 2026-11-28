@@ -33,6 +33,7 @@ from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
 from scripts.lib import test_hang_guard
 from scripts.lib.process_group import send_process_group
+from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
@@ -76,7 +77,7 @@ def assigned_adapter_main() -> int:
 
 
 class RemoteLine(TypedDict):
-    stream: Literal["stdout", "stderr"]
+    stream: Literal["stdout", "stderr", "ssh_stderr"]
     text: str
 
 
@@ -121,6 +122,8 @@ def mirror_use_payload(case: unittest.TestCase, argv: Sequence[str]) -> list[str
     elif "\n)\nprobe_status=$?\n" in remote:
         case.assertTrue(remote.startswith("(\n"))
         remote = remote.removeprefix("(\n").split("\n)\nprobe_status=$?\n", 1)[0]
+    elif remote.startswith("(\n") and remote.endswith("\n) 2>&1"):
+        remote = remote.removeprefix("(\n").removesuffix("\n) 2>&1")
     words = shlex.split(remote)
     if "mirror-use" not in words:
         return [*argv[:-1], remote]
@@ -139,6 +142,12 @@ def split_mac_run_command(remote: str) -> tuple[list[str], str]:
         invocation, separator, cleanup = remote.rpartition(status)
         if separator:
             return shlex.split(invocation), cleanup
+    reporter = ' "$HOME/.claude/scripts/lib/py" -B -c ' + shlex.quote(offload.MAC_VERDICT_REPORTER) + " "
+    invocation, separator, report_and_cleanup = remote.rpartition(reporter)
+    if separator:
+        _, boundary, cleanup = report_and_cleanup.partition(";")
+        if boundary:
+            return shlex.split(invocation.removesuffix(" ||").removesuffix(";")), boundary + cleanup
     raise AssertionError(f"Missing Mac status command in {remote!r}")
 
 
@@ -221,10 +230,6 @@ def main() -> int:
             record = {"remote_host": record["remote_host"], **saved.record, "pid": owner_pid, "proc_start": proc_start}
         elif "--mac-repository" in arguments:
             repository = claim_state.mac_repository_record(json.loads(arguments[arguments.index("--mac-repository") + 1]))
-            if "--leased-slot" in arguments:
-                slot = int(arguments[arguments.index("--leased-slot") + 1])
-                repository = repository.for_slot(slot)
-                record["slot"] = slot
             path = paths.claims / repository.claim_file
             record.update(repo_name=repository.mirror_name, repo_key=repository.key, mac_repository=repository.record())
         if "--copy" in arguments:
@@ -409,6 +414,7 @@ class OffloadCommandFixture(unittest.TestCase):
             **os.environ, **interpreter_cache_environment(self.root / "cache"),
             **config_environment(self.root),
             **copies_environment(self.root),
+            **fixture_zsh_environment(),
             "HOME": str(self.root / "home"),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "MAC_TEST_STATE_DIR": str(self.state_directory),
@@ -461,7 +467,7 @@ class OffloadCommandFixture(unittest.TestCase):
         host = values.get("host", self.config["host"])
         provider: Literal["mac", "ssh"] = "mac" if target == "mac" else "ssh"
         scope = (claim_state.target_claim_scope(claim_state.StatePaths(self.state_directory), str(repository))
-                 if provider == "mac" else claim_state.RepositoryScope(repository.name, "", 1))
+                 if provider == "mac" else claim_state.RepositoryScope(repository.name))
         destination = placement.PlacementDestination(provider, target, host, scope, 1 if provider == "ssh" else 0)
         local = admission.request(owner=owner, episode=uuid.uuid4().hex, step=verb)
         source_path = source.root if isinstance(source, offload.StagedDocSnapshot) else repository
@@ -607,8 +613,12 @@ def capture(self, arguments, *args, **kwargs):
         clock[0] = 102.0
     return answer
 
-def stream(self, arguments, *args, **kwargs):
-    answer = real_stream(self, arguments, *args, **kwargs)
+def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+    # The launcher hang guard bounds this wait for the fixture SSH stream to close.
+    # The leftover check still uses its configured deadline.
+    if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
+        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+    answer = real_stream(self, arguments, cleanup_limit)
     clock[0] = 103.0
     return answer
 
@@ -962,7 +972,7 @@ raise SystemExit(offload.main())
         """Register the trusted Linux target box and return its runner options."""
         settings = self.root / "box.conf"
         _ = write_config_fixture(settings, "".join(f"{name}={value}\n" for name, value in {
-            **self.config, "slots": "1", "slots.hana": "1", "kinds": "test,check,lint,doc,build",
+            **self.config, "kinds": "test,check,lint,doc,build",
             "parity.rustc": "fixture", "parity.nextest": "fixture", "parity.mend": "fixture",
             "parity.scripts_commit": "fixture"}.items()), template="mac_test")
         registry = self.root / "build_targets.conf"

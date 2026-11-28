@@ -1,4 +1,4 @@
-"""Merge gate suites contracts."""
+"""Test the gate suite runner."""
 
 from __future__ import annotations
 
@@ -16,26 +16,35 @@ import select
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
-from typing import cast, final
+from typing import cast, final, override
 from collections.abc import Generator
 from unittest import mock
-from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records
+from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
-from scripts.direct.local_release_wait import LocalReleaseEvents
+from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import affected_modules, checkpoint_gate, gate, targeted_test
+from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.copies import copies
 from scripts.lib import git_index, process_group
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
+from scripts.production.test_gate_default_placement import placed
 
 
 @final
 class MergeGateSuitesTests(GateSuitesFixture):
+    @override
+    def setUp(self) -> None:
+        environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
+        super().setUp()
+
     @gate_suites("hooks")
     def test_finished_local_job_wins_when_polling_crosses_the_deadline(self) -> None:
         # The queue admission wait comes before the time limit starts.
@@ -84,6 +93,51 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.assertEqual(run.time_limit_report, "")
                 self.assertLess(run.seconds, 20)
 
+    @gate_suites("hooks")
+    def test_final_rerun_cannot_pass_after_the_gate_deadline(self) -> None:
+        now = 0.0
+        attempts = 0
+
+        def start(*arguments: object) -> gate.RunningGateJob:
+            nonlocal now, attempts
+            attempts += 1
+            if attempts == 2:
+                now = 9.98
+            suite, path, log = cast(str, arguments[0]), cast(Path, arguments[1]), cast(Path, arguments[5])
+            process = cast(subprocess.Popen[str], cast(object, SimpleNamespace(pid=987654321, returncode=None)))
+            self.write(log, "fixture attempt output\n")
+            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+
+        def reap(pid: int, _options: int) -> tuple[int, int, resource.struct_rusage]:
+            ready = attempts == 1 or now >= 10.01
+            status = 1 << 8 if attempts == 1 else 0
+            return pid if ready else 0, status, resource.getrusage(resource.RUSAGE_SELF)
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep", side_effect=advance),
+              mock.patch.object(gate, "start_gate_job", side_effect=start),
+              mock.patch.object(os, "wait4", side_effect=reap),
+              mock.patch.object(process_group, "send_process_group"),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(rerun_failed_modules=True),
+                                  time_limit=gate_record.GateTimeLimit(10))
+
+        self.assertEqual(attempts, 2)
+        self.assertFalse(run.passed, output.getvalue())
+        self.assertIn("limit 10 s; elapsed 10.030 s; running modules: hooks/test_first.py", run.time_limit_report)
+        self.assertEqual(len(run.executions), 2)
+        first, rerun = run.executions
+        self.assertEqual(first.returncode, 1)
+        self.assertNotEqual(rerun.returncode, 0)
+        self.assertTrue(rerun.killed_for.startswith("time limit:"))
+        self.assertEqual(run.jobs, (rerun,))
+        self.assertNotIn("passed on rerun alone", output.getvalue())
+
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
         from scripts.production import staff
@@ -113,7 +167,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}", report)])
         self.assertEqual(len(received), 2)
 
-    def test_cpu_slot_wait_returns_to_the_runner_at_its_deadline(self) -> None:
+    def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
         self.addCleanup(os.close, writer)
@@ -167,25 +221,27 @@ class MergeGateSuitesTests(GateSuitesFixture):
             "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
 
     @gate_suites("hooks", "message")
-    def test_targeted_selection_precedes_the_route_and_survives_fallback(self) -> None:
+    def test_targeted_selection_precedes_the_assigned_aws_route(self) -> None:
         from scripts.aws_target import cloud_gate
 
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "scan_roots=\n")
         subject, base = self.prepare_affected_subject()
-        first = self.run_gate("--tests-only")
+        with mock.patch.object(gate, "current_gate_placement", return_value=placed("natedev")):
+            first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         rows = (
             ("unchanged", False, 0),
             ("document", False, 0),
             ("subject", False, 0),
-            ("subject", True, 0),
+            ("subject", True, 1),
             ("committed-subject", False, 1),
             ("fallback-edit", True, 1),
             ("fallback-commit", True, 1),
             ("fallback-full", True, 1),
         )
-        for change, fallback, status in rows:
-            with self.subTest(change=change, fallback=fallback):
+        aws = placed("claude-aws")
+        for change, decline, status in rows:
+            with self.subTest(change=change, decline=decline):
                 _ = self.git(self.checkout, "reset", "--hard", base)
                 (self.checkout / "scripts/hooks/test_second.py").unlink(missing_ok=True)
                 if change in ("subject", "committed-subject") or change.startswith("fallback-"):
@@ -204,7 +260,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
-                          gate_job: StepJob | GateJobNotRecorded) -> gate.GateRun | str:
+                          gate_job: StepJob | GateJobNotRecorded,
+                          assignment: placement.PlacementAssignment) -> gate.GateRun | str:
+                    self.assertEqual(assignment, aws.assignment)
                     self.assertEqual(gate_job, StepJob("test-affected"))
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)
@@ -218,20 +276,24 @@ class MergeGateSuitesTests(GateSuitesFixture):
                                    + '    def test_new_failure(self):\n        self.fail("new failing module")\n')
                         if change in ("fallback-commit", "fallback-full"):
                             _ = self.commit(self.checkout, "Add a failing test during the route")
-                    if fallback:
+                    if decline:
                         return "fixture cloud unavailable"
                     return gate.GateRun((gate.GateJobResult(
                         "hooks", "test_first.py", int(change == "committed-subject"), 1, ""),), 1, 0)
 
                 arguments = ["--repo", str(self.checkout)]
-                with (mock.patch.dict(os.environ, self.environment),
+                with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
+                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                      mock.patch.object(gate, "current_gate_placement", return_value=aws),
                       mock.patch.object(cloud_gate, "route", side_effect=route),
-                      mock.patch.object(gate, "select_affected", wraps=affected_modules.select_affected) as select,
+                      mock.patch.object(gate, "select_affected", wraps=affected_modules.select_affected) as select_affected,
+                      mock.patch.object(gate, "run_suites") as local,
                       contextlib.redirect_stdout(io.StringIO()) as output,
                       contextlib.redirect_stderr(io.StringIO()) as errors):
                     result = gate.main(["--affected", *arguments])
                 self.assertEqual(result, status, output.getvalue() + errors.getvalue())
-                self.assertEqual(select.call_count, 2 if fallback else 1)
+                select_affected.assert_called_once()
+                local.assert_not_called()
                 if change in ("subject", "committed-subject") or change.startswith("fallback-"):
                     selected, = routed
                     self.assertIsInstance(selected, gate.TreeSelection)
@@ -239,25 +301,19 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     self.assertEqual(selected.tree, expected_tree)
                     if change == "fallback-full":
                         self.assertCountEqual(selected.paths, ("scripts/hooks/test_first.py", "scripts/message/test_first.py"))
-                        self.assertEqual(output.getvalue().splitlines().count("full suite: no certified base"), 2)
+                        self.assertEqual(output.getvalue().splitlines().count("full suite: no certified base"), 1)
                     else:
                         self.assertEqual(selected.paths, ("scripts/hooks/test_first.py",))
-                        self.assertIn("affected: 1 of 2 modules", output.getvalue())
+                        self.assertRegex(output.getvalue(), r"affected: 1 of 2 modules[^\n]+\(cache \d+ hits, \d+ misses;")
                 else:
                     self.assertEqual(routed, [])
-                    self.assertIn("affected: 0 of 2 modules", output.getvalue())
+                    self.assertRegex(output.getvalue(), r"affected: 0 of 2 modules[^\n]+\(cache \d+ hits, \d+ misses;")
                     self.assertIn("(none)", output.getvalue())
-                starts = [(row["suite"], row["module"]) for row in self.module_events() if row["event"] == "start"]
-                if change.startswith("fallback-"):
-                    expected = {("hooks", "test_first.py"), ("hooks", "test_second.py")}
-                    if change == "fallback-full":
-                        expected.add(("message", "test_first.py"))
-                    self.assertEqual(set(starts), expected)
-                    self.assertIn("new failing module", output.getvalue())
+                self.assertEqual(self.module_events(), [])
+                if decline:
+                    self.assertIn("AWS gate failed: fixture cloud unavailable", errors.getvalue())
                     self.assertFalse(any(record["tree"] == cloud_gate.working_tree(self.checkout)[0]
                                          for record in self.pass_records()))
-                else:
-                    self.assertEqual(starts, [("hooks", "test_first.py")] if fallback else [])
                 self.assertFalse(any(call["tool"] == "basedpyright" for call in self.calls()))
                 if change == "committed-subject":
                     tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
@@ -276,32 +332,35 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return local_result
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate, "route") as route,
               mock.patch.object(gate, "run_suites", return_value=local_result) as run_local,
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertIs(gate.run_gate_suites(self.checkout), local_result)
+            self.assertIs(gate.run_gate_suites(self.checkout, target="natedev"), local_result)
             run_local.side_effect = run_changed_checkout
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target="natedev")
+            route.assert_not_called()
 
         _ = self.git(self.checkout, "restore", "subject.txt")
         remote = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
+        aws = gate.placement_target(placed("claude-aws"))
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value=remote),
+              mock.patch.object(cloud_gate, "route", return_value=remote) as route,
               mock.patch.object(gate, "run_suites", side_effect=run_changed_checkout) as run_types):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout, ("scripts",))
+                _ = gate.run_gate_suites(self.checkout, ("scripts",), target=aws)
             run_types.assert_called_once_with(
                 self.checkout, ("scripts",), gate.DEFAULT_MODULE_TIME_LIMIT_S,
                 source="tests-only", full=False, mode=gate.SuiteMode.GATE, selected=gate.SelectedModules(()))
+            route.assert_called_once()
 
         _ = self.git(self.checkout, "restore", "subject.txt")
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(cloud_gate, "route", return_value=remote) as route):
-            self.assertIs(gate.run_gate_suites(self.checkout), remote)
+            self.assertIs(gate.run_gate_suites(self.checkout, target=aws), remote)
             route.side_effect = run_changed_checkout
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=aws)
 
         _ = self.git(self.checkout, "restore", "subject.txt")
         working_tree = cloud_gate.working_tree(self.checkout)
@@ -310,7 +369,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(cloud_gate, "working_tree", side_effect=[
                   working_tree, affected_modules.GraphError("fixture final tree error")])):
             with self.assertRaisesRegex(GateRefused, "^fixture final tree error$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=aws)
 
     @gate_suites("hooks")
     def test_targeted_returns_refuse_a_changed_checkout(self) -> None:
@@ -320,12 +379,12 @@ class MergeGateSuitesTests(GateSuitesFixture):
         selection = affected_modules.AffectedSelection(
             affected_modules.CertifiedBase(self.git(self.checkout, "rev-parse", "HEAD"), "2026-01-15T00:00:00+00:00"),
             (), ())
+        aws = gate.placement_target(placed("claude-aws"))
         for reuse, types in ((True, ()), (False, ()), (False, ("scripts",))):
             for changed in (False, True):
                 with (self.subTest(reuse=reuse, types=types, changed=changed),
                       mock.patch.dict(os.environ, self.environment),
                       mock.patch.object(cloud_gate, "route") as route,
-                      mock.patch.object(gate.PassedTreeLedger, "reuse", return_value=reuse),
                       contextlib.redirect_stdout(io.StringIO())):
                     _ = self.git(self.checkout, "restore", "subject.txt")
 
@@ -341,17 +400,25 @@ class MergeGateSuitesTests(GateSuitesFixture):
                                                    kind=gate.GateJobKind.TYPE_CHECK),) if types else ()
                         return gate.GateRun(jobs, 1, 0, tests_reused=reuse)
 
+                    def reuse_pass(*_args: object, **_kwargs: object) -> bool:
+                        if changed and reuse:
+                            self.write(subject, "changed during pass reuse\n")
+                        return reuse
+
                     before = self.pass_records()
                     with (mock.patch.object(gate, "select_affected", side_effect=select),
+                          mock.patch.object(gate.PassedTreeLedger, "reuse", side_effect=reuse_pass),
                           mock.patch.object(gate, "run_suites", side_effect=local) as run_local):
                         if changed:
                             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                                _ = gate.run_gate_suites(self.checkout, types, mode=gate.SuiteMode.TARGETED)
+                                _ = gate.run_gate_suites(self.checkout, types, mode=gate.SuiteMode.TARGETED,
+                                                         target=aws)
                             self.assertEqual(self.pass_records(), before)
                         else:
-                            self.assertTrue(gate.run_gate_suites(self.checkout, types, mode=gate.SuiteMode.TARGETED).passed)
+                            self.assertTrue(gate.run_gate_suites(self.checkout, types, mode=gate.SuiteMode.TARGETED,
+                                                                 target=aws).passed)
                     route.assert_not_called()
-                    self.assertEqual(run_local.call_count, int(reuse or bool(types)))
+                    self.assertEqual(run_local.call_count, int(bool(types)))
 
     @gate_suites("hooks")
     def test_refused_empty_selection_does_not_record_a_pass(self) -> None:
@@ -360,6 +427,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         head = self.git(self.checkout, "rev-parse", "HEAD")
         selection = affected_modules.AffectedSelection(
             affected_modules.CertifiedBase(head, "2026-01-15T00:00:00+00:00"), (), ())
+        aws = gate.placement_target(placed("claude-aws"))
 
         def change_during_selection(*_args: object, **_kwargs: object) -> affected_modules.AffectedSelection:
             self.write(self.checkout / "subject.txt", "changed during empty selection\n")
@@ -369,14 +437,15 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(cloud_gate, "route") as route,
               mock.patch.object(gate, "select_affected", return_value=selection) as select,
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED,
+                                                 target=aws).passed)
             accepted, = self.gate_run_records()
             self.assertEqual((accepted["selection"], accepted["status"]), ("affected", 0))
             before = self.pass_records()
 
             select.side_effect = change_during_selection
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED)
+                _ = gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED, target=aws)
             route.assert_not_called()
 
         self.assertEqual(self.gate_run_records(), [accepted])
@@ -407,7 +476,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate.PassedTreeLedger, "append_pass", autospec=True,
                                 side_effect=move_head_after_validation),
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED,
+                                                 target=gate.NO_GATE_ASSIGNMENT).passed)
             route.assert_not_called()
 
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), second)
@@ -431,7 +501,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate.BuildHoldWait, "wait_until_free", side_effect=change_tree_during_hold),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
 
         self.assertEqual(self.pass_records(), [])
         starts = [row["module"] for row in self.module_events() if row["event"] == "start"]
@@ -456,7 +526,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate, "finish_gate_job", side_effect=add_module_after_job),
               contextlib.redirect_stdout(io.StringIO())):
             original_tree = cloud_gate.working_tree(self.checkout)
-            run = gate.run_gate_suites(self.checkout)
+            run = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(cloud_gate.working_tree(self.checkout), original_tree)
 
         self.assertTrue(added.is_file())
@@ -484,7 +554,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               contextlib.redirect_stdout(io.StringIO())):
             with (mock.patch.object(cloud_gate, "working_tree", side_effect=change_before_final_check),
                   self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$")):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(self.pass_records(), [])
             self.assertEqual(marker.read_text(), notice)
             _ = self.git(self.checkout, "restore", "subject.txt")
@@ -492,10 +562,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
             unavailable = self.state / "unavailable-pass-ledger"
             self.write(unavailable, "The ledger directory is a file.\n")
             with mock.patch.dict(os.environ, {"GATE_PASSED_DIR": str(unavailable)}):
-                self.assertTrue(gate.run_gate_suites(self.checkout).passed)
+                self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(self.pass_records(), [])
             self.assertEqual(marker.read_text(), notice)
-            self.assertTrue(gate.run_gate_suites(self.checkout).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
         record, = self.pass_records()
         self.assertEqual(record["tree"], working_tree(self.checkout)[0])
         self.assertFalse(marker.exists())
@@ -525,7 +595,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
             discover.side_effect = discover_then_change
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(read_tree.call_count, 2)
             self.assertEqual(discover.call_count, 2)
 
@@ -565,7 +635,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate, "checked_git", side_effect=reset_before_head_tree),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
 
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "M subject.txt")
@@ -594,7 +664,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(git_index, "private_copy", side_effect=stage_and_restore_after_copy) as copy,
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The Git index changed during the checkout read$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(copy.call_count, 2)
 
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), f"A  {added}")
@@ -624,7 +694,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     self.write(unavailable, "The ledger directory is a file.\n")
                     os.environ["GATE_PASSED_DIR"] = str(unavailable)
                 with self.assertRaisesRegex(GateRefused, "^fixture publication tree read failed$"):
-                    _ = gate.run_gate_suites(self.checkout)
+                    _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
                 self.assertEqual(read_tree.call_count, 2)
                 self.assertEqual("Test pass ledger unavailable" in output.getvalue(), ledger_unavailable)
         self.assertEqual(self.pass_records(), [])
@@ -644,7 +714,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             events = mock.Mock()
             events.attach_mock(discover, "discover")
             events.attach_mock(read_tree, "read_tree")
-            self.assertTrue(gate.run_gate_suites(self.checkout).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertIn(f"Is a directory: '{path}'", output.getvalue())
             self.assertEqual(marker.read_text(), notice)
             self.assertEqual(list(path.iterdir()), [])
@@ -655,7 +725,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             with (mock.patch.object(gate, "discover_test_modules", side_effect=[
                       modules, OSError("fixture coverage read failed")]),
                   self.assertRaisesRegex(GateRefused, "^fixture coverage read failed$")):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
 
             self.assertEqual(marker.read_text(), notice)
             self.assertEqual(list(path.iterdir()), [])
@@ -678,7 +748,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               contextlib.redirect_stdout(io.StringIO())):
             clean_tree, dirty = cloud_gate.working_tree(self.checkout)
             self.assertEqual(dirty, set())
-            self.assertTrue(gate.run_gate_suites(self.checkout, full=True).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             original, = self.pass_records()
             self.assertEqual(original["tree"], clean_tree)
 
@@ -686,21 +756,21 @@ class MergeGateSuitesTests(GateSuitesFixture):
             dirty_tree, dirty = cloud_gate.working_tree(self.checkout)
             self.assertNotEqual(dirty_tree, clean_tree)
             self.assertEqual(dirty, {"subject.txt"})
-            self.assertTrue(gate.run_gate_suites(self.checkout, full=True).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(self.pass_records(), [original])
             _ = self.git(self.checkout, "restore", "subject.txt")
 
             marker, notice = self.write_nightly_red_marker()
             with mock.patch.object(gate, "finish_gate_job", side_effect=stage_other_contents):
-                self.assertTrue(gate.run_gate_suites(self.checkout, full=True).passed)
+                self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(cloud_gate.working_tree(self.checkout), (clean_tree, {"subject.txt"}))
             self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-only"), "subject.txt")
-            self.assertTrue(gate.run_gate_suites(self.checkout, full=True).passed)
+            self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(marker.read_text(), notice)
             self.assertEqual(self.pass_records(), [original])
 
     @gate_suites("hooks")
-    def test_cloud_fallback_accepts_a_staged_deletion_of_an_ignored_tracked_file(self) -> None:
+    def test_assigned_aws_gate_accepts_a_staged_deletion_of_an_ignored_tracked_file(self) -> None:
         from scripts.aws_target import cloud_gate
 
         subject = self.checkout / "subject.txt"
@@ -709,26 +779,29 @@ class MergeGateSuitesTests(GateSuitesFixture):
             _ = excludes.write("\n/subject.txt\n/ignored.txt\n")
         expected = subject.read_bytes()
         marker, notice = self.write_nightly_red_marker()
+        aws = gate.placement_target(placed("claude-aws"))
+        remote = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
 
-        def fallback(*_args: object, **_kwargs: object) -> str:
+        def stage_deletion(*_args: object, **_kwargs: object) -> gate.GateRun:
             _ = self.git(self.checkout, "rm", "--cached", "subject.txt")
-            return "fixture cloud unavailable"
+            return remote
 
-        def commit_ignored_file(*_args: object, **_kwargs: object) -> str:
+        def commit_ignored_file(*_args: object, **_kwargs: object) -> gate.GateRun:
             self.write(added, "new tracked file\n")
             _ = self.git(self.checkout, "add", "-f", "ignored.txt")
             _ = self.git(self.checkout, "commit", "-qm", "Track the ignored file", "--only", "--", "ignored.txt")
-            return "fixture cloud unavailable"
+            return remote
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", side_effect=fallback) as route,
+              mock.patch.object(cloud_gate, "route", side_effect=stage_deletion) as route,
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertTrue(gate.run_gate_suites(self.checkout).passed)
+            self.assertIs(gate.run_gate_suites(self.checkout, target=aws), remote)
             self.assertEqual(cloud_gate.working_tree(self.checkout),
                              (self.git(self.checkout, "rev-parse", "HEAD^{tree}"), {"subject.txt"}))
             route.side_effect = commit_ignored_file
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
-                _ = gate.run_gate_suites(self.checkout)
+                _ = gate.run_gate_suites(self.checkout, target=aws)
+            self.assertEqual(route.call_count, 2)
         self.assertEqual(subject.read_bytes(), expected)
         self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-status"), "D\tsubject.txt")
         self.assertEqual(marker.read_text(), notice)
@@ -848,9 +921,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
         output = io.StringIO()
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(self.admission.server, "host", machine),
+              mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(self.admission.server, "reply_filter", observe),
               mock.patch.object(gate, "local_release_waiter", side_effect=release_fixture_hold),
-              mock.patch.object(gate, "run_gate_suites", side_effect=AssertionError("run_gate_suites")),
+              mock.patch("scripts.aws_target.cloud_gate.route", side_effect=AssertionError("unexpected cloud route")),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
             try:
                 for _slot in range(2):
@@ -862,8 +936,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
                         occupied.append(only_admitted(self.admission.server.handle_request(request)))
                 self.admission.allow_next_start()
                 os.environ["BUILDLOG_UNIT"] = "natemerge"
-                code = gate.main(["--affected", "--repo", str(checkout),
-                                  "--module", "lib/test_second.py"])
+                with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(checkout)}),
+                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True)):
+                    code = gate.main(["--affected", "--repo", str(checkout),
+                                      "--module", "lib/test_second.py"])
                 self.assertEqual(code, 0, output.getvalue())
                 self.assertTrue(holder.exists())
                 self.assertEqual(events, ["admitted"])
@@ -897,7 +973,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
         output = io.StringIO()
         with (mock.patch.dict(os.environ, self.environment),
               contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-            for name in ("PassedTreeLedger", "record_gate_run", "run_gate_suites"):
+            _ = blocked.enter_context(mock.patch("scripts.aws_target.cloud_gate.route",
+                                                 side_effect=AssertionError("unexpected cloud route")))
+            for name in ("PassedTreeLedger", "record_gate_run"):
                 _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
             code = gate.main(["--tests-only", "--repo", str(self.checkout),
                               "--module-time-limit-s", "0.000001",
@@ -932,13 +1010,15 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return finish(job, status)
 
         output = io.StringIO()
-        with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_UNIT": "natemerge", "TMPDIR": str(self.root)}),
+        with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_UNIT": "natemerge", "TMPDIR": str(self.root),
+                                          "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
+              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(client, "admit", wraps=client.admit) as admit,
               mock.patch.object(gate, "start_gate_job", side_effect=start_module),
               mock.patch.object(gate, "finish_gate_job", side_effect=finish_module),
               contextlib.redirect_stdout(output)):
-            code = targeted_test.main(["--repo", str(self.checkout),
-                                       "--module", "lib/test_first.py", "--module", "lib/test_second.py"])
+            code = gate.main(["--affected", "--repo", str(self.checkout),
+                              "--module", "lib/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 0, output.getvalue())
         admit.assert_called_once()
         self.assertEqual(len(reservations), 2)
@@ -953,6 +1033,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         preamble = """
 from unittest.mock import patch
 from scripts.build_queue import admission_client
+from scripts.copies import copies
+patch.object(copies, "take_prepared_gate_handoff", return_value=True).start()
 patch.object(admission_client, "admit", side_effect=AssertionError("child requested admission")).start()
 patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requested a CPU slot")).start()
 """
@@ -969,6 +1051,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 reservations = admission.caller_reservations()
                 self.assertEqual(len(reservations), 1)
                 child = parent.child_environment(os.environ)
+                child["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
                 for key, value in (("BUILDLOG_JOBSERVER_FIFO", str(self.root / "other-pool")),
                                    ("ADMISSION_SOCKET", str(admission.socket_dir / "other.sock"))):
                     with self.subTest(shared_resource_override=key):
@@ -992,14 +1075,14 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertIn("--module needs --tests-only", errors.getvalue())
 
     def test_gate_commands_refuse_abbreviated_options(self) -> None:
-        for main, arguments, short in (
-            (gate.main, ["--tests-on", "--full"], "--tests-on"),
-            (targeted_test.main, ["--ful"], "--ful"),
+        for arguments, short in (
+            (["--tests-on", "--full"], "--tests-on"),
+            (["--affected", "--ful"], "--ful"),
         ):
-            with (self.subTest(command=main.__module__),
+            with (self.subTest(arguments=arguments),
                   mock.patch.object(gate, "run_tests_only") as run,
                   contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as refusal):
-                _ = main(arguments)
+                _ = gate.main(arguments)
             self.assertEqual(refusal.exception.code, 2)
             self.assertIn(f"unrecognized arguments: {short}", errors.getvalue())
             run.assert_not_called()
@@ -1214,7 +1297,7 @@ class ChildImports(unittest.TestCase):
                         for path in caller_log.rglob("*")
                         if path.is_file() and path != caller_log / "keep"
                         for line in path.read_text().splitlines()]
-        self.assertEqual([record.get("kind") for record in gate_records], ["gate_run"])
+        self.assertEqual([record.get("kind") for record in gate_records], ["gate_folder_start", "gate_run"])
         self.assertEqual((caller_log / "keep").read_text(), "caller log")
         self.assertEqual(list((caller_log / "admission").glob("*.reservation")), [])
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])

@@ -3,24 +3,82 @@ from __future__ import annotations
 
 from scripts.production.change_review_test_support import pictured_changes
 
-from scripts.agents import remote
+from scripts.agents import pane_record, remote
 
 import json
 import os
+import shlex
+import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import conf, git_files, user_zone
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.production import change_review, change_routing, staff, unrouted_alert
+from scripts.production import change_review, change_routing, showrunners, staff, unrouted_alert
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.production.test_change_review import ProducerFixture, producer_rows
 from scripts.production.unrouted_alert import notify as notify_unrouted
+
+
+@contextmanager
+def routing_fixture_environment(root: Path) -> Generator[None]:
+    """Keep every state, config, zone and Git read of the routing tests under root.
+
+    Known limit (F007): with TMPDIR inside a Git repository, record_store.py:293 walks parents on its
+    own, and a ':' in TMPDIR splits GIT_CEILING_DIRECTORIES; the gate always sets a fresh TMPDIR outside.
+    """
+    root = root.resolve()
+    home = root / "home"
+    home.mkdir()
+    config = root / "fixture-config"
+    configuration = config_environment(config)
+    _ = write_config_fixture(config / "change_review.conf",
+                             f"lists_directory={root / 'published-lists'}\nreview_links_directory={root / 'links'}\n")
+    _ = write_config_fixture(config / "staff.conf", f"producer_folder_root={root / 'productions'}\n")
+    _ = write_config_fixture(config / "scratch.conf", f"holds_file={root / 'holds.json'}\n")
+    _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={root / 'avatars'}\n")
+    git = fixture_git_environment(root)
+    zone = str(config / "user_zone.conf")
+    notifier = root / "notifier"
+    panes = root / "panes"
+    checkout_at = git_files.at
+
+    def fixture_checkout_at(folder: Path, *, on_link: Callable[[Path], None] | None = None) -> git_files.Checkout:
+        if not folder.resolve().is_relative_to(root):
+            raise git_files.NotACheckout(f"{folder}: outside the routing fixture")
+        return checkout_at(folder, on_link=on_link)
+
+    environment = {
+        **configuration, "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_GLOBAL": git["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_NOSYSTEM": git["GIT_CONFIG_NOSYSTEM"],
+        "GIT_CEILING_DIRECTORIES": str(root.parent), "TMPDIR": str(root),
+        "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"), "XDG_CACHE_HOME": str(home / ".cache"),
+        "STAFF_FILE": str(root / "staff.json"), "STAFF_CONFIG": str(config / "staff.conf"),
+        "CHANGE_REVIEW_DIR": str(root), "REVIEW_LINKS_ROOT": str(root / "links"),
+        "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"), "NOTIFIER_STATE_DIR": str(notifier),
+        "NOTIFIER_SESSIONS_DIR": str(root / "sessions"), "NEXT_STATE_DIR": str(root / "next"),
+        "HERDR_PANE_RECORD_DIR": str(panes),
+        "UNIT_HISTORY_DIR": str(root / "history"), "USER_ZONE_CONF": zone,
+        "FEATURE_LOG_VAULT": str(root / "vault"), "SCRATCH_ROOT": str(root / "scratch"),
+        "SCRATCH_COPIES_ROOT": str(root / "copies"), "SESSION_TEMP_ROOT": str(root / "session"),
+    }
+    with (mock.patch.dict(os.environ, environment, clear=True),
+          mock.patch.object(tempfile, "tempdir", str(root)),
+          mock.patch.object(git_files, "at", new=fixture_checkout_at),
+          mock.patch.object(user_zone, "CONF", zone),
+          mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", notifier),
+          mock.patch.object(pane_record, "RECORD_DIR", panes)):
+        yield
 
 
 class StaffRoutingTests(unittest.TestCase):
@@ -40,8 +98,7 @@ class StaffRoutingTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(self.root / "staff.json"),
-            "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links")}))
+        self.enterContext(routing_fixture_environment(self.root))
         self.alert = cast(mock.Mock, self.enterContext(mock.patch.object(unrouted_alert, "notify")))
         self.top = fixture_member("showrunner", name="top")
         self.child = fixture_member("showrunner", name="child", parent=self.top.id)
@@ -55,10 +112,7 @@ class StaffRoutingTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         _ = doc.write_text("# Top")
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
-        config = self.root / "config"
-        _ = write_config_fixture(config / "review_links.conf", "unrouted_alert_recipient=top\n")
-        _ = write_config_fixture(config / "change_review.conf")
-        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=top\n")
         return doc
 
     def test_a_stored_unit_id_routes_without_history_and_ignores_production_and_merge(self) -> None:
@@ -215,9 +269,11 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = self.router().owner_and_production(listing, {"#": "C1", "Producer": self.unit.id})
         self.assertEqual(assignment.production, doc)
         self.assertEqual(assignment.owner.tab, "child")
-        _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
+        top_doc = self.root / "top-production.md"
+        _ = top_doc.write_text("# Top")
+        _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), top_doc))
         assignment = self.router().owner_and_production(self.root / "change-review - top.md", {"#": "C2"})
-        self.assertEqual(assignment.production, doc)
+        self.assertEqual(assignment.production, top_doc)
         self.assertEqual(assignment.owner.tab, "top")
 
     def test_an_unset_staff_document_uses_the_supplied_production_document(self) -> None:
@@ -228,13 +284,15 @@ class StaffRoutingTests(unittest.TestCase):
         self.assertEqual(assignment.production, doc)
         self.assertEqual(assignment.owner.tab, "child")
 
-    def test_a_missing_staff_document_uses_the_supplied_production_document(self) -> None:
+    def test_a_missing_live_staff_document_cannot_use_a_supplied_document(self) -> None:
         doc = self.root / "supplied.md"
         _ = doc.write_text("# Supplied")
         _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.root / "missing.md"))
         router = change_routing.StaffRouting(staff.snapshot(), {"child": doc})
-        self.assertEqual(router.owner_and_production(self.root / "change-review - top.md",
-                         {"#": "C1", "Producer": self.unit.id}).production, doc)
+        listing = self.root / "change-review - top.md"
+        assignment = router.owner_and_production(listing, {"#": "C1", "Producer": self.unit.id})
+        self.assertEqual(assignment.production, change_routing.UnavailableProduction(listing))
+        self.assertEqual(assignment.owner, change_routing.StaffRoutedChange(self.unit.id, self.child.id, "child"))
 
     def test_repeated_row_assignments_check_documents_once_per_showrunner(self) -> None:
         doc = self.root / "child-production.md"
@@ -276,9 +334,28 @@ class StaffRoutingTests(unittest.TestCase):
         _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         row = {"#": "C1", "Producer": self.unit.id}
-        assignment = self.router().owner_and_production(listing, row)
-        self.assertEqual(assignment.production, doc)
-        self.assertEqual(assignment.owner, change_routing.ShowrunnerOwnChange(self.top.id, "top"))
+        stale = self.root / "stale-child.md"
+        _ = stale.write_text("# Stale child document")
+        remote_document = self.root / "child-on-remote.md"
+        request = ["ssh", "-o", "BatchMode=yes", "remote-fixture",
+                   shlex.join(["cat", "--", str(remote_document)])]
+        for document_route in ("unrecorded", "remote unreadable", "remote legacy"):
+            with self.subTest(document_route=document_route):
+                is_remote = document_route != "unrecorded"
+                if is_remote:
+                    _ = staff.set_doc(self.child.id, staff.LiveDoc("remote-fixture", remote_document))
+                documents = {"child": stale} if is_remote else {}
+                record = replace(staff.snapshot(), production=True)
+                result = subprocess.CompletedProcess(request, int(document_route == "remote unreadable"), "# Legacy", "")
+                with (mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("remote-fixture")),
+                      mock.patch.object(subprocess, "run", return_value=result) as transport):
+                    assignment = change_routing.StaffRouting(record, documents).owner_and_production(listing, row)
+                if is_remote:
+                    transport.assert_called_once_with(request, capture_output=True, text=True, timeout=2, check=False)
+                else:
+                    transport.assert_not_called()
+                self.assertEqual(assignment.production, doc)
+                self.assertEqual(assignment.owner, change_routing.ShowrunnerOwnChange(self.top.id, "top"))
         doc.unlink()
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment.production, change_routing.UnavailableProduction(listing))
@@ -395,11 +472,32 @@ class StaffRoutingTests(unittest.TestCase):
     def test_an_existing_staff_document_wins_over_the_supplied_document(self) -> None:
         supplied, authoritative = self.root / "supplied.md", self.root / "staff.md"
         _ = supplied.write_text("# Supplied")
-        _ = authoritative.write_text("# Staff")
-        _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), authoritative))
-        router = change_routing.StaffRouting(staff.snapshot(), {"child": supplied})
-        self.assertEqual(router.owner_and_production(self.root / "change-review - top.md",
-                         {"#": "C1", "Producer": self.unit.id}).production, authoritative)
+        listing = self.root / "change-review - top.md"
+        request = ["ssh", "-o", "BatchMode=yes", "remote-fixture",
+                   shlex.join(["cat", "--", str(authoritative)])]
+        for document_route in ("local", "remote enrolled", "remote legacy"):
+            with self.subTest(document_route=document_route):
+                is_remote = document_route != "local"
+                machine = "remote-fixture" if is_remote else remote.local_machine()
+                content = "# Staff"
+                if document_route == "remote enrolled":
+                    content += f"\n- **{MERGE_CHECKOUT_FIELD}:** `{self.root}`\n"
+                if not is_remote:
+                    _ = authoritative.write_text(content)
+                _ = staff.set_doc(self.child.id, staff.LiveDoc(machine, authoritative))
+                record = replace(staff.snapshot(), production=True)
+                result = subprocess.CompletedProcess(request, 0, content, "")
+                with (mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("remote-fixture")),
+                      mock.patch.object(subprocess, "run", return_value=result) as transport):
+                    router = change_routing.StaffRouting(record, {"child": supplied})
+                    assignment = router.owner_and_production(listing, {"#": "C1", "Producer": self.unit.id})
+                if is_remote:
+                    transport.assert_called_once_with(request, capture_output=True, text=True, timeout=2, check=False)
+                else:
+                    transport.assert_not_called()
+                expected = change_routing.UnavailableProduction(listing) if is_remote else authoritative
+                self.assertEqual(assignment.production, expected)
+                self.assertEqual(assignment.owner, change_routing.StaffRoutedChange(self.unit.id, self.child.id, "child"))
 
     def test_a_missing_showrunner_uses_the_supplied_document_under_the_list_name(self) -> None:
         supplied = self.root / "supplied.md"
@@ -549,18 +647,8 @@ class StaffRoutingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            config = root / "config"
-            config.mkdir()
-            config_env = config_environment(config)
-            _ = write_config_fixture(config / "scratch.conf",
-                                     f"visible_root={root / 'repro'}\nholds_file={root / 'holds.json'}")
-            settings = Path(__file__).resolve().parents[2] / "config/change_review.conf"
-            _ = (config / "change_review.conf").write_text(settings.read_text())
-            _ = write_config_fixture(config / "review_links.conf", "delivery_pause_seconds=0\n")
-            environment = {**config_env, "STAFF_FILE": str(root / "staff.json"), "CHANGE_REVIEW_DIR": str(root),
-                           "REVIEW_LINKS_ROOT": str(root / "links"),
-                           "NEXT_STATE_DIR": str(root / "next"), "FEATURE_LOG_VAULT": str(root / "vault")}
-            with mock.patch.dict(os.environ, environment):
+            with routing_fixture_environment(root):
+                _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 docs = {name: root / f"{name}-production.md" for name in ("natedev", "builds")}
@@ -607,6 +695,12 @@ class StaffRoutingTests(unittest.TestCase):
 
 
 class MergeWriterRoutingTests(ProducerFixture):
+    @override
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(routing_fixture_environment(directory))
+        super().setUp()
+
     def test_a_gate_written_producer_routes_to_the_unit_and_receives_return_feedback(self) -> None:
         from scripts.production import gate
         from scripts.review_links import change_page

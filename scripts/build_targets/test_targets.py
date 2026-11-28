@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import FrozenInstanceError, is_dataclass
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, TypedDict, cast, override
@@ -42,7 +42,7 @@ END = datetime(2026, 10, 11, 22, 5, tzinfo=timezone.utc)
 
 def fixture_mac_mirror(worktree: Path, repository: str, key: str) -> claim_state.ResolvedMacMirror:
     """Give routing tests a mirror identity without Git commands."""
-    fence = claim_state.mac_claim_stem(key, 0)
+    fence = claim_state.mac_claim_stem(key)
     return claim_state.ResolvedMacMirror(key, repository, f"{fence}.json", fence, str(worktree))
 
 
@@ -175,6 +175,17 @@ class IsolatedTargetTest(unittest.TestCase):
 
 
 class ConfigurationTests(IsolatedTargetTest):
+    def test_relative_state_roots_use_the_working_directory(self) -> None:
+        cwd = self.root.resolve()
+        with chdir(cwd), mock.patch.dict(os.environ, {
+            "BUILD_TARGETS_STATE_DIR": "target-state",
+            "MAC_TEST_STATE_DIR": "mac-state",
+        }):
+            self.assertEqual(target_config.build_targets_state_root(), cwd / "target-state")
+            self.assertEqual(target_config.ssh_target_state_directory("mac"), cwd / "mac-state")
+            self.assertEqual(target_config.mac_linux_end_proof_journal(),
+                             cwd / "target-state/mac-linux/end-proofs.jsonl")
+
     def test_removed_builder_cannot_register_by_name_or_settings(self) -> None:
         registry = self.root / 'removed-target.conf'
         for name, filename in (('aws', 'custom.conf'), ('builder', 'aws_target.conf')):

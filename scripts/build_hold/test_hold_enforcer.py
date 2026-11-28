@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -27,7 +27,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
 from scripts.build_queue import admission_protocol, admission_service, admission_records, placement
 from scripts.buildlog import store
-from scripts.agents import detached_runs
+from scripts.agents import detached_run_record, detached_runs
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
@@ -68,6 +68,8 @@ class HoldEnforcerTests(unittest.TestCase):
         self.claimed = frozenset()
         self.claim_reader = hold_enforcer.claimed_processes
         _ = self.enterContext(mock.patch.object(hold_enforcer, "claimed_processes", side_effect=self.read_claims))
+        # A real hold event recorder is a detached process that can write here during cleanup.
+        _ = self.enterContext(mock.patch.object(build_hold, "start_recorder"))
         boot = self.proc / "sys/kernel/random/boot_id"
         boot.parent.mkdir(parents=True)
         _ = boot.write_text("test-boot\n")
@@ -361,7 +363,7 @@ class HoldEnforcerTests(unittest.TestCase):
         return hold_enforcer.read_processes(self.proc, self.uid, self.root / "cgroup")
 
     def write_detached_run(self, path: Path, *, command_started: bool, command: list[str] | None = None) -> None:
-        record: detached_runs.RunRecord = {
+        record: detached_run_record.RunRecord = {
             "run_id": path.stem, "status": "running", "session_dir": str(self.root),
             "worker": "gate-owner", "staff_id": "", "label": "fixture gate",
             "command": command if command is not None else ["bash", "verify.sh", "check"],
@@ -412,8 +414,8 @@ class HoldEnforcerTests(unittest.TestCase):
         member = fixture_member("producer", name="holder")
         _ = (self.holders / "holder").rename(self.holders / member.id)
         _ = self.process(10, "bash", argv=("bash", "verify.sh", "check"))
-        _ = self.process(11, "python3", parent=10, argv=("python3", "targeted_test.py"))
-        _ = self.process(20, "python3", argv=("python3", "merge_gate.py"))
+        _ = self.process(11, "python3", parent=10, argv=("python3", "gate.py", "--affected"))
+        _ = self.process(20, "python3", argv=("python3", "gate.py"))
         _ = self.process(21, "cargo", parent=20, argv=("cargo", "test"))
         _ = self.process(30, "Runner.Worker")
         _ = self.process(40, "custom-build")
@@ -467,7 +469,6 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, \
              mock.patch.object(os, "kill") as kill, \
-             mock.patch.object(build_hold, "start_hold_recorder"), \
              mock.patch.object(build_hold, "print_hold_audit"), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
                 "--keep", "40", "--release-eta", "23:59", "--zone", "Etc/GMT+12",
@@ -530,8 +531,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(os, "sysconf", return_value=100), \
              mock.patch.object(build_hold, "start_hold", side_effect=publish), \
              mock.patch.object(hold_enforcer, "start", side_effect=start_enforcer), \
-             mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), \
-             mock.patch.object(build_hold, "start_hold_recorder"), redirect_stdout(io.StringIO()):
+             mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--proc-root", str(self.proc)]), 0)
@@ -710,8 +710,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 signal_process=lambda pid, signum: signals.append((pid, signum)))
 
         with mock.patch.object(hold_enforcer, "stop_waiting_run", side_effect=stop), \
-             mock.patch.object(hold_enforcer, "start") as start, \
-             mock.patch.object(build_hold, "start_hold_recorder"), redirect_stdout(io.StringIO()):
+             mock.patch.object(hold_enforcer, "start") as start, redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--keep", "30", "--proc-root", str(self.proc)]), 0)
@@ -729,7 +728,6 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(11, "cargo", parent=10, argv=("cargo", "test"))
         _ = self.process(12, "rustc", parent=11)
         with mock.patch.object(hold_enforcer, "start"), \
-             mock.patch.object(build_hold, "start_hold_recorder"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
@@ -868,8 +866,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(time, "clock_gettime_ns", return_value=120_000_000_000) as clock, \
              mock.patch.object(os, "sysconf", return_value=100), \
              mock.patch.object(hold_enforcer, "start"), \
-             mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), \
-             mock.patch.object(build_hold, "start_hold_recorder"), redirect_stdout(io.StringIO()):
+             mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
@@ -892,8 +889,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
         with mock.patch.object(hold_enforcer, "drain_identities", side_effect=discover), \
              mock.patch.object(hold_enforcer, "start") as start, \
-             mock.patch.object(hold_enforcer, "wait_for_kept_runs") as wait, \
-             mock.patch.object(build_hold, "start_hold_recorder"), redirect_stdout(io.StringIO()) as output:
+             mock.patch.object(hold_enforcer, "wait_for_kept_runs") as wait, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--proc-root", str(self.proc)]), 0)
@@ -911,8 +907,8 @@ class HoldEnforcerTests(unittest.TestCase):
                 self.assertIn("usage:", errors.getvalue())
 
     def test_drain_classifies_gate_entry_points_and_work_evidence(self) -> None:
-        entries = (("bash", "verify.sh", "check"), ("python3", "merge_gate.py", "--tests-only"),
-                   ("python3", "targeted_test.py"))
+        entries = (("bash", "verify.sh", "check"), ("python3", "gate.py", "--tests-only"),
+                   ("python3", "gate.py", "--affected"))
         for argv in entries:
             with self.subTest(entry=argv):
                 _ = self.process(10, argv[0], argv=argv, session="gate-owner")
@@ -1040,7 +1036,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 row, = self.rows()[row_count:]
                 self.assertEqual(row["stop_status"], "stopped" if confirmed else "not_stopped")
                 request_id = cast(str, row["stop_request_id"])
-                self.assertEqual(detached_runs.confirms_hold_stop(record, record.stem, request_id), confirmed)
+                self.assertEqual(detached_run_record.confirms_hold_stop(record, record.stem, request_id), confirmed)
                 saved = cast(dict[str, object], json.loads(record.read_text()))
                 if outcome in ("unconfirmed", "stopped"):
                     self.assertEqual(signals, [(10, signal.SIGTERM)])
@@ -1116,7 +1112,7 @@ class HoldEnforcerTests(unittest.TestCase):
                     row, = [row for row in self.rows() if row["action"] == "stopped"][stopped_before:]
                     self.assertEqual(row["stop_status"], "requested")
                     request_id = cast(str, row["stop_request_id"])
-                    self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+                    self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
                     _ = events.write_text("populated 0\n")
 
                 def run(command: list[str], _environment: dict[str, str], _log: Path) -> int:
@@ -1142,12 +1138,12 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
                     self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
 
-                saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+                saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))
                 self.assertEqual(saved.get("stop_reason"), "stopped for timed test; run again after the release")
                 self.assertIs(saved.get("stop_pass_requested"), True)
                 request, = saved.get("hold_stop_requests", [])
-                self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request))
+                self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request))
                 result = detached_runs.result_text(saved, detached_runs.command_result(saved))
                 self.assertIn(f"Result: STOPPED (exit {exit_code})", result)
 
@@ -1167,7 +1163,7 @@ class HoldEnforcerTests(unittest.TestCase):
             "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
             "device": stat.st_dev, "inode": stat.st_ino,
         }
-        saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+        saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
         saved["command_slice"] = identity
         write_text_atomic(record, json.dumps(saved))
         _ = self.process(100, "python3", start=10_000,
@@ -1200,7 +1196,7 @@ class HoldEnforcerTests(unittest.TestCase):
             request_id = cast(str, row["stop_request_id"])
             confirmation = build_hold.stop_confirmation_path(request_id)
             self.assertFalse(confirmation.exists())
-            self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+            self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [record.stem])
             term.assert_called_once()
             self.assertTrue(process_stop.slice_has_ended(identity))
@@ -1208,7 +1204,7 @@ class HoldEnforcerTests(unittest.TestCase):
             with mock.patch.object(build_hold, "send_release_to", return_value=build_hold.ReleaseDelivered()) as send:
                 self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "released, builds may resume.")
                 self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "hold is already released.")
-        self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+        self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
         send.assert_called_once()
         self.assertEqual(cast(str, send.call_args.args[1]), "codex:recover-worker")
         notice = cast(str, send.call_args.args[2])
@@ -1237,7 +1233,7 @@ class HoldEnforcerTests(unittest.TestCase):
             "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
             "device": stat.st_dev, "inode": stat.st_ino,
         }
-        saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+        saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
         saved["command_slice"] = identity
         write_text_atomic(record, json.dumps(saved))
         _ = self.process(100, "python3", start=10_000,
@@ -1366,7 +1362,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 command = ("python3", "-m", "unittest", "test_example")
                 self.write_detached_run(path, command_started=True, command=list(command))
                 process_start = 11_000 + index
-                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
                 record.update(worker=worker.name, staff_id=str(worker.id), label=label, command_started=str(process_start))
                 _ = path.write_text(json.dumps(record))
                 _ = self.process(100, "python3", start=10_000,
@@ -1395,7 +1391,7 @@ class HoldEnforcerTests(unittest.TestCase):
         attempts: list[str] = []
         sent: list[tuple[str, str]] = []
 
-        def send(_entry: build_hold.ReleaseEntry, to: str, notice: str) -> build_hold.ReleaseNoticeResult:
+        def send(_entries: Sequence[build_hold.ReleaseEntry], to: str, notice: str) -> build_hold.ReleaseNoticeResult:
             attempts.append(to)
             if to == f"codex:{closed.current_session}":
                 return build_hold.ReleaseWorkerClosed()
@@ -1407,13 +1403,14 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "released, builds may resume.")
             self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "hold is already released.")
 
-        expected = (f"codex:{live.current_session}", f"codex:{ended.current_session}", str(director.id),
-                    f"codex:{ended.current_session}")
+        expected = (f"codex:{live.current_session}", f"codex:{ended.current_session}", str(director.id))
         self.assertEqual([to for to, _ in sent], list(expected))
-        self.assertEqual(attempts, [*expected[:2], f"codex:{closed.current_session}", *expected[2:]])
-        for index, ((_, notice), (worker, _, _, _)) in enumerate(zip(sent, cases, strict=False)):
-            self.assertIn(f"Restart the stopped run python3 unittest for {worker.name}.", notice)
-            self.assertIn(f"Run ID run-{index}.", notice)
+        self.assertEqual(attempts, [*expected[:2], f"codex:{closed.current_session}", expected[2]])
+        notices = [notice for _, notice in sent]
+        self.assertIn("Restart the stopped run python3 unittest for live. Run ID run-0.", notices[0])
+        # The two runs of one worker go out in one notice.
+        self.assertIn("Restart the 2 stopped runs for ended: python3 unittest (Run IDs run-1, run-3).", notices[1])
+        self.assertIn("Restart the stopped run python3 unittest for closed. Run ID run-2.", notices[2])
         cycle = build_hold.read_cycle()
         assert not isinstance(cycle, build_hold.NoCycle)
         self.assertEqual([entry["delivery"] for entry in build_hold.stopped_run_entries(cycle["entries"]).values()],
@@ -1428,9 +1425,10 @@ class HoldEnforcerTests(unittest.TestCase):
         entry = build_hold.new_entry(address, worker.name)
         failure = build_hold.ReleaseSendFailed("delivery was not confirmed")
         with mock.patch.object(build_hold, "send_release_to", return_value=failure) as send:
-            result = build_hold.send_stopped_run_release(entry, run, "released", staff.initial_snapshot())
+            result = build_hold.send_stopped_runs_release([{**entry, "run": run}], "released", staff.initial_snapshot())
         self.assertEqual(result, failure)
-        send.assert_called_once_with(entry, address, "released Restart the stopped run checks for worker. Run ID checks.")
+        send.assert_called_once_with([{**entry, "run": run}], address,
+                                     "released Restart the stopped run checks for worker. Run ID checks.")
 
     def test_release_does_not_name_a_run_if_enforcer_exits_before_signaling(self) -> None:
         _ = self.enterContext(mock.patch.object(process_stop, "supported", return_value=False))
@@ -1496,7 +1494,7 @@ class HoldEnforcerTests(unittest.TestCase):
         detached = path != "direct"
         if detached:
             self.write_detached_run(record, command_started=True, command=list(command))
-            saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+            saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
             saved["label"] = " ".join(command)
             _ = record.write_text(json.dumps(saved))
             _ = self.process(100, "python3", start=10_000,
@@ -1537,10 +1535,10 @@ class HoldEnforcerTests(unittest.TestCase):
         confirmation = build_hold.stop_confirmation_path(request_id)
         if fault == "after runner confirmation":
             self.assertFalse(confirmation.exists())
-            self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request_id))
-            self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, "other-request"))
+            self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
+            self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, "other-request"))
             if prune:
-                saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+                saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1)
                 write_text_atomic(record, json.dumps(saved))
                 self.write_detached_run(runs / "newer.json", command_started=False)
@@ -1667,9 +1665,11 @@ class HoldEnforcerTests(unittest.TestCase):
 
         with mock.patch.object(build_hold, "send_release_to", return_value=build_hold.ReleaseDelivered()) as send:
             self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "released, builds may resume.")
-        self.assertEqual([cast(str, call.args[1]) for call in send.call_args_list], [f"codex:{thread}"] * 2)
-        for call, label in zip(send.call_args_list, ("bash verify.sh check", "cargo test"), strict=True):
-            self.assertIn(f"Restart the stopped run {label} ", cast(str, call.args[2]))
+        send.assert_called_once()
+        self.assertEqual(cast(str, send.call_args.args[1]), f"codex:{thread}")
+        rows = self.rows()
+        self.assertIn(f"Restart the 2 stopped runs for worker: bash verify.sh check (Run ID process:{rows[0]['id']}); "
+                      + f"cargo test (Run ID process:{rows[1]['id']}).", cast(str, send.call_args.args[2]))
 
     def test_drain_skips_a_reused_pid_before_a_stop(self) -> None:
         _ = self.process(10, "bash", argv=("bash", "verify.sh", "check"), session="gate-owner")
@@ -1965,7 +1965,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(decisions[40].owner, OwningSession("detached-session"))
 
     def test_waiting_merge_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
-        _ = self.process(30, "python3", argv=("python3", "merge_gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
+        _ = self.process(30, "python3", argv=("python3", "gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
         _ = self.process(20, "python3", parent=30, start=11_001, argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(10, "rustc", parent=20, start=11_002)
         _ = self.process(21, "basedpyright", parent=30, start=11_001, argv=("basedpyright", "src"))
@@ -1990,20 +1990,19 @@ class HoldEnforcerTests(unittest.TestCase):
                 _ = self.process(30, "python3", argv=("python3", f"/tree/{name}"), session="other")
                 self.assertEqual(self.decisions(), ())
         for argv in (
-            ("/tree/merge_gate.py", "--tests-only"),
             ("/tree/gate.py", "--tests-only"),
             ("python3", "-u", "/tree/gate.py", "--affected"),
             ("python3", "-m", "scripts.production.gate", "--tests-only"),
-            ("python3", "-u", "/tree/merge_gate.py", "--promote-only"),
-            ("python3", "-m", "scripts.production.merge_gate", "--tests-only"),
+            ("python3", "-u", "/tree/gate.py", "--promote-only"),
+            ("python3", "-m", "scripts.production.gate", "--affected"),
         ):
             with self.subTest(argv=argv):
                 _ = self.process(30, "python3", argv=argv, session="other")
                 decision, = self.decisions()
                 self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
         for argv in (
-            ("python3", "-m", "unittest", "merge_gate.py"),
-            ("python3", "/tree/test_driver.py", "merge_gate.py"),
+            ("python3", "-m", "unittest", "gate.py"),
+            ("python3", "/tree/test_driver.py", "gate.py"),
         ):
             with self.subTest(argv=argv):
                 _ = self.process(30, "python3", argv=argv, session="other")
