@@ -65,8 +65,13 @@ Call `savePageAction(request, view)`, which returns `Promise<SaveOutcome>` for t
 Set `X-Review-Save-Attempt` on the native POST. Keep the same ID through transport retries and hold replay.
 Send the report on refusal, delivery failure, or an uncertain reply. Treat `SendUndone` as `undone`.
 An HTTP error alone cannot prove that the save failed.
-Keep unresolved reports by attempt ID in localStorage. Check them on page load and reconnect.
-Remove the report when the result and any Bug link are available.
+Keep unresolved reports by attempt ID in localStorage. Store the page, action, item, words, and report body.
+Check reports on page load and reconnect. Retry each report independently with a delay of at most 30 seconds.
+Remove a report when it has a final result and a Bug link or a confirmed result that needs no Bug.
+Show restored reports in the shared Not saved line with any retained words. Keep the words available to copy.
+Register a restored Retry with `savePageAction.registerRestore(page, action, retry)`.
+The handler receives `retry({page, action, item, attempt, words, body}, kind)` after a receipt check.
+Use a valid form and the retained words. Return `false` to keep the restored line if Retry cannot start.
 Keep the page's draft until its exact attempt and edit are confirmed. An older result cannot clear newer words.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
@@ -120,6 +125,7 @@ For each held POST path, call `SaveAttempts.register_hold(path, read_request)`.
 The reader takes the body bytes and media type. Return `HeldSaveRequest(page, action, item, words, receipt, token)`.
 Return `HeldSaveForm.UNREGISTERED` for a form outside the shared path.
 The server records the attempt and hold ID before it admits the hold. It binds the digest to the original body bytes.
+Record `refused` before replying if the hold file write fails before publication.
 The replay carries the attempt ID and hold ID in `X-Review-Save-Attempt` and `X-Undo-Request`.
 Process the replay with the same attempt and `from_hold=True`. Use `send_hold` for Undo.
 

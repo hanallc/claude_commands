@@ -1929,7 +1929,6 @@ function createReviewSaveReports(drafts,requestSignal,changed){
  }
  async function retryDelivery(key,draft){
   const body=draft.deliveryRetry,edit=draft.edit,attempt=body.get('failure_attempt');
-  reports.remove(attempt);
   let result;
   try{
    const response=await fetch(reviewDeliveryRetryPath,{method:'POST',body,signal:requestSignal()});
@@ -1949,18 +1948,23 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    report.set('feedback',edit.draft.feedback);
    report.set('reason',failure || 'The sender has not confirmed delivery.');
    draft.failureAttempt=attempt;
-   reports.add(attempt,{body:report,edit});
-  }
+   reports.add(attempt,{...pageSaveReport(report,'delivery'),edit});
+  }else reports.confirm(attempt,result);
  }
- const reports=createPageSaveReports(pending,requestSignal,(attempt,report,result)=>{
-  if(!['saved','refused','missing','undone'].includes(result?.outcome)) return false;
-  const bug=result.bug;
-  const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-  const needsBug=Boolean(reviewReplyDeliveryFailure(result)) && !filedBug;
-  const key=report.body.get('row'),draft=drafts.get(key);
-  if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return !needsBug;
+ function showRestoredReport(report,result){
+  const failure=reviewReplyDeliveryFailure(result);
+  savePageAction.showRestoredReport(report,failure ? {
+   ...result,outcome:'delivery_failed',part:'delivery',reason:failure,retry:result.retry_delivery ? 'delivery' : 'none'
+  } : result);
+ }
+ const reports=createPageSaveReports(pending,requestSignal,(report,result)=>{
+  const key=report.item,draft=drafts.get(key);
+  if(draft?.failureAttempt!==report.attempt || draft.edit!==report.edit){
+   if(report.restored) showRestoredReport(report,result);
+   return;
+  }
   if(!reviewReceiptClearsDraft(result,draft)){
-   draft.filedBug=filedBug;
+   draft.filedBug=pageSaveBug(result);
    if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
    if(result.outcome==='undone') draft.message='This send was undone.';
    if(result.outcome==='saved'){
@@ -1968,12 +1972,11 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     draft.message=failure || reviewWordsUnsent;
     if(!failure) delete draft.retry;
     if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-    if(!needsBug) delete draft.failureAttempt;
+    if(completePageSaveReport(result)) delete draft.failureAttempt;
    }
   }
   presentOutcome(key,draft,result);
-  return !needsBug;
- },{scope:'legacy-review'});
+ },{scope:'legacy-review',restore:report=>showRestoredReport(report,{outcome:'unknown'})});
  const flush=reports.flush;
  return {flush,retryDelivery,get active(){return reports.active;},add:reports.add};
 }
@@ -2126,8 +2129,9 @@ function rememberReviewDraft(form,edited=false,submitting=false){
  const row=recordFromDetail(form),{key,cardId}=row.dataset;
  const stored=reviewDrafts.get(key);
  const previous=stored?.edit;
- if(form.elements.feedback.type!=='textarea' || (!edited && reviewFormEdits.get(form)!==previous))
-  return previous;
+ const feedbackType=form.elements.feedback.type;
+ if(feedbackType!=='textarea' && !(feedbackType==='hidden' && submitting)) return previous;
+ if(!edited && reviewFormEdits.get(form)!==previous) return previous;
  // A row can lose its selected radio button during a fade.
  draft.choice=draft.choice || previous?.draft.choice || '';
  if(!edited && previous && Object.keys(draft).every(field=>draft[field]===previous.draft[field])) return previous;
@@ -2315,7 +2319,7 @@ async function saveReviewAction(data,{
    if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown});
+  reviewSaveReports.add(failedAttempt,{...pageSaveReport(body,action),edit,outcomeUnknown});
  };
  try{
   const saveAction=['later','validate'].includes(data.get('outcome'));
@@ -3523,9 +3527,11 @@ async function sendReviewDraft(key){
    }
    const {outcome,until}=retry.action;
    const button=form?.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
+   const feedbackType=form?.elements.feedback?.type;
+   const canRestoreWords=feedbackType==='textarea' || (feedbackType==='hidden' && !record.edit.draft.feedback);
    if(!button || !retry.cardType || !retry.cardState ||
     form.dataset.reviewType!==retry.cardType || form.dataset.reviewState!==retry.cardState ||
-    form.elements.feedback?.type!=='textarea'){
+    !canRestoreWords){
     requireReviewDraftChoice(key,record);
     return;
    }

@@ -829,7 +829,8 @@ window.fetch=(url,options)=>{
         self.assertTrue(change_page.answer_item(key, 'The check passed.', pending.question_id, self.status))
         return key
 
-    def check_not_saved_list(self, steps: str, *, card_key: str = '', listing: bytes | None = None) -> None:
+    def check_not_saved_list(self, steps: str, *, card_key: str = '', listing: bytes | None = None,
+                             card_type: str = '') -> None:
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
@@ -858,7 +859,11 @@ window.fetch=(url,options)=>{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
   await paint();
-  const cardKey=CARD_KEY;
+  const cardKey=CARD_KEY,cardType=CARD_TYPE;
+  if(cardType){
+   content.querySelector('[data-filter-row="type"] [data-filter-value="'+cardType+'"]').click();
+   await until(()=>row(cardKey),'The selected card is missing.');
+  }
   const card=cardKey ? row(cardKey) : content.querySelector('[data-list-item][data-type="response"]');
   const key=card.dataset.key,form=await open(card);
   const words='Keep these draft words.';
@@ -868,7 +873,7 @@ window.fetch=(url,options)=>{
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        script = probe.replace('CARD_KEY', json.dumps(card_key)).replace('STEPS', steps)
+        script = probe.replace('CARD_KEY', json.dumps(card_key)).replace('CARD_TYPE', json.dumps(card_type)).replace('STEPS', steps)
         markup = self.long_review_with_response().replace('</body>', script+'</body>')
         if listing is None:
             self.assertEqual(firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
@@ -1098,6 +1103,46 @@ window.fetch=(url,options)=>{
   check(entry(key)?.querySelector('p').textContent==='Not saved. Bug 42 is filed.','The draft line links to the Bug.');
   check(entry(key)?.querySelector('label').hidden,'The draft line has no words to display.');
  """, card_key=self.change_with_unread_answer())
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_not_saved_list_keeps_a_refused_for_you_done_after_the_card_closes(self) -> None:
+        opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore access', '', 'natedev', '/tmp',
+                                   'builder-unit', 'The login needs your browser.', 'The release check',
+                                   '2026-11-17T15:00:00+00:00', 'open', 'manual', '')
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened,), ())):
+            self.check_not_saved_list(r"""
+  check(form.elements.feedback.type==='hidden','Done has hidden feedback.');
+  form.elements.feedback.value='';
+  form.requestSubmit(form.querySelector('[value="done"]'));
+  await until(()=>requests.length===1,'Done did not submit.');
+  refuse(0,400,'Done was refused.','b'.repeat(32));
+  await until(()=>filings.length===1,'The refusal did not reach the report.');
+  filings[0].respond(Response.json({outcome:'refused',bug:{label:'Bug 42',href:'/console/studio.html#item=keeper%2FL42'}}));
+  await until(()=>!reviewSaveReports.active && !form.dataset.sending,'The report did not finish.');
+  const toggle=card.querySelector('.list-toggle');
+  if(toggle.getAttribute('aria-expanded')==='true') toggle.click();
+  check(toggle.getAttribute('aria-expanded')==='false','The card is closed.');
+  check(!draftButton.closest('[hidden]'),'The refused Done stays in the draft list.');
+  draftButton.click();
+  check(entry(key)?.querySelector('p').textContent==='Not saved. Bug 42 is filed.','The draft line links to the Bug.');
+  check(entry(key)?.querySelector('label').hidden,'The draft line has no words.');
+ """, card_key=opened.key, card_type='for-you')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_not_saved_list_rechecks_a_refusal_until_the_bug_link_is_available(self) -> None:
+        self.check_not_saved_list(r"""
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>requests.length===1,'Got it did not submit.');
+  refuse(0,400,'The save was refused.','b'.repeat(32));
+  await until(()=>filings.length===1,'The refusal did not reach the report.');
+  filings[0].respond(Response.json({outcome:'refused',reason:'The save was refused.'}));
+  await until(()=>!reviewSaveReports.active,'The first report did not finish.');
+  check(entry(key)?.querySelector('p').textContent==='Not saved.','The first reply has no Bug link.');
+  await until(()=>filings.length===2,'The report did not retry after a reply without a Bug link.');
+  check(filings[1].body.toString()===filings[0].body.toString(),'The retry uses the original report.');
+  filings[1].respond(Response.json({outcome:'refused',bug:{label:'Bug 42',href:'/console/studio.html#item=keeper%2FL42'}}));
+  await until(()=>entry(key)?.querySelector('a')?.textContent==='Bug 42','The recovered Bug link did not show.');
+ """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_linked_review_card_reports_a_lost_save_after_it_reopens(self) -> None:

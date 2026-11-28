@@ -8224,6 +8224,56 @@ addEventListener('DOMContentLoaded', async () => {
             status, _ = self.post(review_page.SAVE_FAILURE_PATH, urlencode({**fields, 'words': words}), origin=origin)
             self.assertEqual(status, expected)
 
+    def test_page_save_report_ignores_excess_words_for_an_admitted_attempt(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action, item = saves.PageId('example'), saves.ActionKind('read'), saves.ItemIdentity('keeper/L1')
+        attempts = self.server.review_attempts
+        refused = saves.Refused('The item was locked.', 'save')
+        attempts.register(page, action, lambda _item, token: token == 'proof', lambda _attempt: refused, word_limit=4)
+        attempt = saves.SaveAttempt(
+            page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.SubmittedWords('Keep'),
+            saves.NativeReceipt('read-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
+        )
+        with attempts.processing(attempt) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+        fields = {'page': page, 'action': action, 'item': item, 'token': 'proof', 'failure_attempt': attempt.attempt,
+                  'words_kind': 'words', 'words': 'Do not use these words.'}
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=f'http://127.0.0.1:{self.port}')
+        self.assertEqual(status, 200)
+        bug, = investigation.records(morty.id)
+        self.assertEqual(json.loads(body), {'outcome': 'refused', 'reason': refused.reason, 'retry': 'save',
+                                            'bug': self.review_bug_link(bug)})
+        self.assertTrue(bug.question.endswith('Keep'))
+
+    def test_a_hold_write_failure_reports_a_refusal_and_offers_retry(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        _ = self.enterContext(patch.object(self.server, 'verified_tailscale_address', self.server.bound_address))
+        page, action, item = saves.PageId('studio'), saves.ActionKind('tell'), saves.ItemIdentity('keeper/L1')
+        attempts = self.server.review_attempts
+        attempts.register(page, action, lambda key, token: key == item and token == 'proof',
+                          lambda _attempt: saves.SaveState.UNKNOWN, word_limit=40)
+        attempts.register_hold(studio_page.PAGE_PATH, lambda _body, _media: saves.HeldSaveRequest(
+            page, action, item, saves.NoWords(), saves.NativeReceipt('tell-1'), 'proof'))
+        attempt = saves.AttemptId(secrets.token_hex(16))
+        hold_id = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: '1', send_hold.REQUEST_HEADER: hold_id,
+                   send_hold.SAVE_ATTEMPT_HEADER: attempt, 'Content-Type': 'application/x-www-form-urlencoded'}
+        reason = 'The server could not record the hold.'
+        with patch.object(self.server.send_holds, '_write', side_effect=OSError('Private disk error.')):
+            reply = self.held_http('POST', studio_page.PAGE_PATH, b'tell=1', headers=headers)
+        self.assertEqual(reply, (503, 'refused', {'reason': reason}))
+        fields = {'page': page, 'action': action, 'item': item, 'token': 'proof', 'failure_attempt': attempt,
+                  'words_kind': 'no_words'}
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=f'http://127.0.0.1:{self.port}')
+        result = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, result.get('outcome')), (200, 'refused'))
+        bug, = investigation.records(morty.id)
+        self.assertEqual(result, {'outcome': 'refused', 'reason': reason, 'retry': 'save',
+                                  'bug': self.review_bug_link(bug)})
+        self.assertEqual(self.held_http('POST', studio_page.PAGE_PATH, b'tell=1', headers=headers), reply)
+        self.assertIs(self.server.send_holds.result(hold_id, wait=0), send_hold.HoldState.MISSING)
+
     def test_shared_hold_records_the_attempt_before_admission(self) -> None:
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         _ = self.enterContext(patch.object(self.server, 'verified_tailscale_address', self.server.bound_address))

@@ -107,6 +107,7 @@ class DeliveryFailed:
 
 
 type SaveOutcome = SaveState | Saved | Refused | DeliveryFailed
+HOLD_WRITE_REFUSAL = Refused('The server could not record the hold.', 'save')
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,10 @@ class SaveAttempt:
 
 class AttemptMismatch(ValueError):
     """An attempt ID belongs to another request."""
+
+
+class ReportWordsTooLong(ValueError):
+    """The missing save report exceeds the action's word limit."""
 
 
 class SaveAdmission(Enum):
@@ -384,7 +389,7 @@ class SaveAttempts:
     def __init__(self, folder: Path, *, held_result: Callable[[str], send_hold.HoldState | send_hold.HeldResponse] =
                  lambda _hold: send_hold.HoldState.MISSING) -> None:
         self.folder: Path = folder
-        self._lock: threading.Lock = threading.Lock()
+        self._lock: threading.RLock = threading.RLock()
         self._active: dict[str, object] = {}
         self._unwritten: dict[str, ReviewSaveReceipt] = {}
         self._actions: dict[tuple[PageId, ActionKind], _PageAction] = {}
@@ -480,6 +485,24 @@ class SaveAttempts:
             if outcome is not SaveState.PENDING:
                 self._write(key, replace(attempt, outcome=outcome))
 
+    def admit_page_hold(self, attempt: SaveAttempt, submit: Callable[[], send_hold.HeldFields]
+                        ) -> send_hold.HeldFields | SaveOutcome:
+        """Reserve and publish the hold under the same lock."""
+        with self._lock:
+            with self.processing(attempt) as admission:
+                pass
+            if admission is not SaveAdmission.ACCEPTED and admission is not SaveState.PENDING:
+                return admission
+            if attempt.attempt in self._active:
+                return SaveState.PENDING
+            try:
+                return submit()
+            except atomic_file.AtomicDurabilityUnconfirmed:
+                raise
+            except OSError:
+                self._write(attempt.attempt, replace(attempt, outcome=HOLD_WRITE_REFUSAL))
+                raise
+
     def outcome(self, page: PageId, action: ActionKind, item: ItemIdentity, attempt_id: AttemptId,
                 words: SaveWords) -> SaveOutcome:
         """Resolve the receipt or persist an absence that blocks late admission."""
@@ -491,6 +514,8 @@ class SaveAttempts:
             with self._lock:
                 saved = self._read(attempt_id)
                 if saved is ReviewSaveAdmission.UNRECORDED and attempt_id not in self._active:
+                    if not self.accepts_words(page, action, words):
+                        raise ReportWordsTooLong('The report has too many words.')
                     missing = SaveAttempt(page, action, item, attempt_id, words, NoSaveAdmitted(), NoSaveAdmitted(),
                                           DirectSave(), SaveState.MISSING)
                     self._persist_pending(attempt_id, missing)

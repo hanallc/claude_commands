@@ -158,6 +158,92 @@ class PageStatusTests(unittest.TestCase):
                                     'Save reports')
         self.assertEqual(firefox_probe_results(page), [[]])
 
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restored save reports.')
+    def test_save_action_restores_words_and_uses_the_page_retry_hook(self) -> None:
+        probe = r'''<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch,owner=window.top;
+ const check=(value,message)=>{if(!value) failures.push(message);};
+ const reloaded=location.search==='?reloaded',notice=document.querySelector('p'),checks=[];
+ const words='Keep this line.\nAnd this line.';
+ owner.fetch=window.fetch=async (url,options)=>{
+  if(url!=='/console/review-save-failure') return realFetch(url,options);
+  const body=new URLSearchParams(options.body);
+  checks.push(body.get('failure_attempt'));
+  return Response.json(reloaded ? {outcome:'refused',reason:'The item was locked.',retry:'save',
+   bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}} : {outcome:'pending'});
+ };
+ const until=async condition=>{
+  const end=performance.now()+1800;
+  while(!condition() && performance.now()<end) await new Promise(requestAnimationFrame);
+  return condition();
+ };
+ try{
+  if(!reloaded){
+   for(const action of ['read','tell']){
+    await savePageAction({page:'studio',action,item:'keeper/L1',token:'proof',words:{kind:'words',text:words},url:'/native',
+     post:async()=>{throw new TypeError('Connection lost.');},readReply:()=>{},retry:()=>{}},
+     {notice,onOutcome:()=>{}});
+   }
+   owner.firstSaveAttempts=checks.slice();
+   location.replace('?reloaded');
+   return;
+  }
+  let retried;
+  savePageAction.registerRestore('studio','read',(report,kind)=>{retried={report,kind};});
+  const rows=()=>[...owner.document.querySelectorAll('[data-restored-save-attempt]')];
+  if(!await until(()=>rows().length===2 && rows().every(row=>row.querySelector('a'))))
+   failures.push('Both failures need a Bug link. '+JSON.stringify({rows:rows().map(row=>row.textContent),checks,
+    original:owner.firstSaveAttempts,stored:localStorage.length,active:owner.pageSaveReports.active}));
+  check(rows().every(row=>row.querySelector('textarea').value===words),'Both reports preserve the exact words.');
+  const retry=rows().flatMap(row=>[...row.querySelectorAll('button')]);
+  check(retry.length===1,'Only the page with a restore hook offers Retry.');
+  retry[0]?.click();
+  check(await until(()=>retried),'Retry called the restore hook.');
+  const attempt=owner.firstSaveAttempts[0];
+  check(retried?.kind==='save' && retried?.report.item==='keeper/L1' && retried?.report.attempt===attempt &&
+   retried?.report.words.text===words && checks.filter(check=>check===attempt).length===2,
+   'Retry checked the original attempt and passed the retained words to the hook.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = change_page.document('<p hidden></p><script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT + '</script>' + probe,
+                                    'Save reports')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check independent save reports.')
+    def test_a_failed_report_does_not_block_a_later_report_after_reload(self) -> None:
+        setup = r'''<script>
+ const failures=[],realFetch=window.fetch,checks=[];
+ const first='a'.repeat(32),second='b'.repeat(32),prefix='review-save-report:page:';
+ const documentReport=(attempt,item)=>new URLSearchParams({page:'studio',action:'read',item,token:'proof',
+  failure_attempt:attempt,words_kind:'no_words'}).toString();
+ localStorage.setItem(prefix+first,documentReport(first,'keeper/L1'));
+ localStorage.setItem(prefix+second,documentReport(second,'keeper/L2'));
+ window.top.fetch=async(url,options)=>{
+  const attempt=options.body.get('failure_attempt');
+  checks.push(attempt);
+  return attempt===first ? Response.json({reason:'Try again.'},{status:503}) : Response.json({outcome:'saved',words_saved:false});
+ };
+</script>'''
+        probe = r'''<script>
+(async()=>{
+ try{
+  const end=performance.now()+3000;
+  while((checks.filter(attempt=>attempt===first).length<2 || !checks.includes(second)) && performance.now()<end)
+   await new Promise(requestAnimationFrame);
+  const firstChecks=checks.filter(attempt=>attempt===first).length;
+  if(firstChecks<2 || firstChecks>4) failures.push('The first report must retry with a delay.');
+  if(checks.filter(attempt=>attempt===second).length!==1 || localStorage.getItem(prefix+second)!==null)
+   failures.push('The second report must complete while the first report fails.');
+  if(localStorage.getItem(prefix+first)===null) failures.push('The first report must remain stored.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = change_page.document(setup + '<script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT + '</script>' + probe,
+                                    'Save reports')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
     def test_title_places_one_status_directly_after_the_title(self) -> None:
         for page, *_ in STATUS_PAGES:
             with self.subTest(page=page):
