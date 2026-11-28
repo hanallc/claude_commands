@@ -3804,6 +3804,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     _ = the_list.save_feedback(MORTY.id, item.id, the_list.PageFeedback(request, "Keep this result."))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
+    def test_closed_item_refuses_a_new_tell_and_keeps_saved_feedback(self) -> None:
+        item = self.add()
+        accepted = the_list.PageFeedback("accepted-tell", "Keep the result.")
+        _ = the_list.save_feedback(MORTY.id, item.id, accepted)
+        closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        with self.assertRaisesRegex(the_list.ListError, "This item is Closed"):
+            _ = the_list.save_feedback(MORTY.id, item.id, the_list.PageFeedback("new-tell", "New words."))
+        self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+        self.assertEqual(the_list.save_feedback(MORTY.id, item.id, accepted), accepted)
+        send = Mock(return_value=replace(accepted, state="sent"))
+        the_list.deliver_feedback(MORTY.id, item.id, accepted.request, send)
+        send.assert_called_once_with(closed, accepted)
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.feedback_requests(saved), {accepted.request: replace(accepted, state="sent")})
+
     def test_feedback_keeps_its_original_update_target_across_delivery(self) -> None:
         item = self.add()
         target = the_list.unread_update(item)

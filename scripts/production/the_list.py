@@ -4672,6 +4672,8 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             return previous
         if isinstance(previous, PageRequest):
             raise ListError("this request has no feedback to deliver")
+        if feedback.action == "tell" and item.state is ItemState.CLOSED:
+            raise ListError("This item is Closed.")
         moment = now()
         if (feedback.action == "tell" and not isinstance(item.report, ListReport)
                 and item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED)):
