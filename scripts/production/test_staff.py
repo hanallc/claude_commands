@@ -885,8 +885,15 @@ class StaffTests(StaffCommandTestCase):
         runner = fixture_member("showrunner", name="another-production")
         initial = cast(dict[str, object], self.assert_rerun("set-producer-top-item", producer.id, "--number=233"))
         self.assertEqual(initial["top_item"], 233)
+        legacy = staff.StaffRow.from_json({**producer.to_json(), "top_item": 240, "priority_generation": 7})
+        self.assertEqual(legacy.top_item, staff.TopItem(240))
+        self.assertNotIn("top_item_revision", legacy.to_json())
+        self.assertNotIn("priority_generation", legacy.to_json())
         named = staff.set_producer_top_item(producer.id, staff.TopItem(240))
-        self.assertEqual(named, replace(producer, top_item=staff.TopItem(240)))
+        assert isinstance(named.top_item, staff.TopItem)
+        self.assertEqual(named.top_item.number, 240)
+        self.assertNotEqual(named.top_item.revision, staff.LegacyTopPriority.UNVERSIONED)
+        self.assertEqual(named, replace(producer, top_item=named.top_item))
         self.assertEqual(staff.StaffSnapshot.decode(staff.snapshot().encode()).by_id(producer.id), named)
         self.assertEqual(staff.StaffRow.from_json(named.to_json()), named)
         for row, value in ((producer, 0), (producer, -1), (producer, True), (producer, "233"), (runner, 1)):
@@ -900,13 +907,40 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("claude:sonnet:high"))
         self.assert_refused(lambda: staff.set_producer_top_item(producer.id, staff.TopItem(1)))
 
+    def test_owner_refuses_an_empty_top_priority_revision(self) -> None:
+        producer = fixture_member("producer", name="planner")
+        before = self.staff_file.read_bytes()
+        refused = self.cli("set-producer-top-item", producer.id, "--number=7", "--clear=", code=2)
+        self.assertIn("invalid top priority revision", refused.stderr)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_remote_top_item_setter_uses_one_owner_write(self) -> None:
         producer = fixture_member("producer", name="planner")
         with self.machine("mac"):
             changed = staff.set_producer_top_item(producer.id, staff.TopItem(7))
         self.assertEqual([command[0] for command in self.ssh_commands()], ["set-producer-top-item"])
-        self.assertEqual(changed.top_item, staff.TopItem(7))
+        assert isinstance(changed.top_item, staff.TopItem)
+        self.assertEqual(changed.top_item.number, 7)
         self.assertEqual(staff.by_id(producer.id), changed)
+
+    def test_remote_top_item_clear_checks_the_current_item_under_the_owner_write(self) -> None:
+        producer = fixture_member("producer", name="planner")
+        named = staff.set_producer_top_item(producer.id, staff.TopItem(7))
+        top_item = named.top_item
+        assert isinstance(top_item, staff.TopItem)
+        with self.machine("mac"):
+            with self.assertRaisesRegex(staff.StaffRefused, "planner has a different top priority item"):
+                _ = staff.clear_producer_top_item(producer.id, staff.TopItem(8))
+            self.assertEqual(staff.by_id(producer.id), named)
+            self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), producer)
+            latest = staff.set_producer_top_item(producer.id, staff.TopItem(7))
+            with self.assertRaisesRegex(staff.StaffRefused, "top priority changed"):
+                _ = staff.clear_producer_top_item(producer.id, top_item)
+            assert isinstance(latest.top_item, staff.TopItem)
+            cleared = staff.clear_producer_top_item(producer.id, latest.top_item)
+        self.assertEqual(cleared, producer)
+        self.assertEqual(staff.by_id(producer.id), cleared)
+        self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), cleared)
 
     def test_priority_request_proof_survives_later_priority_changes(self) -> None:
         producer = fixture_member("producer", name="planner")
@@ -920,10 +954,12 @@ class StaffTests(StaffCommandTestCase):
         self.assertIs(outcome, staff.PriorityRequestOutcome.SAVED)
         current = staff.by_id(producer.id)
         assert current is not None
-        self.assertEqual(current.top_item, command.item)
+        assert isinstance(current.top_item, staff.TopItem)
+        self.assertEqual(current.top_item.number, command.item.number)
+        self.assertNotEqual(current.top_item.revision, command.item.revision)
         outcome = staff.settle_priority_request(refused, staff.RefuseUnappliedPriority.REQUEST)
         self.assertIs(outcome, staff.PriorityRequestOutcome.NOT_SAVED)
-        _ = staff.set_producer_top_item(producer.id, staff.TopItem(8))
+        latest = staff.set_producer_top_item(producer.id, staff.TopItem(8))
         saved = staff.local_snapshot()
         self.assertIs(saved.priority_request_proofs[applied], staff.PriorityRequestOutcome.SAVED)
         self.assertIs(saved.priority_request_proofs[refused], staff.PriorityRequestOutcome.NOT_SAVED)
@@ -931,7 +967,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertIs(staff.settle_priority_request(applied, command), staff.PriorityRequestOutcome.SAVED)
         current = staff.by_id(producer.id)
         assert current is not None
-        self.assertEqual(current.top_item, staff.TopItem(8))
+        self.assertEqual(current, latest)
 
     def test_owner_lookup_returns_the_unit_for_a_worker_reference(self) -> None:
         showrunner, unit, worker = self.tree()

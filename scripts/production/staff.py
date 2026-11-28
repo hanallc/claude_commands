@@ -24,7 +24,7 @@ from functools import cached_property
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from scripts.lib import git_files
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
@@ -455,11 +455,30 @@ class RetiredProducer:
     profile: str
 
 
+PriorityRevision = NewType("PriorityRevision", str)
+
+
+class LegacyTopPriority(StrEnum):
+    UNVERSIONED = "legacy"
+
+
+def read_priority_revision(value: object) -> PriorityRevision | LegacyTopPriority:
+    if value == LegacyTopPriority.UNVERSIONED:
+        return LegacyTopPriority.UNVERSIONED
+    if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value):
+        return PriorityRevision(value)
+    raise StaffRefused("invalid top priority revision")
+
+
 @dataclass(frozen=True)
 class TopItem:
     """The List item number that a producer names as its top priority."""
 
     number: int
+    revision: PriorityRevision | LegacyTopPriority = LegacyTopPriority.UNVERSIONED
+
+    def next_assignment(self) -> TopItem:
+        return TopItem(self.number, PriorityRevision(uuid4().hex))
 
 
 @dataclass(frozen=True)
@@ -593,6 +612,8 @@ class StaffRow:
             value["retired_producer"] = self.retirement.profile
         if isinstance(self.top_item, TopItem):
             value["top_item"] = self.top_item.number
+            if self.top_item.revision is not LegacyTopPriority.UNVERSIONED:
+                value["top_item_revision"] = self.top_item.revision
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
         if isinstance(self.clone_of, ProducerClone):
@@ -632,7 +653,7 @@ class StaffRow:
                        if isinstance(role, str) and role in WORKER_ROLES else WorkerRoleUnknown())
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
-        known_fields.update(("retired_producer", "top_item", "resume_pending"))
+        known_fields.update(("retired_producer", "top_item", "top_item_revision", "priority_generation", "resume_pending"))
         design_claim: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
         if "design_claim" in fields:
             raw_claim = fields["design_claim"]
@@ -654,7 +675,11 @@ class StaffRow:
             number = fields["top_item"]
             if kind != "producer" or not isinstance(number, int) or isinstance(number, bool) or number < 1:
                 raise StaffUnreadable("invalid producer top item")
-            top_item = TopItem(number)
+            try:
+                revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
+            except StaffRefused as error:
+                raise StaffUnreadable(str(error)) from error
+            top_item = TopItem(number, revision)
         clone_of: ProducerClone | NotAClone = NotAClone()
         if "clone_of" in fields:
             source = fields["clone_of"]
@@ -2957,16 +2982,37 @@ def set_producer_retirement(identity: StaffId, state: RetiredProducer | Active) 
 
 def set_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
     """Name a producer's top priority List item. The caller checks the item."""
+    return _write_producer_top_item(identity, top_item, clear=False)
+
+
+def clear_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
+    """Clear the observed priority assignment."""
+    return _write_producer_top_item(identity, top_item, clear=True)
+
+
+def _write_producer_top_item(identity: StaffId, top_item: TopItem, *, clear: bool) -> StaffRow:
     if top_item.number < 1:
         raise StaffRefused("a top item is a List item number from 1")
     if not is_owner():
-        return _remote_row(["set-producer-top-item", identity, f"--number={top_item.number}"])
+        arguments = ["set-producer-top-item", identity, f"--number={top_item.number}"]
+        if clear:
+            arguments.append(f"--clear={top_item.revision}")
+        return _remote_row(arguments)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or isinstance(row.retirement, RetiredProducer):
             raise StaffRefused(f"{row.name}: a top item requires an active producer")
-        changed = replace(row, top_item=top_item)
+        if clear:
+            if isinstance(row.top_item, NoTopItem):
+                return row
+            if row.top_item.number != top_item.number:
+                raise StaffRefused(f"{row.name} has a different top priority item")
+            if row.top_item.revision != top_item.revision:
+                raise StaffRefused(f"{row.name}'s top priority changed. Open the item again.")
+        if not clear and isinstance(row.top_item, TopItem) and row.top_item.number == top_item.number:
+            return row
+        changed = replace(row, top_item=NoTopItem() if clear else top_item.next_assignment())
         rows[rows.index(row)] = changed
         return changed
 
@@ -2994,7 +3040,7 @@ def settle_priority_request(key: PriorityRequestKey,
         if isinstance(command, ApplyPriorityRequest) and command.item.number > 0:
             row = _row_by_id(rows, command.producer)
             if row is not None and row.kind == "producer" and not isinstance(row.retirement, RetiredProducer):
-                rows[rows.index(row)] = replace(row, top_item=command.item)
+                rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
                 outcome = PriorityRequestOutcome.SAVED
         proofs[key] = outcome
         return outcome
@@ -3252,6 +3298,7 @@ class _Arguments:
     marker: str = ""
     profile: str = ""
     number: str = ""
+    clear: str | None = None
     producer: str = ""
     hold_record: str = ""
     resume_key: str = ""
@@ -3376,6 +3423,7 @@ def _parser() -> argparse.ArgumentParser:
     producer_top_item = verbs.add_parser("set-producer-top-item", help=argparse.SUPPRESS)
     _ = producer_top_item.add_argument("target")
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
+    _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
@@ -3503,7 +3551,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")
-        return set_producer_top_item(StaffId(arguments.target), TopItem(int(arguments.number)))
+        identity = StaffId(arguments.target)
+        number = int(arguments.number)
+        if arguments.clear is not None:
+            return clear_producer_top_item(identity, TopItem(number, read_priority_revision(arguments.clear)))
+        return set_producer_top_item(identity, TopItem(number))
     if arguments.verb == "transfer-producer":
         return transfer_producer(StaffId(arguments.target), native_id(arguments.new_id),
                                  SessionHome(Path(arguments.home).absolute()),

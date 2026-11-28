@@ -1190,8 +1190,10 @@ class ChangePageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(change_page, "deliver", side_effect=finish_delivery))
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture_message))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        if not legacy_links:
-            return
+        if legacy_links:
+            self.start_review_server()
+
+    def start_review_server(self) -> None:
         # Restart tests enable legacy recovery after they create the records.
         with (patch.object(change_page, "recover_pending"),
               patch.object(serve, "loaded_module_stamps", return_value={})):
@@ -3090,6 +3092,85 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(current.get("pending_alerts"), [])
         self.assertEqual(current["messages"], ["Another request updated this record."])
 
+    def test_studio_alert_uses_a_separate_fallback_when_the_showrunner_is_the_owner(self) -> None:
+        failed = fixture_member("showrunner", name="offline-owner")
+        fallback = showrunners.owner_for("page-owner")
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (failed.id,), "Use the tool clock.", "studio-attempt")
+        with patch.object(change_page, "send_to_staff", return_value=None) as send:
+            reached = status.alert_studio_failure(delivery, [change_page.DeliveryFailure(failed.id, "Offline")], 3)
+        self.assertEqual(reached, (fallback.id,))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[:2], (fallback.id, change_page.SENDER))
+        self.assertIn(delivery.message, cast(str, send.call_args.args[2]))
+
+    def test_studio_alert_reaches_the_fallback_when_the_first_send_is_unconfirmed(self) -> None:
+        primary = fixture_member("showrunner", name="primary-team")
+        fallback = showrunners.owner_for("page-owner")
+        owner = fixture_member("unit", name="offline-unit", parent=primary.id)
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        failures = [change_page.DeliveryFailure(owner.id, "Offline")]
+        for index, result in enumerate(("pending", change_page.UnconfirmedSend("Unconfirmed"))):
+            with self.subTest(result=result):
+                delivery = change_page.MessageDelivery(self.page, f"C1/Studio/{index}", (owner.id,),
+                                                       "Use the tool clock.", f"studio-attempt-{index}")
+                with patch.object(change_page, "send_to_staff", side_effect=[result, None]) as send:
+                    reached = status.alert_studio_failure(delivery, failures, 3)
+                self.assertEqual(reached, (fallback.id,))
+                first, second = send.call_args_list
+                self.assertEqual(first.args[0], primary.id)
+                self.assertEqual(second.args[0], fallback.id)
+                self.assertEqual(first.args[1:], second.args[1:])
+                self.assertEqual(first.kwargs, second.kwargs)
+                self.assertIn(delivery.message, cast(str, second.args[2]))
+                self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
+    def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
+        owner = fixture_member("producer", name="offline-producer")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=missing-showrunner\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1/Studio/attempt", (owner.id,),
+                                               "Use the tool clock.", "studio-attempt")
+        with (patch.object(change_page, "send_to_staff") as send, redirect_stderr(StringIO()) as journal):
+            self.assertEqual(status.alert_studio_failure(delivery, [change_page.DeliveryFailure(owner.id, "Offline")], 3), ())
+            restarted = change_page.DeliveryStatus(self.root)
+            restarted.send_pending_alerts(restarted.closeout_path(self.page, delivery.row))
+        send.assert_not_called()
+        entry, = journal.getvalue().splitlines()
+        header, _, message = entry.partition(": ")
+        alert, = restarted.closeout_fields(self.page, delivery.row).get("pending_alerts", [])
+        assert "failed_recipient" in alert
+        self.assertEqual(header, f"review-links Studio delivery alert with no team route {alert['key']}")
+        self.assertIn("Row: C1", cast(str, json.loads(message)))
+        self.assertIn("Last error: Offline", cast(str, json.loads(message)))
+        self.assertIn(delivery.message, cast(str, json.loads(message)))
+        self.assertTrue(restarted.has_deferred_alerts())
+
+    def test_studio_terminal_alert_failure_keeps_the_team_record_until_confirmation(self) -> None:
+        team = showrunners.owner_for("page-owner")
+        producer = fixture_member("producer", name="offline-producer")
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={team.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (producer.id,), "Use the tool clock.", "studio-attempt")
+        failures = [change_page.DeliveryFailure(producer.id, "Offline")]
+        with patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("Team is offline.")) as first:
+            self.assertEqual(status.alert_studio_failure(delivery, failures, 3), ())
+        self.assertTrue(status.has_deferred_alerts())
+        alert, = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
+        self.assertIn(delivery.message, alert["message"])
+        with status.locked():
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY)
+        restarted = change_page.DeliveryStatus(self.root)
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
+        with patch.object(change_page, "send_to_staff", return_value=None) as confirmed:
+            restarted.send_pending_alerts(restarted.closeout_path(self.page, "C1"))
+        confirmed.assert_called_once()
+        self.assertEqual(confirmed.call_args, first.call_args)
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [])
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("studio_alert_recipients"), [team.id])
+
     def test_open_question_answer_recovers_for_the_asker_when_the_saved_mark_fails(self) -> None:
         key = self.file_user_question("Keep the saved answer")
         status = change_page.DeliveryStatus(self.root)
@@ -3599,7 +3680,7 @@ class ChangePageTests(unittest.TestCase):
         key = self.file_user_question("Choose a safe save")
         path, forms, _ = self.browser("questions")
         fields = self.browser_fields(forms, key, "answer", "Keep my typed answer")
-        with patch.object(update_registration, "answer", side_effect=OSError("private save unavailable")):
+        with patch.object(update_registration, "write_selected_item", side_effect=OSError("private save unavailable")):
             failed = self.http_request(path, fields)
         self.assertEqual(failed.status, 503)
         self.assertIn("could not be saved", failed.body)
@@ -4484,9 +4565,10 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(len(self.messages), count + 1)
 
         key = self.file_user_question("Keep the spacing")
-        browser = change_page.ReviewBrowser("private-recovery")
+        path, forms, _ = self.browser("questions")
+        browser = change_browser.page_at(self.root, path + "?type=questions")
         status = change_page.DeliveryStatus(self.root)
-        fields = {"row": key, "token": change_browser.row_token(browser, key), "outcome": "answer", "feedback": "Keep it"}
+        fields = self.browser_fields(forms, key, "answer", "Keep it")
         delivery, answer = change_browser.submit(browser, urlencode(fields), status)
         self.assertEqual(answer, "Keep it")
         self.assertIsInstance(delivery, change_page.MessageDelivery)

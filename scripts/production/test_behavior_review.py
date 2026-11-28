@@ -24,7 +24,7 @@ from scripts.notify import review
 from scripts.production import (
     behavior_check, behavior_review, nate_turns, record_store, session_staff, staff, the_list, update_registration, worker,
 )
-from scripts.review_links import images, list_draft, question_record, reply_proofs, review_events
+from scripts.review_links import images, list_draft, question_record, reply_proofs, review_events, review_items
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
@@ -51,11 +51,13 @@ MOVE_QUESTION = update_registration.QuestionParts(
 
 
 class BehaviorReviewTests(ScriptRepositoryTestCase):
-    producer_id: staff.StaffId = staff.StaffId("e31b40f3-fd25-4c3c-97e3-f80783736401")
-    producer: staff.StaffRow = staff.StaffRow(producer_id, "producer", "fixture", staff.STAFF_ROOT,
-                                             current_session=producer_id)
+    producer: staff.StaffRow = staff.StaffRow(staff.StaffId("e31b40f3-fd25-4c3c-97e3-f80783736401"), "producer",
+                                             "fixture", staff.STAFF_ROOT,
+                                             current_session=staff.StaffId("8251a203-1684-4dc3-b197-76d352fc34e5"))
+    keeper: staff.StaffRow = staff.StaffRow(staff.StaffId("b4fa4921-ac38-4516-ac9d-c4a0478aca47"), "producer", "morty",
+                                           staff.STAFF_ROOT, current_session=staff.StaffId("ed841238-6636-42b1-b2b7-d68ae37f45fc"))
     identities: update_registration.QuestionStaff = update_registration.QuestionStaff(
-        staff.StaffSnapshot((producer,)), session_staff.MemberSources(()))
+        staff.StaffSnapshot((producer, keeper)), session_staff.MemberSources(()))
     folder: Path = Path()
 
     @override
@@ -63,6 +65,12 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         super().setUp()
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
         self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
+        self.environment["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
+        config = self.root / "config"
+        _ = self.write(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
+        self.environment["CONF_DIR"] = str(config)
+        self.environment["USER_ZONE"] = "UTC"
+        self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))
         self.folder = self.root / "review-run"
         self.folder.mkdir()
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
@@ -71,6 +79,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", return_value=self.identities))
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.identities.record))
         _ = self.enterContext(mock.patch.object(staff, "initial_snapshot", return_value=self.identities.record))
+        _ = self.enterContext(staff.supplied_snapshot(self.identities.record))
         _ = self.enterContext(mock.patch.object(update_registration, "user_zone", return_value=ZoneInfo("UTC")))
         self.seed()
 
@@ -132,13 +141,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         return finding
 
     def new_list_record(self) -> tuple[record_store.NumberedRecords, str]:
-        keeper = self.producer
-        _ = self.write(self.home / ".claude/config/console.conf", f"page.list.owner={keeper.id}\n")
-        staff_file = self.write(self.root / "staff.json", json.dumps({"schema": 2, "rows": [keeper.to_json()]}))
-        with (mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}),
-              staff.supplied_snapshot(staff.StaffSnapshot((keeper,)))):
-            item = the_list.add(keeper.id, "Set the move timing", owner=keeper.id, source="nate", changes={})
-        return list_draft.list_records(keeper.id), item.id
+        item = the_list.add(self.keeper.id, "Set the move timing", owner=self.producer.id, source="nate", changes={})
+        return list_draft.list_records(self.keeper.id), item.id
 
     def question_file(self, parts: update_registration.QuestionParts) -> Path:
         return self.write(self.root / "question.json", json.dumps(parts))
@@ -814,6 +818,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         records = update_registration.question_records_for_owner(self.producer.id, strict=True)
         self.assertEqual(len(records), 1)
         question = records[0]
+        item, = the_list.records(self.keeper.id)
+        origin = item.native_question
+        assert isinstance(origin, the_list.NativeQuestionItem)
+        self.assertEqual(origin.source_key, review_items.question_record_key(question))
+        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
         self.assertEqual(question.item.get("parts"), parts)
         self.assertIn(finding["quote"], (self.folder / "completed-reply.txt").read_text())
         self.assertNotIn("scripts/direct/assign.py", question.item.get("question", ""))
@@ -1085,9 +1094,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         scope = update_registration.ProducerQuestions(self.producer)
         records = update_registration.native_question_records(scope, self.identities, strict=True)
         by_id = {record.item.get("review_id"): record for record in records}
-        self.assertTrue(update_registration.question_request(by_id[first.question_id]) == key)
-        self.assertTrue(update_registration.question_request(by_id[second.question_id]) == second_key)
-        self.assertTrue(all("request_key" not in record.path.read_text() for record in records))
+        for identity, expected in ((first.question_id, key), (second.question_id, second_key)):
+            self.assertNotIn("request_key", by_id[identity].item)
+            proof = reply_proofs.read(reply_proofs.StaffQuestionIdentity(self.producer.id, identity))
+            self.assertEqual(proof.request, expected)
         self.assertEqual(by_id[second.question_id].item["text"], title)
         self.assertTrue(all(record.status == "open" for record in records))
 
@@ -1111,6 +1121,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertFalse("request_key" in question.path.read_text())
         self.assertEqual(behavior_review.ask(key, MOVE_QUESTION, self.producer.name), waiting)
         self.assertEqual(behavior_review.question_answer(key, waiting.owner, waiting.question_id), waiting)
+
 
     def test_yes_requires_the_original_closed_question_and_the_users_yes(self) -> None:
         args, key, waiting, question = self.filed_question()

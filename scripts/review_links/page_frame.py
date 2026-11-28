@@ -138,7 +138,8 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
 :root{scroll-padding-top:var(--page-top-height,0px)}
-main:has(>.page-top>.page-status,>.page-top>.page-heading>h1):not(.page-wide){max-width:1124px}
+main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
+max-width:1124px}
 .page-top{position:sticky;top:0;z-index:4;display:flow-root;flex:0 0 100%;min-width:0;
 margin-block:-8px 12px;padding-block:8px;background:var(--bg,Canvas)}
 .page-top>.page-status{position:relative;top:auto;z-index:auto;padding-block:0;margin:0}
@@ -253,13 +254,19 @@ ACTIONS_SCRIPT = """<script>
   dialog.addEventListener('close',()=>button.focus({preventScroll:true}),{once:true});
   dialog.showModal();
  });
- // A scroll does not change the left and right edges, so it only moves the copy and the value (measure=false).
+ let frozenBottom=0;
+ // On scroll, keep the last measured bottom of the frozen top and move the action copy.
  function place(measure=true){
   if(!windows.length) return;
   const home=pageActionsArea();
   if(!home) return;
   const box=home.getBoundingClientRect(), area=pageActionsBox(home);
   const top=Math.max(box.top,8);
+  if(measure){
+   const frozen=home.closest('.page-top:has(>[data-page-top-controls])');
+   frozenBottom=frozen?.getBoundingClientRect().bottom ?? 0;
+  }
+  const bottom=Math.max(top+area.height,frozenBottom);
   for(const entry of windows){
    const {dialog,copy}=entry;
    Object.assign(copy.style,{top:top+'px',left:box.left+'px',width:box.width+'px'});
@@ -275,7 +282,7 @@ ACTIONS_SCRIPT = """<script>
     entry.meets=meets() || (dialog.style.getPropertyValue('--page-window-top')!==''
      && (dialog.style.removeProperty('--page-window-top'),meets()));
    }
-   const value=entry.meets ? (top+area.height)+'px' : '';
+   const value=entry.meets ? bottom+'px' : '';
    if(dialog.style.getPropertyValue('--page-window-top')!==value) dialog.style.setProperty('--page-window-top',value);
   }
  }
@@ -339,8 +346,8 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, *, status_companion: str = "") -> str:
-    """Build the title and refresh status with an optional control."""
+def title(text: str, page: str, *, status_companion: str = "", frozen_controls: str = "") -> str:
+    """Build the title, refresh status and optional frozen controls."""
     settings = conf.read_or_repository("console")
     status_page = "list" if page == "studio" else page
     options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
@@ -352,6 +359,7 @@ def title(text: str, page: str, *, status_companion: str = "") -> str:
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
+    controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
     return (PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" data-page-facts>'
@@ -359,7 +367,7 @@ def title(text: str, page: str, *, status_companion: str = "") -> str:
             + '<span data-status-age hidden></span><span data-status-trip hidden></span>'
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
             + '<span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>'
-            + status_companion + '</div>'
+            + status_companion + controls + '</div>'
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
@@ -625,8 +633,10 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
   await frame();if(own!==request) return;
   if(held()){pending={value,began,own};draw();return;}
-  last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;
-  trip=(performance.now()-began)/1000;failure=value.failure || '';reading=false;pending=null;draw();
+  const {aroundStatusDraw,...facts}=value;
+  last=facts;if(line) line.dataset.renderSeconds=facts.renderSeconds;
+  trip=(performance.now()-began)/1000;failure=facts.failure || '';reading=false;pending=null;
+  if(aroundStatusDraw) aroundStatusDraw(draw); else draw();
   }catch(error){failed(error,own);}
  }
  async function refresh(supersede=false){
@@ -677,13 +687,31 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
 }
 '''
 
-CODE_BLOCK = re.compile(r"(?m)^[ \t]*```[^`\n]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)"
-                        + r"|^[ \t]*`([^`\n]+)`[ \t]*(?=\n|$)")
+CODE_FENCE_CLOSE = r"[ \t]*```[ \t]*\r?$"
+CODE_BLOCK = re.compile(
+    rf"(?m)^[ \t]*```[^`\n]*\n((?:(?!{CODE_FENCE_CLOSE})[^\n]*\n)*){CODE_FENCE_CLOSE}"
+    + r"|^[ \t]*`([^`\n]+)`[ \t]*\r?$"
+)
+
+
+def code_block_run(text: str) -> tuple[re.Match[str], ...]:
+    """Find consecutive code blocks when the text has no prose."""
+    blocks: list[re.Match[str]] = []
+    start = 0
+    for block in CODE_BLOCK.finditer(text):
+        if text[start:block.start()].strip():
+            return ()
+        blocks.append(block)
+        start = block.end()
+    return () if text[start:].strip() else tuple(blocks)
 
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1] if block[1] is not None else block[2]
+    text = block[1]
+    if text is None:
+        return copy_code_block(block[2])
+    text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
     return copy_code_block(text)
 
 
@@ -783,14 +811,67 @@ NEGATIVE_VERDICT_LABELS = {
 }
 
 
+class SendWithoutName(StrEnum):
+    SAVE_ONLY = "save without a send"
+    UNAVAILABLE = "receiver name unavailable"
+
+
+@dataclass(frozen=True)
+class SendTo:
+    """The displayed name of the send destination."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("A send destination needs a name.")
+
+
+type SendReceiver = SendTo | SendWithoutName
+
+
+@dataclass(frozen=True)
+class SendControl:
+    label_html: str
+    attributes: str
+
+
+def send_control(label: str, receiver: SendReceiver, *, show_receiver: bool = False) -> SendControl:
+    """Use one receiver name for the control and its send message."""
+    if receiver is SendWithoutName.SAVE_ONLY:
+        return SendControl(html.escape(label), ' data-send-receiver=""')
+    if receiver is SendWithoutName.UNAVAILABLE:
+        return SendControl(html.escape(label), "")
+    receiver_html = html.escape(receiver.name, quote=True)
+    attributes = f' data-send-receiver="{receiver_html}"'
+    if show_receiver:
+        label = f"{label} {receiver.name}" if label else receiver.name
+    else:
+        attributes += f' aria-label="{html.escape(label, quote=True)}, {receiver_html}"'
+    return SendControl(html.escape(label), attributes)
+
+
+def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_receiver: bool = False,
+                with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+    control = send_control(label, receiver, show_receiver=show_receiver)
+    alternative = ""
+    if with_words is not SendWithoutName.UNAVAILABLE:
+        named = send_control("", with_words, show_receiver=True)
+        alternative = f'<template data-send-with-words{named.attributes}></template>'
+    return f'<button{control.attributes} {attributes}>{control.label_html}{alternative}</button>'
+
+
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
-                   primary: bool = False, selected: bool = False) -> str:
+                   primary: bool = False, selected: bool = False,
+                   receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
+                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
     style = ' class="primary"' if primary else ""
     disabled = ' disabled' if item_type is VerdictItemType.LIST_REPAIR and action is VerdictAction.NOT_FIXED else ""
-    return f'<button {pressed}name="{item_type}" value="{action}"{style}{disabled}>{label}</button>'
+    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}{disabled}',
+                       with_words=with_words)
 
 
 def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
@@ -1252,6 +1333,7 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 function showFiledReceipt(toast,text,message,remove){
+ toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
  fadeSendToast(toast,3000).finished.then(remove,remove);
 }
@@ -1426,10 +1508,20 @@ heldFetch.showSaved=({hold,seconds,reason})=>{
  const done=showSendUndo(request,seconds,null,{saved:true,reason});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
-function sendActionReceiver(form,data){
+function sendReceiver(control){
+ const form=control?.form;
+ const assignee=control?.hasAttribute('data-send-assignee') && form?.elements.assignee;
+ const withWords=control?.querySelector('[data-send-with-words]');
+ if(assignee?.value) control=assignee.selectedOptions[0];
+ else if(withWords && form?.elements.feedback?.value.trim()) control=withWords;
+ const receiver=control?.getAttribute('data-send-receiver');
+ return receiver==='' ? null : receiver ?? undefined;
+}
+function sendActionReceiver(form,data,button){
  const changeAction=data.get('action');
  if(changeAction==='works') return null;
  if(changeAction==='not works') return form.dataset.repairReceiver;
+ if(button?.hasAttribute('data-send-receiver')) return sendReceiver(button);
  const action=data.get('outcome') ?? changeAction;
  if(action==='approve' && data.get('assignee')){
   const option=form.elements.assignee?.selectedOptions[0];
@@ -1439,7 +1531,13 @@ function sendActionReceiver(form,data){
  const withWords=action+'-with-words';
  return labels[data.get('feedback')?.trim() && Object.hasOwn(labels,withWords) ? withWords : action];
 }
-window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceiver=sendActionReceiver;
+function updateSendLabel(button){
+ const receiver=sendReceiver(button);
+ if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
+ else button.removeAttribute('aria-label');
+}
+window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
+window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();
 '''
 

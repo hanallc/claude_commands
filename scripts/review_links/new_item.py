@@ -959,16 +959,18 @@ def main(arguments: list[str] | None = None) -> int:
         print(f"new_item: {error}", file=sys.stderr)
         return Outcome.FAILED
     caller = members.by_current_session(session) if session else None
-    session_label = ", this session" if caller is not None and caller.id == draft.recipient else ""
+    saved_recipient = reply.fields.get("reply_owner")
+    recipient = staff.StaffId(saved_recipient) if isinstance(saved_recipient, str) and saved_recipient else draft.recipient
+    session_label = ", this session" if caller is not None and caller.id == recipient else ""
     member = members.by_id(draft.assignee)
     assignee = unit_of(member, members) if member is not None else draft.assignee
     delivery = ""
-    if draft.recipient == draft.assignee:
+    if recipient == draft.assignee:
         assignee += session_label
-    elif session_label or draft.routing == new_item_dialog.PageRecipient.SELECTED:
-        recipient_row = members.by_id(draft.recipient)
+    elif session_label or recipient != draft.recipient or draft.routing == new_item_dialog.PageRecipient.SELECTED:
+        recipient_row = members.by_id(recipient)
         recipient_name = recipient_row.name if recipient_row is not None else next(
-            (row.name for row in options.recipients if row.id == draft.recipient), draft.recipient)
+            (row.name for row in options.recipients if row.id == recipient), recipient)
         delivery = f" Reply command goes to {recipient_name}{session_label}."
     number = reply.fields.get("list_number")
     if type(number) is int and number > 0:
@@ -977,7 +979,7 @@ def main(arguments: list[str] | None = None) -> int:
         review_id = reply.fields.get("id")
         saved = f"Filed as {review_id} in Review." if isinstance(review_id, str) and review_id else "Filed a Review item."
         filed = f"{saved} No List row was filed."
-    print(f"{item_type.value.capitalize()} → {assignee}.{producer_note}{delivery} {filed}")
+    print(f"{item_type.value.capitalize()} → {assignee}.{producer_note} {filed}{delivery}")
     return Outcome.FILED
 
 

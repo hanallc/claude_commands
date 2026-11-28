@@ -2403,8 +2403,8 @@ function bindDraft(dialog, fresh = false) {
   }
   draft.mode = draft.mode === 'screenshot-expired' ? 'screenshot-expired' : 'retry';
   draftId = original.request_id;
-  ownerPage = original.page ?? '';
-  if (isListPage()) {
+  ownerPage = original.page === 'studio' ? 'list' : original.page ?? '';
+  if (ownerPage === 'list') {
    const stored = storedListDraft();
    separateFromNativeDraft = isShippedListDraft(stored) && stored.id !== draftId;
    if (separateFromNativeDraft) {
@@ -2603,7 +2603,9 @@ function bindDraft(dialog, fresh = false) {
    evidence = structuredClone(capture);
    tipPreview = shownTip;
   }
-  ownerPage = submittedDraft ? submittedDraft.payload.page ?? '' : page;
+  const savedPage = submittedDraft?.payload.page;
+  ownerPage = submittedDraft ? (savedPage === 'studio' ? 'list' : savedPage ?? '') : page;
+  if (!keepDraft || !submittedDraft) pageContext = ownerPage ? collectPageContext() : null;
   launcher = trigger;
   launcherPage = page;
   token = '';
