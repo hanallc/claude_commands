@@ -2902,16 +2902,28 @@ def make_top_priority(keeper: staff.StaffId, identity: str, *,
                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
                       page_request: str | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
     """Make an open item the top priority item of its producer. A producer names only its own items."""
-    with _store(keeper).locked() if page_request is not NoPageRequest.ABSENT else nullcontext():
+    return _change_top_priority(keeper, identity, assigned_to, page_request, clear=False)
+
+
+def clear_top_priority(keeper: staff.StaffId, identity: str, *,
+                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
+    """Clear the item's priority. A producer can clear only its own items."""
+    return _change_top_priority(keeper, identity, assigned_to, NoPageRequest.ABSENT, clear=True)
+
+
+def _change_top_priority(keeper: staff.StaffId, identity: str, assigned_to: staff.StaffId | AllItems,
+                         page_request: str | NoPageRequest, *, clear: bool) -> ListItem:
+    with _store(keeper).locked() if clear or page_request is not NoPageRequest.ABSENT else nullcontext():
         item = load(keeper, identity)
         if page_request is not NoPageRequest.ABSENT and isinstance(action_words_notice(item, page_request), PageFeedback):
             raise ListError("this request already has different words")
-        if item.state == ItemState.CLOSED:
+        if not clear and item.state == ItemState.CLOSED:
             raise ListError(f"{item.id} is Closed. Only an open item can be the top priority item.")
         if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
             raise ListError(f"{item.id} is assigned to another producer")
         try:
-            _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
+            write_top_item = staff.clear_producer_top_item if clear else staff.set_producer_top_item
+            _ = write_top_item(item.producer, staff.TopItem(item.number))
         except (staff.StaffRefused, staff.StaffNotFound) as error:
             raise ListError(f"{item.id}: {error}") from error
         return item
@@ -5040,8 +5052,9 @@ def main(argv: list[str] | None = None) -> int:
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
-    top = commands.add_parser("top-priority", help="make an open item the top priority item of its producer")
+    top = commands.add_parser("top-priority", help="set or clear the top priority item of its producer")
     _ = top.add_argument("--id", required=True, help="the List item ID, such as L1")
+    _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
     _ = tag.add_argument("--source")
@@ -5227,9 +5240,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "top-priority":
-            item = make_top_priority(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
+            clear = cast(bool, args.clear)
+            write_top_item = clear_top_priority if clear else make_top_priority
+            item = write_top_item(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
             producer = record.by_id(item.producer)
-            print(f"{item.id} is the top priority item of {producer.name if producer is not None else item.producer}")
+            producer_name = producer.name if producer is not None else item.producer
+            if clear:
+                print(f"{producer_name} has no top priority item.")
+            else:
+                print(f"{item.id} is the top priority item of {producer_name}")
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")

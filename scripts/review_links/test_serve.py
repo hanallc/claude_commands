@@ -10535,6 +10535,33 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertIn(f'<a class="list-top-link" data-record-jump href="{link}">'
                                   + f'#{item.number} {item.title}</a>', page)
 
+    def test_studio_clear_priority_checks_the_signed_item_and_saves_without_delivery(self) -> None:
+        morty = self.configure_list_keeper()
+        item = the_list.add(morty.id, "Clear this priority", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
+                             source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        request = uuid4().hex
+        fields = {"keeper": morty.id, "id": item.id, "request": request,
+                  "token": list_page.request_token(self.root, morty.id, item.id, request),
+                  "action": "clear-top", "words": "Leave these words in the form.", "until": ""}
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields | {"token": "bad"}))[0], 400)
+            self.assertEqual(staff.by_id(morty.id), replace(morty, top_item=staff.TopItem(item.number)))
+            code, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(code, 200, body)
+            response = cast(dict[str, object], json.loads(body))
+            self.assertEqual(response["state"], "saved")
+            self.assertIs(response["delivery_pending"], False)
+            self.assertNotIn("delivery", response)
+            self.assertIn('value="top">Make top priority', cast(str, response["detail_html"]))
+            self.assertEqual(staff.by_id(morty.id), morty)
+            self.assertEqual(the_list.load(morty.id, item.id), item)
+            _ = staff.set_producer_top_item(morty.id, staff.TopItem(newer.number))
+            self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)
+            self.assertEqual(staff.by_id(morty.id), replace(morty, top_item=staff.TopItem(newer.number)))
+
     def test_studio_pictures_are_guarded_named_files_under_the_avatar_root(self) -> None:
         avatars = self.root.parent.resolve() / "studio-avatars"
         pictures = avatars / "all"

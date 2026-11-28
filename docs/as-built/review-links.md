@@ -2381,15 +2381,21 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
-Each producer has one top priority item: the `top_item` List number in its staff row.
+Each producer can name one top priority item with the `top_item` List number in its staff row.
 `list_page.top_priority_mark` reads the mark at render time.
 An item is the top item when it is open, its producer is an active producer row, and that row names its number.
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
 A flag before the title marks the top item in its row, also on the All tab.
-Each other open item of an active producer has the button **Make top priority** in its panel. An item of a retired or unknown producer shows neither the flag nor the button.
+The top item has the **Clear top priority** button.
+Each other open item of an active producer has the **Make top priority** button.
+An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
-The button posts the action `top`. `the_list.make_top_priority` names the item as the top item of its producer, so it takes the place of the old one.
-The List path refuses `top`. The refresh after the save moves the flag and the band.
+**Make top priority** posts `top` and replaces the producer's top item.
+The refresh after the save moves the flag and the band.
+**Clear top priority** posts `clear-top` and keeps the unsent words.
+The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+The staff writer checks the current priority under its record lock.
+It refuses the clear if the producer has a different top item.
 
 The band appears on a producer tab and stays hidden on All.
 It shows the Top priority label with the flag, a link with the item number and title, the next step, the state, and the ETA.
@@ -2398,7 +2404,7 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
-After Studio confirms that Remove closed the top item, the band shows the empty state before the refresh returns.
+After Studio confirms Remove or Clear top priority, the band shows the empty state before the refresh returns.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.

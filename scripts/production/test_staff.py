@@ -908,6 +908,19 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(changed.top_item, staff.TopItem(7))
         self.assertEqual(staff.by_id(producer.id), changed)
 
+    def test_remote_top_item_clear_checks_the_current_item_under_the_owner_write(self) -> None:
+        producer = fixture_member("producer", name="planner")
+        top_item = staff.TopItem(7)
+        named = staff.set_producer_top_item(producer.id, top_item)
+        with self.machine("mac"):
+            with self.assertRaisesRegex(staff.StaffRefused, "planner has a different top priority item"):
+                _ = staff.clear_producer_top_item(producer.id, staff.TopItem(8))
+            self.assertEqual(staff.by_id(producer.id), named)
+            cleared = staff.clear_producer_top_item(producer.id, top_item)
+        self.assertEqual(cleared, producer)
+        self.assertEqual(staff.by_id(producer.id), producer)
+        self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), producer)
+
     def test_priority_request_proof_survives_later_priority_changes(self) -> None:
         producer = fixture_member("producer", name="planner")
         command = staff.ApplyPriorityRequest(producer.id, staff.TopItem(7))

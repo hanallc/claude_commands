@@ -1612,6 +1612,55 @@ if(example.filterOn){
 </script>'''
         self.check_studio_probe(markup, probe)
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_clear_priority_empties_the_top_band_before_refresh(self) -> None:
+        item = self.add("Check the top item", number=264)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=document.querySelector('[data-number="264"]');
+ const band=()=>[...document.querySelectorAll('[data-top-band]')].find(node=>node.getClientRects().length);
+ let refreshing,posted;
+ const refreshStarted=new Promise(resolve=>{refreshing=resolve;});
+ const fetchFromServer=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if(url==='/results') return fetchFromServer(url,options);
+  if(options?.method==='POST'){
+   posted=options.body;
+   return Promise.resolve(Response.json({state:'saved'}));
+  }
+  refreshing();
+  return new Promise(()=>{});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  check(band()?.textContent.includes('#264 Check the top item'),'The producer tab shows item 264.');
+  row.querySelector('.list-toggle').click();
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
+  const clear=form.querySelector('[value="clear-top"]');
+  check(clear?.textContent==='Clear top priority' && !form.querySelector('[value="top"]'),
+   'The top item has the Clear top priority button.');
+  if(clear){
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+   const words=form.elements.words;
+   words.value='Keep these words.';
+   words.dispatchEvent(new Event('input',{bubbles:true}));
+   clear.click();
+   await Promise.race([refreshStarted,new Promise(resolve=>setTimeout(resolve,3000))]);
+   check(posted?.get('action')==='clear-top' && posted.get('id')==='L264','Clear posts the item ID.');
+   check(posted?.get('words')==='' && words.value==='Keep these words.','Clear keeps the unsent words.');
+   check(!row.querySelector('.list-top-mark') && band()?.textContent.includes('No top priority item'),
+    'The flag and band change before the refresh returns.');
+   check(recordIsOpen(row),'The item stays open.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.check_studio_probe(markup, probe)
+
     def check_studio_probe(self, markup: str, probe: str) -> None:
         page = markup.replace("</body>", probe + "</body>").encode()
         results: list[list[str]] = []

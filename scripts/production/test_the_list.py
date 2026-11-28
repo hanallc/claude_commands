@@ -2430,6 +2430,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (0, f"{other.id} is the top priority item of bob\n", ""))
         self.assertEqual(self.top_items(), (staff.TopItem(own.number), staff.TopItem(other.number)))
 
+    def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
+        first = self.add(changes={"producer": OTHER.id})
+        second = self.add("Second item", changes={"producer": OTHER.id})
+        _ = the_list.make_top_priority(MORTY.id, first.id)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("top-priority", "--id", first.id, "--clear"),
+                             (0, "dwight has no top priority item.\n", ""))
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
+            _ = the_list.make_top_priority(MORTY.id, second.id)
+            refused, _, errors = self.command("top-priority", "--id", first.id, "--clear")
+            self.assertEqual((refused, errors), (1, f"the_list: {first.id}: dwight has a different top priority item\n"))
+        self.assertEqual(self.top_items(), (staff.TopItem(second.number), staff.NoTopItem()))
+
     def test_producer_cli_update_reads_staff_once(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         record = staff.snapshot()

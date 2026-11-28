@@ -2789,16 +2789,30 @@ def set_producer_retirement(identity: StaffId, state: RetiredProducer | Active) 
 
 def set_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
     """Name a producer's top priority List item. The caller checks the item."""
+    return _write_producer_top_item(identity, top_item, clear=False)
+
+
+def clear_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
+    """Clear the named top item. Refuse if a different item has priority."""
+    return _write_producer_top_item(identity, top_item, clear=True)
+
+
+def _write_producer_top_item(identity: StaffId, top_item: TopItem, *, clear: bool) -> StaffRow:
     if top_item.number < 1:
         raise StaffRefused("a top item is a List item number from 1")
     if not is_owner():
-        return _remote_row(["set-producer-top-item", identity, f"--number={top_item.number}"])
+        arguments = ["set-producer-top-item", identity, f"--number={top_item.number}"]
+        if clear:
+            arguments.append("--clear")
+        return _remote_row(arguments)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or isinstance(row.retirement, RetiredProducer):
             raise StaffRefused(f"{row.name}: a top item requires an active producer")
-        changed = replace(row, top_item=top_item)
+        if clear and isinstance(row.top_item, TopItem) and row.top_item != top_item:
+            raise StaffRefused(f"{row.name} has a different top priority item")
+        changed = replace(row, top_item=NoTopItem() if clear else top_item)
         rows[rows.index(row)] = changed
         return changed
 
@@ -3083,6 +3097,7 @@ class _Arguments:
     marker: str = ""
     profile: str = ""
     number: str = ""
+    clear: bool = False
     producer: str = ""
     hold_record: str = ""
     resume_key: str = ""
@@ -3203,6 +3218,7 @@ def _parser() -> argparse.ArgumentParser:
     producer_top_item = verbs.add_parser("set-producer-top-item", help=argparse.SUPPRESS)
     _ = producer_top_item.add_argument("target")
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
+    _ = producer_top_item.add_argument("--clear", action="store_true")
     _ = producer_top_item.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
@@ -3329,7 +3345,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")
-        return set_producer_top_item(StaffId(arguments.target), TopItem(int(arguments.number)))
+        write_top_item = clear_producer_top_item if arguments.clear else set_producer_top_item
+        return write_top_item(StaffId(arguments.target), TopItem(int(arguments.number)))
     if arguments.verb == "transfer-producer":
         return transfer_producer(StaffId(arguments.target), native_id(arguments.new_id),
                                  SessionHome(Path(arguments.home).absolute()),

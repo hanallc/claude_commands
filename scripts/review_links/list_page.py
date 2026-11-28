@@ -739,7 +739,9 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
 
 
 def top_button(mark: TopPriorityMark) -> str:
-    """Render the Make top priority button of an item panel."""
+    """Render the priority button of an item panel."""
+    if mark is TopPriorityMark.TOP_ITEM:
+        return '<button name="action" value="clear-top">Clear top priority</button>'
     return '<button name="action" value="top">Make top priority</button>' if mark is TopPriorityMark.MAKE_TOP else ''
 
 
@@ -1871,7 +1873,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         words = new_item_dialog.optional_feedback(words)
     elif action != the_list.ReportVerdict.NOT_FIXED:
         words = words.strip()
-    if action == "top" and top_priority is TopPriority.HIDDEN:
+    if action in ("top", "clear-top") and top_priority is TopPriority.HIDDEN:
         raise question_record.AnswerRefused("this page has no top priority items")
     changed_item: the_list.ListItem | None = None
     removed_tags: list[str] = []
@@ -1926,6 +1928,9 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
                              words if operation is not the_list.ScheduleOperation.EDIT else "")
         return _with_action_words(keeper, edit.item, request, change_page.NoMessageDelivery(),
                                   words if operation is the_list.ScheduleOperation.REMOVE else "")
+    if action == "clear-top":
+        _ = the_list.clear_top_priority(keeper, identity)
+        return change_page.NoMessageDelivery()
     item = the_list.load(keeper, identity)
     if action in (the_list.ReportVerdict.WORKS, the_list.ReportVerdict.NOT_FIXED):
         verdict = the_list.ReportVerdict(action)
@@ -2903,7 +2908,7 @@ background:var(--ink-2);border-radius:50%}
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
 }
 [data-list-item][data-parked]:not([data-parked="false"])
- [data-feedback-form]:has([value="read"]):has([value="top"])
+ [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  :is(.list-actions:not(.list-repair-actions)>button,.list-parking-actions>button,.list-park [data-later-toggle]){
  padding-inline:8px
 }
@@ -4320,8 +4325,9 @@ function bindFeedbackForm(form){
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
    const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : '';
-   const setsPriority=action==='top';
-   const retry=setsPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
+   const clearsPriority=action==='clear-top';
+   const changesPriority=clearsPriority || action==='top';
+   const retry=changesPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
    let parkingTime=parkForDelivery ? deliveryParking : retry?.parkingTime ?? until.value;
    if(action==='schedule' && !schedule.startChanged) parkingTime='';
    else if(action==='park' && !parkForDelivery && !retry && (preset || !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime))){
@@ -4339,7 +4345,7 @@ function bindFeedbackForm(form){
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
    if(parks || scheduleWrite) data.set('until',parks ? parkingTime : '');
-   if(action==='schedule') data.set('words','');
+   if(action==='schedule' || clearsPriority) data.set('words','');
    if(schedule?.scope){data.set('scope',schedule.scope);data.set('run',schedule.number);}
    if(scheduleWrite || schedule?.scope) data.set('schedule_revision',schedule.revision);
    if(action==='schedule'){
@@ -4354,13 +4360,13 @@ function bindFeedbackForm(form){
     catch(error){showActionFailure(notice,error.message);return;}
    }
    if(!retry){
-     if(!setsPriority && !rejectsRepair && (!preset || parkForDelivery)) unconfirmed.add(attempt);
+     if(!changesPriority && !rejectsRepair && (!preset || parkForDelivery)) unconfirmed.add(attempt);
     fresh=newRequest();
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
    retainDraft();
    const carriesActionWords=['read','park','unpark','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
-   const priorityWithWords=setsPriority && Boolean(carriesActionWords);
+   const priorityWithWords=action==='top' && Boolean(carriesActionWords);
    if(priorityWithWords) rememberPriorityWords(data);
    const stampAtSubmit=draftStamp;
    const clearConfirmedDraft=()=>{
@@ -4432,7 +4438,7 @@ function bindFeedbackForm(form){
      ? hold.post(actionPath,options,saveAction ? null : receiver)
      : fetch(actionPath,options));
     refused=!priorityWithWords && !response.ok && (response.status<500 ||
-     (!carriesActionWords && !asksQuestion && !parkingReceipt && action!=='remove'));
+     (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
     if(!priorityWithWords && !parkingReceipt) saved=response.ok;
     if(saved && tableView.currentItemRequest(request) && usesWords &&
        draftStamp===stampAtSubmit && words.value===attempt.words){
@@ -4469,6 +4475,7 @@ function bindFeedbackForm(form){
     }
     if(item.listRequest!==request) return;
     saved=true;
+    if(clearsPriority) tableView.preserveRecordRowTop(()=>clearTopBand(item));
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -4678,8 +4685,8 @@ function bindFeedbackForm(form){
      }
     }
     refreshAfterListSave(stale || Boolean(tableView.deliveryRequest()) ||
-      (saved && (changesParking || action==='remove' || action==='top' || item.dataset.waitingForAnswer!=='true')) ||
-      (!saved && !refused && (parkingReceipt || action==='remove')));
+      (saved && (changesParking || changesPriority || action==='remove' || item.dataset.waitingForAnswer!=='true')) ||
+      (!saved && !refused && (parkingReceipt || clearsPriority || action==='remove')));
    }
   });
 }

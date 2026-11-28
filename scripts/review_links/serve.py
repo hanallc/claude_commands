@@ -3572,6 +3572,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:
+            if fields.get("action") == ["clear-top"]:
+                server.clear_staff_snapshot()
             if fields.get("action") == ["top"] and any(words.strip() for words in fields.get("words", ())):
                 print(f"review-links priority words save: {error}", file=sys.stderr)
                 self.json_response(503, {"priority_outcome": "unknown",
@@ -3601,12 +3603,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             print(f"review-links priority words delivery: {error}", file=sys.stderr)
             return
         action = fields["action"][0]
+        if action == "clear-top":
+            server.clear_staff_snapshot()
         original = submission.action if isinstance(submission, list_page.ListActionWithWords) else submission
         delivery = original.delivery if isinstance(original, list_page.ListUnparkSubmission) else original
         pending = not isinstance(delivery, change_page.NoMessageDelivery)
         repair_feedback = action == the_list.ReportVerdict.NOT_FIXED
         has_words = isinstance(submission, list_page.ListActionWithWords)
-        state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved",
+        state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved", "clear-top": "saved",
                  list_page.ListTagAction.ADD: "saved", list_page.ListTagAction.REMOVE: "saved"}.get(action, "sent")
         reply = {"state": state, "delivery_pending": pending, **saved_fields}
         if isinstance(submission, list_page.ListActionWithWords):
