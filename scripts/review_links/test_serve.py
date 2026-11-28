@@ -10397,6 +10397,52 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(self.request("/console/" + console.SEEN_NAME).status, 404)
         self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
 
+    def test_investigation_native_receipt_survives_a_lost_reply(self) -> None:
+        _ = self.enterContext(patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'))
+        owner = staff.StaffId('fixture-owner')
+        item = investigation.file(owner, 'Receipt fixture', 'Check the result.',
+                                  waiting_why='The owner must complete the investigation.')
+        path = investigations_page.PAGE_PATH
+        body = urlencode({'owner': owner, 'id': item.id, 'token': investigations_page.request_token(self.root, owner, item.id)})
+        refused, saved, missing = (uuid4().hex for _ in range(3))
+        self.assertEqual(self.post(path, body, headers={review_page.SAVE_ATTEMPT_HEADER: refused})[0], 400)
+        _ = investigation.answer(owner, item.id, 'The check passed.')
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        respond = handler.json_response
+
+        def lose_reply(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
+            if active.path == path and status == 200:
+                active.close_connection = True
+            else:
+                respond(active, status, fields, hold=hold)
+
+        other_key = change_page.native_request_key(path, body, uuid4().hex)
+        unused = change_page.NativePageWrite(change_page.NativePageWrites(self.root), other_key)
+        unused.authorize()
+        unused.start(investigation_read={'owner': owner, 'id': item.id})
+        unused.close()
+        with (patch.object(handler, 'json_response', lose_reply),
+              test_change_page.fail_native_receipt_publication() as attempted,
+              self.assertRaises(RemoteDisconnected)):
+            _ = self.post(path, body, headers={review_page.SAVE_ATTEMPT_HEADER: saved})
+        self.assertTrue(attempted.is_set())
+        self.assertIs(investigation.load(owner, item.id).state, investigation.InvestigationState.READ)
+        receipts = change_page.NativePageWrites(self.root)
+        status = change_page.DeliveryStatus(self.root)
+        with (patch.object(investigation, 'mark_read') as mark,
+              patch.object(atomic_file, 'write_text_atomic') as write,
+              patch.object(change_page, 'send_message') as send):
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body, refused), status)['outcome'], 'refused')
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body, saved), status),
+                             {'outcome': 'saved', 'words_saved': False})
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body, missing), status),
+                             {'outcome': 'missing'})
+            self.assertEqual(receipts.read(other_key, status), {'outcome': 'unknown'})
+        mark.assert_not_called()
+        write.assert_not_called()
+        send.assert_not_called()
+
     def test_investigation_mark_read_saves_and_reports_refused_or_failed_requests(self) -> None:
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         morty = self.configure_list_keeper()

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
+from uuid import uuid4
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results
@@ -31,12 +32,13 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.notify import review
-from scripts.production import delivery_state, staff, the_list, unrouted_alert
+from scripts.production import delivery_state, investigation, record_store, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, send_hold
+from scripts.review_links import question_record, review_page, send_hold
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_change_page import fail_native_receipt_publication
 
 SEND_MESSAGE = change_page.send_message
 PNG = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f00010401005fe5c34b0000000049454e44ae426082')
@@ -63,10 +65,13 @@ class ImagesFixture(unittest.TestCase):
         _ = write_config_fixture(
             settings, "delivery_pause_seconds=0\ndelivery_tries=3\nserver_port=8765\nmax_chars.image_title=80\n")
         self.root = self.temporary / "snapshots"
+        _ = self.enterContext(patch.object(record_store, "configured_review_vaults",
+                                           return_value=(self.temporary / "vault",)))
         self.status = change_page.DeliveryStatus(self.root)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
-            "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))
+            "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York",
+            "SHOWRUNNER_STATE_DIR": str(self.temporary / "state")})))
         runner = fixture_member("showrunner", name="shot-runner")
         self.owner = fixture_member("unit", name="shot-owner", parent=runner.id)
         self.shot = self.temporary / "before.png"
@@ -2522,11 +2527,13 @@ class ImagesServerTests(ImagesFixture):
         self.addCleanup(server.shutdown)
 
     def http(self, method: str, path: str, body: str = "", *,
-             held: bool = False) -> tuple[int, str, bytes]:
+             held: bool = False, attempt: str = '') -> tuple[int, str, bytes]:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             if method == "POST":
                 headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                if attempt:
+                    headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
                 if held:
                     headers.update({send_hold.HOLD_HEADER: "1", "Origin": f"http://127.0.0.1:{self.port}"})
                 elif path.startswith(send_hold.HOLD_PATH + "/"):
@@ -2538,6 +2545,198 @@ class ImagesServerTests(ImagesFixture):
             return response.status, response.getheader("Content-Type") or "", response.read()
         finally:
             connection.close()
+
+    def image_receipt_post(self, fields: dict[str, str], code: int, *, attempt: str = '') -> change_page.NativePageReceipt:
+        body, attempt = urlencode(fields), attempt or uuid4().hex
+        path = images.PAGE_PATH
+        done = threading.Event()
+        close = change_page.NativePageWrite.close
+
+        def finish(write: change_page.NativePageWrite) -> None:
+            close(write)
+            done.set()
+
+        with patch.object(change_page.NativePageWrite, 'close', finish):
+            self.assertEqual(self.http('POST', path, body, attempt=attempt)[0], code)
+            self.assertTrue(done.wait(10))
+        receipts = change_page.NativePageWrites(self.root)
+        with (patch.object(atomic_file, 'write_text_atomic') as write,
+              patch.object(change_page, 'send_message') as send,
+              patch.object(change_page, 'send_question') as question):
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body, uuid4().hex), self.status),
+                             {'outcome': 'missing'})
+            receipt = receipts.read(change_page.native_request_key(path, body, attempt), self.status)
+        write.assert_not_called()
+        send.assert_not_called()
+        question.assert_not_called()
+        return receipt
+
+    def test_native_image_receipts_confirm_exact_actions(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=0\n')
+        for action, words in (('approved', ''), ('feedback', 'Use a darker border.'), ('question', 'Which check passed?'),
+                              ('delete', '')):
+            with self.subTest(action=action):
+                identity = self.register()['id']
+                fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity)}
+                self.assertEqual(self.image_receipt_post(fields | {'action': 'invalid'}, 400)['outcome'], 'refused')
+                submitted = fields if action == 'delete' else fields | {'action': action, 'feedback': words}
+                self.assertEqual(self.image_receipt_post(submitted, 200),
+                                 {'outcome': 'saved', 'words_saved': bool(words)})
+                if action != 'feedback':
+                    continue
+                key, = image_store.read_answers(images.images_root(self.root), identity)['attempts']
+                self.assertEqual(self.image_receipt_post(fields, 200)['outcome'], 'saved')
+                refused = self.image_receipt_post(fields | {'action': 'retry', 'retry_key': 'absent'}, 400)
+                assert refused['outcome'] == 'refused'
+                self.assertEqual(refused['retry'], 'none')
+                retry = fields | {'action': 'retry', 'retry_key': key, 'draft_action': 'feedback', 'feedback': words}
+                self.assertEqual(self.image_receipt_post(retry, 200), {'outcome': 'saved', 'words_saved': True})
+
+    def test_image_fixture_uses_its_own_state_root(self) -> None:
+        self.assertEqual(investigation.state_root(), self.temporary / "state")
+
+    def test_image_receipts_survive_failed_publication(self) -> None:
+        for action, words in (("delete", ""), ("feedback", "Use a darker border."), ("question", "Which check passed?")):
+            with self.subTest(action=action):
+                identity = self.register()['id']
+                fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity)}
+                fields.update(action=action, feedback=words)
+                with fail_native_receipt_publication() as attempted:
+                    self.assertEqual(self.image_receipt_post(fields, 200),
+                                     {'outcome': 'saved', 'words_saved': bool(words)})
+                self.assertTrue(attempted.is_set())
+                folder = images.images_root(self.root) / identity
+                if action == "delete":
+                    self.assertFalse(folder.exists())
+                elif action == "question":
+                    question, = image_store.ImageQuestionStore(folder.parent).questions(identity)
+                    self.assertEqual(question.words, words)
+                else:
+                    self.assertIn("feedback_at", image_store.read_record(folder))
+
+    def test_image_question_conflict_records_a_refusal(self) -> None:
+        original = self.register()
+        identity = original['id']
+        delivery = images.ask_question(self.root, identity, 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.PageQuestionSend)
+        assert isinstance(delivery.job, change_page.QuestionJob)
+        _ = delivery.job.release()
+        folder = images.images_root(self.root) / identity
+        image_store.write_record(folder, original)
+        fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity),
+                  'action': 'question', 'feedback': 'Which file changed?'}
+        refused = self.image_receipt_post(fields, 400)
+        assert refused['outcome'] == 'refused'
+        self.assertEqual(refused['retry'], 'none')
+        self.assertEqual(image_store.ImageQuestionStore(folder.parent).questions(identity), ())
+
+    def test_image_receipt_requires_the_feedback_mark_after_delivery(self) -> None:
+        identity = self.register()['id']
+        fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity),
+                  'action': 'feedback', 'feedback': 'Keep this picture.'}
+        attempt = uuid4().hex
+        with patch.object(image_store, 'write_record', side_effect=OSError('The test blocks the feedback mark.')):
+            receipt = self.image_receipt_post(fields, 503, attempt=attempt)
+        self.assertEqual(receipt, {'outcome': 'unknown'})
+        directory = images.images_root(self.root)
+        self.assertNotIn('feedback_at', image_store.read_record(directory / identity))
+        answer, = image_store.read_answers(directory, identity)['attempts'].values()
+        self.assertEqual(answer['confirmed'], answer['recipients'])
+        self.assertTrue(answer['confirmed'])
+
+        with fail_native_receipt_publication() as attempted:
+            self.assertEqual(self.image_receipt_post(fields, 200), {'outcome': 'saved', 'words_saved': True})
+        self.assertTrue(attempted.is_set())
+        self.assertIn('feedback_at', image_store.read_record(directory / identity))
+        receipts = change_page.NativePageWrites(self.root)
+        key = change_page.native_request_key(images.PAGE_PATH, urlencode(fields), attempt)
+        self.assertEqual(receipts.read(key, self.status), {'outcome': 'unknown'})
+
+    def test_image_feedback_receipt_survives_delete_after_failed_publication(self) -> None:
+        identity = self.register()['id']
+        fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity)}
+        feedback = fields | {'action': 'feedback', 'feedback': 'Keep this picture.'}
+        attempt = uuid4().hex
+        saved = {'outcome': 'saved', 'words_saved': True}
+        with fail_native_receipt_publication() as attempted:
+            self.assertEqual(self.image_receipt_post(feedback, 200, attempt=attempt), saved)
+        self.assertTrue(attempted.is_set())
+
+        directory = images.images_root(self.root)
+        receipts = change_page.NativePageWrites(self.root)
+        key = change_page.native_request_key(images.PAGE_PATH, urlencode(feedback), attempt)
+        store = image_store.ImageQuestionStore(directory)
+        store.add(identity, question_record.Question('Q1', datetime.now(UTC).isoformat(), 'Which check passed?'))
+        images.answer_question(self.root, identity, 'Q1', 'The layout check passed.')
+        self.assertNotIn('feedback_at', image_store.read_record(directory / identity))
+        self.assertEqual(receipts.read(key, self.status), saved)
+
+        self.assertEqual(self.image_receipt_post(fields | {'action': 'delete'}, 200),
+                         {'outcome': 'saved', 'words_saved': False})
+        self.assertFalse((directory / identity).exists())
+        self.assertEqual(receipts.read(key, self.status), saved)
+
+    def test_image_question_receipt_recovers_a_save_interrupted_before_delivery(self) -> None:
+        identity = self.register()['id']
+        words = 'Which check passed?'
+        body = urlencode({'image': identity, 'token': images.request_token(images.console_token(self.root), identity),
+                          'action': 'question', 'feedback': words})
+        attempt = uuid4().hex
+        key = change_page.native_request_key(images.PAGE_PATH, body, attempt)
+        with patch.object(change_page, 'ready_and_claim_question',
+                          side_effect=OSError('The test stops after the image write.')):
+            self.assertEqual(self.http('POST', images.PAGE_PATH, body, attempt=attempt)[0], 503)
+        store = image_store.ImageQuestionStore(images.images_root(self.root))
+        question, = store.questions(identity)
+        self.assertEqual(question.words, words)
+        receipts = change_page.NativePageWrites(self.root)
+        self.assertFalse(receipts.path(key).with_suffix('.question.json').exists())
+
+        restarted = change_page.DeliveryStatus(self.root)
+        change_page.recover_pending(restarted)
+        self.assertEqual(receipts.read(key, restarted), {'outcome': 'saved', 'words_saved': True})
+
+    def test_native_held_image_receipt_keeps_the_original_attempt(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=60\n')
+        identity = self.register()['id']
+        body = urlencode({'image': identity, 'token': images.request_token(images.console_token(self.root), identity),
+                          'action': 'approved'})
+        attempt = uuid4().hex
+        code, _, response = self.http('POST', images.PAGE_PATH, body, held=True, attempt=attempt)
+        self.assertEqual(code, 202)
+        hold = cast(dict[str, str], json.loads(response))['hold']
+        path = f'{send_hold.HOLD_PATH}/{hold}'
+        receipts = change_page.NativePageWrites(self.root)
+        key = change_page.native_request_key(images.PAGE_PATH, body, attempt)
+        self.assertEqual(receipts.read(key, self.status), {'outcome': 'missing'})
+        self.assertEqual(self.http('POST', path + '/send')[0], 200)
+        self.assertEqual(self.http('GET', path)[0], 200)
+        self.assertEqual(receipts.read(key, self.status), {'outcome': 'saved', 'words_saved': False})
+
+    def test_native_image_receipt_rechecks_the_saved_delivery_after_retry(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=0\n')
+        identity = self.register()['id']
+        fields = {'image': identity, 'token': images.request_token(images.console_token(self.root), identity)}
+        self.assertEqual(self.image_receipt_post(fields, 200)['outcome'], 'saved')
+        body = urlencode(fields | {'action': 'feedback', 'feedback': 'Keep this picture.'})
+        attempt = uuid4().hex
+        with patch.object(change_page, 'send_message', side_effect=RuntimeError('Fixture sender failed.')):
+            self.assertEqual(self.http('POST', images.PAGE_PATH, body, attempt=attempt)[0], 503)
+        receipts = change_page.NativePageWrites(self.root)
+        key = change_page.native_request_key(images.PAGE_PATH, body, attempt)
+        failure = receipts.read(key, self.status)
+        self.assertEqual(failure['outcome'], 'delivery_failed')
+        if failure['outcome'] != 'delivery_failed' or 'image_answer' not in failure:
+            self.fail('The failed receipt has no saved delivery.')
+        self.assertEqual(failure['part'], 'delivery')
+        self.assertEqual(failure['retry'], 'delivery')
+        self.assertTrue(failure['words_saved'])
+        with patch.object(the_list, 'save_image_answer') as save:
+            retry = fields | {'action': 'retry', 'retry_key': failure['image_answer']['delivery_key']}
+            self.assertEqual(self.image_receipt_post(retry, 200), {'outcome': 'saved', 'words_saved': False})
+        save.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(receipts.read(key, self.status), {'outcome': 'saved', 'words_saved': True})
 
     def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
         record = self.register()

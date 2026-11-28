@@ -2054,22 +2054,53 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with reply_tokens.serving(server.store_folder):
                 action()
         finally:
+            if self.native_page_write is not None:
+                self.native_page_write.close()
+                self.native_page_write = None
             server.clear_staff_snapshot()
+
+    native_page_write: change_page.NativePageWrite | None = None
+
+    def admit_native_page_form(self, body: str) -> tuple[str, change_page.NativePageWrite | None]:
+        attempt = self.review_save_attempt()
+        if self.headers.get(send_hold.REPLAY_HEADER) == '1':
+            form, separator, held_attempt = body.rpartition('&native_page_attempt=')
+            if separator and re.fullmatch(r'[0-9a-f]{32}', held_attempt):
+                body, attempt = form, held_attempt
+        return body, self.bind_native_page_form(body, attempt)
+
+    def bind_native_page_form(self, body: str, attempt: str) -> change_page.NativePageWrite | None:
+        if attempt:
+            server = cast(ReviewLinksServer, self.server)
+            key = change_page.native_request_key(urlsplit(self.path).path, body, attempt)
+            self.native_page_write = change_page.NativePageWrite(server.native_page_writes, key)
+        return self.native_page_write
+
+    def deliver_native_page(self, receipt: change_page.NativePageWrite | None, words_saved: bool,
+                            delivery: change_page.MessageDelivery | change_page.NoMessageDelivery) -> None:
+        status = cast(ReviewLinksServer, self.server).delivery_status
+        if receipt is None:
+            change_page.deliver(delivery, status)
+        elif isinstance(delivery, change_page.MessageDelivery):
+            receipt.delivered(words_saved, change_page.deliver_with_outcome(delivery, status))
 
     def _change_post(self, page: change_page.ReviewPage) -> None:
         server = cast(ReviewLinksServer, self.server)
         body = ""
+        receipt = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("Empty answer")
-            body = self.rfile.read(length).decode("utf-8")
+            body, receipt = self.admit_native_page_form(self.rfile.read(length).decode("utf-8"))
             if parse_qs(body).get("outcome") == ["next"]:
-                location = change_page.publish_next(page, body)
+                location = change_page.publish_next(page, body, receipt=receipt)
+                if receipt is not None:
+                    receipt.record({'outcome': 'saved', 'words_saved': False, 'location': location})
                 self.redirect(location)
                 return
             with change_page.file_change_actions(review_actions.file_change_work):
-                delivery = change_page.submit(page, body, server.delivery_status)
+                delivery = change_page.submit(page, body, server.delivery_status, receipt=receipt)
         except change_review.VerdictDurabilityUnconfirmed as error:
             try:
                 self.failed_answer(page, body, 503, "The verdict was written. Durability is unconfirmed.", error)
@@ -2078,20 +2109,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         except (ValueError, change_page.change_review.ChangeReviewError) as error:
             reason = str(error) if isinstance(error, change_page.ChangeHandoffRefused) else "Check the answer and submit it again."
+            if receipt is not None:
+                receipt.refuse(reason)
             self.failed_answer(page, body, 400, reason, error)
             return
         except change_page.FeatureLogFailed as error:
+            if receipt is not None:
+                receipt.record({'outcome': 'refused', 'reason': 'The feature log could not be updated.', 'retry': 'save'})
             self.failed_answer(page, body, 503, "The feature log could not be updated.", error)
             return
         except (OSError, RuntimeError, subprocess.SubprocessError, change_page.Refusal) as error:
             self.failed_answer(page, body, 503, "The answer could not be saved. Try again.", error)
             return
+        words_saved = False
+        if receipt is not None:
+            words_saved = bool(parse_qs(body).get('feedback', [''])[0].strip())
+            receipt.saved(words_saved, delivery)
         try:
             self.redirect(urlsplit(self.path).path)
         finally:
             # The request thread sends messages after it flushes the response.
             try:
-                change_page.deliver(change_page.finish_verdict_cleanup(delivery, server.delivery_status), server.delivery_status)
+                self.deliver_native_page(receipt, words_saved,
+                                         change_page.finish_verdict_cleanup(delivery, server.delivery_status))
             except OSError as error:
                 print(f"review-links delivery status: {error}", file=sys.stderr)
 
@@ -2124,20 +2164,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.branch_deletions.remove(page.folder)
 
     def run_branch_deletion(self, page: branch_page.BranchPage) -> None:
+        receipt = None
+        attempt = self.review_save_attempt()
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty branch selection")
             body = self.rfile.read(length).decode("utf-8")
-            deletion = branch_page.submit(page, body)
+            receipt = self.bind_native_page_form(body, attempt)
+            deletion = branch_page.submit(page, body, receipt=receipt, attempt=attempt)
         except ValueError as error:
+            if receipt is not None:
+                receipt.refuse(str(error))
             self.branch_response(page, status=400, failure=str(error))
             return
         except OSError as error:
             print(f"review-links branch delete: {error}", file=sys.stderr)
             self.branch_response(page, status=503, failure="The branch request could not be read.")
             return
-        deleted, failure = branch_page.finish_deletion(deletion)
+        deleted, failure = branch_page.finish_deletion(deletion, receipt=receipt, attempt=attempt)
         server = cast(ReviewLinksServer, self.server)
         try:
             remaining = branch_page.page_at(server.root, self.path)
@@ -2149,13 +2194,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
         server = cast(ReviewLinksServer, self.server)
+        receipt = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty answer")
-            body = self.rfile.read(length).decode("utf-8")
+            body, receipt = self.admit_native_page_form(self.rfile.read(length).decode("utf-8"))
             with change_page.file_change_actions(review_actions.file_change_work):
-                delivery, answer = change_browser.submit(browser, body, server.delivery_status)
+                delivery, answer = change_browser.submit(browser, body, server.delivery_status, receipt=receipt)
         except change_review.VerdictDurabilityUnconfirmed as error:
             try:
                 self.browser_failure(503, "The verdict was written. Durability is unconfirmed.", error)
@@ -2163,24 +2209,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 change_page.recover_pending(server.delivery_status, only=error.cleanup)
             return
         except (ValueError, change_page.change_review.ChangeReviewError) as error:
-            self.browser_failure(400, str(error) if isinstance(error, change_page.QuestionAnswerRefused) else "Check the answer and submit it again.", error)
+            reason = str(error) if isinstance(error, change_page.QuestionAnswerRefused) else "Check the answer and submit it again."
+            if receipt is not None:
+                receipt.refuse(reason)
+            self.browser_failure(400, reason, error)
             return
         except change_page.FeatureLogFailed as error:
+            if receipt is not None:
+                receipt.record({'outcome': 'refused', 'reason': 'The feature log could not be updated.', 'retry': 'save'})
             self.browser_failure(503, "The feature log could not be updated.", error)
             return
         except (OSError, RuntimeError, subprocess.SubprocessError, change_page.Refusal) as error:
             self.browser_failure(503, "The answer could not be saved. Try again.", error)
             return
+        words_saved = False
+        if receipt is not None:
+            fields = parse_qs(body)
+            words_saved = fields.get('outcome') != ['skip'] and bool(fields.get('feedback', [''])[0].strip())
+            receipt.saved(words_saved, delivery)
         if self.headers.get(send_hold.REPLAY_HEADER) == "1":
             delivery = change_page.finish_verdict_cleanup(delivery, server.delivery_status)
             result = self.deliver_review(server, delivery, report_outcome=True)
+            if receipt is not None and isinstance(delivery, change_page.MessageDelivery):
+                receipt.delivered(words_saved, result)
             self.json_response(200, {"answer": answer, **held_delivery_result(result, isinstance(delivery, change_page.NoMessageDelivery))})
             return
         try:
             self.json_response(200, {"answer": answer})
         finally:
             try:
-                change_page.deliver(change_page.finish_verdict_cleanup(delivery, server.delivery_status), server.delivery_status)
+                self.deliver_native_page(receipt, words_saved,
+                                         change_page.finish_verdict_cleanup(delivery, server.delivery_status))
             except OSError as error:
                 print(f"review-links delivery status: {error}", file=sys.stderr)
 
@@ -3760,40 +3819,63 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def investigation_post(self) -> None:
         """Save Mark read and return an error for the card when the save fails."""
         root = cast(ReviewLinksServer, self.server).root
+        receipt = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty investigation request")
-            investigations_page.submit(root, self.rfile.read(length).decode("utf-8"))
+            body, receipt = self.admit_native_page_form(self.rfile.read(length).decode("utf-8"))
+            investigations_page.submit(root, body, receipt=receipt)
         except ValueError as error:
+            if receipt is not None:
+                receipt.refuse(str(error))
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:
             self.browser_failure(503, "The investigation could not be changed. Try again.", error)
             return
+        if receipt is not None:
+            receipt.record({'outcome': 'saved', 'words_saved': False})
         self.json_response(200, {"state": "read"})
 
     def image_post(self) -> None:
         """Answer the browser before the shared sender delivers an image question."""
         server = cast(ReviewLinksServer, self.server)
         root = server.root
+        receipt = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty image request")
-            delivery = images.submit(root, self.rfile.read(length).decode("utf-8"), server.delivery_status)
+            body, receipt = self.admit_native_page_form(self.rfile.read(length).decode("utf-8"))
+            delivery = images.submit(root, body, server.delivery_status, receipt=receipt)
         except question_record.AnswerRefused as error:
+            if receipt is not None:
+                receipt.refuse(str(error))
             self.browser_failure(400, str(error), error)
             return
         except images.AnswerNotSent as error:
             self.browser_failure(503, str(error), error)
             return
         except ValueError as error:
+            if receipt is not None:
+                receipt.refuse("Use the form on this page.")
             self.browser_failure(400, "Use the form on this page.", error)
             return
         except OSError as error:
             self.browser_failure(503, "Could not save the picture change. Try again.", error)
             return
+        words_saved = False
+        if receipt is not None:
+            fields = parse_qs(body)
+            action = fields.get('action', ['delete'])[0]
+            words_saved = action != 'delete' and bool(fields.get('feedback', [''])[0].strip())
+            if isinstance(delivery, images.ImageAnswerSent):
+                if delivery.card_closed:
+                    receipt.record({'outcome': 'saved',
+                                    'words_saved': delivery.draft_confirmed if action == 'retry' else words_saved})
+            else:
+                receipt.saved(words_saved, delivery)
         if isinstance(delivery, images.ImageAnswerSent):
             result: dict[str, object] = {"state": "done"}
             if delivery.notice:
@@ -3804,12 +3886,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
             outcome = self.deliver_review(server, delivery, report_outcome=True)
+            if receipt is not None:
+                receipt.delivered(words_saved, outcome)
             self.json_response(200, {"state": "done", **held_delivery_result(outcome)})
             return
         try:
             self.json_response(200, {"state": "done"})
         finally:
-            change_page.deliver(delivery, server.delivery_status)
+            self.deliver_native_page(receipt, words_saved, delivery)
 
     def news_post(self) -> None:
         """Record the page the console shows, and name the other pages that hold new items."""
@@ -3968,6 +4052,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
+        elif (route.path == images.PAGE_PATH or route.path not in HELD_SEND_PATHS) and (
+                attempt := self.review_save_attempt()):
+            body += b'&native_page_attempt=' + attempt.encode('ascii')
         try:
             # A restart waits until the browser has the hold id, so it can read the result from the next server.
             with server.send_holds.answering():
@@ -4097,6 +4184,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
+        self.native_page_writes: change_page.NativePageWrites = change_page.NativePageWrites(self.root)
         self._item_deliveries: dict[str, threading.Event] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
         self.branch_deletions: set[Path] = set()

@@ -1815,6 +1815,51 @@ class VerdictConflict:
     day: str
 
 
+class UnmarkedVerdict(Enum):
+    NO_REQUEST = "no request marker"
+
+
+@dataclass(frozen=True)
+class NativeVerdictRequest:
+    """The exact request that saves the verdict."""
+
+    key: str
+
+    def marker(self, row: str) -> str:
+        if _ROW.fullmatch(row) is None or re.fullmatch(r"[0-9a-f]{64}", self.key) is None:
+            raise ValueError("Invalid verdict receipt reference.")
+        return f"<!-- change-review-verdict: {row} {self.key} -->"
+
+    def saved_in(self, path: Path, row: str) -> bool:
+        _ = self.marker(row)
+        with path.open(encoding="utf-8") as stream:
+            return self in _verdict_request_markers(stream, row)
+
+
+def _verdict_request_markers(lines: Iterable[str], row: str) -> Iterator[NativeVerdictRequest]:
+    prefix = f"<!-- change-review-verdict: {row} "
+    for line in lines:
+        if line.strip() == SECTION:
+            break
+        marker = line.rstrip("\r\n")
+        if marker.startswith(prefix) and marker.endswith(" -->"):
+            yield NativeVerdictRequest(marker[len(prefix):-4])
+
+
+def saved_verdict_request(snapshot: ReviewListSnapshot, row: str) -> NativeVerdictRequest | UnmarkedVerdict:
+    """Read the latest request marker for the row."""
+    saved: NativeVerdictRequest | UnmarkedVerdict = UnmarkedVerdict.NO_REQUEST
+    for request in _verdict_request_markers(snapshot.text.split("\n"), row):
+        saved = request
+    return saved
+
+
+def _keep_verdict_request(lines: list[str], row: str, request: NativeVerdictRequest | None) -> None:
+    if request is not None:
+        heading = next(index for index, line in enumerate(lines) if line.strip() == SECTION)
+        _insert(lines, heading, [request.marker(row)])
+
+
 def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
     text = _plain(cells.get("Merged", ""))
     return RecordedMerge(text) if text else MergeNotRecorded()
@@ -1854,6 +1899,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
 
 def _verdict_write(
     path: Path, row: str, verdict: str, day: date, *, superseded: str = '',
+    native_request: NativeVerdictRequest | None = None,
 ) -> RowWrite[VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict]:
     """Record a verdict once. Retain its merge and the result of an earlier write."""
     removed_image = ""
@@ -1879,6 +1925,7 @@ def _verdict_write(
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
         _move_to_reviewed(path, lines, cells, verdict, day)
+        _keep_verdict_request(lines, row, native_request)
         return VerdictRecorded(row_merge(cells))
 
     def after() -> None:
@@ -1893,9 +1940,10 @@ def record_verdict(
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
     commit_warning: Callable[[str], None] | None = None,
+    native_request: NativeVerdictRequest | None = None,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once and remove its image when no row uses it."""
-    change = _verdict_write(path, row, verdict, day, superseded=superseded)
+    change = _verdict_write(path, row, verdict, day, superseded=superseded, native_request=native_request)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=commit_warning or report_warning, publish=publish)
     try:
@@ -2396,7 +2444,7 @@ def _validation_fault_output(shown: str) -> list[str]:
 
 def save_verdict(path: Path, row: str, verdict: str, production: Path, *, validation_id: str = '',
                  cleanup: PendingVerdictCleanup | NoVerdictCleanup = NO_VERDICT_CLEANUP,
-                 superseded: str = '') -> VerdictSaved | VerdictRefused:
+                 superseded: str = '', native_request: NativeVerdictRequest | None = None) -> VerdictSaved | VerdictRefused:
     """Check the exchange and save the verdict under the same delivery lock."""
     verdict = _words("verdict", verdict)
     local_row = _row_id("row", row.rpartition("/")[2])
@@ -2416,7 +2464,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
         if slots.validation_requested and not lands(verdict) and any(item["#"] == local_row for item in pending(path)):
             cleared = _cleared_validation(delivery, slots)
             event = _validation_fault_event(production, verdict)
-            _edit(path, production, event.time.date(), lambda lines: _append_review_log(path, lines, local_row, event),
+            def write_problem(lines: list[str]) -> None:
+                _append_review_log(path, lines, local_row, event)
+                _keep_verdict_request(lines, local_row, native_request)
+
+            _edit(path, production, event.time.date(), write_problem,
                   lambda _: f"review {local_row}", report_warning=warnings.append)
             with clear_change_later(path, local_row):
                 write_text_atomic(delivery, cleared)
@@ -2432,10 +2484,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                     cleanup.sync()
 
         if isinstance(cleanup, NoVerdictCleanup):
-            result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append)
+            result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
+                                    native_request=native_request)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded,
+                                    publish=publish, superseded=superseded, native_request=native_request,
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 

@@ -2403,6 +2403,53 @@ The Studio header and New item dialog use `page.studio.owner`.
 The List records stay in the store selected by `page.list.owner`.
 The Studio uses the List status age limit and has no `status.studio` key.
 
+### Native save receipts
+
+Change, Questions, Investigations, Images and Branches accept the `X-Review-Save-Attempt` header on their native forms.
+The receipt key binds the route, exact form body and attempt ID.
+Each native form checks its existing token before it records a receipt.
+Held sends preserve the attempt ID until the native POST runs.
+
+`NativePageWrites.read` checks the receipt in the private `.review-link-page-receipts` folder.
+Change and Questions bind the delivery attempt before the native save.
+The reader can confirm a completed dispatch after recovery.
+The closeout keeps the result of each native dispatch for the row.
+A Change verdict binds the request to the list and row before the save, even without a page receipt.
+The delivery record keeps each concurrent verdict request's intent.
+The list saves the verdict and the request marker in the same atomic write.
+For a verdict without recipients, the receipt reader checks the marker if the final receipt is missing.
+A different verdict saved after admission gives the second request a refusal receipt.
+The server clears only the losing request's intent before it records the refusal.
+Recovery sends a verdict message only when the saved verdict has that request's marker.
+Recovery also accepts an older intent if the verdict has no request marker.
+Recovery clears an intent if the marker does not match.
+If that intent has a pending page receipt, recovery records a refusal.
+Investigation Mark read stores the request key with its native log entry.
+Image Delete moves the image to a private directory named for the request key.
+The server removes the image files and retains the directory as evidence.
+Published Change Skip records the request key in the destination manifest.
+Image answer and Retry receipts bind the native answer before saving it.
+The image record saves the exact feedback request and delivery key with the feedback mark.
+A later answer keeps the proof when it clears the feedback mark.
+Delete copies the proof into the saved answers before it removes the image record.
+Image Ask question binds the delivery to the time and ID of the new question before the image write.
+A delivery failure has `part=delivery`.
+A refusal permits a save retry only when the same payload can succeed.
+
+Branches Delete uses the fixed item key `branches` for the full selection.
+The server records each Git result before it starts the next push.
+`branch_page.read_receipt` distinguishes a deleted branch from an already absent branch.
+A confirmed partial refusal counts the deleted branches and names the other branches.
+The proof keeps the branch names and Git output for Bug evidence.
+The Bug cause key keeps the Git hook reason and removes the branch names.
+`retry_form` uses the confirmed receipt and the current page token.
+The retry requires a new attempt ID.
+The replacement page must exist and contain each retained branch at its original tip.
+The replacement page publisher must have a staff record.
+
+The shared report must fence an absent request before it returns `missing` to the browser.
+When a write stops after admission and leaves insufficient evidence, the native reader returns `unknown`.
+
 ### Images page
 
 `/console/images.html` shows registered images with their instructions, oldest first.
@@ -2954,7 +3001,8 @@ The completed move retains the original delivery path if the filing receipt is m
 Recovery preserves attempts that a live request owns.
 It resumes a List or Images question if the saved sender released its lock during delivery.
 It reuses the question's message ID.
-Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
+Recovery finds each delivery record through `change_routing.delivery_path`.
+It reads the saved verdict and its request marker together under the delivery lock.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.
 The `Production:` line names the showrunner in live and recovered messages.

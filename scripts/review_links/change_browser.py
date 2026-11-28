@@ -692,13 +692,17 @@ section+section{border:0;margin:0;padding:0}
 </style>"""
 
 
-def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus, *, feedback_closes: bool = False) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
+def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus, *, feedback_closes: bool = False,
+           receipt: change_page.NativePageWrite | None = None
+           ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     if set(fields) != {"row", "token", "outcome", "feedback"} or any(len(value) != 1 for value in fields.values()):
         raise question_record.AnswerRefused("use the answer form on this page")
     key = fields["row"][0]
     if not secrets.compare_digest(fields["token"][0].encode(), row_token(browser, key).encode()):
         raise question_record.AnswerRefused("row or page token does not match this page")
+    if receipt is not None:
+        receipt.authorize()
     prepared = prepare(browser, status)
     if key.startswith(("question/", new_item_dialog.KEY_PREFIX)):
         question = next((item for item in prepared.questions if item.key == key), None)
@@ -709,7 +713,7 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
             raise question_record.AnswerRefused("use the answer form on this page")
         if outcome != "skip" and not fields["feedback"][0].strip():
             raise question_record.AnswerRefused("enter an answer")
-        return submit_question(question, outcome, fields["feedback"][0], status)
+        return submit_question(question, outcome, fields["feedback"][0], status, receipt=receipt)
     found = next((item for item in prepared.changes if item.key == key), None)
     if found is None:
         # A repeated save uses its original signed token.
@@ -736,7 +740,7 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
     fields["row"] = [found.row["#"]]
     rewritten = urlencode({key: values[0] for key, values in fields.items()})
     delivery = change_page.submit(found.page, rewritten, status, prepared=prepared.queues[found.tab],
-                                  feedback_closes=feedback_closes)
+                                  feedback_closes=feedback_closes, receipt=receipt)
     answer = ""
     if fields["outcome"] not in (["validate"], ["question"]):
         answer = next(row.get("Verdict", "") for row in change_review.review_rows(found.page.review_list)
@@ -900,7 +904,8 @@ def question_toast_labels(record: update_registration.QuestionRecord,
 
 def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutcome, words: str,
                     status: change_page.DeliveryStatus, *,
-                    save: ExactQuestionSave | SelectedQuestionSave | QuestionQueueSave = QUESTION_QUEUE_SAVE
+                    save: ExactQuestionSave | SelectedQuestionSave | QuestionQueueSave = QUESTION_QUEUE_SAVE,
+                    receipt: change_page.NativePageWrite | None = None
                     ) -> tuple[change_page.MessageDelivery, str]:
     """Save through the production API before the existing sender delivers the message to the asker."""
     if question.tab == "unrouted":
@@ -913,9 +918,21 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
                           key=update_registration.open_item_key(question.record))
         send = cast(Callable[..., tuple[change_page.MessageDelivery, str]],
                     import_module("scripts.review_links.review_actions").sent_question_action)
+
+        def check_sent_question() -> None:
+            if isinstance(save, ExactQuestionSave):
+                _ = save.verify_revision()
+            if receipt is not None:
+                source = question.record.path
+                page = change_page.ReviewPage(source, source.parent, (source.stem,), "")
+                intent = status.slots(page, source.stem).verdict
+                if not isinstance(intent, change_page.DeliveryIntent):
+                    raise change_page.QuestionAnswerRefused("The question has no prepared delivery.")
+                receipt.start_delivery(page, source.stem, intent.attempt, bool(words.strip()))
+
         return send(
             current, question.record, production, "question" if outcome == "followup" else outcome, words, status,
-            verify_revision=save.verify_revision if isinstance(save, ExactQuestionSave) else None)
+            verify_revision=check_sent_question if receipt is not None or isinstance(save, ExactQuestionSave) else None)
     relay = update_registration.question_relay(question.record, production, identities)
     recipient = question_receiver(question.owner, outcome, relay)
     message = question_message(outcome, production.name, item["text"], relay.unit, words, question.key)
@@ -930,7 +947,8 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
-        attempt = secrets.token_hex()
+        attempt = (receipt.start_message(page, page.rows[0], outcome != "skip")
+                   if receipt is not None else secrets.token_hex())
         intent = change_page.DeliveryIntent(attempt, "verdict", recipients=(recipient,))
         slots = change_page.DeliverySlots(change_page.NoDelivery(), intent)
 

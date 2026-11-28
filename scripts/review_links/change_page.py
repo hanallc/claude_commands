@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -29,7 +29,7 @@ from datetime import datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import IO, Literal, NotRequired, TypedDict, cast, overload
+from typing import IO, Literal, NewType, NotRequired, TypedDict, cast, overload, override
 from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
@@ -62,7 +62,7 @@ from scripts.review_links import (console_theme, image_store, new_item_dialog, p
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback,
-    change_on_list, decode_change_delivery, read_change_delivery, validation_recipients, validation_request_words,
+    change_on_list, decode_change_delivery, validation_recipients, validation_request_words,
 )
 
 MANIFEST = ".review-link-changes.json"
@@ -98,6 +98,7 @@ class PageManifest(TypedDict):
     production: str
     rows: list[str]
     token: str
+    published_by_request: NotRequired[str]
 
 
 class StoredDeliveryIntent(TypedDict):
@@ -137,6 +138,7 @@ class StoredDeliverySlots(TypedDict, total=False):
     waiting_why: str
     validation: StoredValidationIntent | StoredValidationRequested
     verdict: StoredDeliveryIntent
+    other_verdicts: list[StoredDeliveryIntent]
     question: StoredOpenQuestion | StoredAnsweredQuestion
     user_answer: StoredUserAnswer
     review_message: StoredReviewMessage
@@ -231,6 +233,8 @@ class StoredDeliveryCloseout(TypedDict):
     review_dispatch: NotRequired[StoredReviewDispatch]
     question_dispatch: NotRequired[StoredQuestionDispatch]
     pending_alerts: NotRequired[list[PendingDeliveryAlert]]
+    completed_native_verdict: NotRequired[str]
+    native_dispatch_results: NotRequired[dict[str, Literal['saved', 'delivery_failed']]]
 
 
 class PendingDeliveryAlert(TypedDict):
@@ -243,6 +247,7 @@ class StoredReviewDispatch(TypedDict):
     attempt: str
     state: Literal["started", "finished"]
     keyed: NotRequired[Literal[True]]
+    failed: NotRequired[Literal[True]]
 
 
 class StoredQuestionDispatch(TypedDict):
@@ -427,6 +432,413 @@ class MessageDelivery:
 class NoMessageDelivery:
     """This answer needs no message."""
     scratch_cleanup: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NoVerdictCleanup()
+
+
+NativeRequestKey = NewType('NativeRequestKey', str)
+
+
+def native_request_key(path: str, body: str, attempt: str) -> NativeRequestKey:
+    """Bind the exact form and native route to the caller's attempt ID."""
+    return NativeRequestKey(hashlib.sha256(json.dumps((path, body, attempt)).encode()).hexdigest())
+
+
+def deleted_image_path(directory: Path, key: NativeRequestKey) -> Path:
+    return directory / ('.review-link-deleted-' + key)
+
+
+class NativeDeliveryReference(TypedDict):
+    source: str
+    row: str
+    attempt: str
+    kind: Literal['page_question', 'message']
+
+
+def native_delivery_reference(delivery: MessageDelivery) -> NativeDeliveryReference:
+    return {'source': str(delivery.page.review_list), 'row': delivery.row, 'attempt': delivery.attempt,
+            'kind': 'page_question' if isinstance(delivery, PageQuestionSend) else 'message'}
+
+
+class NativeImageAnswerReference(TypedDict):
+    image: str
+    delivery_key: str
+    after_removal: NotRequired[bool]
+
+
+class NativeVerdictReference(TypedDict):
+    source: str
+    row: str
+
+
+class NativeWritePending(TypedDict):
+    outcome: Literal['pending']
+    delivery: NotRequired[NativeDeliveryReference]
+    image_answer: NotRequired[NativeImageAnswerReference]
+    verdict: NotRequired[NativeVerdictReference]
+    words_saved: NotRequired[bool]
+
+
+class NativeWriteSaved(TypedDict):
+    outcome: Literal['saved']
+    words_saved: bool
+    location: NotRequired[str]
+
+
+class NativeWriteRefused(TypedDict):
+    outcome: Literal['refused']
+    reason: str
+    retry: Literal['save', 'none']
+
+
+class NativeDeliveryFailed(TypedDict):
+    outcome: Literal['delivery_failed']
+    part: Literal['delivery']
+    words_saved: bool
+    reason: str
+    retry: Literal['delivery', 'none']
+    image_answer: NotRequired[NativeImageAnswerReference]
+
+
+class NativeWriteUnconfirmed(TypedDict):
+    outcome: Literal['missing', 'unknown']
+
+
+type NativePageReceipt = (NativeWritePending | NativeWriteSaved | NativeWriteRefused
+                          | NativeDeliveryFailed | NativeWriteUnconfirmed)
+
+
+class NativePageWrites:
+    """Keep receipts for the page's own writes and deliveries."""
+
+    def __init__(self, root: Path) -> None:
+        self.folder: Path = root / '.review-link-page-receipts'
+        self.lock: threading.Lock = threading.Lock()
+        self.active: set[NativeRequestKey] = set()
+
+    def path(self, key: NativeRequestKey) -> Path:
+        if re.fullmatch(r'[0-9a-f]{64}', key) is None:
+            raise ValueError('Invalid page request key.')
+        return self.folder / key[:2] / (key + '.json')
+
+    def write(self, key: NativeRequestKey, receipt: Mapping[str, object]) -> None:
+        path = self.path(key)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_file.write_text_atomic(path, json.dumps(dict(receipt)), new_file_mode=0o600)
+
+    def read_fields(self, key: NativeRequestKey) -> tuple[dict[str, object], bool]:
+        with self.lock:
+            try:
+                raw = cast(object, json.loads(self.path(key).read_text(encoding='utf-8')))
+            except FileNotFoundError:
+                return {'outcome': 'missing'}, False
+            except (OSError, ValueError):
+                return {'outcome': 'unknown'}, False
+            active = key in self.active
+        if not isinstance(raw, dict):
+            return {'outcome': 'unknown'}, active
+        return cast(dict[str, object], raw), active
+
+    def allows_verdict_recovery(self, attempt: str, saved: change_review.NativeVerdictRequest
+                                | change_review.UnmarkedVerdict) -> bool:
+        """Check verdict ownership and record a refusal for a losing request."""
+        request = re.fullmatch(r'(native|verdict)-([0-9a-f]{64})', attempt)
+        if request is None:
+            return saved is change_review.UnmarkedVerdict.NO_REQUEST
+        owns_verdict = saved == change_review.NativeVerdictRequest(request[2])
+        if request[1] == 'verdict':
+            return owns_verdict
+        key = NativeRequestKey(request[2])
+        fields, _ = self.read_fields(key)
+        if fields.get('outcome') == 'refused':
+            return False
+        if owns_verdict:
+            return True
+        if fields.get('outcome') == 'pending':
+            self.write(key, {'outcome': 'refused', 'reason': 'This request did not save the verdict on this row.',
+                             'retry': 'none'})
+        return False
+
+    def read(self, key: NativeRequestKey, status: DeliveryStatus) -> NativePageReceipt:
+        """Read the exact request without starting a write or delivery."""
+        fields, active = self.read_fields(key)
+        if isinstance(image_answer := fields.get('image_answer'), dict):
+            if active:
+                return {'outcome': 'pending'}
+            return read_native_image_answer(status.root, key, cast(dict[str, object], image_answer),
+                                            fields.get('words_saved') is True,
+                                            failed=fields.get('outcome') == 'delivery_failed')
+        match fields.get('outcome'):
+            case 'missing':
+                return {'outcome': 'missing'}
+            case 'saved' if isinstance(words_saved := fields.get('words_saved'), bool):
+                location = fields.get('location')
+                result: NativeWriteSaved = {'outcome': 'saved', 'words_saved': words_saved}
+                if isinstance(location, str):
+                    result['location'] = location
+                return result
+            case 'refused' if isinstance(reason := fields.get('reason'), str):
+                retry_save = 'save' if fields.get('retry') == 'save' else 'none'
+                return {'outcome': 'refused', 'reason': reason, 'retry': retry_save}
+            case 'delivery_failed' if (isinstance(reason := fields.get('reason'), str)
+                                       and isinstance(words_saved := fields.get('words_saved'), bool)):
+                retry = 'delivery' if fields.get('retry') == 'delivery' else 'none'
+                return {'outcome': 'delivery_failed', 'part': 'delivery', 'words_saved': words_saved,
+                        'reason': reason, 'retry': retry}
+            case 'pending':
+                if active:
+                    return {'outcome': 'pending'}
+                if fields.get('image_delete') is True and deleted_image_path(status.root / image_store.IMAGES_FOLDER,
+                                                                            key).is_dir():
+                    return {'outcome': 'saved', 'words_saved': False}
+                if isinstance(investigation_read := fields.get('investigation_read'), dict):
+                    if native_investigation_read(key, cast(dict[str, object], investigation_read)):
+                        return {'outcome': 'saved', 'words_saved': False}
+                if isinstance(location := fields.get('published_change'), str):
+                    if native_published_change(status.root, location, key):
+                        return {'outcome': 'saved', 'words_saved': False, 'location': location}
+                if isinstance(verdict := fields.get('verdict'), dict):
+                    if native_verdict_saved(key, cast(dict[str, object], verdict)):
+                        return {'outcome': 'saved', 'words_saved': fields.get('words_saved') is True}
+                if isinstance(reference := fields.get('delivery'), dict):
+                    reference = cast(dict[str, object], reference)
+                    if isinstance(asked_at := fields.get('image_question_saved_at'), str):
+                        return read_native_delivery(status, reference, True, image_asked_at=asked_at)
+                    return read_native_delivery(status, reference, fields.get('words_saved') is True)
+                if fields.get('image_question') is True:
+                    return self.read_image_question(key, status)
+            case _:
+                pass
+        return {'outcome': 'unknown'}
+
+    def read_image_question(self, key: NativeRequestKey, status: DeliveryStatus) -> NativePageReceipt:
+        try:
+            link = self.path(key).with_suffix('.question.json')
+            reference = cast(object, json.loads(link.read_text(encoding='utf-8')))
+        except (OSError, ValueError):
+            return {'outcome': 'unknown'}
+        if not isinstance(reference, dict):
+            return {'outcome': 'unknown'}
+        return read_native_delivery(status, cast(dict[str, object], reference), True)
+
+
+def native_investigation_read(key: NativeRequestKey, reference: dict[str, object]) -> bool:
+    owner, identity = reference.get('owner'), reference.get('id')
+    if not isinstance(owner, str) or not isinstance(identity, str):
+        return False
+    try:
+        item = investigation.load(staff.StaffId(owner), identity)
+    except (OSError, ValueError):
+        return False
+    return any(event.feedback_request_id == key for event in item.log)
+
+
+def native_verdict_saved(key: NativeRequestKey, reference: dict[str, object]) -> bool:
+    source, row = reference.get('source'), reference.get('row')
+    if not isinstance(source, str) or not isinstance(row, str):
+        return False
+    try:
+        return change_review.NativeVerdictRequest(key).saved_in(Path(source), row)
+    except (OSError, ValueError):
+        return False
+
+
+def native_published_change(root: Path, location: str, key: NativeRequestKey) -> bool:
+    try:
+        path = urlsplit(location).path
+        if not re.fullmatch(r"/[a-z0-9]{6}/changes\.html", path):
+            return False
+        _ = page_at(root, path)
+        return delivery_state.read_fields(root / path.split('/')[1] / MANIFEST).get('published_by_request') == key
+    except (OSError, ValueError):
+        return False
+
+
+class NativePageWriteStage(Enum):
+    UNVERIFIED = 'unverified'
+    AUTHORIZED = 'authorized'
+    WRITING = 'writing'
+
+
+@dataclass
+class NativePageWrite:
+    """Record the native result of one authorized page request."""
+
+    receipts: NativePageWrites
+    key: NativeRequestKey
+    stage: NativePageWriteStage = NativePageWriteStage.UNVERIFIED
+
+    def authorize(self) -> None:
+        self.stage = NativePageWriteStage.AUTHORIZED
+
+    def start(self, **proof: object) -> None:
+        if self.stage is not NativePageWriteStage.AUTHORIZED:
+            raise AnswerRefused('This page request is not authorized for a write.')
+        with self.receipts.lock:
+            if self.receipts.path(self.key).exists():
+                raise AnswerRefused('This page request already has a receipt.')
+            self.receipts.write(self.key, {'outcome': 'pending', **proof})
+            self.receipts.active.add(self.key)
+            self.stage = NativePageWriteStage.WRITING
+
+    def close(self) -> None:
+        if self.stage is NativePageWriteStage.WRITING:
+            with self.receipts.lock:
+                self.receipts.active.discard(self.key)
+
+    def bind_pending(self, **proof: object) -> None:
+        if self.stage is not NativePageWriteStage.WRITING:
+            raise AnswerRefused('This page request cannot bind a native save.')
+        with self.receipts.lock:
+            self.receipts.write(self.key, {'outcome': 'pending', **proof})
+
+    def record(self, receipt: Mapping[str, object]) -> None:
+        try:
+            with self.receipts.lock:
+                if self.stage is NativePageWriteStage.WRITING or (
+                        self.stage is NativePageWriteStage.AUTHORIZED and not self.receipts.path(self.key).exists()):
+                    self.receipts.write(self.key, receipt)
+        except OSError:
+            print('review-links: Could not write the page receipt.', file=sys.stderr)
+
+    def refuse(self, reason: str, *, retry: Literal['save', 'none'] = 'none',
+               confirmed_after_admission: bool = False) -> None:
+        if self.stage is NativePageWriteStage.AUTHORIZED or (
+                confirmed_after_admission and self.stage is NativePageWriteStage.WRITING):
+            self.record({'outcome': 'refused', 'reason': reason, 'retry': retry})
+
+    def saved(self, words_saved: bool, delivery: MessageDelivery | NoMessageDelivery) -> None:
+        if isinstance(delivery, NoMessageDelivery):
+            self.record({'outcome': 'saved', 'words_saved': words_saved})
+        else:
+            self.record({'outcome': 'pending', 'words_saved': words_saved,
+                         'delivery': native_delivery_reference(delivery)})
+
+    def link_image_question(self, delivery: MessageDelivery) -> None:
+        """Keep the delivery link for a request that reuses a saved question."""
+        if self.stage is not NativePageWriteStage.WRITING:
+            return
+        fields, _ = self.receipts.read_fields(self.key)
+        if 'image_question_saved_at' in fields:
+            return
+        try:
+            link = self.receipts.path(self.key).with_suffix('.question.json')
+            atomic_file.write_text_atomic(link, json.dumps(native_delivery_reference(delivery)), new_file_mode=0o600)
+        except OSError:
+            print('review-links: Could not write the image question evidence.', file=sys.stderr)
+
+    def start_message(self, page: ReviewPage, row: str, words_saved: bool) -> str:
+        attempt = 'native-' + self.key
+        self.start_delivery(page, row, attempt, words_saved)
+        return attempt
+
+    def start_delivery(self, page: ReviewPage, row: str, attempt: str, words_saved: bool) -> None:
+        reference: NativeDeliveryReference = {
+            'source': str(page.review_list), 'row': row, 'attempt': attempt, 'kind': 'message'}
+        self.start(delivery=reference, words_saved=words_saved)
+
+    def delivered(self, words_saved: bool, result: DeliveryOutcome) -> None:
+        if isinstance(result, DeliveryConfirmed):
+            self.record({'outcome': 'saved', 'words_saved': words_saved})
+        elif isinstance(result, FailedDelivery):
+            self.record(native_message_failure(words_saved))
+
+
+def native_message_failure(words_saved: bool) -> NativeDeliveryFailed:
+    return {'outcome': 'delivery_failed', 'part': 'delivery', 'words_saved': words_saved,
+            'reason': 'The saved message could not be delivered.', 'retry': 'none'}
+
+
+def read_native_delivery(status: DeliveryStatus, reference: dict[str, object], words_saved: bool, *,
+                         image_asked_at: str = '') -> NativePageReceipt:
+    source, row, attempt = (reference.get(name) for name in ('source', 'row', 'attempt'))
+    if not isinstance(source, str) or not isinstance(row, str) or not isinstance(attempt, str):
+        return {'outcome': 'unknown'}
+    page = ReviewPage(Path(source), Path(source).parent, (row,), '')
+    try:
+        if reference.get('kind') == 'page_question':
+            record = read_question_attempt(status.path(page, row))
+            if record.attempt_id != attempt:
+                return {'outcome': 'unknown'}
+            if image_asked_at and not native_image_question_saved(status.root, record.source, image_asked_at):
+                return {'outcome': 'unknown'}
+            if record.state in (QuestionSendState.SENT, QuestionSendState.QUEUED):
+                return {'outcome': 'saved', 'words_saved': words_saved}
+            if record.state == QuestionSendState.FAILED and not record.earlier_unconfirmed:
+                return native_message_failure(words_saved)
+        elif reference.get('kind') == 'message':
+            failed = status.failed_delivery(page, row)
+            if isinstance(failed, FailedDelivery) and failed.attempt == attempt:
+                return native_message_failure(words_saved)
+            closeout = status.closeout_fields(page, row)
+            completed = closeout.get('native_dispatch_results', {}).get(attempt)
+            if completed == 'saved':
+                return {'outcome': 'saved', 'words_saved': words_saved}
+            if completed == 'delivery_failed':
+                return native_message_failure(words_saved)
+            if closeout.get('completed_native_verdict') == attempt:
+                return {'outcome': 'saved', 'words_saved': words_saved}
+            question = closeout.get('question_dispatch')
+            if question is not None and question['attempt'] == attempt:
+                if question['state'] == 'failed' or question.get('error'):
+                    return native_message_failure(words_saved)
+                if question['state'] == 'finished':
+                    return {'outcome': 'saved', 'words_saved': words_saved}
+            review = closeout.get('review_dispatch')
+            if review is not None and review['attempt'] == attempt and review['state'] == 'finished':
+                return native_message_failure(words_saved) if review.get('failed') else {
+                    'outcome': 'saved', 'words_saved': words_saved}
+            slots = status.slots(page, row)
+            if isinstance(slots.validation, ValidationRequested) and slots.validation.attempt == attempt:
+                return {'outcome': 'saved', 'words_saved': words_saved}
+        if status.owns_live_claim(page, row, attempt):
+            return {'outcome': 'pending'}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {'outcome': 'unknown'}
+
+
+def native_image_question_saved(root: Path, source: QuestionSource, asked_at: str) -> bool:
+    if not image_store.IDENTITY.fullmatch(source.item_id):
+        return False
+    folder = root / image_store.IMAGES_FOLDER / source.item_id
+    if str((folder / image_store.RECORD).resolve()) != source.path:
+        return False
+    record = image_store.read_record(folder)
+    return any(question['question_id'] == source.question_id and question['words'] == source.words
+               and question['asked_at'] == asked_at for question in record.get('questions', []))
+
+
+def read_native_image_answer(root: Path, request: NativeRequestKey, reference: dict[str, object], words_saved: bool, *,
+                             failed: bool) -> NativePageReceipt:
+    identity, key = reference.get('image'), reference.get('delivery_key')
+    if not isinstance(identity, str) or not image_store.IDENTITY.fullmatch(identity) or not isinstance(key, str):
+        return {'outcome': 'unknown'}
+    directory = root / image_store.IMAGES_FOLDER
+    try:
+        # Delete copies the proof before it removes the image record.
+        try:
+            record = image_store.read_record(directory / identity)
+        except FileNotFoundError:
+            record = None
+        answers = image_store.read_answers(directory, identity)
+        answer = answers['attempts'].get(key)
+        if answer is not None and answer['recipients']:
+            if set(answer['recipients']).issubset(answer['confirmed']):
+                if (record is not None and record['registered_at'] == answers['registered_at']
+                        and record['owner'] == answers['owner']
+                        and record.get('feedback_receipts', {}).get(request) == key):
+                    return {'outcome': 'saved', 'words_saved': words_saved}
+                if (answers.get('feedback_receipts', {}).get(request) == key
+                        or (record is None and (failed or reference.get('after_removal') is True))):
+                    return {'outcome': 'saved', 'words_saved': words_saved}
+                return {'outcome': 'unknown'}
+            if failed:
+                retry = 'delivery' if record is None else 'none'
+                return {'outcome': 'delivery_failed', 'part': 'delivery', 'words_saved': words_saved,
+                        'reason': 'The saved image answer could not be delivered.', 'retry': retry,
+                        'image_answer': {'image': identity, 'delivery_key': key}}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {'outcome': 'unknown'}
 
 
 @dataclass(frozen=True)
@@ -1266,6 +1678,45 @@ def stored_intent(intent: DeliveryIntent) -> StoredDeliveryIntent:
 
 
 @dataclass(frozen=True)
+class ConcurrentVerdictSlots(DeliverySlots):
+    """Keep each pending verdict intent for the row."""
+
+    other_verdicts: tuple[DeliveryIntent, ...] = ()
+
+    @override
+    def intents(self) -> tuple[DeliveryIntent, ...]:
+        return (*super().intents(), *self.other_verdicts)
+
+    @override
+    def updated(self, kind: Literal["verdict", "validation", "question"], intent: DeliveryIntent | NoDelivery) -> DeliverySlots:
+        if kind == "verdict":
+            return with_verdict_intents(self, (intent,) if isinstance(intent, DeliveryIntent) else ())
+        return super().updated(kind, intent)
+
+
+def verdict_intents(slots: DeliverySlots) -> tuple[DeliveryIntent, ...]:
+    return tuple(intent for intent in slots.intents() if intent.kind == "verdict")
+
+
+def with_verdict_intents(slots: DeliverySlots, intents: tuple[DeliveryIntent, ...]) -> DeliverySlots:
+    # Keep the first intent visible to readers of the original record format.
+    first = intents[0] if intents else NoDelivery()
+    if len(intents) > 1:
+        return ConcurrentVerdictSlots(slots.validation, first, slots.question, slots.waiting_why, intents[1:])
+    return DeliverySlots(slots.validation, first, slots.question, slots.waiting_why)
+
+
+def decode_delivery_attempts(fields: object) -> DeliverySlots:
+    slots = decode_change_delivery(fields)
+    other_verdicts = cast(dict[str, object], fields).get("other_verdicts") if isinstance(fields, dict) else None
+    if not isinstance(other_verdicts, list):
+        return slots
+    intents = (delivery_state.decode_slot(saved, "verdict") for saved in cast(list[object], other_verdicts))
+    return with_verdict_intents(slots, (*verdict_intents(slots),
+                                       *(intent for intent in intents if isinstance(intent, DeliveryIntent))))
+
+
+@dataclass(frozen=True)
 class AttemptOwnership:
     """Own an attempt from its claim until its delivery ends."""
 
@@ -1444,9 +1895,12 @@ class DeliveryStatus:
 
     def closeout_fields(self, page: ReviewPage, row: str) -> StoredDeliveryCloseout:
         try:
-            return cast(StoredDeliveryCloseout, json.loads(self.closeout_path(page, row).read_text(encoding="utf-8")))
+            fields = delivery_state.read_fields(self.closeout_path(page, row))
         except FileNotFoundError:
             return {"review_list": str(page.review_list.resolve()), "row": row, "messages": []}
+        if 'native_dispatch_results' in fields and not isinstance(fields['native_dispatch_results'], dict):
+            raise ValueError('Invalid native dispatch results.')
+        return cast(StoredDeliveryCloseout, cast(object, fields))
 
     @staticmethod
     def write_closeout(path: Path, fields: StoredDeliveryCloseout) -> None:
@@ -1509,6 +1963,14 @@ class DeliveryStatus:
         dispatch = fields.get("review_dispatch")
         if dispatch is not None and dispatch["attempt"] == delivery.attempt:
             dispatch["state"] = "finished"
+        elif delivery.attempt.startswith("native-"):
+            dispatch = StoredReviewDispatch(attempt=delivery.attempt, state="finished")
+            fields["review_dispatch"] = dispatch
+        if dispatch is not None and dispatch["attempt"] == delivery.attempt:
+            if isinstance(result, FailedDelivery):
+                dispatch["failed"] = True
+            else:
+                _ = dispatch.pop("failed", None)
         question = fields.get("question_dispatch")
         if question_id or (question is not None and question["attempt"] == delivery.attempt):
             state = "failed" if isinstance(result, FailedDelivery) and not question_relayed else "finished"
@@ -1525,9 +1987,15 @@ class DeliveryStatus:
                                          "row": result.row, "last_error": result.last_error}
         else:
             _ = fields.pop("failed_delivery", None)
-            if not fields["messages"] and dispatch is None and question is None and not fields.get("pending_alerts"):
+            if (not fields["messages"] and dispatch is None and question is None
+                    and not fields.get("pending_alerts") and not fields.get("completed_native_verdict")
+                    and not fields.get("native_dispatch_results")
+                    and not isinstance(delivery.page, UserQuestionPage)):
                 path.unlink(missing_ok=True)
                 return
+        if delivery.attempt.startswith('native-') or isinstance(delivery.page, UserQuestionPage):
+            fields.setdefault('native_dispatch_results', {})[delivery.attempt] = (
+                'delivery_failed' if isinstance(result, FailedDelivery) else 'saved')
         self.write_closeout(path, fields)
 
     def send_pending_alerts(self, path: Path) -> None:
@@ -1586,7 +2054,11 @@ class DeliveryStatus:
             self.write_closeout(path, sent)
 
     def slots(self, page: ReviewPage, row: str) -> DeliverySlots:
-        return read_change_delivery(self.path(page, row))
+        try:
+            fields = delivery_state.read_fields(self.path(page, row))
+        except (FileNotFoundError, ValueError):
+            return DeliverySlots(NoDelivery(), NoDelivery())
+        return decode_delivery_attempts(fields)
 
     def validators(self, page: ReviewPage, row: str) -> tuple[staff.StaffId, ...]:
         try:
@@ -1610,7 +2082,7 @@ class DeliveryStatus:
 
     def write_slots(self, page: ReviewPage, row: str, slots: DeliverySlots, *,
                     new_handoff: bool = False, answered_at: AnswerTime = NO_ANSWER_TIME) -> None:
-        """Write both slots while the caller holds the delivery lock."""
+        """Write delivery slots while the caller holds the delivery lock."""
         fields: StoredDeliverySlots = {}
         if slots.waiting_why:
             fields["waiting_why"] = slots.waiting_why
@@ -1629,6 +2101,8 @@ class DeliveryStatus:
                                     "recipients": list(self.validators(page, row))}
         if isinstance(slots.verdict, DeliveryIntent):
             fields["verdict"] = stored_intent(slots.verdict)
+        if isinstance(slots, ConcurrentVerdictSlots):
+            fields["other_verdicts"] = [stored_intent(intent) for intent in slots.other_verdicts]
         question = slots.question
         if isinstance(question, OpenQuestion):
             fields["question"] = {"question_id": question.question_id, "text": question.text, "delivery": (
@@ -1674,19 +2148,28 @@ class DeliveryStatus:
                     del self.request_attempts[attempt]
 
     def begin(self, page: ReviewPage, row: str, kind: Literal["verdict", "validation"], feedback: str = "", *,
-              recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "", user_verdict: bool = False) -> str:
+              recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "", user_verdict: bool = False,
+              attempt: str = "") -> str:
         with self.locked():
             slots = self.slots(page, row)
             if user_verdict:
                 require_user_turn(slots)
-            return self.begin_locked(page, row, slots, kind, feedback, recipients=recipients, waiting_why=waiting_why)
+            return self.begin_locked(page, row, slots, kind, feedback, recipients=recipients, waiting_why=waiting_why,
+                                     attempt=attempt)
 
     def begin_locked(self, page: ReviewPage, row: str, slots: DeliverySlots, kind: Literal["verdict", "validation"],
-                     feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "") -> str:
+                     feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "",
+                     attempt: str = "") -> str:
         reason = delivery_state.require_waiting_why(waiting_why or feedback) if kind == "validation" else ""
-        attempt = secrets.token_hex()
+        attempt = attempt or secrets.token_hex()
         intent = DeliveryIntent(attempt, kind, feedback if kind == "validation" else "", recipients)
-        slots = slots.updated(kind, intent)
+        if kind == "verdict":
+            pending = verdict_intents(slots)
+            if any(current.attempt == attempt for current in pending):
+                raise AnswerRefused("This verdict request already has a delivery intent.")
+            slots = with_verdict_intents(slots, (*pending, intent))
+        else:
+            slots = slots.updated(kind, intent)
         self.write_slots(page, row, replace(slots, waiting_why=reason) if reason else slots, new_handoff=kind == "validation")
         self.request_attempts[attempt] = AttemptOwnership(self.path(page, row), "claimed")
         return attempt
@@ -1721,6 +2204,9 @@ class DeliveryStatus:
         page, row = delivery.page, delivery.row
         if intent.kind == "validation":
             updated = replace(slots, validation=ValidationRequested(intent.attempt, intent.feedback))
+        elif intent.kind == "verdict":
+            updated = with_verdict_intents(slots, tuple(pending for pending in verdict_intents(slots)
+                                                        if pending.attempt != intent.attempt))
         else:
             updated = slots.updated(intent.kind, NoDelivery())
         if intent.kind == "verdict" and isinstance(page, ReviewMessagePage):
@@ -1744,8 +2230,13 @@ class DeliveryStatus:
         with self.locked():
             self.clear_locked(page, row, self.slots(page, row), kind)
 
-    def clear_locked(self, page: ReviewPage, row: str, slots: DeliverySlots, kind: Literal["verdict", "validation", "question"]) -> None:
-        updated = slots.updated(kind, NoDelivery())
+    def clear_locked(self, page: ReviewPage, row: str, slots: DeliverySlots,
+                     kind: Literal["verdict", "validation", "question"], *, attempt: str = "") -> None:
+        if kind == "verdict":
+            remaining = tuple(intent for intent in verdict_intents(slots) if attempt and intent.attempt != attempt)
+            updated = with_verdict_intents(slots, remaining)
+        else:
+            updated = slots.updated(kind, NoDelivery())
         self.write_slots(page, row, updated)
 
     def ask(self, page: ReviewPage, row: str, text: str, *, recipients: tuple[staff.StaffId, ...] = (),
@@ -1762,9 +2253,9 @@ class DeliveryStatus:
 
     def ask_locked(self, page: ReviewPage, row: str, slots: DeliverySlots, text: str,
                    recipients: tuple[staff.StaffId, ...], kind: Literal["question", "feedback"], *,
-                   question_id: str, during_validation: bool = False) -> QuestionDelivery:
+                   question_id: str, during_validation: bool = False, attempt: str = "") -> QuestionDelivery:
         reason = delivery_state.require_waiting_why(text)
-        intent = DeliveryIntent(secrets.token_hex(), "question", recipients=recipients)
+        intent = DeliveryIntent(attempt or secrets.token_hex(), "question", recipients=recipients)
         request = OpenFeedback if kind == "feedback" else OpenQuestion
         updated = replace(slots, question=request(question_id, text, intent))
         if not during_validation:
@@ -2263,12 +2754,14 @@ def queue_key(page: ReviewPage, row: str) -> str:
     return f"{name}/{row}"
 
 
-def publish_next(page: ReviewPage, body: str) -> str:
+def publish_next(page: ReviewPage, body: str, *, receipt: NativePageWrite | None = None) -> str:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     if (set(fields) != {"token", "outcome"} or fields.get("outcome") != ["next"]
             or len(fields["token"]) != 1
             or not secrets.compare_digest(fields["token"][0].encode("utf-8"), page.token.encode("utf-8"))):
         raise question_record.AnswerRefused("use the Next control on this page")
+    if receipt is not None:
+        receipt.authorize()
     queue = next_item.change_queue(page.production)
     moved = urgency.ended(queue.name)
     if not any(row.get("Verdict") or queue_key(page, row["#"]) in moved for row in shown_rows(page)):
@@ -2278,10 +2771,12 @@ def publish_next(page: ReviewPage, body: str) -> str:
         raise question_record.AnswerRefused("no changes remain")
     name, separator, row = ordered[0].key.rpartition("/")
     review_list = change_review.list_file(name) if separator else change_review.scope_list(page.production)
-    return publish(page.production, review_list, [row])
+    if receipt is not None:
+        receipt.start()
+    return publish(page.production, review_list, [row], receipt=receipt)
 
 
-def publish(production: Path, review_list: Path, rows: list[str]) -> str:
+def publish(production: Path, review_list: Path, rows: list[str], *, receipt: NativePageWrite | None = None) -> str:
     listing = change_review.review_list_source(review_list)
     page = ReviewPage(listing, production.resolve(), tuple(dict.fromkeys(rows)), secrets.token_urlsafe())
     if not page.rows or any(re.fullmatch(r"C\d+", row) is None for row in page.rows):
@@ -2298,6 +2793,9 @@ def publish(production: Path, review_list: Path, rows: list[str]) -> str:
         _ = source.write_text("<!doctype html><title>Changes to review</title>", encoding="utf-8")
         url = review_link.snapshot_at(root, [source], new=True)[0]
     folder = root / urlsplit(url).path.split("/")[1]
+    if receipt is not None:
+        receipt.bind_pending(published_change=url)
+        manifest['published_by_request'] = receipt.key
     atomic_file.write_bytes_atomic(folder / MANIFEST, json.dumps(manifest).encode("utf-8"), mode=0o600)
     return url
 
@@ -2453,7 +2951,8 @@ def feedback_request_id(token: str, row: dict[str, str], words: str, slots: Deli
 
 def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
            prepared: change_review.ChangeQueue | next_item.ReadChangeLists = next_item.READ_CHANGE_LISTS,
-           feedback_closes: bool = False, defer_verdict_cleanup: bool = False) -> MessageDelivery | NoMessageDelivery:
+           feedback_closes: bool = False, defer_verdict_cleanup: bool = False,
+           receipt: NativePageWrite | None = None) -> MessageDelivery | NoMessageDelivery:
     del feedback_closes
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     if set(fields) != {"row", "token", "outcome", "feedback"} or any(len(values) != 1 for values in fields.values()):
@@ -2462,6 +2961,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     feedback = "\n".join(feedback.splitlines())
     if row_id not in page.rows or not secrets.compare_digest(token.encode("utf-8"), page.token.encode("utf-8")):
         raise question_record.AnswerRefused("row or page token does not match this page")
+    if receipt is not None:
+        receipt.authorize()
     during_validation = outcome == VALIDATION_QUESTION and defer_verdict_cleanup
     if during_validation:
         outcome = "question"
@@ -2523,13 +3024,15 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if during_validation and sender is None:
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
+            native_attempt = receipt.start_message(page, row_id, bool(feedback.strip())) if receipt is not None else ""
             destination = file_work(current)
             if outcome == "validate":
                 _ = next_item.move_to_end(next_item.CHANGE, page.production, key=queue_key(page, row_id), prepared=prepared)
                 change_review.record_review_log(page.review_list, row_id,
                     validation_request_words(feedback), message_page.production)
                 attempt = status.begin_locked(page, row_id, slots, "validation", feedback, recipients=recipients,
-                    waiting_why=feedback.strip() or "The user asked the showrunner to validate this change.")
+                    waiting_why=feedback.strip() or "The user asked the showrunner to validate this change.",
+                    attempt=native_attempt)
                 message = validation_message(message_page, row, attempt, feedback)
             else:
                 request_feedback = outcome == "feedback"
@@ -2540,7 +3043,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                                                     message_page.production, feedback_request_id=question_id)
                 intent = status.ask_locked(page, row_id, slots, feedback, recipients,
                                             "feedback" if request_feedback else "question",
-                                            question_id=question_id, during_validation=during_validation)
+                                            question_id=question_id, during_validation=during_validation,
+                                            attempt=native_attempt)
                 if not request_feedback:
                     try:
                         change_review.record_review_log(page.review_list, row_id, "question: " + intent.text,
@@ -2572,16 +3076,32 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             raise AnswerRefused("A verdict for this change is being saved.")
 
     def cancel_preparation() -> None:
+        if not attempt:
+            return
         with status.locked():
-            if attempt and status.slots(page, row_id).verdict != slots.verdict:
-                status.write_slots(page, row_id, slots)
+            current = status.slots(page, row_id)
+            if any(intent.attempt == attempt for intent in verdict_intents(current)):
+                status.clear_locked(page, row_id, current, "verdict", attempt=attempt)
             _ = status.request_attempts.pop(attempt, None)
 
+    if receipt is None:
+        native_request = change_review.NativeVerdictRequest(secrets.token_hex(32))
+        verdict_attempt = 'verdict-' + native_request.key
+    else:
+        native_request = change_review.NativeVerdictRequest(receipt.key)
+        words_saved = bool(feedback.strip())
+        if recipients:
+            verdict_attempt = receipt.start_message(page, row_id, words_saved)
+        else:
+            reference: NativeVerdictReference = {'source': str(page.review_list), 'row': row_id}
+            receipt.start(verdict=reference, words_saved=words_saved)
+            verdict_attempt = ""
     if recipients and not defer_verdict_cleanup:
-        attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True)
+        attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True, attempt=verdict_attempt)
     try:
         if recipients and defer_verdict_cleanup:
-            attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True)
+            attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True,
+                                   attempt=verdict_attempt)
         review = closeout_before_save(page, doc, row_id, verdict, status)
         production_name = unit_lookup.doc_owner(page.production, staff.snapshot()).name
         production = change_review.production_doc(production_name)
@@ -2592,7 +3112,11 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 cancel_preparation()
                 return NoMessageDelivery()
             if recorded:
-                raise AnswerRefused("this row already has a different saved answer")
+                cancel_preparation()
+                reason = "this row already has a different saved answer"
+                if receipt is not None:
+                    receipt.refuse(reason, confirmed_after_admission=True)
+                raise AnswerRefused(reason)
             if change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
@@ -2600,7 +3124,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             destination = file_work(current)
             try:
                 cleanup.save()
-                result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup)
+                result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup,
+                                                    native_request=native_request)
             except (change_review.ChangeReviewError, OSError):
                 cleanup.intent.unlink(missing_ok=True)
                 raise
@@ -2630,6 +3155,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if line.startswith("scratch not removed:"):
                 print(f"review-links {line}", file=sys.stderr)
         cancel_preparation()
+        if receipt is not None:
+            receipt.refuse(result.reason, confirmed_after_admission=True)
         raise question_record.AnswerRefused(result.reason)
     details = (f"Merged: {row.get('Merged', '')}", f"User feedback: {feedback if feedback.strip() else verdict}",
                "\n".join(result.lines).strip())
@@ -3290,6 +3817,7 @@ def recover_pending(status: DeliveryStatus, *,
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
             print(f"review-links recovery {listing}: {error}", file=sys.stderr)
     routing: change_routing.StaffRouting | None = None
+    receipts = NativePageWrites(status.root)
     for listing, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
             if targeted and row["#"] != only.row:
@@ -3303,18 +3831,28 @@ def recover_pending(status: DeliveryStatus, *,
                     if any(ownership.row_file == path for ownership in status.request_attempts.values()):
                         continue
                     fields = cast(object, json.loads(path.read_text(encoding="utf-8")))
-                    decoded = decode_change_delivery(fields)
+                    decoded = decode_delivery_attempts(fields)
                     intents = decoded.intents()
                     if not intents or any(intent.attempt in status.request_attempts for intent in intents):
                         continue
-                    if isinstance(decoded.verdict, DeliveryIntent) and not row.get("Verdict"):
+                    pending = verdict_intents(decoded)
+                    if pending:
                         row_id = row["#"]
                         current = change_review.review_snapshot(listing)
-                        row = next((record for record in current.reviewed if record["#"] == row_id), row)
-                        if not row.get("Verdict"):
+                        current_row = next((record for record in (*current.pending, *current.reviewed)
+                                            if record["#"] == row_id), None)
+                        selected: tuple[DeliveryIntent, ...] = ()
+                        if current_row is not None and current_row.get("Verdict"):
+                            saved = change_review.saved_verdict_request(current, row_id)
+                            selected = tuple(intent for intent in pending
+                                             if receipts.allows_verdict_recovery(intent.attempt, saved))[:1]
+                        if selected != pending:
                             record_page = ReviewPage(listing, listing, (row_id,), "")
-                            status.clear_locked(record_page, row_id, decoded, "verdict")
-                            decoded = decoded.updated("verdict", NoDelivery())
+                            decoded = with_verdict_intents(decoded, selected)
+                            status.write_slots(record_page, row_id, decoded)
+                        if current_row is None:
+                            continue
+                        row = current_row
                     intents = tuple(intent for intent in decoded.intents()
                                     if not row.get("Verdict") or intent.kind == "verdict")
                     recovered_attempts = tuple(intent.attempt for intent in intents)
@@ -3348,7 +3886,7 @@ def recover_pending(status: DeliveryStatus, *,
                                                  f"User feedback: {row['Verdict']}")
                     alerts = recipients if validation_question else owner.showrunner_recipients
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts), status)
-            except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, change_review.ChangeReviewError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
                 status.release_owned_claims(recovered_attempts)

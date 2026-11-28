@@ -6,7 +6,8 @@ import hmac
 import html
 import secrets
 import time
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -14,7 +15,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, staff
 from scripts.review_links import change_browser, change_page, console, page_frame, review_link
-from scripts.review_links import question_record
+from scripts.review_links import question_record, review_events
 from scripts.review_links import staff_names
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/investigations.html"
@@ -111,7 +112,23 @@ def render(root: Path) -> bytes:
     return page_frame.rendered(change_page.document(content, "Investigations"), started, read_at)
 
 
-def submit(root: Path, body: str) -> None:
+def mark_read_with_receipt(owner: staff.StaffId, identity: str, receipt: change_page.NativePageWrite) -> None:
+    store = investigation.Investigations(owner, "investigations", "I", "investigation", investigation.InvestigationError)
+    with store.locked():
+        path = investigation.review_record_path(owner, identity)
+        current = investigation.read_review_record(path)
+        if current.state is not investigation.InvestigationState.ANSWER_READY or current.belongs_on_list:
+            _ = investigation.mark_read(owner, identity)
+            return
+        receipt.start(investigation_read={"owner": owner, "id": identity})
+        now = datetime.now(UTC)
+        event = review_events.ReviewLog(now, "nate", "Marked read", feedback_request_id=receipt.key)
+        updated = replace(current, state=investigation.InvestigationState.READ, read=now.isoformat(),
+                          log=(*current.log, event))
+        _ = investigation._save(store, updated, path)  # pyright: ignore[reportPrivateUsage]
+
+
+def submit(root: Path, body: str, *, receipt: change_page.NativePageWrite | None = None) -> None:
     """Mark the record named by a signed form as read."""
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     if set(fields) != {"owner", "id", "token"} or any(len(value) != 1 for value in fields.values()):
@@ -120,7 +137,11 @@ def submit(root: Path, body: str) -> None:
     expected = request_token(root, owner, identity)
     if not secrets.compare_digest(fields["token"][0].encode(), expected.encode()):
         raise question_record.AnswerRefused("the investigation token does not match this page")
-    _ = investigation.mark_read(staff.StaffId(owner), identity)
+    if receipt is None:
+        _ = investigation.mark_read(staff.StaffId(owner), identity)
+    else:
+        receipt.authorize()
+        mark_read_with_receipt(staff.StaffId(owner), identity, receipt)
 
 
 STYLE = '''<style>[hidden]{display:none!important}

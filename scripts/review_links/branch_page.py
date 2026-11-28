@@ -16,8 +16,9 @@ import sys
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
-from urllib.parse import parse_qs, urlsplit
+from collections.abc import Callable
+from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import build_folders
 from scripts.direct import plan_history
@@ -32,6 +33,7 @@ MANIFEST = ".review-link-branches.json"
 PAGE_NAME = "branches.html"
 KEPT = ".branch-page-kept.json"
 USED = ".review-link-branches.used"
+DELETE_ITEM = "branches"
 
 
 @dataclass(frozen=True)
@@ -93,14 +95,71 @@ class BranchPage:
 @dataclass(frozen=True)
 class DeleteResult:
     name: str
-    message: str
-    deleted: bool
+    tip: str
+    result: origin_deletion.Deleted | origin_deletion.Absent | origin_deletion.Kept
+
+    @property
+    def message(self) -> str:
+        if isinstance(self.result, origin_deletion.Kept):
+            return f"kept: {self.result.reason}"
+        return "deleted" if isinstance(self.result, origin_deletion.Deleted) else "already absent"
+
+    @property
+    def deleted(self) -> bool:
+        return not isinstance(self.result, origin_deletion.Kept)
 
 
 @dataclass(frozen=True)
 class BranchDeletion:
     page: BranchPage
     selected: tuple[str, ...]
+    kept_unowned: frozenset[str] = frozenset()
+
+
+type BranchDeleteState = Literal["deleted", "absent", "kept", "unknown"]
+
+
+class BranchDeleteFact(TypedDict):
+    name: str
+    tip: str
+    result: BranchDeleteState
+    reason: str
+    cause: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class BranchDeletionProof:
+    page_slug: str
+    attempt: str
+    results: tuple[BranchDeleteFact, ...]
+
+    def kept(self) -> tuple[BranchDeleteFact, ...]:
+        """Give the branch names and exact server reasons for Bug evidence."""
+        return tuple(result for result in self.results if result["result"] == "kept")
+
+    def causes(self) -> tuple[str, ...]:
+        """Give the server reasons for the Bug cause keys."""
+        return tuple(dict.fromkeys(branch_cause(fact) for fact in self.kept()))
+
+    def outcome(self, *, can_retry: bool) -> change_page.NativePageReceipt:
+        if any(result["result"] == "unknown" for result in self.results):
+            return {"outcome": "unknown"}
+        if not self.results:
+            return {"outcome": "refused", "reason": "No branches were selected.", "retry": "none"}
+        kept = self.kept()
+        removed = sum(result["result"] == "deleted" for result in self.results)
+        if removed == len(self.results):
+            return {"outcome": "saved", "words_saved": False}
+        details = [f"{removed} of {len(self.results)} branches deleted."]
+        details.extend(f'{result["name"]} was already absent.' for result in self.results if result["result"] == "absent")
+        details.extend(f'{result["name"]} was kept: {branch_cause(result)}' for result in kept)
+        return {"outcome": "refused", "reason": " ".join(details), "retry": "save" if can_retry else "none"}
+
+
+@dataclass(frozen=True)
+class BranchDeleteRetry:
+    path: str
+    body: str
 
 
 @dataclass(frozen=True)
@@ -163,9 +222,9 @@ class RepositoryScope:
         return matches
 
 
-def git(repository: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+def git(repository: Path, *arguments: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "--no-optional-locks", "-C", str(repository), *arguments],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, check=False, timeout=timeout)
 
 
 def git_text(repository: Path, *arguments: str) -> str:
@@ -523,40 +582,211 @@ Merged into main: {html.escape(row.merge[:12])} · {render_date(row.merge_date, 
     return change_page.document(content, "Branches to delete").replace(b"</style>", styles + b"</style>", 1)
 
 
-def submit(page: BranchPage, body: str) -> BranchDeletion:
+type BranchDeletionReceipt = (BranchDeletionProof | change_page.NativeWriteUnconfirmed
+                              | change_page.NativeWritePending | change_page.NativeWriteRefused)
+
+
+def deletion_evidence_path(receipts: change_page.NativePageWrites, key: change_page.NativeRequestKey) -> Path:
+    return receipts.path(key).with_suffix(".branches.json")
+
+
+def read_deletion(receipts: change_page.NativePageWrites, key: change_page.NativeRequestKey) -> BranchDeletionReceipt:
+    """Read the exact Branches proof without writing or sending."""
+    fields, active = receipts.read_fields(key)
+    match fields.get("outcome"):
+        case "missing":
+            return {"outcome": "missing"}
+        case "pending" if active:
+            return {"outcome": "pending"}
+        case "pending":
+            try:
+                native = cast(object, json.loads(deletion_evidence_path(receipts, key).read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                return {"outcome": "unknown"}
+            if not isinstance(native, dict):
+                return {"outcome": "unknown"}
+            fields = cast(dict[str, object], native)
+        case "refused" if isinstance(reason := fields.get("reason"), str):
+            retry = "save" if fields.get("retry") == "save" else "none"
+            return {"outcome": "refused", "reason": reason, "retry": retry}
+        case _:
+            pass
+    page_slug, attempt, results = (fields.get(name) for name in ("branch_page", "branch_attempt", "branch_results"))
+    if not (isinstance(page_slug, str) and re.fullmatch(r"[a-z0-9]{6}", page_slug)
+            and isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt)
+            and isinstance(results, list)):
+        return {"outcome": "unknown"}
+    facts: list[BranchDeleteFact] = []
+    names: set[str] = set()
+    for raw in cast(list[object], results):
+        if not isinstance(raw, dict):
+            return {"outcome": "unknown"}
+        fact = cast(dict[str, object], raw)
+        name, tip, result, reason, cause = (fact.get(key) for key in ("name", "tip", "result", "reason", "cause"))
+        if not (isinstance(name, str) and name and name not in names and isinstance(tip, str)
+                and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tip)
+                and result in ("deleted", "absent", "kept", "unknown") and isinstance(reason, str)
+                and (reason != "") == (result == "kept")
+                and (cause is None or (result == "kept" and isinstance(cause, str) and cause))):
+            return {"outcome": "unknown"}
+        names.add(name)
+        checked: BranchDeleteFact = {"name": name, "tip": tip, "result": result, "reason": reason}
+        if isinstance(cause, str):
+            checked["cause"] = cause
+        facts.append(checked)
+    return BranchDeletionProof(page_slug, attempt, tuple(facts))
+
+
+def read_receipt(receipts: change_page.NativePageWrites, item: str,
+                 key: change_page.NativeRequestKey) -> change_page.NativePageReceipt:
+    if item != DELETE_ITEM:
+        return {"outcome": "unknown"}
+    proof = read_deletion(receipts, key)
+    if not isinstance(proof, BranchDeletionProof):
+        return proof
+    try:
+        page = page_at(receipts.folder.parent, f"/{proof.page_slug}/{PAGE_NAME}")
+        can_retry = bool(retry_branches(page, proof))
+    except (OSError, ValueError):
+        can_retry = False
+    return proof.outcome(can_retry=can_retry)
+
+
+def retry_branches(page: BranchPage, proof: BranchDeletionProof) -> tuple[str, ...]:
+    kept = proof.kept()
+    if not kept or any(fact["result"] == "unknown" for fact in proof.results):
+        raise ValueError("The branch deletion has no confirmed retry.")
+    try:
+        current = page_at(page.folder.parent, f"/{proof.page_slug}/{PAGE_NAME}")
+    except (ValueError, OSError):
+        raise ValueError("The branch list changed. Review the current list.") from None
+    tips = {row.name: row.tip for row in page.rows}
+    if (current.folder.name == proof.page_slug or current.folder != page.folder or current.token != page.token
+            or any(tips.get(fact["name"]) != fact["tip"] for fact in kept)):
+        raise ValueError("The branch list changed. Review the current list.")
+    require_publisher(page)
+    return tuple(fact["name"] for fact in kept)
+
+
+def require_publisher(page: BranchPage) -> None:
+    if staff.snapshot().by_id(page.publisher) is None:
+        raise ValueError(f"no staff record for publisher {page.publisher}")
+
+
+def retry_form(page: BranchPage, receipts: change_page.NativePageWrites,
+               key: change_page.NativeRequestKey) -> BranchDeleteRetry:
+    proof = read_deletion(receipts, key)
+    if not isinstance(proof, BranchDeletionProof):
+        raise ValueError("The branch deletion has no confirmed retry.")
+    selected = retry_branches(page, proof)
+    return BranchDeleteRetry(f"/{page.folder.name}/{PAGE_NAME}",
+                             urlencode({"token": f"{page.token}:{key}", "branch": selected}, doseq=True))
+
+
+def submit(page: BranchPage, body: str, *, receipt: change_page.NativePageWrite | None = None,
+           attempt: str = "") -> BranchDeletion:
     fields = parse_qs(body, keep_blank_values=True)
-    if fields.get("token") != [page.token]:
+    tokens = fields.get("token", [])
+    if len(tokens) != 1:
         raise ValueError("invalid branch form token")
+    token, separator, prior_key = tokens[0].partition(":")
+    if token != page.token or (separator and not prior_key):
+        raise ValueError("invalid branch form token")
+    if receipt is not None:
+        receipt.authorize()
     selected = tuple(dict.fromkeys(fields.get("branch", [])))
     listed = {row.name: row for row in page.rows}
     if any(name not in listed for name in selected):
         raise ValueError("the selection contains a branch outside this page")
-    publisher = staff.snapshot().by_id(page.publisher)
-    if publisher is None:
-        raise ValueError(f"no staff record for publisher {page.publisher}")
-    unchecked = {row.name for row in page.rows if isinstance(row, MergedUnownedBranch) and row.name not in selected}
+    if prior_key:
+        if receipt is None or not re.fullmatch(r"[0-9a-f]{64}", prior_key):
+            raise ValueError("The branch retry has no valid attempt.")
+        proof = read_deletion(receipt.receipts, change_page.NativeRequestKey(prior_key))
+        if not isinstance(proof, BranchDeletionProof) or proof.attempt == attempt:
+            raise ValueError("The branch retry requires a new attempt and a confirmed receipt.")
+        if selected != retry_branches(page, proof):
+            raise ValueError("The branch retry must contain only the kept branches.")
+    else:
+        require_publisher(page)
+    if receipt is not None:
+        receipt.start()
+    if prior_key:
+        return BranchDeletion(page, selected)
+    unchecked = frozenset(row.name for row in page.rows
+                          if isinstance(row, MergedUnownedBranch) and row.name not in selected)
     if unchecked:
         root = review_link.review_root()
         root.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(root / (KEPT + ".lock")):
             kept = kept_branches() | unchecked
             atomic_file.write_bytes_atomic(root / KEPT, json.dumps(sorted(kept)).encode("utf-8"), mode=0o600)
-    return BranchDeletion(page, selected)
+    return BranchDeletion(page, selected, unchecked)
 
 
-def delete_selected(deletion: BranchDeletion) -> tuple[DeleteResult, ...]:
+def delete_selected(deletion: BranchDeletion, *, record: Callable[[DeleteResult], None] | None = None
+                    ) -> tuple[DeleteResult, ...]:
     tips = {row.name: row.tip for row in deletion.page.rows}
     results: list[DeleteResult] = []
     for name in deletion.selected:
-        result = origin_deletion.delete(deletion.page.repository, "origin", f"refs/heads/{name}", tips[name])
-        if isinstance(result, origin_deletion.Kept):
-            message = f"kept: {result.reason}"
-        elif isinstance(result, origin_deletion.Deleted):
-            message = "deleted"
-        else:
-            message = "already absent"
-        results.append(DeleteResult(name, message, not isinstance(result, origin_deletion.Kept)))
+        result = DeleteResult(name, tips[name], origin_deletion.delete(
+            deletion.page.repository, "origin", f"refs/heads/{name}", tips[name]))
+        if record is not None:
+            record(result)
+        results.append(result)
     return tuple(results)
+
+
+def origin_kept_branch(repository: Path, name: str) -> bool:
+    """Check the push destinations after Git reports a failed deletion."""
+    try:
+        urls = git(repository, "remote", "get-url", "--push", "--all", "origin", timeout=30)
+        ref = f"refs/heads/{name}"
+        targets = urls.stdout.splitlines()
+        if urls.returncode != 0 or not targets:
+            return False
+        for target in targets:
+            heads = git(repository, "ls-remote", "--heads", "--", target, ref, timeout=30)
+            if heads.returncode != 0 or not any(line.endswith(f"\t{ref}") for line in heads.stdout.splitlines()):
+                return False
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def branch_delete_fact(repository: Path, deletion: DeleteResult) -> BranchDeleteFact:
+    result = deletion.result
+    fact: BranchDeleteFact = {"name": deletion.name, "tip": deletion.tip, "result": "unknown", "reason": ""}
+    if isinstance(result, origin_deletion.Deleted):
+        fact["result"] = "deleted"
+    elif isinstance(result, origin_deletion.Absent):
+        fact["result"] = "absent"
+    elif result.cause is origin_deletion.RetentionCause.PROTECTION or origin_kept_branch(repository, deletion.name):
+        fact.update(result="kept", reason=result.reason)
+        if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
+            fact["cause"] = branch_git_reason(result.reason, deletion.name)
+    return fact
+
+
+def branch_git_reason(reason: str, name: str) -> str:
+    if "(stale info)" in reason:
+        return "The branch moved before Git deleted it."
+    if "(pre-receive hook declined)" in reason or "(hook declined)" in reason:
+        stderr = reason.partition("\nstdout: ")[0].partition("; stderr: ")[2]
+        remote_reasons = [line.removeprefix("remote: ").strip() for line in stderr.splitlines()
+                          if line.startswith("remote: ") and not line.startswith("remote: error: hook declined to update ")]
+        if remote_reasons:
+            full_ref = r"refs/(?:heads|tags|remotes)/[^\s`'\"<>(),;]+"
+            short_ref = rf"(?<![\w/.-]){re.escape(name)}(?![\w/-]|\.[\w/.-])"
+            return re.sub(f"{full_ref}|{short_ref}", "[branch]", " ".join(remote_reasons))
+        return "A Git hook refused the branch deletion."
+    return "Git refused the branch deletion."
+
+
+def branch_cause(fact: BranchDeleteFact) -> str:
+    if "cause" in fact and fact["cause"] != "A Git hook refused the branch deletion.":
+        return fact["cause"]
+    reason = fact["reason"]
+    return branch_git_reason(reason, fact["name"]) if reason.startswith("delete failed or branch moved;") else reason
 
 
 def without_branches(page: BranchPage, names: set[str]) -> BranchPage:
@@ -565,17 +795,19 @@ def without_branches(page: BranchPage, names: set[str]) -> BranchPage:
     return replace(page, rows=rows, unowned_total=page.unowned_total - removed_unowned)
 
 
-def finish_deletion(deletion: BranchDeletion) -> tuple[set[str], str]:
+def finish_deletion(deletion: BranchDeletion, *, receipt: change_page.NativePageWrite | None = None,
+                    attempt: str = "") -> tuple[set[str], str]:
     page = deletion.page
-    results = delete_selected(deletion)
+    if receipt is None:
+        results = delete_selected(deletion)
+    else:
+        results = delete_with_receipt(deletion, receipt, attempt)
     lines = [f"{result.name}: {' '.join(result.message.splitlines())}" for result in results]
     failures = [line for result, line in zip(results, lines) if not result.deleted]
     deleted = {result.name for result in results if result.deleted}
     if deleted:
-        kept = {row.name for row in page.rows
-                if isinstance(row, MergedUnownedBranch) and row.name not in deletion.selected}
         try:
-            write_manifest(without_branches(page, deleted | kept))
+            write_manifest(without_branches(page, deleted | deletion.kept_unowned))
         except OSError as error:
             print(f"review-links branch manifest: {error}", file=sys.stderr)
             failures.append("The original branch list could not be updated.")
@@ -602,6 +834,29 @@ def finish_deletion(deletion: BranchDeletion) -> tuple[set[str], str]:
         print(f"review-links branch delivery: {error}", file=sys.stderr)
         failures.append("The branch results could not be sent.")
     return deleted, "\n".join(failures)
+
+
+def delete_with_receipt(deletion: BranchDeletion, receipt: change_page.NativePageWrite,
+                        attempt: str) -> tuple[DeleteResult, ...]:
+    tips = {row.name: row.tip for row in deletion.page.rows}
+    facts: dict[str, BranchDeleteFact] = {
+        name: {"name": name, "tip": tips[name], "result": "unknown", "reason": ""}
+        for name in deletion.selected}
+    fields: dict[str, object] = {"branch_page": deletion.page.folder.name, "branch_attempt": attempt}
+    path = deletion_evidence_path(receipt.receipts, receipt.key)
+
+    def record(result: DeleteResult) -> None:
+        facts[result.name] = branch_delete_fact(deletion.page.repository, result)
+        fields["branch_results"] = list(facts.values())
+        try:
+            atomic_file.write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+        except OSError:
+            print("review-links: Could not write the branch deletion evidence.", file=sys.stderr)
+
+    results = delete_selected(deletion, record=record)
+    fields["branch_results"] = list(facts.values())
+    receipt.record(fields)
+    return results
 
 
 def publish(repository: Path) -> str:

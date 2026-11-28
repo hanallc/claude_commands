@@ -14,23 +14,24 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from pathlib import Path
 from queue import Queue
 from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from scripts.accounts import accounts
 from scripts.agents import remote
-from scripts.lib import file_lock
+from scripts.lib import atomic_file, file_lock, origin_deletion
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import staff
+from scripts.production import investigation, record_store, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import branch_page, change_page, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_change_page import fail_native_receipt_publication
 
 
 class BranchForm(HTMLParser):
@@ -89,7 +90,7 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
     with tempfile.TemporaryDirectory(prefix="branch-page-test-") as temporary, ExitStack() as stack:
         root = Path(temporary)
         stack.enter_context(patch.dict(os.environ, {
-            **fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file",
+            **fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file", "SHOWRUNNER_STATE_DIR": str(root / "state"),
         }, clear=True))
         repository, origin = root / "repository", root / "origin.git"
         repository.mkdir()
@@ -197,11 +198,328 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.command("push", "origin", "--all")
         with (patch.dict(os.environ, {"STAFF_FILE": str(fixture.staff_file), "UNIT_HISTORY_DIR": str(history),
                                       "REVIEW_LINKS_ROOT": str(root / "reviews"), "REVIEW_LINKS_HOST": "127.0.0.1", "CODEX_THREAD_ID": str(publisher)}),
+              patch.object(record_store, "configured_review_vaults", return_value=()),
               patch.object(remote, "local_machine", return_value="natedev")):
             yield fixture
 
 
+@contextmanager
+def branch_receipt_server(root: Path) -> Generator[serve.ReviewLinksServer, None, None]:
+    with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+          patch.object(change_page, "send_to_staff"),
+          started_review_server(("127.0.0.1", 0), root) as server):
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(TEST_HANG_GUARD_SECS)
+
+
+def post_branch_attempt(server: serve.ReviewLinksServer, path: str, body: str, attempt: str) -> int:
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+    try:
+        connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded",
+                                                "X-Review-Save-Attempt": attempt})
+        response = connection.getresponse()
+        _ = response.read()
+        return response.status
+    finally:
+        connection.close()
+
+
+def refuse_branch_deletion(fixture: ScratchBranches) -> Path:
+    hook = fixture.origin / "hooks" / "update"
+    _ = hook.write_text('#!/bin/sh\ncase "$1" in\n' +
+                        'refs/heads/TEST-rejected) echo "Unit removal refused for $1" >&2; exit 1;;\n' +
+                        'refs/heads/unowned-00) echo "Unowned removal refused for ${1#refs/heads/}" >&2; exit 1;;\nesac\n',
+                        encoding="utf-8")
+    hook.chmod(0o755)
+    return hook
+
+
 class BranchPageTests(unittest.TestCase):
+    def test_branch_fixture_uses_its_own_state_root(self) -> None:
+        with (tempfile.TemporaryDirectory() as inherited,
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": inherited}),
+              scratch_branches() as fixture):
+            self.assertEqual(investigation.state_root(), fixture.root / "state")
+
+    def test_branch_receipt_confirms_all_deleted_after_a_lost_reply(self) -> None:
+        with scratch_branches() as fixture:
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            names = ("TEST-merged", "TEST-legacy")
+            body = urlencode({"token": page.token, "branch": names}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            before = fixture.remote_names()
+
+            def lose_reply(handler: serve.ReviewLinksHandler, *_: object, **_fields: object) -> None:
+                handler.close_connection = True
+
+            with (branch_receipt_server(root) as server, fail_native_receipt_publication() as attempted,
+                  patch.object(serve.ReviewLinksHandler, "branch_response", lose_reply)):
+                with self.assertRaises(RemoteDisconnected):
+                    _ = post_branch_attempt(server, path, body, attempt)
+            self.assertTrue(attempted.is_set())
+            self.assertEqual(fixture.remote_names(), before - set(names))
+
+            receipts = change_page.NativePageWrites(root)
+            with (patch.object(receipts, "write", side_effect=AssertionError("The receipt read wrote.")),
+                  patch.object(change_page, "send_to_staff", side_effect=AssertionError("The receipt read sent.")),
+                  patch.object(branch_page, "git", side_effect=AssertionError("The receipt read used Git."))):
+                self.assertEqual(branch_page.read_receipt(receipts, branch_page.DELETE_ITEM, key),
+                                 {"outcome": "saved", "words_saved": False})
+                proof = branch_page.read_deletion(receipts, key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                self.assertEqual([(fact["name"], fact["result"]) for fact in proof.results],
+                                 [(name, "deleted") for name in names])
+                other = change_page.native_request_key(path, body + "&branch=TEST-keep", attempt)
+                self.assertEqual(branch_page.read_receipt(receipts, branch_page.DELETE_ITEM, other), {"outcome": "missing"})
+
+    def test_branch_receipt_refuses_when_no_branch_is_deleted(self) -> None:
+        with scratch_branches() as fixture:
+            _ = refuse_branch_deletion(fixture)
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": "TEST-rejected"})
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            before = fixture.remote_names()
+            with branch_receipt_server(root) as server:
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                receipt = branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key)
+                proof = branch_page.read_deletion(server.native_page_writes, key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                detail, = proof.kept()
+                self.assertIn("Unit removal refused", detail["reason"])
+                self.assertEqual(
+                    receipt, {"outcome": "refused", "retry": "save",
+                              "reason": "0 of 1 branches deleted. TEST-rejected was kept: " +
+                                        "Unit removal refused for [branch]"})
+                self.assertEqual([fact["name"] for fact in proof.kept()], ["TEST-rejected"])
+            self.assertEqual(fixture.remote_names(), before)
+
+    def test_branch_receipt_refuses_a_branch_already_absent_at_origin(self) -> None:
+        with scratch_branches() as fixture:
+            page = fixture.page()
+            name = "TEST-merged"
+            _ = fixture.command("push", "origin", "--delete", name)
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": name})
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            with branch_receipt_server(page.folder.parent) as server:
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                self.assertEqual(branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key),
+                                 {"outcome": "refused", "retry": "none",
+                                  "reason": "0 of 1 branches deleted. TEST-merged was already absent."})
+
+    def test_branch_receipt_counts_only_the_deletion_in_a_mixed_result(self) -> None:
+        with scratch_branches() as fixture:
+            page = fixture.page()
+            _ = fixture.command("push", "origin", "--delete", "TEST-legacy")
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-legacy"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            with branch_receipt_server(page.folder.parent) as server:
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                proof = branch_page.read_deletion(server.native_page_writes, key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                self.assertEqual([fact["result"] for fact in proof.results], ["deleted", "absent"])
+                self.assertEqual(branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key),
+                                 {"outcome": "refused", "retry": "none",
+                                  "reason": "1 of 2 branches deleted. TEST-legacy was already absent."})
+
+    def test_branch_receipt_keeps_each_result_before_the_next_push(self) -> None:
+        with scratch_branches() as fixture:
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            names = ["TEST-merged", "TEST-legacy"]
+            body = urlencode({"token": page.token, "branch": names}, doseq=True)
+            attempt = uuid4().hex
+            receipts = change_page.NativePageWrites(root)
+            key = change_page.native_request_key(path, body, attempt)
+            receipt = change_page.NativePageWrite(receipts, key)
+            deletion = branch_page.submit(page, body, receipt=receipt, attempt=attempt)
+            original = origin_deletion.delete
+
+            def interrupt_after_first(repository: Path, destination: str, ref: str, tip: str
+                                      ) -> origin_deletion.Deleted | origin_deletion.Absent | origin_deletion.Kept:
+                if ref == "refs/heads/TEST-legacy":
+                    raise InterruptedError("The test stops the next push.")
+                return original(repository, destination, ref, tip)
+
+            with patch.object(origin_deletion, "delete", side_effect=interrupt_after_first):
+                with self.assertRaises(InterruptedError):
+                    _ = branch_page.finish_deletion(deletion, receipt=receipt, attempt=attempt)
+            receipt.close()
+            proof = branch_page.read_deletion(change_page.NativePageWrites(root), key)
+            assert isinstance(proof, branch_page.BranchDeletionProof)
+            self.assertEqual([fact["result"] for fact in proof.results], ["deleted", "unknown"])
+            self.assertNotIn("TEST-merged", fixture.remote_names())
+            self.assertIn("TEST-legacy", fixture.remote_names())
+
+    def test_branch_receipt_keeps_first_result_when_later_evidence_writes_fail(self) -> None:
+        with scratch_branches() as fixture:
+            page = fixture.page()
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-legacy"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            write = atomic_file.write_text_atomic
+            failed = threading.Event()
+
+            def fail_second(target: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                if target.name.endswith(".branches.json") and target.exists():
+                    failed.set()
+                    raise OSError("The test blocks later branch evidence.")
+                write(target, content, new_file_mode=new_file_mode)
+
+            with (branch_receipt_server(page.folder.parent) as server,
+                  fail_native_receipt_publication() as publication,
+                  patch.object(atomic_file, "write_text_atomic", side_effect=fail_second)):
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+            self.assertTrue(failed.is_set())
+            self.assertTrue(publication.is_set())
+            receipts = change_page.NativePageWrites(page.folder.parent)
+            proof = branch_page.read_deletion(receipts, key)
+            assert isinstance(proof, branch_page.BranchDeletionProof)
+            self.assertEqual([fact["result"] for fact in proof.results], ["deleted", "unknown"])
+            self.assertEqual(branch_page.read_receipt(receipts, branch_page.DELETE_ITEM, key), {"outcome": "unknown"})
+            self.assertFalse({"TEST-merged", "TEST-legacy"} & fixture.remote_names())
+
+    def test_branch_receipt_names_only_the_branches_kept_after_a_partial_delete(self) -> None:
+        with scratch_branches() as fixture:
+            _ = refuse_branch_deletion(fixture)
+            page = fixture.page()
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-rejected", "unowned-00"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            before = fixture.remote_names()
+            with branch_receipt_server(page.folder.parent) as server:
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                receipt = branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key)
+                assert receipt["outcome"] == "refused"
+                self.assertEqual(receipt["retry"], "save")
+                self.assertTrue(receipt["reason"].startswith("1 of 3 branches deleted."))
+                self.assertIn("TEST-rejected was kept:", receipt["reason"])
+                self.assertIn("unowned-00 was kept:", receipt["reason"])
+                self.assertNotIn("TEST-merged", receipt["reason"])
+                proof = branch_page.read_deletion(server.native_page_writes, key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                unit, unowned = proof.kept()
+                self.assertIn("Unit removal refused", unit["reason"])
+                self.assertIn("Unowned removal refused", unowned["reason"])
+                self.assertNotEqual(unit["reason"], unowned["reason"])
+                self.assertEqual(proof.causes(), ("Unit removal refused for [branch]", "Unowned removal refused for [branch]"))
+            self.assertEqual(fixture.remote_names(), before - {"TEST-merged"})
+
+    def test_branch_receipt_waits_for_a_replacement_page_before_retry(self) -> None:
+        with scratch_branches() as fixture:
+            _ = refuse_branch_deletion(fixture)
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-rejected"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            publish = branch_page.publish_for
+            retries: list[str] = []
+
+            def publish_next(repository: Path, publisher: staff.StaffId) -> branch_page.PublishedBranchPage:
+                receipts = change_page.NativePageWrites(root)
+                outcome = branch_page.read_receipt(receipts, branch_page.DELETE_ITEM, key)
+                if outcome["outcome"] == "refused":
+                    retries.append(outcome["retry"])
+                return publish(repository, publisher)
+
+            with (branch_receipt_server(root) as server,
+                  patch.object(branch_page, "publish_for", side_effect=publish_next)):
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                outcome = branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key)
+            self.assertEqual(retries, ["none"])
+            assert outcome["outcome"] == "refused"
+            self.assertEqual(outcome["retry"], "save")
+
+    def test_branch_retry_sends_only_kept_branches_with_a_new_attempt(self) -> None:
+        with scratch_branches() as fixture:
+            hook = refuse_branch_deletion(fixture)
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-rejected", "unowned-00"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            before = fixture.remote_names()
+            with branch_receipt_server(root) as server:
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                current = branch_page.page_at(root, path)
+                retry = branch_page.retry_form(current, server.native_page_writes, key)
+                snapshot = staff.snapshot()
+                without_publisher = replace(snapshot, rows=tuple(row for row in snapshot.rows if row.id != page.publisher))
+                with patch.object(staff, "snapshot", return_value=without_publisher):
+                    self.assertEqual(post_branch_attempt(server, retry.path, retry.body, uuid4().hex), 400)
+                    outcome = branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key)
+                    assert outcome["outcome"] == "refused"
+                    self.assertEqual(outcome["retry"], "none")
+                    with self.assertRaisesRegex(ValueError, "no staff record for publisher"):
+                        _ = branch_page.retry_form(current, server.native_page_writes, key)
+                branch_page.write_manifest(branch_page.without_branches(current, {"TEST-rejected"}))
+                try:
+                    outcome = branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key)
+                    assert outcome["outcome"] == "refused"
+                    self.assertEqual(outcome["retry"], "none")
+                finally:
+                    branch_page.write_manifest(current)
+                moved_rows = tuple(replace(row, tip="f" * 40) if row.name == "TEST-rejected" else row for row in current.rows)
+                with self.assertRaisesRegex(ValueError, "branch list changed"):
+                    _ = branch_page.retry_form(replace(current, rows=moved_rows), server.native_page_writes, key)
+                hook.unlink()
+                self.assertEqual(post_branch_attempt(server, retry.path, retry.body, attempt), 400)
+                wider = retry.body + "&branch=TEST-keep"
+                self.assertEqual(post_branch_attempt(server, retry.path, wider, uuid4().hex), 400)
+                self.assertEqual(fixture.remote_names(), before - {"TEST-merged"})
+
+                retry_attempt = uuid4().hex
+                self.assertEqual(post_branch_attempt(server, retry.path, retry.body, retry_attempt), 200)
+                retry_key = change_page.native_request_key(retry.path, retry.body, retry_attempt)
+                proof = branch_page.read_deletion(server.native_page_writes, retry_key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                self.assertEqual([(fact["name"], fact["result"]) for fact in proof.results],
+                                 [("TEST-rejected", "deleted"), ("unowned-00", "deleted")])
+                self.assertEqual(branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, retry_key),
+                                 {"outcome": "saved", "words_saved": False})
+                self.assertIn("unowned-10", {row.name for row in branch_page.page_at(root, path).rows})
+            self.assertEqual(fixture.remote_names(), before - {"TEST-merged", "TEST-rejected", "unowned-00"})
+
+    def test_branch_receipt_does_not_offer_retry_when_retention_is_unconfirmed(self) -> None:
+        with scratch_branches() as fixture:
+            _ = refuse_branch_deletion(fixture)
+            page = fixture.page()
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": ["TEST-merged", "TEST-rejected"]}, doseq=True)
+            attempt = uuid4().hex
+            key = change_page.native_request_key(path, body, attempt)
+            with (branch_receipt_server(root) as server,
+                  patch.object(branch_page, "origin_kept_branch", return_value=False)):
+                self.assertEqual(post_branch_attempt(server, path, body, attempt), 200)
+                proof = branch_page.read_deletion(server.native_page_writes, key)
+                assert isinstance(proof, branch_page.BranchDeletionProof)
+                self.assertEqual([fact["result"] for fact in proof.results], ["deleted", "unknown"])
+                self.assertEqual(branch_page.read_receipt(server.native_page_writes, branch_page.DELETE_ITEM, key),
+                                 {"outcome": "unknown"})
+                with self.assertRaisesRegex(ValueError, "no confirmed retry"):
+                    _ = branch_page.retry_form(branch_page.page_at(root, path), server.native_page_writes, key)
+
     def test_post_hides_deleted_rows_if_both_saves_fail(self) -> None:
         with (scratch_branches() as fixture,
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),

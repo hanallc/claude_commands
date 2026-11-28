@@ -342,14 +342,17 @@ class NativeVerdictTests(unittest.TestCase):
         blocked: list[bool] = []
 
         def replace_before_write(path: Path, row: str, verdict: str, day: date, production: Path, *,
-                                 report_warning: Callable[[str], None]) -> change_review.VerdictRecorded | change_review.VerdictAlreadyRecorded | change_review.VerdictConflict:
+                                 report_warning: Callable[[str], None],
+                                 native_request: change_review.NativeVerdictRequest | None = None,
+                                 ) -> change_review.VerdictRecorded | change_review.VerdictAlreadyRecorded | change_review.VerdictConflict:
             with file_lock.exclusive(lock, wait=False) as held:
                 blocked.append(held == file_lock.LockResult.BUSY)
                 if held == file_lock.LockResult.ACQUIRED:
                     case.status.write_slots(delivery.page, delivery.row,
                         change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery(),
                             change_page.OpenQuestion('replacement', 'A newer question.', change_page.NoDelivery())))
-            return record_verdict(path, row, verdict, day, production, report_warning=report_warning)
+            return record_verdict(path, row, verdict, day, production, report_warning=report_warning,
+                                  native_request=native_request)
 
         with mock.patch.object(change_review, 'record_verdict', side_effect=replace_before_write):
             result = change_review.save_verdict(delivery.page.review_list, delivery.row, 'works', case.fixture.production,
@@ -381,9 +384,11 @@ class NativeVerdictTests(unittest.TestCase):
                 handed_at = '2026-11-16T12:49:08-05:00'
                 _ = record.write_text(json.dumps({**fields, 'waiting_why': 'The showrunner checks the spacing.',
                                                   'handed_at': handed_at}))
+                request = change_review.NativeVerdictRequest('a' * 64)
                 result = change_review.save_verdict(listing, row, 'not works: the spacing differs',
-                                                   case.fixture.production, validation_id=identity)
+                                                   case.fixture.production, validation_id=identity, native_request=request)
                 self.assertIsInstance(result, change_review.VerdictSaved)
+                self.assertTrue(request.saved_in(listing, row))
                 item = next(item for item in review_items.read(case.root) if item.key == f'page-owner/{row}')
                 self.assertEqual(item.state, review_items.ReviewState.OPEN)
                 self.assertIn(row, [pending['#'] for pending in change_review.pending(listing)])
@@ -3088,6 +3093,30 @@ class ActionTest(unittest.TestCase):
         self.assertNotIn("| C76 | Panels keep shields | 2026-10-14", text.split("## Reviewed")[0])
         self.assertIn("| # | Change | Verdict | Date | Merged |", text)
         self.assertIn("| --- | --- | --- | --- | --- |\n| C76 | Panels keep shields | Works, thanks | 2026-10-15 | 2026-10-14 |\n| C70 |", text)
+
+    def test_verdict_request_marker_saves_with_the_verdict_and_binds_the_exact_request(self) -> None:
+        day = date(2026, 10, 15)
+        first = change_review.NativeVerdictRequest("a" * 64)
+        second = change_review.NativeVerdictRequest("b" * 64)
+        before = self.path.read_bytes()
+        with mock.patch.object(change_review, "write_text_atomic", side_effect=OSError("List write stopped.")):
+            with self.assertRaisesRegex(OSError, "List write stopped"):
+                _ = change_review.record_verdict(self.path, "C76", "works", day, PRODUCTION, native_request=first)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(first.saved_in(self.path, "C76"))
+
+        saved = change_review.record_verdict(self.path, "C76", "works", day, PRODUCTION, native_request=first)
+        self.assertIsInstance(saved, change_review.VerdictRecorded)
+        repeated = change_review.record_verdict(self.path, "C76", "works", day, PRODUCTION, native_request=second)
+        self.assertIsInstance(repeated, change_review.VerdictAlreadyRecorded)
+        self.assertFalse(second.saved_in(self.path, "C76"))
+        saved = change_review.record_verdict(self.path, "C77", "works", day, PRODUCTION, native_request=second)
+        self.assertIsInstance(saved, change_review.VerdictRecorded)
+        self.assertTrue(first.saved_in(self.path, "C76"))
+        self.assertTrue(second.saved_in(self.path, "C77"))
+        self.assertFalse(first.saved_in(self.path, "C77"))
+        self.assertEqual({row["#"]: row["Verdict"] for row in change_review.review_snapshot(self.path).reviewed},
+                         {"C76": "works", "C77": "works", "C70": "works"})
 
     def test_withdraw_an_open_row_and_keep_the_users_words_and_time(self) -> None:
         words = "The panels are back | Keep the café sign.\u2028Keep the panels.\u2029Keep the shields.\u0085Keep the fonts."

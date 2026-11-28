@@ -32,7 +32,7 @@ from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import Literal, TextIO, cast, override
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
@@ -50,13 +50,29 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_submissions
+from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.production.production_doc import read_production
+
+
+@contextmanager
+def fail_native_receipt_publication() -> Generator[threading.Event]:
+    attempted = threading.Event()
+    write = change_page.NativePageWrites.write
+
+    def fail_after_admission(receipts: change_page.NativePageWrites, key: change_page.NativeRequestKey,
+                             fields: Mapping[str, object]) -> None:
+        if receipts.path(key).is_file() and not (fields.keys() & {'published_change', 'image_question_saved_at'}):
+            attempted.set()
+            raise OSError("The test blocked receipt publication.")
+        write(receipts, key, fields)
+
+    with patch.object(change_page.NativePageWrites, "write", fail_after_admission):
+        yield attempted
 
 
 @dataclass(frozen=True)
@@ -1040,6 +1056,8 @@ class ChangePageTests(unittest.TestCase):
             "USER_ZONE": "America/New_York",
         }))
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.temporary / "notifier"))
+        _ = self.enterContext(patch.object(record_store, "configured_review_vaults",
+                                           return_value=(self.temporary / "vault",)))
         _ = self.enterContext(patch.object(change_review, "lists_directory", return_value=self.temporary))
         if legacy_links:
             _ = fixture_member("showrunner", name="demo")
@@ -1143,8 +1161,9 @@ class ChangePageTests(unittest.TestCase):
         began, release = threading.Event(), threading.Event()
         begin = status.begin
         def pause_begin(page: change_page.ReviewPage, row: str, kind: Literal["verdict", "validation"],
-                        feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), user_verdict: bool = False) -> str:
-            attempt = begin(page, row, kind, feedback, recipients=recipients, user_verdict=user_verdict)
+                        feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), user_verdict: bool = False,
+                        attempt: str = "") -> str:
+            attempt = begin(page, row, kind, feedback, recipients=recipients, user_verdict=user_verdict, attempt=attempt)
             began.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise RuntimeError("test did not release the save")
@@ -1365,11 +1384,15 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn(attempt, status.request_attempts)
         self.assertEqual(sender.call_count, 1)
 
-    def test_replacing_then_clearing_a_verdict_releases_all_claims_and_allows_recovery(self) -> None:
+    def test_completing_one_verdict_preserves_the_other_until_clear(self) -> None:
         self.root = self.root / "ownership"
         status = change_page.DeliveryStatus(self.root)
-        _ = status.begin(self.page, "C1", "verdict")
-        _ = status.begin(self.page, "C1", "verdict")
+        first = status.begin(self.page, "C1", "verdict")
+        second = status.begin(self.page, "C1", "verdict")
+        self.assertTrue(tuple(intent.attempt for intent in status.slots(self.page, "C1").intents()) == (first, second))
+        status.record(change_page.MessageDelivery(self.page, "C1", (), "", first))
+        self.assertTrue(tuple(intent.attempt for intent in status.slots(self.page, "C1").intents()) == (second,))
+        self.assertTrue(tuple(status.request_attempts) == (second,))
         status.clear(self.page, "C1", "verdict")
         self.assertEqual(status.request_attempts, {})
         previous = change_page.DeliveryStatus(self.root)
@@ -1624,6 +1647,9 @@ class ChangePageTests(unittest.TestCase):
         status = change_page.DeliveryStatus(self.root)
         old = status.begin(self.page, 'C1', 'verdict')
         current = status.begin(self.page, 'C1', 'verdict')
+        with status.locked():
+            status.clear_locked(self.page, 'C1', status.slots(self.page, 'C1'), 'verdict', attempt=old)
+        self.assertTrue(tuple(status.request_attempts) == (current,))
         delivery = change_page.MessageDelivery(self.page, 'C1', (), 'Saved answer', current)
         failed = change_page.FailedDelivery(current, self.page.review_list, 'C1', 'current error')
         status.record(delivery, failed)
@@ -1653,7 +1679,8 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
 
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
-        self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
+        saved = change_review.record_verdict(self.review_list, "C1", "works", date(2026, 11, 2), self.production)
+        self.assertIsInstance(saved, change_review.VerdictRecorded)
         status = change_page.DeliveryStatus(self.root)
         _ = status.path(self.page, "C1").write_text(json.dumps({
             "attempt": "legacy", "state": "pending", "kind": "verdict"}))
@@ -1714,7 +1741,8 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer()), status)
         change_page.deliver(delivery, status)
         self.assertEqual(len(self.messages), 1)
-        _ = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+        assert isinstance(delivery, change_page.MessageDelivery)
+        _ = status.begin(self.page, "C1", "verdict", recipients=(runner.id,), attempt=delivery.attempt)
         change_page.recover_pending(change_page.DeliveryStatus(self.root))
         self.assertEqual(len(self.messages), 2)
         production_lines = [next(line for line in message.splitlines() if line.startswith("Production:"))
@@ -1884,12 +1912,14 @@ class ChangePageTests(unittest.TestCase):
             self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS), "message delivery did not finish")
         return reply
 
-    def http_request(self, path: str, fields: dict[str, str]) -> Reply:
+    def http_request(self, path: str, fields: dict[str, str], *, attempt: str = '') -> Reply:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             if fields:
-                connection.request("POST", path, urlencode(fields),
-                                   {"Content-Type": "application/x-www-form-urlencoded"})
+                headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                if attempt:
+                    headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
+                connection.request("POST", path, urlencode(fields), headers)
             else:
                 connection.request("GET", path)
             response = connection.getresponse()
@@ -1899,6 +1929,423 @@ class ChangePageTests(unittest.TestCase):
 
     def answer(self, row: str = "C1", outcome: str = "works", feedback: str = "") -> dict[str, str]:
         return {"row": row, "outcome": outcome, "feedback": feedback, "token": self.page.token}
+
+    def native_receipt_post(self, path: str, fields: dict[str, str], code: int, *,
+                            attempt: str = '') -> change_page.NativePageReceipt:
+        attempt = attempt or uuid4().hex
+        body = urlencode(fields)
+        done = threading.Event()
+        close = change_page.NativePageWrite.close
+
+        def finish(write: change_page.NativePageWrite) -> None:
+            close(write)
+            done.set()
+
+        with patch.object(change_page.NativePageWrite, 'close', finish):
+            result = self.http_request(path, fields, attempt=attempt)
+            self.assertEqual(result.status, code)
+            self.assertTrue(done.wait(10))
+        receipts = change_page.NativePageWrites(self.root)
+        status = change_page.DeliveryStatus(self.root)
+        route = urlsplit(path).path
+        key = change_page.native_request_key(route, body, attempt)
+        with (patch.object(atomic_file, 'write_text_atomic') as write,
+              patch.object(change_page, 'send_message') as send):
+            receipt = receipts.read(key, status)
+            self.assertEqual(receipts.read(change_page.native_request_key(route, body, uuid4().hex), status),
+                             {'outcome': 'missing'})
+            self.assertEqual(receipts.read(change_page.native_request_key(route, body + '&extra=1', attempt), status),
+                             {'outcome': 'missing'})
+        write.assert_not_called()
+        send.assert_not_called()
+        return receipt
+
+    def native_receipt_changes(self, *, published: bool) -> None:
+        rows = [change_review.Visible('Receipt fixture', 'Read the result', 'Check the result')] * 2
+        with patch.object(change_review, '_commit'):
+            _ = change_review.append_rows(self.review_list, pictured_changes(rows), date(2026, 11, 2),
+                                          self.git('rev-parse', 'HEAD'), self.production,
+                                          producers=[self.unit.id] * len(rows), record=staff.snapshot())
+            for row in ('C4', 'C5'):
+                _ = change_review.set_row_kind(self.review_list, row, 'Read only', self.production)
+        row_ids = ('C1', 'C2', 'C3', 'C4', 'C5')
+        outcomes = ('works', 'not works', 'validate', 'question', 'feedback')
+        if published:
+            path = urlsplit(change_page.publish(self.production, self.review_list, list(row_ids))).path
+            self.page = change_page.page_at(self.root, path)
+        else:
+            path, _, _ = self.browser()
+        for row, action in zip(row_ids, outcomes, strict=True):
+            with self.subTest(action=action):
+                if published:
+                    fields = self.answer(row, action, 'Keep this receipt.')
+                else:
+                    _, forms, _ = self.browser()
+                    fields = self.browser_fields(forms, 'page-owner/' + row, action, 'Keep this receipt.')
+                refused = self.native_receipt_post(path, fields | {'outcome': 'invalid'}, 400)
+                self.assertEqual(refused['outcome'], 'refused')
+                saved = self.native_receipt_post(path, fields, 303 if published else 200)
+                self.assertEqual(saved, {'outcome': 'saved', 'words_saved': True})
+
+    def test_change_browser_receipts_confirm_exact_verdicts_and_messages(self) -> None:
+        self.native_receipt_changes(published=False)
+
+    def test_change_browser_receipt_separates_save_from_delivery_failure(self) -> None:
+        path, forms, _ = self.browser()
+        fields = self.browser_fields(forms, 'page-owner/C1', 'works', 'Keep this receipt.')
+        start = change_page.NativePageWrite.start
+        pending: list[change_page.NativePageReceipt] = []
+
+        def admit(write: change_page.NativePageWrite, **proof: object) -> None:
+            start(write, **proof)
+            pending.append(write.receipts.read(write.key, change_page.DeliveryStatus(self.root)))
+            self.assertFalse(change_page.answer_row(self.page, 'C1').get('Verdict'))
+
+        with (patch.object(change_page.NativePageWrite, 'start', admit),
+              patch.object(change_page, 'send_message', side_effect=RuntimeError('Fixture sender failed.'))):
+            receipt = self.native_receipt_post(path, fields, 200)
+        self.assertEqual(pending, [{'outcome': 'pending'}])
+        self.assertEqual(receipt['outcome'], 'delivery_failed')
+        if receipt['outcome'] == 'delivery_failed':
+            self.assertEqual(receipt['part'], 'delivery')
+            self.assertTrue(receipt['words_saved'])
+            self.assertEqual(receipt['retry'], 'none')
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works: Keep this receipt.')
+
+    def test_published_change_receipts_confirm_exact_verdicts_and_messages(self) -> None:
+        self.native_receipt_changes(published=True)
+
+    def test_published_skip_receipt_keeps_the_destination(self) -> None:
+        fields = {'outcome': 'next', 'token': self.page.token}
+        self.assertEqual(self.native_receipt_post(self.page_path, fields, 400)['outcome'], 'refused')
+        self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
+        with fail_native_receipt_publication() as attempted:
+            receipt = self.native_receipt_post(self.page_path, fields, 303)
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(receipt['outcome'], 'saved')
+        if receipt['outcome'] == 'saved' and 'location' in receipt:
+            self.assertFalse(receipt['words_saved'])
+            self.assertEqual(self.http_request(urlsplit(receipt['location']).path, {}).status, 200)
+        else:
+            self.fail('The receipt has no published destination.')
+
+    def test_published_skip_stops_before_saving_when_destination_binding_fails(self) -> None:
+        fields = {'outcome': 'next', 'token': self.page.token}
+        self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
+        manifests = set(self.root.glob('*/' + change_page.MANIFEST))
+        with patch.object(change_page.NativePageWrite, 'bind_pending',
+                          side_effect=OSError('The test blocks the location binding.')):
+            receipt = self.native_receipt_post(self.page_path, fields, 503)
+        self.assertEqual(receipt, {'outcome': 'unknown'})
+        self.assertEqual(set(self.root.glob('*/' + change_page.MANIFEST)), manifests)
+
+    def test_native_receipt_confirms_verdict_refused_after_admission(self) -> None:
+        reason = 'The fixture verdict is refused.'
+        with patch.object(change_review, 'save_verdict', return_value=change_review.VerdictRefused([], reason)):
+            receipt = self.native_receipt_post(self.page_path, self.answer(), 400)
+        self.assertEqual(receipt, {'outcome': 'refused', 'reason': reason, 'retry': 'none'})
+        self.assertFalse(change_page.answer_row(self.page, 'C1').get('Verdict'))
+
+    def test_native_receipt_refuses_a_verdict_when_another_verdict_saves_first(self) -> None:
+        reason = 'this row already has a different saved answer'
+        path, forms, _ = self.browser()
+        fields = self.browser_fields(forms, 'page-owner/C1', 'not works', 'The check failed.')
+        restarted = change_page.DeliveryStatus(self.root)
+        intent_path = restarted.path(self.page, 'C1')
+        pending_intent = b''
+
+        def save_first(page: change_page.ReviewPage, doc: Path, row: str, _verdict: str,
+                       _status: change_page.DeliveryStatus) -> str:
+            nonlocal pending_intent
+            pending_intent = intent_path.read_bytes()
+            result = change_review.record_verdict(page.review_list, row, 'works', date(2026, 11, 2), doc)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            return ''
+
+        with patch.object(change_page, 'closeout_before_save', side_effect=save_first):
+            receipt = self.native_receipt_post(path, fields, 400)
+        self.assertEqual(receipt, {'outcome': 'refused', 'reason': reason, 'retry': 'none'})
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works')
+        self.assertEqual(self.messages, [])
+        self.assert_record_cleared()
+
+        change_page.recover_pending(restarted)
+        self.assertEqual(self.messages, [])
+
+        # Restore the intent that an earlier server kept with the refusal.
+        _ = intent_path.write_bytes(pending_intent)
+        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual(self.messages, [])
+        self.assert_record_cleared()
+
+    def test_verdict_recovery_refuses_a_conflict_after_both_intent_clears_fail(self) -> None:
+        path, forms, _ = self.browser()
+        fields = self.browser_fields(forms, 'page-owner/C1', 'not works', 'The check failed.')
+        attempt = uuid4().hex
+        key = change_page.native_request_key(path, urlencode(fields), attempt)
+        winner = change_review.NativeVerdictRequest('a' * 64)
+        receipts = change_page.NativePageWrites(self.root)
+
+        def save_first(page: change_page.ReviewPage, doc: Path, row: str, _verdict: str,
+                       _status: change_page.DeliveryStatus) -> str:
+            result = change_review.record_verdict(page.review_list, row, 'works', date(2026, 11, 2), doc,
+                                                  native_request=winner)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            return ''
+
+        with (patch.object(change_page, 'closeout_before_save', side_effect=save_first),
+              patch.object(change_page.DeliveryStatus, 'clear_locked',
+                           side_effect=OSError('The test blocks the intent clear.')) as clear):
+            self.assertEqual(self.native_receipt_post(path, fields, 503, attempt=attempt), {'outcome': 'unknown'})
+        self.assertEqual(clear.call_count, 2)
+        self.assertEqual(receipts.read_fields(key)[0]['outcome'], 'pending')
+        self.assertTrue(winner.saved_in(self.review_list, 'C1'))
+        self.assertEqual(self.messages, [])
+
+        restarted = change_page.DeliveryStatus(self.root)
+        self.assertIsInstance(restarted.slots(self.page, 'C1').verdict, change_page.DeliveryIntent)
+        change_page.recover_pending(restarted)
+        self.assertEqual(self.messages, [])
+        self.assert_record_cleared()
+        self.assertEqual(receipts.read(key, restarted), {
+            'outcome': 'refused', 'reason': 'This request did not save the verdict on this row.', 'retry': 'none'})
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works')
+
+    def test_verdict_recovery_drops_a_conflicting_intent_without_a_receipt(self) -> None:
+        fields = self.answer()
+        receipt_attempt = uuid4().hex
+        key = change_page.native_request_key(self.page_path, urlencode(fields), receipt_attempt)
+        receipts = change_page.NativePageWrites(self.root)
+        begin = change_page.DeliveryStatus.begin
+
+        def save_first(status: change_page.DeliveryStatus, page: change_page.ReviewPage, row: str,
+                       kind: Literal['verdict', 'validation'], feedback: str = '', *,
+                       recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = '',
+                       user_verdict: bool = False, attempt: str = '') -> str:
+            if self.unit.id in recipients:
+                self.assertEqual(self.native_receipt_post(self.page_path, fields, 303, attempt=receipt_attempt),
+                                 {'outcome': 'saved', 'words_saved': False})
+            return begin(status, page, row, kind, feedback, recipients=recipients, waiting_why=waiting_why,
+                         user_verdict=user_verdict, attempt=attempt)
+
+        clear_locked = change_page.DeliveryStatus.clear_locked
+
+        def fail_losing_clear(status: change_page.DeliveryStatus, page: change_page.ReviewPage, row: str,
+                              slots: change_page.DeliverySlots,
+                              kind: Literal['verdict', 'validation', 'question'], *, attempt: str = '') -> None:
+            if isinstance(slots.verdict, change_page.DeliveryIntent) and self.unit.id in slots.verdict.recipients:
+                raise OSError('The test blocks the losing intent clear.')
+            clear_locked(status, page, row, slots, kind, attempt=attempt)
+
+        losing_fields = self.answer(outcome='not works')
+        with (patch.object(change_page.DeliveryStatus, 'begin', save_first),
+              patch.object(change_page.DeliveryStatus, 'clear_locked', fail_losing_clear)):
+            self.assertEqual(self.http_request(self.page_path, losing_fields).status, 503)
+
+        self.assertTrue(change_review.NativeVerdictRequest(key).saved_in(self.review_list, 'C1'))
+        self.assertEqual(len(list(receipts.folder.glob('*/*.json'))), 1)
+        restarted = change_page.DeliveryStatus(self.root)
+        losing = restarted.slots(self.page, 'C1').verdict
+        assert isinstance(losing, change_page.DeliveryIntent)
+        self.assertEqual(losing.recipients, (self.unit.id, self.showrunner_id))
+        self.assertEqual([target for target, _, _ in self.messages], ['page-owner'])
+        change_page.recover_pending(restarted)
+        self.assertEqual([target for target, _, _ in self.messages], ['page-owner'])
+        self.assert_record_cleared()
+
+        # An older attempt must also match the saved marker.
+        with restarted.locked():
+            slots = restarted.slots(self.page, 'C1')
+            restarted.write_slots(self.page, 'C1', slots.updated('verdict', replace(losing, attempt='legacy')))
+        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual([target for target, _, _ in self.messages], ['page-owner'])
+        self.assert_record_cleared()
+
+    def test_verdict_recovery_keeps_the_winner_when_both_posts_write_intents(self) -> None:
+        winner, loser = self.answer(), self.answer(outcome='not works')
+        winner_attempt, loser_attempt = uuid4().hex, uuid4().hex
+        winner_key = change_page.native_request_key(self.page_path, urlencode(winner), winner_attempt)
+        loser_key = change_page.native_request_key(self.page_path, urlencode(loser), loser_attempt)
+        loser_started, winner_intent = threading.Event(), threading.Event()
+        loser_intent, stop_loser = threading.Event(), threading.Event()
+        begin = change_page.DeliveryStatus.begin
+
+        def admit_both(status: change_page.DeliveryStatus, page: change_page.ReviewPage, row: str,
+                       kind: Literal['verdict', 'validation'], feedback: str = '', *,
+                       recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = '',
+                       user_verdict: bool = False, attempt: str = '') -> str:
+            losing = self.unit.id in recipients
+            if losing:
+                loser_started.set()
+                self.assertTrue(winner_intent.wait(TEST_HANG_GUARD_SECS))
+            else:
+                self.assertTrue(loser_started.wait(TEST_HANG_GUARD_SECS))
+            saved_attempt = begin(status, page, row, kind, feedback, recipients=recipients, waiting_why=waiting_why,
+                                  user_verdict=user_verdict, attempt=attempt)
+            if losing:
+                loser_intent.set()
+                self.assertTrue(stop_loser.wait(TEST_HANG_GUARD_SECS))
+                raise RuntimeError('Stopped before the losing verdict write.')
+            winner_intent.set()
+            self.assertTrue(loser_intent.wait(TEST_HANG_GUARD_SECS))
+            return saved_attempt
+
+        with (patch.object(change_page.DeliveryStatus, 'begin', admit_both),
+              patch.object(change_review, '_verdict_output', side_effect=RuntimeError('Stopped after the verdict write.')),
+              ThreadPoolExecutor(max_workers=2) as executor):
+            winning_post = executor.submit(self.http_request, self.page_path, winner, attempt=winner_attempt)
+            losing_post = executor.submit(self.http_request, self.page_path, loser, attempt=loser_attempt)
+            try:
+                self.assertEqual(winning_post.result(TEST_HANG_GUARD_SECS).status, 503)
+            finally:
+                stop_loser.set()
+            self.assertEqual(losing_post.result(TEST_HANG_GUARD_SECS).status, 503)
+
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works')
+        self.assertTrue(change_review.NativeVerdictRequest(winner_key).saved_in(self.review_list, 'C1'))
+        self.assertEqual(self.messages, [])
+
+        restarted = change_page.DeliveryStatus(self.root)
+        pending = restarted.slots(self.page, 'C1').intents()
+        change_page.recover_pending(restarted)
+        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual([target for target, _, _ in self.messages], ['page-owner'])
+        self.assertIn('C1: works', self.messages[0][2])
+        self.assertTrue(tuple(intent.attempt for intent in pending) ==
+                        ('native-' + winner_key, 'native-' + loser_key))
+        self.assertEqual(tuple(intent.recipients for intent in pending),
+                         ((self.showrunner_id,), (self.unit.id, self.showrunner_id)))
+        self.assert_record_cleared()
+        receipts = change_page.NativePageWrites(self.root)
+        self.assertEqual(receipts.read(winner_key, restarted), {'outcome': 'saved', 'words_saved': False})
+        self.assertEqual(receipts.read(loser_key, restarted), {
+            'outcome': 'refused', 'reason': 'This request did not save the verdict on this row.', 'retry': 'none'})
+
+    def test_verdict_recovery_delivers_the_verdict_owned_by_the_pending_request(self) -> None:
+        fields = self.answer(feedback='The fixture passed before the interruption.')
+        attempt = uuid4().hex
+        key = change_page.native_request_key(self.page_path, urlencode(fields), attempt)
+        with patch.object(change_review, '_verdict_output', side_effect=RuntimeError('Stopped after the verdict write.')):
+            self.assertEqual(self.native_receipt_post(self.page_path, fields, 503, attempt=attempt), {'outcome': 'unknown'})
+        self.assertEqual(self.messages, [])
+        self.assertTrue(change_review.NativeVerdictRequest(key).saved_in(self.review_list, 'C1'))
+
+        restarted = change_page.DeliveryStatus(self.root)
+        change_page.recover_pending(restarted)
+        self.assertEqual([target for target, _, _ in self.messages], ['builder-unit', 'page-owner'])
+        self.assertTrue(all(fields['feedback'] in message for _, _, message in self.messages))
+        self.assert_record_cleared()
+        self.assertEqual(change_page.NativePageWrites(self.root).read(key, restarted),
+                         {'outcome': 'saved', 'words_saved': True})
+
+    def test_native_receipt_keeps_each_dispatch_result_for_the_same_row(self) -> None:
+        receipts = change_page.NativePageWrites(self.root)
+        status = change_page.DeliveryStatus(self.root)
+        row = 'C1'
+        keys: list[change_page.NativeRequestKey] = []
+        for number in (1, 2, 3):
+            key = change_page.native_request_key(self.page_path, self.page.token, uuid4().hex)
+            keys.append(key)
+            write = change_page.NativePageWrite(receipts, key)
+            write.authorize()
+            attempt = write.start_message(self.page, row, True)
+            delivery = change_page.MessageDelivery(self.page, row, (), 'Fixture delivery.', attempt, ())
+            result = (change_page.FailedDelivery(attempt, self.review_list, row, 'Fixture failed.')
+                      if number == 2 else change_page.NO_FAILED_DELIVERY)
+            with status.locked():
+                status.record_result_locked(delivery, result)
+            write.close()
+        restarted = change_page.DeliveryStatus(self.root)
+        self.assertEqual([receipts.read(key, restarted)['outcome'] for key in keys],
+                         ['saved', 'delivery_failed', 'saved'])
+
+    def test_native_receipt_returns_unknown_for_a_non_object_closeout(self) -> None:
+        receipts = change_page.NativePageWrites(self.root)
+        status = change_page.DeliveryStatus(self.root)
+        key = change_page.native_request_key(self.page_path, self.page.token, uuid4().hex)
+        write = change_page.NativePageWrite(receipts, key)
+        write.authorize()
+        _ = write.start_message(self.page, 'C1', True)
+        write.close()
+        _ = status.closeout_path(self.page, 'C1').write_text('[]', encoding='utf-8')
+        self.assertEqual(receipts.read(key, status), {'outcome': 'unknown'})
+
+    def test_question_browser_receipts_confirm_exact_answers_and_moves(self) -> None:
+        for action in ('answer', 'followup', 'skip', 'question', 'feedback'):
+            with self.subTest(action=action):
+                row = self.file_user_question('Receipt fixture ' + action)
+                path, forms, _ = self.browser('questions')
+                fields = self.browser_fields(forms, row, action, '' if action == 'skip' else 'Keep this answer.')
+                receipt = self.native_receipt_post(path, fields | {'outcome': 'invalid'}, 400)
+                self.assertEqual(receipt['outcome'], 'refused')
+                receipt = self.native_receipt_post(path, fields, 200)
+                self.assertEqual(receipt, {'outcome': 'saved', 'words_saved': action != 'skip'})
+
+    def test_change_receipt_survives_failed_publication(self) -> None:
+        path, forms, _ = self.browser()
+        fields = self.browser_fields(forms, 'page-owner/C1', 'works', 'The fixture passed.')
+        with fail_native_receipt_publication() as attempted:
+            self.assertEqual(self.native_receipt_post(path, fields, 200),
+                             {'outcome': 'saved', 'words_saved': True})
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works: The fixture passed.')
+
+        path, forms, _ = self.browser()
+        fields = self.browser_fields(forms, 'page-owner/C2', 'works', 'The second fixture passed.')
+        with (patch.object(change_page, 'verdict_recipients', return_value=()),
+              fail_native_receipt_publication() as attempted):
+            self.assertEqual(self.native_receipt_post(path, fields, 200),
+                             {'outcome': 'saved', 'words_saved': True})
+        self.assertTrue(attempted.is_set())
+        second = next(row for row in change_review.review_rows(self.review_list) if row['#'] == 'C2')
+        self.assertEqual(second['Verdict'], 'works: The second fixture passed.')
+
+    def test_verdict_without_recipients_has_a_receipt_before_the_native_writer_returns(self) -> None:
+        fields = self.answer(feedback='The fixture passed before the interruption.')
+        with (patch.object(change_page, 'verdict_recipients', return_value=()),
+              patch.object(change_review, '_verdict_output', side_effect=RuntimeError('Stopped after the verdict write.'))):
+            receipt = self.native_receipt_post(self.page_path, fields, 503)
+        self.assertEqual(change_page.answer_row(self.page, 'C1')['Verdict'], 'works: ' + fields['feedback'])
+        self.assertEqual(receipt, {'outcome': 'saved', 'words_saved': True})
+        self.assertEqual(self.messages, [])
+
+    def test_question_receipt_survives_failed_publication(self) -> None:
+        row = self.file_user_question('Receipt publication fixture')
+        path, forms, _ = self.browser('questions')
+        fields = self.browser_fields(forms, row, 'answer', 'The fixture answer.')
+        with fail_native_receipt_publication() as attempted:
+            self.assertEqual(self.native_receipt_post(path, fields, 200),
+                             {'outcome': 'saved', 'words_saved': True})
+        self.assertTrue(attempted.is_set())
+        self.assertTrue(any('The fixture answer.' in message for _, _, message in self.messages))
+
+        owner = fixture_member('producer', name='receipt-question-producer')
+        kind = new_item_dialog.SubmissionKind.QUESTION
+        request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{owner.id}', kind, owner.id,
+                                                'Which check passed?', new_item_dialog.NoEvidence())
+        native = review_submissions.submit(request)
+        self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.reply_token))
+        recorded = update_registration.read_question_record(native.path, owner.id)
+        path, forms, _ = self.browser('questions')
+        fields = self.browser_fields(forms, change_browser.question_key(recorded), 'feedback', 'The result is clear.')
+        with fail_native_receipt_publication() as attempted:
+            self.assertEqual(self.native_receipt_post(path, fields, 200), {'outcome': 'saved', 'words_saved': True})
+        self.assertTrue(attempted.is_set())
+
+    def test_change_receipt_reads_the_dispatch_completed_by_recovery(self) -> None:
+        body = urlencode(self.answer('C1', 'question', 'Which check passed?'))
+        receipts = change_page.NativePageWrites(self.root)
+        key = change_page.native_request_key(self.page_path, body, uuid4().hex)
+        receipt = change_page.NativePageWrite(receipts, key)
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, body, status, receipt=receipt)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        receipt.close()
+
+        restarted = change_page.DeliveryStatus(self.root)
+        self.assertEqual(receipts.read(key, restarted), {'outcome': 'unknown'})
+        change_page.recover_pending(restarted)
+        self.assertEqual(receipts.read(key, restarted), {'outcome': 'saved', 'words_saved': True})
 
     def test_change_image_markup_is_shared_by_both_pages_and_absent_without_an_image(self) -> None:
         # Model an existing legacy list before the image rule.
@@ -4746,7 +5193,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertTrue(all(args[0] == "git" for args in invocations), invocations)
         project.assert_called_once_with(str(self.repo))
         land.assert_called_once_with("page-owner/C1", if_proposed=True, check_only=True)
-        save.assert_called_once_with(self.review_list, "C1", "works", self.production, cleanup=cleanup)
+        save.assert_called_once_with(self.review_list, "C1", "works", self.production, cleanup=cleanup,
+                                     native_request=None)
         saved = next(row for row in change_review.review_rows(self.review_list) if row["#"] == "C1")
         self.assertEqual(saved["Verdict"], "works")
         self.assertEqual([row["#"] for row in change_review.pending(self.review_list)], ["C2", "C3"])
@@ -5103,8 +5551,10 @@ class ChangePageTests(unittest.TestCase):
         save = change_review.save_verdict
 
         def interrupt_after_verdict(path: Path, row: str, verdict: str, production: Path, *,
-                                    cleanup: change_review.PendingVerdictCleanup) -> change_review.VerdictSaved | change_review.VerdictRefused:
-            result = save(path, row, verdict, production, cleanup=cleanup)
+                                    cleanup: change_review.PendingVerdictCleanup,
+                                    native_request: change_review.NativeVerdictRequest | None,
+                                    ) -> change_review.VerdictSaved | change_review.VerdictRefused:
+            result = save(path, row, verdict, production, cleanup=cleanup, native_request=native_request)
             if isinstance(result, change_review.VerdictSaved):
                 raise RuntimeError("interrupted after verdict")
             return result
@@ -5116,7 +5566,13 @@ class ChangePageTests(unittest.TestCase):
         body = self.request(self.page_path, {}).body
         self.assertIn("verdict:</dt><dd>works: Clear numbers", body)
         self.assert_no_delivery_controls(body)
-        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        restarted = change_page.DeliveryStatus(self.root)
+        intent = restarted.slots(self.page, 'C1').verdict
+        request = change_review.saved_verdict_request(change_review.review_snapshot(self.review_list), 'C1')
+        assert isinstance(intent, change_page.DeliveryIntent)
+        assert isinstance(request, change_review.NativeVerdictRequest)
+        self.assertTrue(intent.attempt == 'verdict-' + request.key)
+        change_page.recover_pending(restarted)
         self.assertIn("works: Clear numbers", self.messages[0][2])
         self.assert_no_delivery_controls(self.request(self.page_path, {}).body)
 

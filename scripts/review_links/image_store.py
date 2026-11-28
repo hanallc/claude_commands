@@ -51,6 +51,7 @@ class ImageRecord(ImageReference, ImageHeading):
     before: NotRequired[str]
     # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
+    feedback_receipts: NotRequired[dict[str, str]]
     questions: NotRequired[list[question_record.StoredQuestion]]
 
 
@@ -65,6 +66,7 @@ class ImageAnswer(TypedDict):
 class ImageAnswers(ImageReference):
     heading: NotRequired[ImageHeading]
     attempts: dict[str, ImageAnswer]
+    feedback_receipts: NotRequired[dict[str, str]]
 
 
 def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
@@ -131,6 +133,17 @@ def _image_heading(title: object, lines: object, identity: str) -> ImageHeading:
     return {"title": title, "look_for": cast(list[str], lines)}
 
 
+def _feedback_receipts(value: object) -> dict[str, str]:
+    """Read the delivery key for each completed feedback request."""
+    if not isinstance(value, dict):
+        raise ValueError("Invalid image feedback receipts.")
+    receipts = cast(dict[str, object], value)
+    if any(not re.fullmatch(r"[0-9a-f]{64}", request) or not isinstance(delivery, str)
+           or not re.fullmatch(r"review:[0-9a-f]{64}", delivery) for request, delivery in receipts.items()):
+        raise ValueError("Invalid image feedback receipt.")
+    return cast(dict[str, str], receipts)
+
+
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
     """Read the saved picture reference and answer attempts."""
     fields = delivery_state.read_fields(_answers_path(directory, identity))
@@ -138,6 +151,8 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
     if not isinstance(attempts, dict):
         raise ValueError(f"{identity}: invalid image answer record")
     answers: ImageAnswers = {**image_reference(fields, identity), "attempts": {}}
+    if "feedback_receipts" in fields:
+        answers["feedback_receipts"] = _feedback_receipts(fields["feedback_receipts"])
     if "heading" in fields:
         value = fields["heading"]
         if not isinstance(value, dict):
@@ -183,6 +198,8 @@ def read_record(folder: Path) -> ImageRecord:
         record["before"] = before
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
+    if "feedback_receipts" in fields:
+        record["feedback_receipts"] = _feedback_receipts(fields["feedback_receipts"])
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):

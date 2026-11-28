@@ -66,6 +66,7 @@ class AnswerNotSent(Exception):
 class ImageAnswerSent:
     notice: str = ""
     draft_confirmed: bool = False
+    card_closed: bool = True
 
 
 @dataclass(frozen=True)
@@ -184,7 +185,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
                                      list_item=list_item, list_keeper=keeper)
 
 
-def delete(root: Path, identity: str) -> None:
+def delete(root: Path, identity: str, *, receipt: change_page.NativePageWrite | None = None) -> None:
     if not image_store.IDENTITY.fullmatch(identity):
         raise ValueError(f"{identity}: not an image id")
     directory = images_root(root)
@@ -195,11 +196,25 @@ def delete(root: Path, identity: str) -> None:
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError(f"no image {identity}")
         record = image_store.read_record(folder)
+        if receipt is not None:
+            receipt.start(image_delete=True)
         saved = _image_answers(directory, record)
         if "list_item" in saved and "list_keeper" not in saved:
             saved["list_keeper"] = the_list.image_list_keeper(saved["list_item"])
+        if "feedback_receipts" in record:
+            saved.setdefault("feedback_receipts", {}).update(record["feedback_receipts"])
         image_store.write_answers(directory, saved)
-        shutil.rmtree(folder)
+        if receipt is None:
+            shutil.rmtree(folder)
+            return
+        deleted = change_page.deleted_image_path(directory, receipt.key)
+        _ = folder.rename(deleted)
+        atomic_file.sync_folder(directory)
+        for entry in deleted.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
 
 
 def console_token(root: Path) -> str:
@@ -355,7 +370,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     return page_frame.rendered(change_page.document(content, "Images"), started, read_at)
 
 
-def submit(root: Path, body: str, status: change_page.DeliveryStatus
+def submit(root: Path, body: str, status: change_page.DeliveryStatus, *, receipt: change_page.NativePageWrite | None = None
            ) -> change_page.MessageDelivery | change_page.NoMessageDelivery | ImageAnswerSent:
     """Save a question, send an answer, or delete the picture."""
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
@@ -370,6 +385,8 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus
     expected = request_token(console_token(root), identity)
     if not secrets.compare_digest(fields["token"][0].encode(), expected.encode()):
         raise question_record.AnswerRefused("the image token does not match this page")
+    if receipt is not None:
+        receipt.authorize()
     action = fields.get("action", ["delete"])[0]
     if action == "not approved":
         # A card loaded before I21 can still show the removed button.
@@ -388,28 +405,61 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus
                     or draft_action not in ANSWERS):
                 raise question_record.AnswerRefused("use the Retry button on this page")
             draft = _AnswerDraft(draft_action, fields["feedback"][0].strip(), fields.get("feedback_round", [None])[0])
-        return send_answer(root, identity, action, "", retry_key=fields["retry_key"][0], draft=draft)
+        return send_answer(root, identity, action, "", retry_key=fields["retry_key"][0], draft=draft, receipt=receipt)
     if "retry_key" in fields or "draft_action" in fields:
         raise question_record.AnswerRefused("use the form on this page")
     if action == 'question':
-        return ask_question(root, identity, fields.get('feedback', [''])[0], status)
+        if receipt is not None and fields.get('feedback', [''])[0].strip():
+            receipt.start(image_question=True)
+        try:
+            question = ask_question(root, identity, fields.get('feedback', [''])[0], status, receipt=receipt)
+        except question_record.AnswerRefused as error:
+            if receipt is not None:
+                receipt.record({'outcome': 'refused', 'reason': str(error), 'retry': 'none'})
+            raise
+        if receipt is not None:
+            receipt.link_image_question(question)
+        return question
     if action in ANSWERS:
         round_id = fields["feedback_round"][0] if "feedback_round" in fields else None
-        return send_answer(root, identity, action, fields.get("feedback", [""])[0].strip(), round_id=round_id)
+        return send_answer(root, identity, action, fields.get("feedback", [""])[0].strip(), round_id=round_id,
+                           receipt=receipt)
     try:
-        delete(root, identity)
+        delete(root, identity, receipt=receipt)
     except ValueError as error:
         raise question_record.AnswerRefused(str(error)) from error
     return change_page.NoMessageDelivery()
 
 
-def ask_question(root: Path, identity: str, words: str, status: change_page.DeliveryStatus
+def ask_question(root: Path, identity: str, words: str, status: change_page.DeliveryStatus, *,
+                 receipt: change_page.NativePageWrite | None = None,
                  ) -> change_page.MessageDelivery:
-    store = image_store.ImageQuestionStore(images_root(root))
+    directory = images_root(root)
+    store = image_store.ImageQuestionStore(directory)
     folder = store.folder(identity)
     record = image_store.read_record(folder)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
+    if receipt is not None:
+        store = NativeImageQuestionStore(directory, target, status, receipt)
     return page_question.ask(store, target, words, status)
+
+
+@dataclass(frozen=True)
+class NativeImageQuestionStore(image_store.ImageQuestionStore):
+    target: change_page.QuestionDeliveryTarget
+    status: change_page.DeliveryStatus
+    receipt: change_page.NativePageWrite
+
+    @override
+    def add(self, item: str, question: question_record.Question) -> None:
+        saved = self.target.saved(question)
+        page = saved.page()
+        attempt = change_page.read_question_attempt(self.status.path(page, saved.source.row))
+        if not saved.matches(attempt):
+            raise question_record.AnswerRefused('The image question does not match its prepared delivery.')
+        reference = change_page.native_delivery_reference(change_page.question_envelope(page, attempt))
+        self.receipt.bind_pending(delivery=reference, image_question_saved_at=question.asked_at, words_saved=True)
+        super().add(item, question)
 
 
 class ImageReplyStore(image_store.ImageQuestionStore):
@@ -459,7 +509,9 @@ def _image_answers(directory: Path, record: image_store.ImageRecord) -> image_st
 
 
 def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, round_id: str | None,
-                    retry_key: str | None) -> tuple[str, image_store.ImageAnswers]:
+                    retry_key: str | None, *, receipt: change_page.NativePageWrite | None = None,
+                    draft: _AnswerDraft | None = None
+                    ) -> tuple[str, image_store.ImageAnswers]:
     """Save the words and the List recipient before the first send."""
     folder = directory / identity
     try:
@@ -485,6 +537,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
         words = f"Image {identity}: {ANSWERS[answer]}"
         if feedback:
             words += "\n" + feedback
+    new_attempt: image_store.ImageAnswer | None = None
     if key not in attempts:
         previous: set[str] = set()
         if record is None:
@@ -503,8 +556,15 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                 if round_id is not None and round_id != feedback_round(previous):
                     raise question_record.AnswerRefused("The image has a new answer. Review the answer and try again.") from None
             message = answer_message(record, answer, feedback)
-        attempts[key] = {"message": message, "words": words, "answered": sorted(previous),
-                         "recipients": [], "confirmed": []}
+        new_attempt = {"message": message, "words": words, "answered": sorted(previous),
+                       "recipients": [], "confirmed": []}
+    if receipt is not None:
+        words_saved = bool(feedback) or (draft is not None and draft.key(folder, saved["registered_at"]) == key)
+        reference: change_page.NativeImageAnswerReference = {
+            'image': identity, 'delivery_key': key, 'after_removal': record is None}
+        receipt.start(words_saved=words_saved, image_answer=reference)
+    if new_attempt is not None:
+        attempts[key] = new_attempt
         image_store.write_answers(directory, saved)
     else:
         atomic_file.sync_folder(directory)
@@ -537,7 +597,8 @@ def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
 
 
 def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_id: str | None = None,
-                retry_key: str | None = None, draft: _AnswerDraft | None = None) -> ImageAnswerSent:
+                retry_key: str | None = None, draft: _AnswerDraft | None = None,
+                receipt: change_page.NativePageWrite | None = None) -> ImageAnswerSent:
     """Send to each recipient that has yet to confirm this answer."""
     if not image_store.IDENTITY.fullmatch(identity):
         raise question_record.AnswerRefused("not an image id")
@@ -550,10 +611,14 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
         raise question_record.AnswerRefused(f"no image {identity}")
     with file_lock.exclusive(lock):
         try:
-            key, saved = _picture_answer(directory, identity, answer, feedback, round_id, retry_key)
+            key, saved = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
+                                         receipt=receipt, draft=draft)
         except OSError as error:
             raise AnswerNotSent(f"Could not save the picture answer: {error}. Try again.") from error
     attempt = saved["attempts"][key]
+    words_saved = receipt is not None and (bool(feedback) or (
+        draft is not None and draft.key(folder, saved["registered_at"]) == key))
+    reference: change_page.NativeImageAnswerReference = {'image': identity, 'delivery_key': key}
     remaining = tuple(staff.StaffId(target) for target in attempt["recipients"] if target not in attempt["confirmed"])
     failures: list[change_page.DeliveryFailure] = []
     if remaining:
@@ -577,14 +642,26 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
                 owner = _recipient_name(staff.snapshot(), saved["owner"])
                 return ImageAnswerSent(f"This picture was removed; your words went to {owner}.",
                                        draft_confirmed=draft is not None and draft.key(folder, saved["registered_at"]) == key)
-            if (record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
-                    and "feedback_at" not in record and not answered_question_ids(record) - set(delivery["answered"])):
-                record["feedback_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+            same_round = (record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
+                          and not answered_question_ids(record) - set(delivery["answered"]))
+            if not same_round:
+                return ImageAnswerSent(card_closed=False)
+            needs_mark = "feedback_at" not in record
+            new_receipt = receipt is not None and record.get("feedback_receipts", {}).get(receipt.key) != key
+            if needs_mark or new_receipt:
+                if needs_mark:
+                    record["feedback_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+                if receipt is not None:
+                    record.setdefault("feedback_receipts", {})[receipt.key] = key
                 image_store.write_record(folder, record)
-            return ImageAnswerSent()
+            return ImageAnswerSent(card_closed=True)
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
                for failure in failures if isinstance(failure.recipient, str) and failure.recipient in missing]
+    if receipt is not None and not any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
+        receipt.record({'outcome': 'delivery_failed', 'part': 'delivery', 'words_saved': words_saved,
+                        'reason': 'The saved image answer could not be delivered.', 'retry': 'none',
+                        'image_answer': reference})
     raise AnswerNotSent(" ".join((*reasons, "Try again.")))
 
 
