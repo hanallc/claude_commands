@@ -60,7 +60,7 @@ def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
 def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_submissions.ReviewSaveFailure,
                          keeper: staff.StaffId,
                          members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
-    """Use an open Bug with an open List item or file a new Bug."""
+    """Use the open Bug for this cause or file a new Bug."""
     request_id = f"r1-{failure.attempt}-bug-{keeper}"
     attempt_log = f"Save {failure.attempt}: "
     title = review_submissions.REVIEW_SAVE_BUG_TITLE
@@ -84,6 +84,7 @@ def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_su
             if bug.state is investigation.InvestigationState.OPEN and bug.question.startswith(cause):
                 matching.append((bug, reservation))
         if matching:
+            unpublished: list[tuple[investigation.Investigation, Path]] = []
             with list_draft.list_records(keeper).locked():
                 for bug, reservation in matching:
                     item = _save_bug_list_item(keeper, reservation)
@@ -91,6 +92,12 @@ def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_su
                         atomic_file.sync_folder(the_list.folder(keeper))
                         investigation.record_review_log(keeper, bug.id, failure.repeat_line())
                         return item
+                    if item is ReviewSaveBugListState.AWAITING_PUBLICATION:
+                        unpublished.append((bug, reservation))
+            if unpublished:
+                bug, reservation = unpublished[0]
+                investigation.record_review_log(keeper, bug.id, failure.repeat_line())
+                return _publish_save_bug(keeper, bug, reservation)
         # Keep the full draft even when it exceeds the New item length limit.
         request = review_submissions._AutomaticSaveBugRequest(  # pyright: ignore[reportPrivateUsage]
             request_id, new_item_dialog.SubmissionKind.BUG, keeper, failure.record_words(), new_item_dialog.NoEvidence(),

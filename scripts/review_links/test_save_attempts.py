@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import get_type_hints, override
 
 from scripts.review_links import save_attempts as saves
 
@@ -36,7 +36,8 @@ class SaveAttemptsTests(unittest.TestCase):
             return saves.SaveState.UNKNOWN
 
         attempts = saves.SaveAttempts(self.folder / '.review-link-save-attempts')
-        attempts.register(self.page, self.action, lambda item, token: item == self.item and token == 'proof', read_receipt)
+        attempts.register(self.page, self.action, lambda item, token: item == self.item and token == 'proof',
+                          read_receipt, word_limit=40)
         return attempts
 
     def outcome(self, attempts: saves.SaveAttempts) -> saves.SaveOutcome:
@@ -86,3 +87,17 @@ class SaveAttemptsTests(unittest.TestCase):
             attempts.finish(held, saves.Saved(False))
         with self.open_attempts().processing(held, from_hold=True) as admission:
             self.assertEqual(admission, saves.Saved(False))
+
+    def test_undo_of_a_shared_hold_survives_restart_and_expiry(self) -> None:
+        attempts = self.open_attempts()
+        held = replace(self.attempt, hold=saves.HeldSend('c' * 24))
+        with attempts.processing(held) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+        self.open_attempts().undo('c' * 24)
+        reopened = self.open_attempts()
+        self.assertIs(self.outcome(reopened), saves.SaveState.UNDONE)
+        with reopened.processing(held, from_hold=True) as admission:
+            self.assertIs(admission, saves.SaveState.UNDONE)
+
+    def test_shared_attempts_use_native_receipts_or_have_no_admission(self) -> None:
+        self.assertEqual(get_type_hints(saves.SaveAttempt)['receipt'], saves.NativeReceipt | saves.NoSaveAdmitted)

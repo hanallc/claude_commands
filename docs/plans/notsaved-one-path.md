@@ -17,7 +17,7 @@ Extend `ReviewSaveAttempts` in place as `SaveAttempts`. Keep one `SaveAttempt` f
 | `item` | `ItemIdentity`, the page's canonical key for the target. Use a fixed registered key for page-wide writes. |
 | `attempt` | `AttemptId`, 32 lowercase hex digits from 16 random bytes. Reuse it for the same request and hold replay. |
 | `words` | `SubmittedWords(text)` or `NoWords`. Preserve the text as submitted, including line breaks. |
-| `receipt` | `NativeReceipt(request_key)`, `LegacyReviewReceipt`, or `NoSaveAdmitted`. The handler supplies the opaque request key. |
+| `receipt` | `NativeReceipt(request_key)` or `NoSaveAdmitted`. The handler supplies the opaque request key. |
 | `request_digest` | `AdmittedPayloadDigest(sha256)` or `NoSaveAdmitted`. Bind the ID to the original body, including target revision. |
 | `hold` | `HeldSend(hold_id)` or `DirectSave`. The server assigns the hold ID. |
 | `outcome` | `SaveOutcome`, the tagged union below. |
@@ -25,6 +25,7 @@ Extend `ReviewSaveAttempts` in place as `SaveAttempts`. Keep one `SaveAttempt` f
 Store attempts in the existing private `.review-link-save-attempts/<first two digits>/<attempt>.json` under the server store.
 Persist `pending` by atomic write and sync before the first page write or hold admission. Refuse admission if this fails.
 Attach the existing hold ID to held attempts. Keep the attempt after the hold result expires.
+Record `undone` in the attempt before the hold store deletes the Undo result.
 Keep the List 495 reader for old records in this directory. Use its existing receipt and hold resolution for those records.
 Finish the attempt from the page receipt. Use that receipt after restart if the final attempt write failed.
 Serialize admission and outcome changes for each ID. Reject a change to the page, action, item, or admitted payload.
@@ -39,6 +40,9 @@ Release the attempt lock during a native receipt read. Check the attempt again b
 | `unknown` | The receipt cannot yet prove a result. Keep the attempt and check again. |
 | `undone` | `send_hold` confirms Undo. Restore the draft. |
 | `delivery_failed` | The receipt confirms the save. `part` is `SavedPart` with value `delivery` or `screenshot`. |
+
+For a New item screenshot failure, set `saved_item=SavedItem(key)` in `DeliveryFailed` when calling `finish`.
+Return the same saved key from the native receipt. Use it as Bug evidence without the draft words.
 
 Report `missing` only after the admission check and an authoritative absence check. A missing mark blocks a late POST for that ID.
 An admitted attempt with no live writer and no proof stays `unknown`. A receipt read error also leaves it `unknown`.
@@ -61,7 +65,8 @@ Call `savePageAction(request, view)`, which returns `Promise<SaveOutcome>` for t
 Set `X-Review-Save-Attempt` on the native POST. Keep the same ID through transport retries and hold replay.
 Send the report on refusal, delivery failure, or an uncertain reply. Treat `SendUndone` as `undone`.
 An HTTP error alone cannot prove that the save failed.
-Keep unresolved reports in the shared queue across card and overlay closes. Try again on reconnect or page refresh.
+Keep unresolved reports by attempt ID in localStorage. Check them on page load and reconnect.
+Remove the report when the result and any Bug link are available.
 Keep the page's draft until its exact attempt and edit are confirmed. An older result cannot clear newer words.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
@@ -71,7 +76,7 @@ Link the Bug number to its Studio item and use the console overlay where availab
 Use `Not saved: The save outcome is not known yet.` after an uncertain reply while the check remains unresolved.
 Keep the existing Undo display while a hold is pending.
 Use `Saved. Delivery failed.` for `part=delivery` and `Saved. Screenshot failed.` for `part=screenshot`.
-Add the same Bug sentence when available. For a New item screenshot failure, report against the new item.
+Add the same Bug sentence when available. For a New item screenshot failure, report with the attempt's draft key.
 Show `Retry` only when the result permits it. Check the prior receipt again on Retry and follow its current result.
 For a save retry, call `savePageAction` again with the retained draft and a valid form. This call makes a new attempt ID.
 A delivery retry uses the existing page route and saved receipt key. It cannot repeat the write.
@@ -102,7 +107,8 @@ Accept the old Review fields `row`, `token`, `failure_attempt`, `feedback`, and 
 Keep the old Review reply format for those callers, including delivery errors in a `saved` reply.
 Record `part=delivery` for Review delivery failures.
 
-At server setup call `SaveAttempts.register(page, action, authorize, read_receipt)` once for each action.
+At setup call `SaveAttempts.register(page, action, authorize, read_receipt, word_limit=limit)` once for each action.
+Use the page's limit on the number of characters for `limit`.
 The page issues the report token. Reuse a native token if its authorization covers this report scope.
 `authorize(item, token) -> bool` checks report access without requiring that the pre-save revision is still current.
 `read_receipt(attempt: SaveAttempt) -> SaveOutcome` checks the exact native request and delivery. It performs no save or send.
@@ -110,13 +116,19 @@ For a native POST, enter `SaveAttempts.processing(attempt)` after authorization.
 Call `SaveAttempts.finish(attempt, outcome)` with the result.
 The report calls `SaveAttempts.outcome(page, action, item, attempt_id, words)` with the verified scope.
 Resolve the receipt or persist the missing mark in the same store that admits the POST.
-Use `send_hold` for hold admission, replay, and Undo. Record the same attempt when the server replays the POST.
+For each held POST path, call `SaveAttempts.register_hold(path, read_request)`.
+The reader takes the body bytes and media type. Return `HeldSaveRequest(page, action, item, words, receipt, token)`.
+Return `HeldSaveForm.UNREGISTERED` for a form outside the shared path.
+The server records the attempt and hold ID before it admits the hold. It binds the digest to the original body bytes.
+The replay carries the attempt ID and hold ID in `X-Review-Save-Attempt` and `X-Undo-Request`.
+Process the replay with the same attempt and `from_hold=True`. Use `send_hold` for Undo.
 
 Generalize `review_actions.file_review_save_bug(failure, keeper, members)` in place.
 Pass `PageSaveFailure(page, action, item, reason, words, attempt)` and the verified morty keeper and staff snapshot.
 Key the cause by canonical page and exact server reason, as in List 495. Record action and item as evidence.
 Reuse the existing Bug, List reservation, and attempt key under the keeper lock. Record a repeat at most once per failed attempt.
-Reuse an open List item for the cause, including a reopened item. A new failure after closure or removal can file a new Bug.
+Reuse an open List item for the cause, including a reopened item. Reuse its Bug while List publication is pending.
+A new failure after closure or removal can file a new Bug.
 Return the native POST result before filing. Confirm the receipt again before filing a Bug for a failed or missing save.
 If filing fails, leave the line without a number. A report can recover the same reservation when publication completes.
 Treat a filing failure as part of the original report. It cannot start another Bug.

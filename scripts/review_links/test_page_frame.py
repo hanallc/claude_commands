@@ -115,6 +115,49 @@ class PageStatusTests(unittest.TestCase):
                                     + '</script>' + probe, 'Save status')
         self.assertEqual(firefox_probe_results(page), [[]])
 
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check save reports after reload.')
+    def test_save_action_restores_unresolved_reports_on_load_and_reconnect(self) -> None:
+        probe = r'''<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch,owner=window.top;
+ const check=(value,message)=>{if(!value) failures.push(message);};
+ const reloaded=location.search==='?reloaded',reports=[];
+ let reachable=false;
+ owner.fetch=async (url,options)=>{
+  if(url!=='/console/review-save-failure') return realFetch(url,options);
+  reports.push(new URLSearchParams(options.body));
+  return Response.json(reachable ? {outcome:'saved',words_saved:false} : {outcome:'pending'},{status:reachable?200:202});
+ };
+ const until=async condition=>{
+  const end=performance.now()+1800;
+  while(!condition() && performance.now()<end) await new Promise(requestAnimationFrame);
+  return condition();
+ };
+ try{
+  if(!reloaded){
+   await savePageAction({page:'studio',action:'read',item:'keeper/L1',token:'proof',words:{kind:'no_words'},url:'/native',
+    post:async()=>{throw new TypeError('Connection lost.');},readReply:()=>{},retry:()=>{}},
+    {notice:document.querySelector('p'),onOutcome:()=>{}});
+   if(!await until(()=>reports.length===1 && !owner.pageSaveReports.active)) throw new Error('The first report did not finish.');
+   owner.firstSaveAttempt=reports[0].get('failure_attempt');
+   delete owner.pageSaveReports;
+   location.replace('?reloaded');
+   return;
+  }
+  check(await until(()=>reports.length===1 && !owner.pageSaveReports.active),'Load checks the pending report.');
+  check(reports[0]?.get('failure_attempt')===owner.firstSaveAttempt,'Load uses the original attempt ID.');
+  reachable=true;
+  owner.dispatchEvent(new Event('online'));
+  check(await until(()=>reports.length===2 && !owner.pageSaveReports.active),'Reconnect checks the report again.');
+  await owner.pageSaveReports?.flush();
+  check(reports.length===2 && localStorage.length===0,'A final result clears the stored report.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = change_page.document('<p hidden></p><script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT + '</script>' + probe,
+                                    'Save reports')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
     def test_title_places_one_status_directly_after_the_title(self) -> None:
         for page, *_ in STATUS_PAGES:
             with self.subTest(page=page):

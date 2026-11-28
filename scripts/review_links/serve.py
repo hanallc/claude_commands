@@ -2523,8 +2523,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         required = {'page', 'action', 'item', 'token', 'failure_attempt', 'words_kind'}
         if fields.keys() == required and fields['words_kind'] == 'no_words':
             words: save_attempts.SaveWords = save_attempts.NoWords()
-        elif (fields.keys() == required | {'words'} and fields['words_kind'] == 'words'
-              and len(fields['words']) <= new_item_dialog.MAX_WORDS_LENGTH):
+        elif fields.keys() == required | {'words'} and fields['words_kind'] == 'words':
             words = save_attempts.SubmittedWords(fields['words'])
         else:
             raise ValueError('Invalid page save report.')
@@ -2536,6 +2535,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             if not attempts.authorize(page, action, item, fields['token']):
                 self.json_response(403, {'reason': 'Report the save from its page.'})
+                return
+            if not attempts.accepts_words(page, action, words):
+                self.json_response(400, {'reason': 'The report has too many words.'})
                 return
             outcome = attempts.outcome(page, action, item, attempt, words)
             if outcome is save_attempts.SaveState.MISSING or isinstance(outcome, (save_attempts.Refused, save_attempts.DeliveryFailed)):
@@ -2554,6 +2556,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result: dict[str, object] = {'outcome': 'delivery_failed', 'words_saved': outcome.words_saved,
                                          'part': outcome.part.value}
             reason, retry = outcome.reason, outcome.retry
+            if isinstance(outcome.saved_item, save_attempts.SavedItem):
+                item = outcome.saved_item.key
+                if outcome.part is save_attempts.SavedPart.SCREENSHOT:
+                    words = save_attempts.NoWords()
         elif isinstance(outcome, save_attempts.Refused):
             result = {'outcome': 'refused'}
             reason, retry = outcome.reason, outcome.retry
@@ -3474,7 +3480,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def held_send_path(self, path: str) -> bool:
         """Say whether a send to this path can wait for Undo: a console send page or a change browser."""
         server = cast(ReviewLinksServer, self.server)
-        if path in HELD_SEND_PATHS:
+        if path in HELD_SEND_PATHS or server.review_attempts.has_hold_route(path):
             return True
         try:
             _ = change_browser.page_at(server.root, path)
@@ -3516,8 +3522,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": "The undo failed. The send can still leave."})
             return
         status = {send_hold.UndoResult.UNDONE: 200, send_hold.UndoResult.ALREADY_SENT: 409}.get(outcome, 404)
-        if outcome is send_hold.UndoResult.UNDONE:
-            server.review_attempts.undo(hold_id)
         self.json_response(status, {"outcome": outcome.value})
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
@@ -3548,6 +3552,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.hold_admission_refusal(route.path, 400, "The send is incomplete.")
             return
         headers = dict(self.headers.items())
+        if self.hold_registered_save(route.path, seconds, request_id, headers, body):
+            return
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
@@ -3577,6 +3583,54 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                                   hold_admission=True))
                     return
             self.hold_admission_refusal(route.path, 503, reason)
+
+    def hold_registered_save(self, path: str, seconds: int, request_id: str, headers: dict[str, str], body: bytes) -> bool:
+        server = cast(ReviewLinksServer, self.server)
+        attempts = server.review_attempts
+        ids = self.headers.get_all(send_hold.SAVE_ATTEMPT_HEADER, [])
+        if not ids or not attempts.has_hold_route(path):
+            return False
+        try:
+            if len(ids) != 1 or not re.fullmatch(r'[0-9a-f]{32}', ids[0]):
+                raise ValueError('The save has no valid attempt ID.')
+            request = attempts.held_request(path, body, self.headers.get_content_type())
+            if request is save_attempts.HeldSaveForm.UNREGISTERED:
+                return False
+            if not attempts.authorize(request.page, request.action, request.item, request.token):
+                self.json_response(403, {'reason': 'Send from the console page.'}, hold=send_hold.HoldHeader.REFUSED)
+                return True
+            if not attempts.accepts_words(request.page, request.action, request.words):
+                raise ValueError('The save has too many words.')
+            attempt_id = save_attempts.AttemptId(ids[0])
+            hold_id = request_id or send_hold.save_attempt_hold_id(attempt_id)
+            attempt = save_attempts.SaveAttempt(
+                request.page, request.action, request.item, attempt_id, request.words, request.receipt,
+                save_attempts.AdmittedPayloadDigest(hashlib.sha256(body).hexdigest()),
+                save_attempts.HeldSend(hold_id), save_attempts.SaveState.PENDING,
+            )
+            with server.send_holds.answering():
+                with attempts.processing(attempt) as admission:
+                    pass
+                if admission is save_attempts.SaveState.MISSING:
+                    raise save_attempts.AttemptMismatch('The server has no record of this save.')
+                if admission is save_attempts.SaveAdmission.ACCEPTED or admission is save_attempts.SaveState.PENDING:
+                    replay_headers = {name: value for name, value in headers.items()
+                                      if name.lower() != send_hold.REQUEST_HEADER.lower()}
+                    replay_headers[send_hold.REQUEST_HEADER] = hold_id
+                    held = server.send_holds.hold(path, replay_headers, body, seconds, request_id=hold_id)
+                else:
+                    held = send_hold.HeldFields(hold=hold_id, seconds=0)
+                self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+        except save_attempts.AttemptMismatch as error:
+            self.json_response(409, {'reason': str(error)}, hold=send_hold.HoldHeader.REFUSED)
+        except ValueError as error:
+            self.json_response(400, {'reason': str(error)}, hold=send_hold.HoldHeader.REFUSED)
+        except send_hold.HoldsStopped:
+            self.json_response(503, {'reason': 'The console is restarting. Send again.'}, hold=send_hold.HoldHeader.REFUSED)
+        except OSError as error:
+            print(f'review-links page hold: {error}', file=sys.stderr)
+            self.json_response(503, {'reason': 'The server could not record the hold.'}, hold=send_hold.HoldHeader.REFUSED)
+        return True
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
@@ -3719,7 +3773,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         )
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
-            record_replay=self.review_attempts.record_hold_replay)
+            record_replay=self.review_attempts.record_hold_replay, record_undo=lambda hold: self.review_attempts.undo(hold))
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return

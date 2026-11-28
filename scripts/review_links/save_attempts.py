@@ -46,11 +46,6 @@ class NativeReceipt:
 
 
 @dataclass(frozen=True)
-class LegacyReviewReceipt:
-    pass
-
-
-@dataclass(frozen=True)
 class NoSaveAdmitted:
     pass
 
@@ -83,6 +78,15 @@ class SavedPart(StrEnum):
 
 
 @dataclass(frozen=True)
+class SavedItem:
+    key: ItemIdentity
+
+
+class EvidenceItem(Enum):
+    ATTEMPT_ITEM = 'attempt item'
+
+
+@dataclass(frozen=True)
 class Saved:
     words_saved: bool
 
@@ -99,6 +103,7 @@ class DeliveryFailed:
     reason: str
     retry: Literal['delivery', 'none']
     part: SavedPart
+    saved_item: SavedItem | Literal[EvidenceItem.ATTEMPT_ITEM] = EvidenceItem.ATTEMPT_ITEM
 
 
 type SaveOutcome = SaveState | Saved | Refused | DeliveryFailed
@@ -111,7 +116,7 @@ class SaveAttempt:
     item: ItemIdentity
     attempt: AttemptId
     words: SaveWords
-    receipt: NativeReceipt | LegacyReviewReceipt | NoSaveAdmitted
+    receipt: NativeReceipt | NoSaveAdmitted
     request_digest: AdmittedPayloadDigest | NoSaveAdmitted
     hold: HeldSend | DirectSave
     outcome: SaveOutcome
@@ -132,6 +137,24 @@ class SaveAdmission(Enum):
 class _PageAction:
     authorize: Callable[[ItemIdentity, str], bool]
     read_receipt: Callable[[SaveAttempt], SaveOutcome]
+    word_limit: int
+
+
+@dataclass(frozen=True)
+class HeldSaveRequest:
+    page: PageId
+    action: ActionKind
+    item: ItemIdentity
+    words: SaveWords
+    receipt: NativeReceipt
+    token: str
+
+
+class HeldSaveForm(Enum):
+    UNREGISTERED = 'unregistered'
+
+
+type ReadHeldSave = Callable[[bytes, str], HeldSaveRequest | Literal[HeldSaveForm.UNREGISTERED]]
 
 
 def _encode_attempt(attempt: SaveAttempt) -> dict[str, object]:
@@ -142,16 +165,17 @@ def _encode_attempt(attempt: SaveAttempt) -> dict[str, object]:
             outcome = {'state': 'saved', 'words_saved': words_saved}
         case Refused(reason, retry):
             outcome = {'state': 'refused', 'reason': reason, 'retry': retry}
-        case DeliveryFailed(words_saved, reason, retry, part):
+        case DeliveryFailed(words_saved, reason, retry, part, saved_item):
             outcome = {'state': 'delivery_failed', 'words_saved': words_saved, 'reason': reason, 'retry': retry,
                        'part': part.value}
+            if isinstance(saved_item, SavedItem):
+                outcome['saved_item'] = saved_item.key
         case SaveState() as state:
             outcome = {'state': state.value}
     return {
         'format': 2, 'page': attempt.page, 'action': attempt.action, 'item': attempt.item,
         'attempt': attempt.attempt, 'words': attempt.words.text if isinstance(attempt.words, SubmittedWords) else None,
-        'receipt': {'request_key': receipt.request_key} if isinstance(receipt, NativeReceipt) else
-        'legacy_review' if isinstance(receipt, LegacyReviewReceipt) else 'no_save_admitted',
+        'receipt': {'request_key': receipt.request_key} if isinstance(receipt, NativeReceipt) else 'no_save_admitted',
         'request_digest': attempt.request_digest.sha256 if isinstance(attempt.request_digest, AdmittedPayloadDigest) else None,
         'hold': attempt.hold.hold_id if isinstance(attempt.hold, HeldSend) else None,
         'outcome': outcome,
@@ -172,7 +196,9 @@ def _decode_outcome(value: object) -> SaveOutcome:
             part = fields.get('part', SavedPart.DELIVERY)
             if not isinstance(part, str):
                 raise ValueError('Invalid saved part.')
-            return DeliveryFailed(words_saved, reason, 'delivery' if retry == 'delivery' else 'none', SavedPart(part))
+            item = fields.get('saved_item')
+            return DeliveryFailed(words_saved, reason, 'delivery' if retry == 'delivery' else 'none', SavedPart(part),
+                                  SavedItem(ItemIdentity(item)) if isinstance(item, str) else EvidenceItem.ATTEMPT_ITEM)
         case {'state': str(state)}:
             return SaveState(state)
         case _:
@@ -189,8 +215,6 @@ def _decode_attempt(fields: object, attempt_id: str) -> SaveAttempt:
             match receipt:
                 case {'request_key': str(key)}:
                     reference = NativeReceipt(key)
-                case 'legacy_review':
-                    reference = LegacyReviewReceipt()
                 case 'no_save_admitted':
                     reference = NoSaveAdmitted()
                 case _:
@@ -335,6 +359,11 @@ class ReviewAttemptHoldReference:
     hold_id: str
 
 
+@dataclass(frozen=True)
+class HeldSaveAttemptReference:
+    attempt: AttemptId
+
+
 class ReviewHoldReceiptFailed(OSError):
     """The receipt could not reserve a hold before admission."""
 
@@ -359,14 +388,32 @@ class SaveAttempts:
         self._active: dict[str, object] = {}
         self._unwritten: dict[str, ReviewSaveReceipt] = {}
         self._actions: dict[tuple[PageId, ActionKind], _PageAction] = {}
+        self._hold_routes: dict[str, ReadHeldSave] = {}
         self._held_result: Callable[[str], send_hold.HoldState | send_hold.HeldResponse] = held_result
 
     def register(self, page: PageId, action: ActionKind, authorize: Callable[[ItemIdentity, str], bool],
-                 read_receipt: Callable[[SaveAttempt], SaveOutcome]) -> None:
+                 read_receipt: Callable[[SaveAttempt], SaveOutcome], *, word_limit: int) -> None:
         key = (page, action)
         if key in self._actions:
             raise ValueError('This page action is already registered.')
-        self._actions[key] = _PageAction(authorize, read_receipt)
+        if word_limit < 0:
+            raise ValueError('The word limit must be zero or more.')
+        self._actions[key] = _PageAction(authorize, read_receipt, word_limit)
+
+    def register_hold(self, path: str, read_request: ReadHeldSave) -> None:
+        if path in self._hold_routes:
+            raise ValueError('This hold path is already registered.')
+        self._hold_routes[path] = read_request
+
+    def has_hold_route(self, path: str) -> bool:
+        return path in self._hold_routes
+
+    def held_request(self, path: str, body: bytes, content_type: str) -> HeldSaveRequest | Literal[HeldSaveForm.UNREGISTERED]:
+        reader = self._hold_routes.get(path)
+        return HeldSaveForm.UNREGISTERED if reader is None else reader(body, content_type)
+
+    def accepts_words(self, page: PageId, action: ActionKind, words: SaveWords) -> bool:
+        return isinstance(words, NoWords) or len(words.text) <= self._actions[(page, action)].word_limit
 
     def authorize(self, page: PageId, action: ActionKind, item: ItemIdentity, token: str) -> bool:
         adapter = self._actions.get((page, action))
@@ -406,6 +453,8 @@ class SaveAttempts:
                 else:
                     admission = saved.outcome
             elif saved is ReviewSaveAdmission.UNRECORDED and not from_hold:
+                if isinstance(attempt.hold, HeldSend):
+                    self._reserve_hold_reference(attempt.hold.hold_id, key)
                 self._persist_pending(key, attempt)
                 self._active[key] = attempt
                 admission = SaveAdmission.ACCEPTED
@@ -484,7 +533,23 @@ class SaveAttempts:
                 raise AttemptMismatch('The save attempt has no recorded words.')
             return saved.words
 
-    def _read(self, attempt: str) -> ReviewAttemptEntry | SaveAttempt:
+    def _reserve_hold_reference(self, hold_id: str, attempt: AttemptId) -> None:
+        if not send_hold.valid_hold_id(hold_id):
+            raise ValueError('Invalid hold ID.')
+        current = self._read(hold_id)
+        reference = HeldSaveAttemptReference(attempt)
+        if current is ReviewSaveAdmission.UNRECORDED:
+            self._persist_pending(hold_id, reference)
+        elif current != reference:
+            raise AttemptMismatch('The hold belongs to a different request.')
+
+    def _held_save_attempt(self, hold_id: str, reference: HeldSaveAttemptReference) -> SaveAttempt | None:
+        saved = self._read(reference.attempt)
+        if isinstance(saved, SaveAttempt) and saved.hold == HeldSend(hold_id):
+            return saved
+        return None
+
+    def _read(self, attempt: str) -> ReviewAttemptEntry | SaveAttempt | HeldSaveAttemptReference:
         if attempt in self._unwritten:
             return self._unwritten[attempt]
         try:
@@ -494,6 +559,8 @@ class SaveAttempts:
         match fields:
             case {'format': 2}:
                 return _decode_attempt(fields, attempt)
+            case {'page_save_attempt': str(attempt_id)} if _ATTEMPT_ID.fullmatch(attempt_id):
+                return HeldSaveAttemptReference(AttemptId(attempt_id))
             case {"outcome": "response_reserved", "delivery_id": str(delivery_id),
                   "response_delivery": {"card": str(card), "source": str(source), "words": str(words)},
                   "failure_attempt": str(failure_attempt)}:
@@ -546,20 +613,25 @@ class SaveAttempts:
             # A new report can reserve a missing ID before an old Review POST arrives.
             return attempt, (ReviewSaveAttemptState.MISSING if entry.outcome is SaveState.MISSING
                              else ReviewSaveAttemptState.UNKNOWN)
+        if isinstance(entry, HeldSaveAttemptReference):
+            return attempt, ReviewSaveAttemptState.UNKNOWN
         if not isinstance(entry, ReviewAttemptHoldReference):
             return attempt, entry
         record = self._read(entry.hold_id)
-        if isinstance(record, (ReviewAttemptHoldReference, SaveAttempt)):
+        if isinstance(record, (ReviewAttemptHoldReference, SaveAttempt, HeldSaveAttemptReference)):
             raise ValueError('A Review hold cannot refer to another hold.')
         return entry.hold_id, record
 
-    def _write(self, attempt: str, receipt: ReviewSaveReceipt | ReviewAttemptHoldReference | SaveAttempt) -> None:
+    def _write(self, attempt: str, receipt: ReviewSaveReceipt | ReviewAttemptHoldReference | SaveAttempt |
+               HeldSaveAttemptReference) -> None:
         fields: dict[str, object] | str
         match receipt:
             case SaveAttempt():
                 fields = _encode_attempt(receipt)
             case ReviewAttemptHoldReference(hold_id):
                 fields = {'hold_reference': hold_id}
+            case HeldSaveAttemptReference(attempt_id):
+                fields = {'page_save_attempt': attempt_id}
             case HeldReviewSave(hold_id, origin_attempt, replay_started, replay_unconfirmed):
                 fields = {'hold': hold_id, 'replay_started': replay_started}
                 if isinstance(origin_attempt, str):
@@ -601,6 +673,7 @@ class SaveAttempts:
             print(f"review-links Review save receipt: {error}", file=sys.stderr)
 
     def _persist_pending(self, attempt: str, receipt: HeldReviewSave | ReviewAttemptHoldReference | SaveAttempt |
+                         HeldSaveAttemptReference |
                          Literal[ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.MISSING]) -> None:
         self._write(attempt, receipt)
         # The atomic write syncs the shard. Sync the entries for its parent folders.
@@ -726,6 +799,12 @@ class SaveAttempts:
         try:
             with self._lock:
                 receipt = self._read(hold_id)
+                if isinstance(receipt, HeldSaveAttemptReference):
+                    saved = self._held_save_attempt(hold_id, receipt)
+                    if saved is not None and saved.outcome is SaveState.PENDING and saved.attempt not in self._active:
+                        resolved = (Refused('The server could not release the hold.', 'save')
+                                    if isinstance(outcome, send_hold.HoldReplayRefused) else SaveState.UNKNOWN)
+                        self._write(saved.attempt, replace(saved, outcome=resolved))
                 if isinstance(receipt, HeldReviewSave):
                     if (isinstance(outcome, send_hold.HoldReplayRefused) and not receipt.replay_started
                             and isinstance(receipt.origin_attempt, str)):
@@ -779,5 +858,10 @@ class SaveAttempts:
 
     def undo(self, hold_id: str) -> None:
         with self._lock:
-            if isinstance(self._read(hold_id), HeldReviewSave):
+            receipt = self._read(hold_id)
+            if isinstance(receipt, HeldReviewSave):
                 self._remember(hold_id, ReviewSaveAttemptState.UNDONE)
+            elif isinstance(receipt, HeldSaveAttemptReference):
+                saved = self._held_save_attempt(hold_id, receipt)
+                if saved is not None and saved.outcome is SaveState.PENDING:
+                    self._persist_pending(saved.attempt, replace(saved, outcome=SaveState.UNDONE))
