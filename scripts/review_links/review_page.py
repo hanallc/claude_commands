@@ -3659,6 +3659,7 @@ async function refreshReview(current){
 function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();
  if(view.openItem) rememberItem(view.openItem);
+ const previousEntries=[...index.values()];
  index=readIndex(payload.index);content.dataset.version=payload.version;
  if(payload.presentation){
   content.dataset.zone=payload.presentation.zone;
@@ -3690,7 +3691,9 @@ function applyReviewIndex(payload){
  for(const entry of index.values()){
   if(isInvestigation(entry)) pairs.set(entry.sourceOwner,{name:entry.sourceName,label:colored(entry.sourceName,entry.sourceHtml)});
  }
- filterControl.updateOwners(ownerRow,new Map([...pairs].sort((a,b)=>a[1].name.localeCompare(b[1].name))));
+ const wasForYouOnly=id=>previousEntries.some(entry=>entry.type==='for-you' && entry.owner===id) &&
+  !previousEntries.some(entry=>entry.type!=='for-you' && rowOwners(entry).includes(id));
+ filterControl.updateOwners(ownerRow,new Map([...pairs].sort((a,b)=>a[1].name.localeCompare(b[1].name))),wasForYouOnly);
  for(const [key,result] of saved){
   const entry=index.get(key);
   if(!entry && result.retained && result.retained.type!=='for-you' && view.opened.has(key)){

@@ -590,7 +590,7 @@ const filterControl={
   for(const button of buttons) button.setAttribute('aria-pressed',String(button.dataset.filterValue===selected));
   return selected;
  },
- updateOwners(row,owners){
+ updateOwners(row,owners,wasForYouOnly){
   const [all,...choices]=this.buttons(row);
   const current=new Map(choices.map(button=>[this.ownerId(button),button]));
   this.ownerReplacement.delete(row);
@@ -599,6 +599,7 @@ const filterControl={
    if(button.getAttribute('aria-pressed')==='true'){
     const name=button.dataset.ownerName;
     const legacyName=id===name && !staffIdPattern.test(id) && !serviceRequesterKeys.has(id);
+    if(!legacyName && !wasForYouOnly(id)) continue;
     const matches=legacyName ? [...owners].filter(([,choice])=>choice.name===name) : [];
     this.ownerReplacement.set(row,{from:id,to:matches.length===1 ? matches[0][0] : ''});
    }
