@@ -456,7 +456,6 @@ class RetiredProducer:
 
 
 PriorityRevision = NewType("PriorityRevision", str)
-PriorityGeneration = NewType("PriorityGeneration", int)
 
 
 class LegacyTopPriority(StrEnum):
@@ -545,7 +544,6 @@ class StaffRow:
     unit_type: UnitDetails | NotUnit = field(default_factory=NotUnit, kw_only=True)
     retirement: RetiredProducer | Active = field(default_factory=Active, kw_only=True)
     top_item: TopItem | NoTopItem = field(default_factory=NoTopItem, kw_only=True)
-    priority_generation: PriorityGeneration = field(default=PriorityGeneration(0), kw_only=True)
     resume_pending: ResumePending | NoPendingResume = field(default_factory=NoPendingResume, kw_only=True)
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
@@ -589,8 +587,6 @@ class StaffRow:
             value["top_item"] = self.top_item.number
             if self.top_item.revision is not LegacyTopPriority.UNVERSIONED:
                 value["top_item_revision"] = self.top_item.revision
-        if self.priority_generation:
-            value["priority_generation"] = self.priority_generation
         if isinstance(self.clone_of, ProducerClone):
             value["clone_of"] = self.clone_of.source
         return value
@@ -629,10 +625,6 @@ class StaffRow:
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("retired_producer", "top_item", "top_item_revision", "priority_generation", "resume_pending"))
-        generation = fields.get("priority_generation", 0)
-        if (not isinstance(generation, int) or isinstance(generation, bool) or generation < 0
-                or generation and kind != "producer"):
-            raise StaffUnreadable("invalid priority generation")
         retirement: RetiredProducer | Active = Active()
         if "retired_producer" in fields:
             profile = fields["retired_producer"]
@@ -674,7 +666,6 @@ class StaffRow:
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
                    run=OpenRun(Path(run)) if isinstance(run, str) else NoRun(), retirement=retirement, top_item=top_item,
-                   priority_generation=PriorityGeneration(generation),
                    paused=Paused.from_json(fields["paused"]) if "paused" in fields else Active(),
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
@@ -2853,15 +2844,11 @@ def _write_producer_top_item(identity: StaffId, top_item: TopItem, *, clear: boo
                 raise StaffRefused(f"{row.name}'s top priority changed. Open the item again.")
         if not clear and isinstance(row.top_item, TopItem) and row.top_item.number == top_item.number:
             return row
-        changed = _advance_priority(row, NoTopItem() if clear else top_item.next_assignment())
+        changed = replace(row, top_item=NoTopItem() if clear else top_item.next_assignment())
         rows[rows.index(row)] = changed
         return changed
 
     return _transaction(edit)
-
-
-def _advance_priority(row: StaffRow, item: TopItem | NoTopItem) -> StaffRow:
-    return replace(row, top_item=item, priority_generation=PriorityGeneration(row.priority_generation + 1))
 
 
 def settle_priority_request(key: PriorityRequestKey,
@@ -2885,7 +2872,7 @@ def settle_priority_request(key: PriorityRequestKey,
         if isinstance(command, ApplyPriorityRequest) and command.item.number > 0:
             row = _row_by_id(rows, command.producer)
             if row is not None and row.kind == "producer" and not isinstance(row.retirement, RetiredProducer):
-                rows[rows.index(row)] = _advance_priority(row, command.item.next_assignment())
+                rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
                 outcome = PriorityRequestOutcome.SAVED
         proofs[key] = outcome
         return outcome

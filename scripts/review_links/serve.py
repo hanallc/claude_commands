@@ -3539,7 +3539,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The List item cannot be read. Try again.", error)
         else:
-            if current.get("priority_refresh") or "priority_bands" in current:
+            if park_request and current["item_state"] == the_list.ItemState.CLOSED:
                 server.clear_staff_snapshot()
             self.json_response(200, current)
 
@@ -3548,12 +3548,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         fixture = server.mode is ServerMode.LIST_FIXTURE
         fields: dict[str, list[str]] = {}
+        action = ""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body)
+            action = fields.get("action", [""])[0]
             if not fixture and fields.get("action") == ["retry-words"]:
                 self.list_words_result(server, fields, retry=True)
                 return
@@ -3572,12 +3574,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(400, str(error), error)
             return
         except ValueError as error:
-            if fields.get("action") == ["clear-top"]:
+            if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:
-            if fields.get("action") == ["clear-top"]:
+            if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             if fields.get("action") == ["top"] and any(words.strip() for words in fields.get("words", ())):
                 print(f"review-links priority words save: {error}", file=sys.stderr)
@@ -3594,7 +3596,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(409, {"priority_outcome": submission.value, "priority_request": fields["request"][0],
                                      "reason": "The priority request did not save."})
             return
-        action = fields["action"][0]
         if action in ("top", "clear-top", "remove"):
             server.clear_staff_snapshot()
         if isinstance(submission, list_page.PriorityWordsDelivery):
@@ -3687,6 +3688,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(priority, the_list.PriorityWordsRequest):
                 result["priority_outcome"] = "saved"
                 result["priority_request"] = fields["request"][0]
+                server.clear_staff_snapshot()
             if not isinstance(outcome, change_page.DeliveryConfirmed):
                 item = the_list.load(delivery.keeper, delivery.identity)
                 notice = the_list.feedback_requests(item).get(delivery.request)

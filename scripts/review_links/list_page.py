@@ -27,7 +27,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, delivery_state, footer_counts, record_store, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, list_draft, new_item_dialog, page_frame
+from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -1483,18 +1483,6 @@ class NoTagRemoval(Enum):
 
 
 
-class SavedPriorityBand(TypedDict):
-    producer: str
-    revision: str
-    item_key: str
-    html: str
-
-
-class PriorityBandUnavailable(Enum):
-    UNREADABLE = "the top item could not be read"
-    MISSING_PRODUCER = "the producer has no staff record"
-
-
 class SavedActionState(TypedDict):
     unread: str
     unread_sort: float
@@ -1514,8 +1502,6 @@ class SavedActionState(TypedDict):
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
-    priority_bands: NotRequired[list[SavedPriorityBand]]
-    priority_refresh: NotRequired[Literal[True]]
     state_time_html: NotRequired[str]
     remove_request_saved: NotRequired[bool]
     scheduled_note: NotRequired[str]
@@ -1548,9 +1534,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                  status: change_page.DeliveryStatus | None = None, park_request: str = "",
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                 include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
-                 include_priority_bands: bool = False,
-                 producer_at_render: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER) -> SavedActionState:
+                 include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN) -> SavedActionState:
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
@@ -1581,7 +1565,6 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if park_request:
-        remove_producer = producer_at_render
         try:
             park_prefix, retry = ListFormRequestPrefix.parse(park_request)
         except question_record.AnswerRefused:
@@ -1589,12 +1572,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             pass
         else:
             park_request = park_prefix.format() + retry
-            remove_producer = park_prefix.recipient
         saved["park_request_saved"] = the_list.has_park_receipt(item, park_request)
         saved["remove_request_saved"] = (
             the_list.remove_receipt(item, park_request) is not the_list.NoPageRequest.ABSENT)
-        if saved["remove_request_saved"]:
-            producer_at_render = remove_producer
     if not_fixed_request:
         prefix, retry = ListFormRequestPrefix.parse(not_fixed_request)
         request = prefix.format() + retry
@@ -1607,26 +1587,6 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     report = isinstance(item.report, the_list.ListReport)
     if include_detail and item.state == the_list.ItemState.CLOSED:
         saved["detail_closed"] = True
-    closed = item.state == the_list.ItemState.CLOSED
-    closed_by_remove = closed and saved.get("remove_request_saved")
-    if top_priority is TopPriority.SHOWN and (include_priority_bands or closed_by_remove):
-        names = staff_names.StaffNames(members)
-        producers = {item.producer}
-        if producer_at_render is not the_list.LegacyFeedbackRecipient.KEEPER:
-            producers.add(producer_at_render)
-        producers.update(row.id for row in members.rows
-                         if isinstance(row.top_item, staff.TopItem) and row.top_item.number == item.number)
-        bands: list[SavedPriorityBand] = []
-        for producer in sorted(producers):
-            band = saved_priority_band(producer, local_today, names)
-            if isinstance(band, PriorityBandUnavailable):
-                saved.update(priority_refresh=True, priority_bands=[])
-                break
-            bands.append(band)
-        else:
-            saved["priority_bands"] = bands
-    elif top_priority is TopPriority.SHOWN and closed and park_request:
-        saved["priority_refresh"] = True
     if not (report or has_detail or include_detail):
         return saved
     names = staff_names.StaffNames(members)
@@ -1962,10 +1922,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         return delivery, None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
-        updates_band = action in ("top", "clear-top") or (action == "remove" and item.state == the_list.ItemState.CLOSED)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             include_detail=not edits_tags, top_priority=top_priority,
-                             include_priority_bands=updates_band, producer_at_render=prefix.recipient)
+                             include_detail=not edits_tags, top_priority=top_priority)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -2594,49 +2552,12 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
 
-def saved_priority_band(producer_id: staff.StaffId, today: datetime,
-                        names: staff_names.StaffNames) -> SavedPriorityBand | PriorityBandUnavailable:
-    producer = names.members.by_id(producer_id)
-    if producer is None:
-        return PriorityBandUnavailable.MISSING_PRODUCER
-    revision = str(producer.priority_generation)
-    if isinstance(producer.top_item, staff.TopItem):
-        identity = f"L{producer.top_item.number}"
-        unreadable = False
-        try:
-            owners = list(record_store.state_root().iterdir())
-        except OSError as error:
-            print(f"review-links top priority for {producer_id}: {error}", file=sys.stderr)
-            return PriorityBandUnavailable.UNREADABLE
-        for owner in owners:
-            keeper = staff.StaffId(owner.name)
-            try:
-                if owner.is_symlink() or not owner.is_dir() or not list_draft.list_records(keeper).path(identity).is_file():
-                    continue
-                item = the_list.load(keeper, identity)
-            except (OSError, ValueError) as error:
-                print(f"review-links top priority for {producer_id}: {error}", file=sys.stderr)
-                unreadable = True
-                continue
-            if item.producer == producer_id and top_priority_mark(TopPriority.SHOWN, names.members, item) is TopPriorityMark.TOP_ITEM:
-                entry = ListRecord(keeper, item)
-                return {"producer": producer_id, "revision": revision, "item_key": entry.key,
-                        "html": top_item_band(entry, today, names)}
-        if unreadable:
-            return PriorityBandUnavailable.UNREADABLE
-    return {"producer": producer_id, "revision": revision, "item_key": "",
-            "html": top_band(f"staff:{producer_id}", NO_TOP_ITEM)}
-
-
 def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames) -> str:
     """Show the band of the selected Producer tab."""
     bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
     rules = ('.list-top-band{display:none}' +
              f'{SELECTED_PRODUCER}:not([data-filter-value="all"])) [data-top-band="none"]{{display:flex}}')
-    revisions = {row.id: str(row.priority_generation) for row in names.members.rows if row.kind == "producer"}
     return ('<div class="list-top-bands"><style>' + rules + '</style>'
-            + f'<template data-top-item-mark data-priority-revisions="{html.escape(json.dumps(revisions), quote=True)}">'
-            + TOP_ITEM_MARK + '</template>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
@@ -3522,8 +3443,7 @@ const versionHost=versionItem && window.frameElement?.hasAttribute('data-version
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
-const readPriorityRevisions=list=>JSON.parse(list.querySelector('[data-top-item-mark]').dataset.priorityRevisions);
-let priorityRevisions=readPriorityRevisions(content);
+const clearsAwaitingSnapshot=new Set();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
 function listRequestSignal(){
  return AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000);
@@ -3536,41 +3456,6 @@ function refreshAfterListSave(needed){
  if(saving) return;
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
-}
-function applyPriorityBand(saved){
- const revision=BigInt(saved.revision);
- if(revision<BigInt(priorityRevisions[saved.producer] ?? '0')) return;
- priorityRevisions[saved.producer]=saved.revision;
- const bands=content.querySelector('.list-top-bands');
- const producer=CSS.escape(saved.producer);
- const band=bands.querySelector('[data-top-band="staff:'+producer+'"]');
- const fragment=document.createElement('template');
- fragment.innerHTML=saved.html;
- const replacement=fragment.content.firstElementChild;
- if(!band) bands.append(replacement);
- else if(!band.isEqualNode(replacement)){
-  const active=document.activeElement;
-  const focused=band.contains(active) && active.matches('.list-top-link');
-  band.replaceWith(replacement);
-  if(focused){
-   const next=replacement.querySelector('.list-top-link');
-   (next?.getAttribute('href')===active.getAttribute('href') ? next : content.querySelector('#list-search'))
-    .focus({preventScroll:true});
-  }
- }
- for(const row of content.querySelectorAll('[data-list-item][data-producer="'+producer+'"]')){
-  const mark=row.querySelector('.list-top-mark');
-  if(row.dataset.key!==saved.item_key) mark?.remove();
-  else if(!mark) row.querySelector('.list-row strong')?.before(bands.querySelector('[data-top-item-mark]').content.cloneNode(true));
- }
-}
-function applyPriorityBands(result){
- if(result.priority_refresh || !result.priority_bands?.length ||
-    result.priority_bands.some(band=>closedKeys.has(band.item_key))){
-  refreshNeeded=true;
-  return;
- }
- result.priority_bands.forEach(applyPriorityBand);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
@@ -4267,9 +4152,7 @@ function bindFeedbackForm(form){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(confirmed.state==='Closed'){
-    item.querySelector('.list-top-mark')?.remove();
     closedKeys.add(key);
-    applyPriorityBands(result);
     if(!metadataOnly) tableView.closeCard(key);
    }
    const unread=result.unread==='true';
@@ -4397,6 +4280,7 @@ function bindFeedbackForm(form){
   bindActionWordsRetries(item,form);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
+  if(clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
   retain();
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -4416,7 +4300,7 @@ function bindFeedbackForm(form){
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
    if(!tableView.canSubmit(form,formKey) || current!==tableView.openItem || !content.contains(current) ||
-    cardSubmitBlocked(form,tableView.rowFading(key))) return;
+    clearsAwaitingSnapshot.has(key) || cardSubmitBlocked(form,tableView.rowFading(key))) return;
    if(item!==current){item=current;confirmed=confirmation();}
    const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
    const parkForDelivery=buttonAction==='park-until-delivered',preset=Boolean(submitter?.dataset.laterPreset);
@@ -4512,6 +4396,7 @@ function bindFeedbackForm(form){
    const request=tableView.startItemRequest(key);
    item.listRequest=request;
    startListSave();
+   if(clearsPriority) clearsAwaitingSnapshot.add(key);
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
@@ -4601,7 +4486,7 @@ function bindFeedbackForm(form){
     }
     if(item.listRequest!==request) return;
     saved=true;
-    if(changesPriority) tableView.preserveRecordRowTop(()=>applyPriorityBands(result));
+    if(clearsPriority) return;
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -4705,24 +4590,6 @@ function bindFeedbackForm(form){
      });
      return;
     }
-    if(clearsPriority && refused && !stale){
-     refreshNeeded=true;
-     try{
-      const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper')});
-      const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-      if(!response.ok) throw new Error('HTTP '+response.status);
-      const current=await response.json();
-      if(item.listRequest!==request) return;
-      stale=!tableView.currentItemRequest(request);
-      if(!stale && current.detail_revision && typeof current.detail_html==='string'){
-       retainDraft();
-       tableView.preserveRecordRowTop(()=>installSavedListDetail(request,current.detail_revision,current.detail_html));
-      }
-     }catch(_){
-      stale=!tableView.currentItemRequest(request);
-      if(item.listRequest!==request) return;
-     }
-    }
     const wasHidden=item.hidden;
     let current;
     if(retried || (!refused && (parkingReceipt || action==='remove'))){
@@ -4779,9 +4646,11 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     const controls=stale ? form : recordDetails(item);
-     setCardSubmitting(form,false,controls);
-     (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
+     if(!clearsAwaitingSnapshot.has(key)){
+      const controls=stale ? form : recordDetails(item);
+      setCardSubmitting(form,false,controls);
+      (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
+     }
      if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm);
@@ -4830,9 +4699,9 @@ function bindFeedbackForm(form){
       }
      }
     }
-    refreshAfterListSave(stale || Boolean(tableView.deliveryRequest()) ||
-      (saved && (changesParking || changesPriority || action==='remove' || item.dataset.waitingForAnswer!=='true')) ||
-      (!saved && !refused && (parkingReceipt || clearsPriority || action==='remove')));
+    refreshAfterListSave(changesPriority || action==='remove' || stale || Boolean(tableView.deliveryRequest()) ||
+      (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
+      (!saved && !refused && parkingReceipt));
    }
   });
 }
@@ -5000,6 +4869,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   records.delete(identity);
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
+ if(priority && (unknown || retry)) refreshAfterListSave(true);
  const active=tableView.openItem?.dataset.key===key ? tableView.openItem : item;
  bindActionWordsRetries(active,recordDetails(active)?.querySelector('[data-feedback-form]'));
  if(message.trim())
@@ -5177,8 +5047,15 @@ function applyListSnapshot(fresh){
   recordDetails(nextItem).querySelector('[data-list-review-links]');
  content.replaceWith(fresh);content=fresh;
  closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
- priorityRevisions=readPriorityRevisions(content);
  bindListControls();tableView.replace();
+ for(const key of clearsAwaitingSnapshot){
+  const detail=recordDetails(rowIn(content,key));
+  const form=detail?.querySelector('[data-feedback-form][data-sending]');
+  if(!form) continue;
+  setCardSubmitting(form,false,detail);
+  form.syncRepair?.();
+ }
+ clearsAwaitingSnapshot.clear();
  const openItem=tableView.openItem;
  if(links && openItem?.dataset.key===key) presentReviewLinks(openItem,links);
  tableView.restoreLog();
