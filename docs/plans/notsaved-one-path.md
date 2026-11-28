@@ -62,6 +62,7 @@ Keep unresolved reports in the shared queue across card and overlay closes. Try 
 Keep the page's draft until its exact attempt and edit are confirmed. An older result cannot clear newer words.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
+Review keeps its card status line and the separate `Not saved.` line in its open draft list.
 Show `Not saved.` on confirmed failure. With a Bug, show `Not saved. Bug N is filed.`
 Link the Bug number to its Studio item and use the console overlay where available. Keep the reason with the draft.
 Use `Not saved: The save outcome is not known yet.` after an uncertain reply while the check remains unresolved.
