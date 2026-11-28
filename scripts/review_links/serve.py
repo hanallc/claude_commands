@@ -872,6 +872,7 @@ class ReviewSaveAttemptState(StrEnum):
     PENDING = "pending"
     UNDONE = "undone"
     UNKNOWN = "unknown"
+    REPLAY_INTERRUPTED = "replay interrupted"
 
 
 class ReviewHoldAbsent(Enum):
@@ -1030,12 +1031,16 @@ class HoldOriginAttemptAbsent(Enum):
     LEGACY_HOLD = "legacy hold"
 
 
+type HeldReviewReplayState = Literal[ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN,
+                                     ReviewSaveAttemptState.REPLAY_INTERRUPTED]
+
+
 @dataclass(frozen=True)
 class HeldReviewSave:
     hold_id: str
     origin_attempt: str | HoldOriginAttemptAbsent
     replay_started: bool = False
-    replay_unconfirmed: bool = False
+    replay_state: HeldReviewReplayState = ReviewSaveAttemptState.PENDING
 
 
 @dataclass(frozen=True)
@@ -1106,8 +1111,11 @@ class ReviewSaveAttempts:
             case {"hold": str(hold_id), "replay_started": bool(started)} if send_hold.valid_hold_id(hold_id):
                 held = cast(dict[str, object], fields)
                 origin = held.get('origin_attempt')
+                replay_state = (ReviewSaveAttemptState.REPLAY_INTERRUPTED if held.get('replay_interrupted') is True
+                                else ReviewSaveAttemptState.UNKNOWN if held.get('replay_unconfirmed') is True
+                                else ReviewSaveAttemptState.PENDING)
                 return HeldReviewSave(hold_id, origin if isinstance(origin, str) else HoldOriginAttemptAbsent.LEGACY_HOLD,
-                                      started, held.get('replay_unconfirmed') is True)
+                                      started, replay_state)
             case {"hold_reference": str(hold_id)} if send_hold.valid_hold_id(hold_id):
                 return ReviewAttemptHoldReference(hold_id)
             case str(state):
@@ -1132,12 +1140,14 @@ class ReviewSaveAttempts:
         match receipt:
             case ReviewAttemptHoldReference(hold_id):
                 fields = {'hold_reference': hold_id}
-            case HeldReviewSave(hold_id, origin_attempt, replay_started, replay_unconfirmed):
+            case HeldReviewSave(hold_id, origin_attempt, replay_started, replay_state):
                 fields = {'hold': hold_id, 'replay_started': replay_started}
                 if isinstance(origin_attempt, str):
                     fields['origin_attempt'] = origin_attempt
-                if replay_unconfirmed:
+                if replay_state is not ReviewSaveAttemptState.PENDING:
                     fields['replay_unconfirmed'] = True
+                if replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED:
+                    fields['replay_interrupted'] = True
             case ReservedResponseSave():
                 fields = {'outcome': 'response_reserved', 'delivery_id': receipt.delivery_id,
                           'response_delivery': receipt.response_delivery.receipt_fields(),
@@ -1191,7 +1201,8 @@ class ReviewSaveAttempts:
             if admitting_hold and isinstance(receipt, HeldReviewSave):
                 admitted = ReviewSaveAdmission.ACCEPTED
             elif record in self._active or isinstance(receipt, ReservedResponseSave) or (isinstance(receipt, HeldReviewSave)
-                                             and (not from_hold or receipt.replay_started)) or (
+                        and (not from_hold or receipt.replay_started
+                             or receipt.replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED)) or (
                     isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
                 admitted = ReviewSaveAttemptState.PENDING
             elif receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, HeldReviewSave):
@@ -1282,7 +1293,8 @@ class ReviewSaveAttempts:
                 return receipt
             if isinstance(receipt, ReservedResponseSave):
                 return ReviewSaveAttemptState.PENDING
-            if isinstance(receipt, HeldReviewSave) and (receipt.replay_started or receipt.replay_unconfirmed):
+            if isinstance(receipt, HeldReviewSave) and (receipt.replay_started
+                                                       or receipt.replay_state is not ReviewSaveAttemptState.PENDING):
                 return {'hold': hold_id, 'seconds': 0}
             try:
                 held = submit(hold_id)
@@ -1291,7 +1303,7 @@ class ReviewSaveAttempts:
             _ = self._active.pop(attempt, None)
             return held
 
-    def record_hold_replay(self, hold_id: str, outcome: send_hold.HoldReplayOutcome) -> send_hold.HeldResponse:
+    def record_hold_replay(self, hold_id: str, outcome: send_hold.RecordedHoldReplay) -> send_hold.HeldResponse:
         """Resolve a held receipt if the Review handler did not record the save."""
         response = send_hold.replay_response(hold_id, outcome)
         try:
@@ -1304,8 +1316,11 @@ class ReviewSaveAttempts:
                                                     receipt.origin_attempt)
                         self._remember(hold_id, refused)
                         return replace(response, body=b'{"review_save_record": true}')
-                    if not receipt.replay_unconfirmed:
-                        self._remember(hold_id, replace(receipt, replay_unconfirmed=True))
+                    replay_state = (ReviewSaveAttemptState.REPLAY_INTERRUPTED
+                                    if isinstance(outcome, send_hold.HoldReplayInterrupted)
+                                    else ReviewSaveAttemptState.UNKNOWN)
+                    if receipt.replay_state is not replay_state:
+                        self._remember(hold_id, replace(receipt, replay_state=replay_state))
         except (OSError, ValueError) as error:
             print(f"review-links Review hold outcome {hold_id}: {error}", file=sys.stderr)
         return response
@@ -1320,7 +1335,7 @@ class ReviewSaveAttempts:
             if record in self._active:
                 return ReviewSaveAttemptState.PENDING
             if isinstance(receipt, HeldReviewSave):
-                return ReviewSaveAttemptState.UNKNOWN if receipt.replay_unconfirmed else ReviewSaveAttemptState.PENDING
+                return receipt.replay_state
             if receipt is ReviewSaveAdmission.UNRECORDED:
                 self._remember(record, ReviewSaveAttemptState.MISSING)
                 return ReviewSaveAttemptState.MISSING
@@ -1547,6 +1562,7 @@ class FiledReviewSaveBug(TypedDict):
 class ReviewSaveFailureFields(TypedDict):
     reason: str
     bug: NotRequired[FiledReviewSaveBug]
+    bug_pending: NotRequired[Literal[True]]
 
 
 def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, object]:
@@ -2864,7 +2880,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     href=studio_page.PAGE_PATH + list_page.item_link(keeper, item.number, only_item=True),
                 )
                 server.review_cache.invalidate()
+            elif item is review_actions.ReviewSaveBugListState.AWAITING_PUBLICATION:
+                result['bug_pending'] = True
         except Exception as error:
+            result['bug_pending'] = True
             print(f"review-links Review save Bug: {error}", file=sys.stderr)
         return result
 
@@ -2919,9 +2938,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         try:
             outcome = server.review_attempts.outcome(attempt, server.delivery_status)
-            if isinstance(source, list_page.ListActionRequest) and outcome in (
-                    ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN, ReviewSaveAttemptState.MISSING):
-                if self.list_mark_read_saved(server, source, words):
+            if isinstance(source, list_page.ListActionRequest):
+                if outcome is ReviewSaveAttemptState.REPLAY_INTERRUPTED:
+                    outcome = (SavedReviewAttempt(True) if self.list_mark_read_saved(server, source, words)
+                               else ReviewSaveAttemptState.MISSING)
+                    server.review_attempts.finish(attempt, outcome)
+                elif outcome in (ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN,
+                                 ReviewSaveAttemptState.MISSING) and self.list_mark_read_saved(server, source, words):
                     outcome = SavedReviewAttempt(True)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
@@ -2939,6 +2962,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     report = self.review_failure_fields(failure.message, source, words, failure.failure_attempt)
                     if 'bug' in report:
                         result['bug'] = report['bug']
+                    if 'bug_pending' in report:
+                        result['bug_pending'] = report['bug_pending']
                 self.json_response(200, result)
             case RefusedReviewSave(reason=reason, attempt=refused_attempt):
                 self.json_response(200, {"outcome": "refused", **self.review_failure_fields(
@@ -2948,6 +2973,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     fields['reason'][0], source, words, attempt)})
             case ReviewSaveAttemptState.PENDING:
                 self.json_response(202, {"outcome": outcome})
+            case ReviewSaveAttemptState.REPLAY_INTERRUPTED:
+                self.json_response(200, {"outcome": ReviewSaveAttemptState.UNKNOWN})
             case ReviewSaveAttemptState():
                 self.json_response(200, {"outcome": outcome})
 

@@ -3692,6 +3692,60 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_need_you_total_counts_only_the_needs_me_chip(self) -> None:
+        _ = self.studio_team_question()
+        self.file_answered_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
+ const total=document.querySelector('[data-list-count]');
+ check(count('questions')==='1' && count('answers')==='1','Show one question and one answer.');
+ check(count('needs-me')==='0','Show zero on the Needs me chip.');
+ check(total.textContent.includes(' · 0 need you · '),'Use only the Needs me count in the total.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
+        self.file_answered_studio_question()
+        with (self.studio_review_server() as origin,
+              patch.object(change_page, "send_to_staff", return_value="sent")):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1),toggle=item.querySelector('.list-toggle');
+ toggle.click();await paint();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const words=form.elements.words,status=form.querySelector('[data-send-status]');
+ const realFetch=window.fetch.bind(window);
+ let release,receipt;
+ const reportReady=new Promise(resolve=>{
+  window.fetch=(url,options)=>{
+   if(url===reviewSaveFailurePath) return new Promise(done=>{
+    release=()=>done(realFetch(url,options).then(async response=>{
+     receipt=await response.clone().json();return response;
+    }));
+    resolve();
+   });
+   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+    return realFetch(url,options).then(()=>Response.json({state:'read'}));
+   return realFetch(url,options);
+  };
+ });
+ words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="read"]').click();
+ await reportReady;await paint();
+ check(status.textContent===reviewSaveUnknown,'Show the unknown outcome while the report is pending.');
+ if(recordIsOpen(item)) toggle.click();
+ const line=()=>document.querySelector('[data-hidden-action-status]');
+ await paint();
+ check(line().textContent.includes(reviewSaveUnknown),'Keep the line visible after the card closes.');
+ release();
+ await until(()=>!row(1) || row(1).dataset.state==='Closed');
+ check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
+ check(line().hidden && !line().textContent.includes(reviewSaveUnknown),'Clear the line after the receipt confirms the save.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_with_an_unconfirmed_reply_files_one_bug(self) -> None:
         self.file_answered_studio_question()
         with (self.studio_review_server() as origin,

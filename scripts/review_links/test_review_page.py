@@ -1040,6 +1040,37 @@ window.fetch=(url,options)=>{
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_not_saved_list_retries_bug_filing_for_a_missing_save(self) -> None:
+        self.check_not_saved_list(r"""
+  const fixtureFetch=window.fetch,attempts=[],reports=[];
+  let fileBug;
+  window.fetch=async(url,options)=>{
+   if(String(url)===reviewSaveFailurePath){
+    reports.push(new URLSearchParams(options.body));
+    if(reports.length===1)
+     return Response.json({outcome:'missing',reason:'The connection dropped.',bug_pending:true});
+    return new Promise(resolve=>{fileBug=()=>resolve(Response.json({outcome:'missing',
+     bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}}));});
+   }
+   if(options?.method==='POST'){
+    attempts.push(new Headers(options.headers).get(reviewSaveAttemptHeader));
+    throw new TypeError('The connection dropped.');
+   }
+   return fixtureFetch(url,options);
+  };
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>fileBug && entry(key),'The report did not retry Bug filing.');
+  const message=entry(key).querySelector('p');
+  check(message.textContent==='Not saved.' && !message.querySelector('a'),'Show Not saved until a Bug exists.');
+  fileBug();
+  await until(()=>message.textContent.includes('Bug 43'),'The next report did not supply a Bug.');
+  check(reports.length===2 && reports.every(report=>report.get('failure_attempt')===attempts[0]),
+   'Retry the report for the same save.');
+  check(message.textContent==='Not saved. Bug 43 is filed.' &&
+   entry(key).querySelector('textarea').value===words,'Show the Bug link and keep the words.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_reports_a_lost_save_after_reconnect(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,attempts=[],reports=[];

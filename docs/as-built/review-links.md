@@ -2540,6 +2540,9 @@ It closes Nate's own question with “Read by nate” or returns a question to N
 When the action closes the question, its tooltip says “Mark read closes this question.”
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+After a restart interrupts a held Mark read, Studio checks the List receipt.
+A missing receipt confirms that the interrupted Mark read did not save.
+A saved receipt clears the unknown outcome message.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
@@ -3405,7 +3408,7 @@ Each repeat adds one line to the Bug log.
 Closing or removing the List item makes the next failure file a new Bug with a new List number.
 A repeat report for the same save attempt omits the link when its List item is closed.
 The card and its inline draft can show the refusal before Bug filing.
-The list entry stays visible if filing fails.
+If Bug filing fails, the entry stays visible and the browser retries the report.
 A lost reply or an expired held result shows that the save outcome is unknown.
 The server keeps one record for each save. Review and the List use it to check the save outcome.
 The server refuses the action if it cannot persist the pending attempt before the save.
@@ -3416,10 +3419,11 @@ The save report uses that refusal to file a Bug.
 If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
 Recovery uses this result to block replay even if the pending file remains.
 If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
-On restart, the replay guard changes an unresolved held attempt to unknown.
+On restart, the replay guard marks an unresolved hold as interrupted.
+Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
 A status check retries each pending or unknown report.
-A report ends when the server confirms the save, refusal, missing record, or Undo.
+A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.
 For Response feedback, it records the delivery ID and retry target before it saves the feedback.

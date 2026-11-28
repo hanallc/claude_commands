@@ -2150,7 +2150,7 @@ function rememberReviewDeliveryRetry(draft,body){
 }
 function createReviewSaveReports(drafts,requestSignal,changed){
  const pending=drafts.pendingSaveReports ??= new Map();
- let active=false,retry=false;
+ let active=false,retry=false,filingTimer;
  function presentOutcome(key,draft,result){
   if(reviewReceiptSavedWords(result)){
    draft.notice?.remove();
@@ -2190,8 +2190,10 @@ function createReviewSaveReports(drafts,requestSignal,changed){
  async function flush(){
   if(!pending.size) return;
   if(active){retry=true;return;}
+  clearTimeout(filingTimer);
   active=true;
   retry=false;
+  let retryFiling=false;
   try{
    for(const [attempt,report] of pending){
     const response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});
@@ -2201,7 +2203,8 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) continue;
     const bug=result.bug;
     const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-    const needsBug=Boolean(reviewReplyDeliveryFailure(result)) && !filedBug;
+    const needsBug=result.bug_pending===true && !filedBug;
+    retryFiling ||= needsBug;
     if(!needsBug) pending.delete(attempt);
     const key=report.body.get('row'),draft=drafts.get(key);
     if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) continue;
@@ -2222,6 +2225,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   }catch{}finally{
    active=false;
    if(retry) void flush();
+   else if(retryFiling) filingTimer=setTimeout(flush,2000);
   }
  }
  return {flush,retryDelivery,get active(){return active;},add(attempt,report){pending.set(attempt,report);void flush();}};

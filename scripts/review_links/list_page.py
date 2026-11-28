@@ -4236,8 +4236,7 @@ const tableView=createRecordTable({content:()=>content,
  filterFacets,
  counts:(items,count,{counts})=>{
   const open=items.filter(item=>item.dataset.state!=='Closed' || questionNeedsRead(item.dataset));
-  const needYou=['needs-me','questions','answers'].reduce((total,chip)=>total+(counts.show[chip] ?? 0),0);
-  return count+' of '+open.length+' items shown · '+needYou+' need you · '+
+  return count+' of '+open.length+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you · '+
    open.filter(item=>item.dataset.unread==='true').length+' unread';
  },
 });
@@ -5165,8 +5164,15 @@ function bindFeedbackForm(form,view=tableView){
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
        ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
-      const message=unknownRead ? reviewSaveUnknown : undone ? error.message : prefix+error.message;
-      view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:undone ? 'undone' : 'failure',message});
+      const label='Item '+item.dataset.number;
+      if(unknownRead){
+       // Keep the message with the item so a save receipt can clear it.
+       view.showActionResult(item,undefined,label,
+        {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
+      }else{
+       const message=undone ? error.message : prefix+error.message;
+       view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
+      }
      }
      // The return animation uses the confirmed sort keys.
      if(!saved && refused && wasHidden && !item.hidden) view.applyAction();
@@ -5182,7 +5188,12 @@ function bindFeedbackForm(form,view=tableView){
        const row=view.openItem?.dataset.key===key ? view.openItem : item;
        const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
        if(!reviewReceiptSavedWords(result)){
-        if(result.outcome==='missing' || result.outcome==='refused') draft.message=saveFailureMessage;
+        if(result.outcome==='missing' || result.outcome==='refused'){
+         draft.message=saveFailureMessage;
+         const label='Item '+row.dataset.number;
+         view.showActionResult(row,undefined,label,
+          {kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
+        }
         if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
         return;
        }
