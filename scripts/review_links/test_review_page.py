@@ -49,7 +49,7 @@ from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import question_path, question_record, review_link
+from scripts.review_links import question_path, question_record, review_link, review_save_bug
 from scripts.review_links import list_page, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
@@ -3162,9 +3162,10 @@ function installCardTransport(view){
         read = change_review.review_snapshot
         before = review_page.source_stamp(target)
 
-        def read_then_edit(path: Path, *, include_reviewed: bool = False,
-                           collect_owners: bool = False) -> change_review.ReviewListSnapshot:
-            listing = read(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
+        def read_then_edit(path: Path, *, include_reviewed: bool = False, collect_owners: bool = False,
+                           skipped_row: Callable[[str, change_review.ChangeReviewError], None] | None = None
+                           ) -> change_review.ReviewListSnapshot:
+            listing = read(path, include_reviewed=include_reviewed, collect_owners=collect_owners, skipped_row=skipped_row)
             if path == target and review_page.source_stamp(target) == before:
                 with target.open('a') as stream:
                     _ = stream.write('\n')
@@ -5178,7 +5179,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         manual = replace(automatic, key=f'action/{uuid4()}', completion='manual')
         rebuild = replace(automatic, key='rebuild/natedev', kind='rebuild')
         done_button = b'<button data-send-receiver="" name="outcome" value="done"'
-        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), ())):
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), (), members=staff.snapshot())):
             snapshot = review_page.build_snapshot(self.root)
             markup = snapshot.body(automatic.key)
             self.assertIn(b'<dt>Completion</dt><dd>Automatic</dd>', markup)
@@ -5194,6 +5195,26 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         saved = store.get(automatic.key)
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
+    def test_for_you_keeps_readable_actions_and_reports_the_failed_record(self) -> None:
+        store = ActionStore()
+        opened = store.add(title='Restore access', command='github-warmup', machine='natedev',
+                           cwd='/fixture', requested_by=self.fixture.unit.id, reason='Sign in.',
+                           waits='The release', concerns='console', dedupe_key='restore-access')
+        damaged = store.folder / 'bad.json'
+        _ = damaged.write_text('{', encoding='utf-8')
+        rebuild = rebuild_row.RebuildAnswer((), False, needs=())
+        with (patch.object(rebuild_row, 'read', return_value=rebuild),
+              patch.object(review_save_bug, 'file_source_failure') as file_bug):
+            payload = console.for_you_payload()
+            snapshot = review_page.build_snapshot(self.root)
+        assert payload['available'] is True
+        self.assertEqual(payload['count'], 1)
+        self.assertTrue(payload.get('partial'))
+        self.assertEqual(payload.get('unavailable'), ['action bad.json'])
+        self.assertIn(opened.key, snapshot.records)
+        self.assertIn(f'Could not load {damaged}.', snapshot.notices)
+        file_bug.assert_called_once()
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_for_you_notifier_copy_done_and_rebuild_keep_the_review_draft(self) -> None:
         _ = self.question()
@@ -5201,10 +5222,18 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
                                    'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual', '')
         completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
+        withdrawn = replace(opened, key=f'action/{uuid4()}', title='Withdrawn action', status='withdrawn')
         rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
-        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed, rebuild), ())):
+        unavailable = for_you.UnavailableSource('actions', 'The record is unreadable.', partial=True,
+                                               record_label='action bad.json')
+        actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,), members=staff.snapshot())
+        with patch.object(for_you, 'read', return_value=actions):
             payload = console.for_you_payload()
-            review = browser_markup(self.root)
+            snapshot = review_page.build_snapshot(self.root)
+            for closed in (completed, withdrawn):
+                self.assertNotIn(closed.key, snapshot.records)
+                self.assertNotIn(closed.key.encode(), snapshot.index_response())
+            review = browser_pages(snapshot, ('open',))['open']
         review = review.replace('<head>', r"""<head><script>
 window.copied='';
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text;}}});
@@ -5281,9 +5310,14 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  [...document.querySelectorAll('[data-for-you-toggle]')].find(button=>button.getClientRects().length).click();
+  const badge=[...document.querySelectorAll('[data-for-you-toggle]')].find(button=>button.getClientRects().length);
+  badge.click();
   const cardLink=()=>document.querySelector('[data-for-you-entries] [data-key="'+KEY+'"] a');
   await until(cardLink,'the notifier card link');
+  check(badge.querySelector('[data-for-you-count]').textContent==='2' && badge.dataset.state==='stale',
+        'The badge shows the known count when a source fails.');
+  check(document.querySelector('[data-for-you-failure]').textContent==='Unavailable sources · action bad.json.' &&
+        !document.querySelector('[data-for-you-retry]').hidden,'The panel names the failed source and offers Retry.');
   cardLink().click();
   await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
   check(review()===original,'The notifier keeps the Review document.');
@@ -5294,16 +5328,27 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   detail(KEY).querySelector('[data-copy-code]').click();
   check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
         'Copy keeps the action open.');
-  check(count('open')===2 && rows().length===2 && count('Done')===1,'The initial counts match the rows.');
+  check(count('open')===2 && rows().length===2 && count('Done')===0 && chip('Done').hidden && !chip('Withdrawn'),
+        'For you counts only open actions and offers no choice for closed actions.');
+  chip('all').click();
+  check(count('all')===2 && rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN),
+        'All excludes Done and Withdrawn actions.');
+  const allTypes=review().querySelector('[data-filter-row="type"] [data-filter-value="all"]');
+  allTypes.click();
+  check(rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN) && count('Done')===0,
+        'All types exclude Done and Withdrawn actions.');
+  chip('Done').click();
+  check(rows().length===0 && count('Done')===0,'The Done view has no actions.');
+  chips[1].click();
+  row(KEY).querySelector('.list-toggle').click();
+  await until(()=>detail(KEY)?.querySelector('[value=done]'),'the action after changing filters');
   detail(KEY).querySelector('[value=done]').click();
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
   await until(()=>notice()==='Saved: Done','the saved notice');
   check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
-  chip('Done').click();
-  check(count('Done')===2 && rows().length===2 && row(KEY)?.dataset.state==='Done' && row(COMPLETED),
-        'Done gains the completed action and its count.');
   chip('all').click();
-  check(count('all')===3 && rows().length===3 && row(KEY),'All keeps the completed action.');
+  check(count('all')===1 && rows().length===1 && !row(KEY) && !row(COMPLETED) && !row(WITHDRAWN),
+        'All excludes every completed action and its count after a save.');
   row(REBUILD).querySelector('.list-toggle').click();
   const details=()=>detail(REBUILD)?.querySelector('a[target="_top"]');
   await until(details,'the rebuild details link');
@@ -5329,7 +5374,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
 })();
 </script>"""
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
-                            ('REBUILD', rebuild.key)):
+                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key)):
             probe = probe.replace(name, json.dumps(value))
         shell_html = shell.replace('</body>', probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
@@ -6488,7 +6533,7 @@ window.fetch=async(url,options)=>{
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
         with (patch.object(review_items, 'read', return_value=records),
-              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), ()))):
+              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -6529,7 +6574,7 @@ window.fetch=async(url,options)=>{
   check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.state==='Open',
    'For you opens the single Open action from All.');
   clickAndCheck(chip('show','all'));
-  check(rows().length===2,'For you in All shows both actions.');
+  check(rows().length===1 && rows()[0].dataset.state==='Open','For you in All shows the open action.');
   clickAndCheck(chip('type','for-you'));
   check(review.dataset.show==='all','The selected For you chip keeps All.');
   place('response','Validating');
@@ -7671,7 +7716,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertEqual(pending.actions, ())
                     self.assertNotIn('value="question"', review_page.build_snapshot(self.root).body(key).decode())
-                args = ['answer-question','--item',key,'--text','The second case passes.']
+                reference = pending.id if item.type in (review_items.ReviewType.QUESTION,
+                                                        review_items.ReviewType.INVESTIGATION) else key
+                args = ['answer-question','--item',reference,'--text','The second case passes.']
                 request = self.status.slots(delivery.page,delivery.row).question
                 assert isinstance(request,change_page.OpenQuestion)
                 args += ['--question',request.question_id]
@@ -9321,7 +9368,8 @@ window.fetch=async(url,options={})=>{
                 self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
-                             matches_filters: bool = False, hold_review_only: bool = False) -> bytes:
+                             matches_filters: bool = False, hold_review_only: bool = False,
+                             clears_hidden_notice: bool = False) -> bytes:
         owner = self.ready_submission_recipient()
         _ = self.question('Keep this question')
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -9336,7 +9384,7 @@ window.fetch=async(url,options={})=>{
         values: dict[str, object] = {
             'owner': owner.id, 'key': created.key, 'id': created.saved.id, 'kind': kind,
             'held': expect_report or hold_review_only,
-            'words': request.words, 'matches': matches_filters,
+            'words': request.words, 'matches': matches_filters, 'clearsHiddenNotice': clears_hidden_notice,
             'body': fresh.body(created.key).decode(), 'snapshot': cast(object, json.loads(fresh.index_response())),
         }
         receipt: dict[str, object] = {'id': created.saved.id, 'key': created.key, 'version': fresh.version}
@@ -9478,6 +9526,16 @@ window.fetch=async(url,options={})=>{
    else
     check(notice.textContent==='The current filters hide '+fixture.id+'.',
           'Review explains why the saved item is hidden.');
+   if(fixture.clearsHiddenNotice){
+    review.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+    check(!notice.hidden,'The notice stays while the search hides the saved item.');
+    const search=review.querySelector('#list-search');
+    search.value='';
+    search.dispatchEvent(new Event('input',{bubbles:true}));
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+    const visible=review.querySelector('[data-key="'+CSS.escape(fixture.key)+'"]:not([hidden])');
+    check(visible && notice.hidden,'The notice clears when the saved item matches the filters.');
+   }
   }
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -9502,6 +9560,11 @@ window.fetch=async(url,options={})=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_new_item_opens_when_it_matches_every_review_filter(self) -> None:
         page = self.new_item_filter_page(new_item_dialog.SubmissionKind.QUESTION, matches_filters=True)
+        self.assertEqual(self.firefox_probe_results(page), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_new_item_hidden_notice_clears_when_search_shows_the_item(self) -> None:
+        page = self.new_item_filter_page(new_item_dialog.SubmissionKind.QUESTION, clears_hidden_notice=True)
         self.assertEqual(self.firefox_probe_results(page), [[]])
 
     def test_the_reader_counts_only_for_you_across_all_five_stores(self) -> None:

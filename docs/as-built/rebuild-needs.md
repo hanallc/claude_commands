@@ -75,7 +75,10 @@ On a Linux status line cache miss, `scripts/statusline/rebuild_row.py` combines 
 A fresh render uses the saved fields and skips the scan.
 Its `read()` answer keeps the compared machines in `compared` and the needs in `needs`.
 The console Rebuilds page renders that answer, so the page and the row name the same machines.
-The refresh also writes each machine's change list to `<rebuild.cache>-changes.json`.
+The refresh publishes the comparison, observed needs, and change lists in one manifest.
+Each reader uses one manifest and its records under the cache folder lock.
+If the manifest is missing, the reader reports unknown observations.
+The first refresh gets new observations from the system probes.
 It reads the active system and `rebuild.generations` on each machine.
 It connects to the Mac over `rebuild.ssh`.
 The refresh uses the same completion rule as the clear command.
@@ -112,10 +115,12 @@ The page names each damaged archive and shows the valid records.
 A failed need read leaves the cached system comparison visible.
 For the partial count rule, see [For you](for-you.md).
 The refresh compares running systems with `rebuild.ref` in `rebuild.repo`.
-It reuses an evaluation only when both machine paths are valid for the same commit and source.
-A timeout, error, or empty path leaves no reusable evaluation.
+Each machine is evaluated in its own Nix command.
+A valid machine path is reused for the same commit and source.
+A timeout, error, or empty path leaves no reusable path for that machine only.
 Each valid machine path still supplies its current comparison when the other machine has no path.
-The cache records the failed commit, evaluation source, and failure time.
+The cache records the failed commit, evaluation source, failure time, and the machines that succeeded.
+After the wait, the retry evaluates only the machines that failed.
 `rebuild.eval_retry_seconds` sets a 600-second wait before another evaluation for that commit and source.
 Refreshes during this wait keep the cached row.
 A new commit or evaluation source bypasses the wait.
@@ -123,6 +128,23 @@ A successful evaluation clears the failure record.
 `rebuild.eval_timeout` in `config/statusline.conf` sets the evaluation time limit to 120 seconds.
 Other commands retain their 30-second limit.
 `rebuild.interval` sets the refresh interval to 60 seconds.
+
+### Migrate the rebuild cache
+
+Run the migration once on each machine after the merge and before the first refresh.
+Use the path in that machine's `rebuild.cache` setting for `PATH`.
+
+```sh
+./scripts/lib/py scripts/statusline/rebuild_row.py migrate-legacy --cache PATH
+```
+
+Specify `--legacy-from OLD_PATH` for each additional path with legacy records.
+The preview shows the records, observations, and proposed manifest.
+The preview leaves the rebuild cache and its records unchanged.
+Add `--apply` to publish the manifest.
+The command creates the cache folder with `--apply` if the folder is missing.
+The command keeps the legacy observation and changes files in place.
+An existing manifest prevents a second publication.
 
 ## Clear rule
 

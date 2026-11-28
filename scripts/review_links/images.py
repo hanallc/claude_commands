@@ -237,7 +237,7 @@ def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
     return ("", record["file"]),
 
 
-def records(root: Path) -> list[image_store.ImageRecord]:
+def records(root: Path, *, unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
     """Read every registered image, oldest first; an unreadable record prints one line and stays out."""
     folder = images_root(root)
     found: list[image_store.ImageRecord] = []
@@ -245,13 +245,19 @@ def records(root: Path) -> list[image_store.ImageRecord]:
         entries = sorted(folder.iterdir())
     except FileNotFoundError:
         return found
+    except OSError:
+        if unavailable is None:
+            raise
+        unavailable.add('image records')
+        return found
     for entry in entries:
-        if not image_store.IDENTITY.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
-            continue
         try:
-            found.append(image_store.read_record(entry))
-        except (OSError, ValueError) as error:
+            if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+                found.append(image_store.read_record(entry))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
+            if unavailable is not None:
+                unavailable.add(f'image {entry.name}')
     # A new image goes to the end, so the cards above it keep their places.
     return sorted(found, key=lambda record: record["registered_at"])
 
@@ -647,15 +653,21 @@ class _RemovedImageReviews:
 
 
 def _removed_image_reviews(root: Path, token: str, members: staff.StaffSnapshot,
-                           list_records: ImageListRecords) -> _RemovedImageReviews:
+                           list_records: ImageListRecords, unavailable: set[str]) -> _RemovedImageReviews:
     """Read the Retry cards and draft states for removed images."""
     directory = images_root(root)
     reviews = _RemovedImageReviews([], {}, [])
-    for identity in image_store.deleted_answer_ids(directory):
+    try:
+        deleted = image_store.deleted_answer_ids(directory)
+    except (OSError, ValueError):
+        unavailable.add('removed image answers')
+        return reviews
+    for identity in deleted:
         try:
             saved = image_store.read_answers(directory, identity)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
+            unavailable.add(f'answers for image {identity}')
             continue
         key_for_draft = draft_key(token, identity)
         round_review = _removed_round_review(saved)
@@ -721,21 +733,27 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     cards: list[str] = []
     answered_drafts: list[str] = []
     refresh_needed = False
+    unavailable: set[str] = set()
     list_records = ImageListRecords()
-    for record in records(root):
-        review = image_review(status, record)
-        if review.visible():
-            cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
-                              directory=images_root(root), list_records=list_records))
-        elif review.round_answered:
-            answered_drafts.append(draft_key(token, record["id"]))
-        elif review.open_questions:
-            waiting.append(record["id"])
-        refresh_needed |= review.refresh()
-    removed = _removed_image_reviews(root, token, members, list_records)
+    for record in records(root, unavailable=unavailable):
+        try:
+            review = image_review(status, record)
+            if review.visible():
+                cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
+                                  directory=images_root(root), list_records=list_records))
+            elif review.round_answered:
+                answered_drafts.append(draft_key(token, record["id"]))
+            elif review.open_questions:
+                waiting.append(record["id"])
+            refresh_needed |= review.refresh()
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            unavailable.add(f'image {record["id"]}')
+    removed = _removed_image_reviews(root, token, members, list_records, unavailable)
     cards.extend(removed.retry_cards)
     answered_drafts.extend(removed.answered_drafts)
     restorable_drafts = html.escape(json.dumps(removed.restorable_drafts, separators=(",", ":")), quote=True)
+    read_status = ('<p role="status">Unavailable sources · ' + html.escape(', '.join(sorted(unavailable)))
+                   + '. <button type="button" data-retry-image-read>Retry</button></p>') if unavailable else ''
     answer_refresh_seconds = settings.number("page_refresh_seconds")
     refresh_seconds = answer_refresh_seconds if refresh_needed else 0
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
@@ -749,7 +767,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                + f' {card_motion.attributes()}'
                + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}"'
                + f' data-answered-drafts="{" ".join(answered_drafts)}" data-removed-drafts="{restorable_drafts}">'
-               + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
+               + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-stale-draft><section><p data-draft-reason role="status"></p>'
                + '<p class="image-answer-words" data-draft-words></p><div class="answer-actions">'
                + '<button type="button" data-draft-copy>Copy</button>'
@@ -1746,6 +1764,9 @@ addEventListener('hashchange', () => {
   scrollToLinkedImage(true);
 });
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
+document.addEventListener('click', event => {
+  if (event.target.matches('[data-retry-image-read]')) void pageRefresh.refresh(true);
+});
 restoreForms(list);
 bind(list);
 // An image link opens its image at once.
