@@ -24,7 +24,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.production import behavior_check, behavior_request, nate_turns, staff, update_registration, worker
 from scripts.production.production_doc import Refusal
-from scripts.review_links import review_events
+from scripts.review_links import reply_proofs, review_events
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ class ReviewPending:
 
 
 class ReviewerBlocker(behavior_check.BehaviorCheckError):
-    """The reviewer returned a blocker in prose."""
+    """The reviewer reported that it could not complete the review."""
 
 
 def read_findings(text: str) -> dict[str, ReviewFinding]:
@@ -94,12 +94,15 @@ def read_findings(text: str) -> dict[str, ReviewFinding]:
         result = cast(object, json.loads(payload))
         if not isinstance(result, list):
             raise ValueError("expected a list of findings")
+        rows = cast(list[object], result)
         findings: dict[str, ReviewFinding] = {}
-        for value in cast(list[object], result):
+        for value in rows:
             if not isinstance(value, dict):
                 raise ValueError("expected an object for each finding")
             row = cast(dict[str, object], value)
             match row:
+                case {"blocker": str(blocker)} if len(rows) == 1 and row.keys() <= {"blocker", "source"}:
+                    raise ReviewerBlocker(blocker)
                 case {"test": str(test), "finding": "none"} if len(row) == 2:
                     finding = NoNateDecision(test)
                 case {"test": str(test), "finding": "specified" | "requested" as kind, "quote": str(quote), "source": str(source),
@@ -170,6 +173,9 @@ def parse_reply(text: str, tests: Iterable[behavior_check.TestChange]) -> dict[s
     return findings
 
 
+CHECKER_ROOT = Path(__file__).resolve().parents[2]
+
+
 REVIEW_INSTRUCTIONS = """
 You are the independent reviewer. You did not author this change.
 Read the old and new test text in {test_file}.
@@ -183,15 +189,32 @@ For exec_command, use `timeout --kill-after=1s 20s` and set `yield_time_ms` to 2
 Never call `write_stdin`. Do not start interactive or background commands.
 If the transcript search fails or times out, report the blocker.
 
+The checker's code root is `{checker_root}`.
+Use this command to check the import paths.
+Add your record reads to the Python argument after the imports.
+
+```sh
+(cd -- {checker_root_shell} && timeout --kill-after=1s 20s ./scripts/lib/py --isolated -B -c '
+from inspect import getfile
+from scripts.lib.transcripts import transcript_lines
+from scripts.production import update_registration
+print(getfile(transcript_lines))
+print(getfile(update_registration))
+')
+```
+
 Use these sources:
 1. List records and their questions and answers in {state_root}/*/list/L*.md.
-2. Question records from scripts/production/update_registration.py and change review verdicts.
+2. Question records and change review verdicts.
+   Read `{checker_root}/scripts/production/update_registration.py` for the question record code.
    Follow the store paths in the showrunner documents and the showrunner state root.
-3. Nate's typed turns in Claude transcripts. Run this search in one tool call:
+3. Nate's typed turns in Claude transcripts. Do not count assistant, tool, or peer messages.
+   Run this search in one tool call.
    `timeout --kill-after=1s 20s {transcript_search} -- 'PATTERN'`
    Replace PATTERN with a case-insensitive regular expression for the affected behavior.
    Each JSON row gives the transcript path, line number, timestamp, and text.
-   Cite the transcript path from the row. Do not write a transcript parser or loop over transcript batches in a tool cell.
+   Cite the transcript path from the row.
+   Do not write a transcript parser or loop over transcript batches in a tool cell.
 4. Commit messages in {repo}.
 5. ~/.claude/docs/decision_criteria.md and memory files that quote Nate.
 
@@ -199,9 +222,9 @@ Check that Nate wrote the words and used them to set behavior.
 Find Nate's newest words that set each affected behavior. Check for later words that set it differently.
 Quote the words you used to decide the finding.
 In `change`, write one plain line for the author about how the behavior changes.
-If you cannot complete the review, report the blocker instead of a finding.
+If you cannot complete the review, return `[{{"blocker":"what stopped the review"}}]`.
 
-Return one JSON array. Give one object for each test ID in tests.json.
+For a complete review, return one JSON array. Give one object for each test ID in tests.json.
 Use {{"test":"ID","finding":"none"}} when you find no such words.
 Use "requested" only when Nate's newest words on the behavior ask for this change.
 For "requested", cite Nate's typed Claude turn, sent List Tell, or saved question answer.
@@ -343,9 +366,10 @@ def prepare_review(change: behavior_check.GitRange, part: ReviewPart, folder: Pa
     assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(test_file),
                                      datetime.now(timezone.utc).isoformat(),
                                      str(reply), astra_work.StandaloneWork())
-    scripts = Path(__file__).resolve().parents[1]
+    scripts = CHECKER_ROOT / "scripts"
     return astra_work.header_line(assignment) + part.instructions.format(
         test_file=test_file, diff_file=diff_file, state_root=state_root(), repo=change.repo,
+        checker_root=CHECKER_ROOT, checker_root_shell=shlex.quote(str(CHECKER_ROOT)),
         transcript_search=shlex.join([str(scripts / "lib/py"), str(scripts / "production/nate_turns.py")]))
 
 
@@ -394,7 +418,7 @@ def recover_reply(folder: Path) -> Path | ReviewPending | ReviewNeedsDispatch:
 def reviewer_reply(change: behavior_check.GitRange, key: str, part: ReviewPart,
                    pointer: Path, lock: file_lock.ExclusiveLock, staff_open_lock: Lock) -> Path | ReviewPending:
     """Recover the prior reply or start one review while the lock is held."""
-    instructions_digest = sha256(part.instructions.encode("utf-8")).hexdigest()
+    instructions_digest = sha256(f"{CHECKER_ROOT}\n{part.instructions}".encode("utf-8")).hexdigest()
     try:
         folder = review_folder(pointer)
     except FileNotFoundError:
@@ -536,7 +560,7 @@ def recover_question(key: str) -> (
         return behavior_check.NoReview.MISSING
     identities = update_registration.QuestionStaff.read()
     scope = update_registration.question_scope(owner, identities.record)
-    record = update_registration.keyed_question(scope, identities, key)
+    record = update_registration.keyed_question(scope, identities, reply_proofs.StaffQuestionRequestKey(key))
     if record is None:
         return behavior_check.NoReview.MISSING
     waiting = waiting_question(record)
@@ -557,7 +581,7 @@ def ask(key: str, parts: update_registration.QuestionParts, reference: str) -> b
         scope = update_registration.question_scope(owner, identities.record)
     record = update_registration.ask(scope, parts["ask"], parts, unit,
                                      update_registration.Ranking(urgency.Urgency(urgency.BLOCKS)),
-                                     identities=identities, outgoing=update_registration.KeyedStaffQuestion(key))
+                                     identities=identities, outgoing=update_registration.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey(key)))
     return waiting_question(record)
 
 
@@ -565,7 +589,7 @@ def question_answer(key: str, owner: str, number: str) -> (
     behavior_check.Waiting | behavior_check.Answered | behavior_check.InvalidAnswer
 ):
     record = update_registration.numbered_question(staff.StaffId(owner), number)
-    if record is None or record.owner != owner or record.item.get("request_key") != key:
+    if record is None or record.owner != owner or update_registration.question_request(record) != reply_proofs.StaffQuestionRequestKey(key):
         raise behavior_check.BehaviorCheckError(f"Cannot read the behavior question {number}.")
     if record.status != "closed":
         return behavior_check.Waiting(number, owner)
