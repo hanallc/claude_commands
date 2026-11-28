@@ -777,7 +777,9 @@ class TheListTests(unittest.TestCase):
         list_config = root / self.list_config.relative_to(self.root)
         list_config.parent.mkdir(parents=True)
         _ = list_config.write_text(config)
-        _ = list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
+        # The case HOME needs the console file that names the List keeper.
+        console = self.list_config.with_name("console.conf")
+        _ = list_config.with_name(console.name).write_text(console.read_text())
         sender = root / "send.py"
         sent = root / "sent.jsonl"
         attempted = root / "attempted.jsonl"

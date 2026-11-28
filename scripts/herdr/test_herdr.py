@@ -4359,37 +4359,44 @@ class HerdrTests(unittest.TestCase):
             yield
 
     @contextmanager
-    def question_box(self, client: herdr.Herdr, pane: str, session: str, *, prompt_marker: str = "❯"
-                     ) -> Generator[list[tuple[str, ...]]]:
-        typed = ""
+    def question_box(self, client: herdr.Herdr, pane: str, session: str, *,
+                     draft: str | OSError | tuple[str | None, ...] = "") -> Generator[list[tuple[str, ...]]]:
+        """Show the box; a tuple gives each read in turn, and None shows the normal composer."""
         commands: list[tuple[str, ...]] = []
+        reads = iter(draft) if isinstance(draft, tuple) else None
 
         def run(*arguments: str, deadline: float = math.inf) -> str:
-            nonlocal typed
             del deadline
             if arguments[:2] == ("pane", "read"):
                 self.assertEqual(arguments, ("pane", "read", pane, "--source", "visible", "--format", "ansi"))
-                return f"────────────────────\n{prompt_marker} {typed}\n────────────────────"
+                if isinstance(draft, OSError):
+                    raise draft
+                shown = draft if reads is None else next(reads)
+                if shown is None:
+                    return "› Use JSON.\n\n  ? for shortcuts\n"
+                text = shown or "\x1b[2mType your answer (optional)\x1b[0m"
+                return (f"  Question 1/1 (1 unanswered)\n  Share details.\n\n  › {text}\n\n"
+                        "  enter to submit answer | esc to interrupt\n")
             commands.append(arguments)
-            if arguments[:2] == ("pane", "send-text"):
-                typed = arguments[3]
             return ""
 
         with (self.prompt_target(client, pane, session, read_composer=True),
-              patch.object(client, "run", side_effect=run)):
+              patch.object(client, "run", side_effect=run),
+              patch.object(herdr, "_pane_session", return_value=herdr.CodexPaneSession(
+                  session, 998041, herdr.CodexTerminalInput.AVAILABLE))):
             yield commands
 
-    def test_answer_question_checks_the_target_with_the_expected_composer_before_each_key(self) -> None:
+    def test_answer_question_checks_the_target_before_text_and_enter(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."
         with (self.question_box(client, pane, session) as commands,
               patch.object(herdr, "check_target", wraps=herdr.check_target) as checks):
-            client.answer_question(pane, text, target=session)
-        self.assertEqual(commands, [("pane", "send-keys", pane, "shift+left"), ("pane", "send-text", pane, text),
-                                    ("pane", "send-keys", pane, "enter"), ("pane", "send-keys", pane, "enter")])
-        self.assertEqual([cast(str, entry.kwargs["text"]) for entry in checks.call_args_list], ["", text, text])
-        self.assertEqual([entry.args for entry in checks.call_args_list], [(session,)] * 3)
-        self.assertTrue(all(entry.kwargs["action"] == "keys" for entry in checks.call_args_list))
+            result = client.answer_question(pane, text, target=session, terminal="prompt-terminal", require_open=lambda: None)
+        self.assertIs(result, herdr.AnswerTransportCompleted.SENT)
+        self.assertEqual(commands, [("pane", "send-text", pane, text), ("pane", "send-keys", pane, "enter")])
+        self.assertEqual([entry.args for entry in checks.call_args_list], [(session,)] * 2)
+        self.assertTrue(all(entry.kwargs["action"] == "answer" and entry.kwargs["terminal"] == "prompt-terminal"
+                            for entry in checks.call_args_list))
 
     def test_answer_question_records_the_text_before_typing(self) -> None:
         from scripts.lib import script_prompts
@@ -4403,8 +4410,9 @@ class HerdrTests(unittest.TestCase):
                 record(pane, text)
 
             with patch.object(script_prompts, "record", side_effect=record_before_send) as evidence:
-                client.answer_question(pane, text, target=session)
+                result = client.answer_question(pane, text, target=session, terminal="prompt-terminal", require_open=lambda: None)
             evidence.assert_called_once_with(pane, text)
+        self.assertIs(result, herdr.AnswerTransportCompleted.SENT)
         self.assertIn(("pane", "send-text", pane, text), commands)
         self.assertTrue(script_prompts.typed_by_script(pane, text))
 
@@ -4438,27 +4446,73 @@ class HerdrTests(unittest.TestCase):
         transport.assert_called_once_with("pane", "send-keys", pane, "ctrl-c", "BackSpace", "Enter")
         self.assertFalse(script_prompts.keys_since(pane, before_send))
 
-    def test_answer_question_sends_all_keys_with_the_real_codex_box_composer(self) -> None:
+    def test_answer_question_refuses_a_draft_or_an_unreadable_box(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."
-        with self.question_box(client, pane, session, prompt_marker="›") as commands:
-            client.answer_question(pane, text, target=session)
-            self.assertIsInstance(client.composer(pane), herdr.NoComposer)
-        self.assertEqual(commands, [("pane", "send-keys", pane, "shift+left"), ("pane", "send-text", pane, text),
-                                    ("pane", "send-keys", pane, "enter"), ("pane", "send-keys", pane, "enter")])
+        for draft in ("Unsent answer", "   ", "Type your answer (optional)", OSError("screen unavailable")):
+            with self.subTest(draft=draft), self.question_box(client, pane, session, draft=draft) as commands:
+                if isinstance(draft, str):
+                    self.assertIsInstance(client.composer(pane), herdr.NoComposer)
+                result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                                require_open=lambda: None)
+                self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
+                self.assertEqual(commands, [])
+
+    def test_answer_question_refuses_a_key_drawn_after_the_first_empty_read(self) -> None:
+        from scripts.lib import script_prompts
+
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+        with (self.question_box(client, pane, session, draft=("", "x")) as commands,
+              patch.object(script_prompts, "record") as evidence):
+            result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                            require_open=lambda: None)
+        self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
+        self.assertEqual(commands, [])
+        evidence.assert_not_called()
+
+    def test_answer_question_records_no_script_text_when_it_refuses(self) -> None:
+        from scripts.lib import script_prompts
+
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+
+        def closed() -> None:
+            raise herdr_types.HerdrFailure("the selected box is not open")
+
+        for draft, require_open in (("Unsent answer", lambda: None), ("", closed)):
+            with (self.subTest(draft=draft), self.question_box(client, pane, session, draft=draft) as commands,
+                  patch.object(script_prompts, "record") as evidence):
+                result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                                require_open=require_open)
+                self.assertIsInstance(result, herdr.AnswerDidNotSubmit)
+                self.assertEqual(commands, [])
+                evidence.assert_not_called()
+
+    def test_answer_question_presses_no_enter_after_the_box_closes(self) -> None:
+        client = self.herdr
+        pane, session, text = "w1:p1", "fixture-question", "Use JSON."
+        with self.question_box(client, pane, session, draft=("", "", None)) as commands:
+            result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                            require_open=lambda: None)
+        assert isinstance(result, herdr.AnswerDeliveryUnknown)
+        self.assertIn("box closed before Enter", result.reason)
+        self.assertEqual(commands, [("pane", "send-text", pane, text)])
 
     def test_answer_question_rechecks_the_target_before_enter(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."
         with self.question_box(client, pane, session) as commands:
-            def native(_pid: int, _kind: str) -> herdr.NativeAgentProcess:
-                current = session if len(commands) < 2 else "another-session"
-                return herdr.NativeAgentProcess(herdr.PaneSessionReport(current), "fixture-start", {})
+            def observed(*_args: object, **_kwargs: object) -> herdr.CodexPaneSession:
+                current = "another-session" if commands else session
+                return herdr.CodexPaneSession(current, 998041, herdr.CodexTerminalInput.AVAILABLE)
 
-            with patch.object(herdr, "native_process", side_effect=native):
-                with self.assertRaisesRegex(herdr_types.HerdrFailure, "does not run session"):
-                    client.answer_question(pane, text, target=session)
-        self.assertEqual(commands, [("pane", "send-keys", pane, "shift+left"), ("pane", "send-text", pane, text)])
+            with patch.object(herdr, "_pane_session", side_effect=observed):
+                result = client.answer_question(pane, text, target=session, terminal="prompt-terminal",
+                                                require_open=lambda: None)
+            assert isinstance(result, herdr.AnswerDeliveryUnknown)
+            self.assertIn("does not run session", result.reason)
+        self.assertEqual(commands, [("pane", "send-text", pane, text)])
 
     def test_failed_source_record_prevents_prompt_submission(self) -> None:
         from scripts.lib import script_prompts

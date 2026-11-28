@@ -707,7 +707,8 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
         update = ", ".join(f"`{option}`" for option in the_list.PRODUCER_SCHEDULE_UPDATE_OPTIONS)
         return (f"You are the producer of item {number}: {notice.text}\n"
                 + f"Run `{launcher} list --all --latest-status` to read it. "
-                + f"Run `{launcher} update --id {identity}` to update it. Use any of {update}.")
+                + f"Run `{launcher} update --id {identity}` to update it. Use any of {update}.\n"
+                + the_list.summary_title_request(identity))
     if notice.producer_name:
         return f"{notice.producer_name} is the producer of item {number}: {notice.text}"
     return f"Item {number}: {notice.text}"
