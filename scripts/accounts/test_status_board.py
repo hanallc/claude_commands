@@ -144,8 +144,8 @@ class StatusBoardTests(unittest.TestCase):
                          {"aLpha": "success", "beta": "error", "Charlie": "success", "Delta": "success", "Echo": "error",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual({label: line["cells"]["left"][0]["tone"] for label, line in rows.items() if line["cells"]["left"]},
-                         {"aLpha": "default", "beta": "warning", "Charlie": "error", "Delta": "default", "Echo": "default",
-                          "Foxtrot": "default", "Gamma": "default"})
+                         {"aLpha": "success", "beta": "warning", "Charlie": "error", "Delta": "success", "Echo": "default",
+                          "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual(rows["total"]["cells"]["label"], [accounts.BoardSpan(text="total", tone="default", kind="bold")])
 
     def test_quota_boundaries_color_the_left_cell_and_keep_the_dot(self) -> None:
@@ -153,7 +153,7 @@ class StatusBoardTests(unittest.TestCase):
         board = accounts.status_board(accounts.StatusReading(rows, (), (), ZONE, NOW))
         cells = [line["cells"] for line in board["rows"][:-1]]
         self.assertEqual([(text(cell["left"]), cell["left"][0]["tone"]) for cell in cells],
-                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "default")])
+                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "success")])
         self.assertEqual({cell["dot"][0]["tone"] for cell in cells}, {"success"})
 
     def test_reset_text_is_the_clock_the_weekday_or_the_date_in_the_zone(self) -> None:

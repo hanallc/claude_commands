@@ -1589,6 +1589,7 @@ class RefusalWatchTests(unittest.TestCase):
               patch.object(accounts, "set_group_account", side_effect=AssertionError("the Mac selected a group account")),
               patch.object(agent_notes, "datetime", WatchTime),
               patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch("scripts.whoami.github_unlock.publish"),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "refresh_usage", return_value=agent_notes.RefreshedUsage([], NOW, ())),
