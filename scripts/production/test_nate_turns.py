@@ -1,14 +1,18 @@
 """Test transcript search against native Claude turn records."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from typing import cast
 import unittest
+from unittest import mock
 
+from scripts.lib import transcripts
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.production import nate_turns
 
@@ -50,7 +54,7 @@ class NateTurnTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "session.jsonl"
             _ = path.write_text("".join(json.dumps(row) + "\n" for row in records) + '{"turnOrigin":"human"\n')
-            turns = nate_turns.transcript_matches(path, re.compile("."))
+            turns = nate_turns.read_transcript_turns(path)
             self.assertEqual([(row.line, row.words.text) for row in turns],
                              [(1, WORDS), (2, f"{WORDS}\nKeep its number.")])
             self.assertEqual([row.path for row in turns], [path, path])
@@ -71,11 +75,85 @@ class NateTurnTests(unittest.TestCase):
             (other_checkout / "scripts/lib").mkdir(parents=True)
             (other_checkout / "scripts/lib/py").touch()
             command = [str(ROOT / "scripts/lib/py"), str(ROOT / "scripts/production/nate_turns.py"), "--", "BUILD SLOT"]
-            env = {**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": ""}
-            cold = subprocess.check_output(command, cwd=other_checkout, env=env, text=True, timeout=10)
+            env = {**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": "",
+                   "SHOWRUNNER_STATE_DIR": str(home / "state")}
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(subprocess.check_output, command, cwd=other_checkout, env=env,
+                                        text=True, timeout=10)
+                second = subprocess.check_output(command, cwd=other_checkout, env=env, text=True, timeout=10)
+                cold = first.result()
             warm = subprocess.check_output(command, cwd=other_checkout, env=env, text=True, timeout=10)
+            self.assertEqual(cold, second)
             self.assertEqual(cold, warm)
             self.assertEqual([json.loads(line) for line in cold.splitlines()], [
                 {"path": str(path), "line": 2, "timestamp": "2026-11-28T12:00:00+00:00", "text": WORDS}
                 for path in (archive, plain)
             ])
+
+
+class NateTurnIndexTests(unittest.TestCase):
+    def fixture(self) -> tuple[Path, Path]:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        projects = home / ".claude/projects/project"
+        projects.mkdir(parents=True)
+        state = home / "state"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": "", "SHOWRUNNER_STATE_DIR": str(state),
+        })))
+        _ = self.enterContext(mock.patch.object(Path, "home", return_value=home))
+        return projects, state / "nate-turns.json"
+
+    def search(self) -> list[nate_turns.NateTurn]:
+        return nate_turns.find_turns(re.compile("build slot", re.IGNORECASE))
+
+    def test_warm_search_does_not_read_an_unchanged_transcript(self) -> None:
+        projects, _ = self.fixture()
+        path = projects / "first.jsonl"
+        _ = path.write_text(json.dumps(typed_turn()) + "\n")
+        cold = self.search()
+        self.assertEqual([turn.path for turn in cold], [path])
+        with mock.patch.object(transcripts, "transcript_lines", side_effect=AssertionError("Read on warm search")):
+            self.assertEqual(self.search(), cold)
+
+    def test_search_reads_changed_and_new_transcripts(self) -> None:
+        projects, _ = self.fixture()
+        path = projects / "first.jsonl"
+        new = projects / "second.jsonl"
+        _ = path.write_text(json.dumps(typed_turn("Skip this.")) + "\n")
+        self.assertEqual(self.search(), [])
+        previous = path.stat()
+        _ = path.write_text(json.dumps(typed_turn("build slot")) + "\n")
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(path.stat().st_size, previous.st_size)
+        self.assertEqual([turn.path for turn in self.search()], [path])
+        _ = path.write_text(json.dumps(typed_turn()) + "\n")
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
+        self.assertEqual([turn.words.text for turn in self.search()], [WORDS])
+        _ = new.write_text(json.dumps(typed_turn()) + "\n")
+        with mock.patch.object(transcripts, "transcript_lines", wraps=transcripts.transcript_lines) as read:
+            self.assertEqual([turn.path for turn in self.search()], [path, new])
+        read.assert_called_once_with(new)
+
+    def test_search_removes_rows_for_a_deleted_transcript(self) -> None:
+        projects, index = self.fixture()
+        path = projects / "first.jsonl"
+        _ = path.write_text(json.dumps(typed_turn()) + "\n")
+        self.assertEqual([turn.path for turn in self.search()], [path])
+        path.unlink()
+        self.assertEqual(self.search(), [])
+        self.assertNotIn(str(path), index.read_text())
+
+    def test_search_rebuilds_a_corrupt_or_old_index(self) -> None:
+        projects, index = self.fixture()
+        path = projects / "first.jsonl"
+        _ = path.write_text(json.dumps(typed_turn()) + "\n")
+        cold = self.search()
+        for invalid in ('{"version":', '{"version":0,"transcripts":{}}', '{"version":1,"transcripts":{"bad":[]}}'):
+            with self.subTest(invalid=invalid):
+                _ = index.write_text(invalid)
+                self.assertEqual(self.search(), cold)
+                self.assertIn(str(path), index.read_text())
+                with mock.patch.object(transcripts, "transcript_lines",
+                                       side_effect=AssertionError("Read after index repair")):
+                    self.assertEqual(self.search(), cold)
