@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.lib import atomic_file, conf, file_lock
@@ -214,20 +214,22 @@ class CompleteForYouCount(TypedDict):
     count: int
 
 
-class CompleteForYouPayload(CompleteForYouCount):
-    """The complete count and at most two short entries."""
+class VisibleForYouPayload(CompleteForYouCount):
+    """The count and entries confirmed by the sources that responded."""
 
     entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
 
 
 class UnavailableForYouPayload(TypedDict):
     """The console cannot give a complete action count."""
 
     available: Literal[False]
+    unavailable: NotRequired[list[str]]
 
 
 type ForYouCountPayload = CompleteForYouCount | UnavailableForYouPayload
-type ForYouPayload = CompleteForYouPayload | UnavailableForYouPayload
+type ForYouPayload = VisibleForYouPayload | UnavailableForYouPayload
 
 
 def for_you_count(snapshot: for_you.ForYouSnapshot) -> ForYouCountPayload:
@@ -254,9 +256,10 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 def for_you_payload() -> ForYouPayload:
     """Read the shared action sources without changing their stores."""
     snapshot = for_you.read()
-    count = for_you_count(snapshot)
-    if count["available"] is False:
-        return count
+    count = snapshot.open_count
+    unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
+    if isinstance(count, for_you.UnavailableOpenCount) and not count.known_open:
+        return {"available": False, "unavailable": unavailable}
     entries: list[ForYouEntry] = []
     for row in (row for row in snapshot.rows if row.status == "open"):
         if len(entries) == 2:
@@ -264,7 +267,11 @@ def for_you_payload() -> ForYouPayload:
         place = review_place(row.key)
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
                         "machine": row.machine, "requested_by": row.requested_by, "href": place_query("review", place)})
-    return {**count, "entries": entries}
+    shown = count.value if isinstance(count, for_you.KnownOpenCount) else count.known_open
+    payload: VisibleForYouPayload = {"available": True, "count": shown, "entries": entries}
+    if unavailable:
+        payload["unavailable"] = unavailable
+    return payload
 
 
 def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
@@ -404,7 +411,7 @@ function createForYouNotifier(openCard){
  const entries=panel.querySelector('[data-for-you-entries]');
  const failure=panel.querySelector('[data-for-you-failure]'),empty=panel.querySelector('[data-for-you-empty]');
  const summary=panel.querySelector('[data-for-you-summary]');
- let last=null,stale=false,reading=false,completionPending=false,opener=null,displayed='';
+ let last=null,stale=false,reading=false,completionPending=false,opener=null,displayed='',unavailableSources=[];
  function selectionIntersects(node){
   const selection=getSelection();
   if(!selection || selection.isCollapsed) return false;
@@ -445,13 +452,16 @@ function createForYouNotifier(openCard){
   if(selectionIntersects(panel)) return;
   const heading=panel.querySelector('[data-panel-count]');
   if(heading.textContent!==count) heading.textContent=count;
-  showActionFailure(failure,!last ? 'The action count is unavailable.' : stale ? 'Stale. The action read failed.' : '');
+  const unavailable=last?.unavailable ?? unavailableSources;
+  const sourceNotice=unavailable.length ? 'Unavailable sources · '+unavailable.join(', ')+'.' : '';
+  showActionFailure(failure,stale ? 'Stale. The action read failed.' : sourceNotice || (!last ? 'The action count is unavailable.' : ''));
+  panel.querySelector('[data-for-you-retry]').hidden=Boolean(last && !stale && !sourceNotice);
   empty.hidden=!last || stale || last.count!==0;
   summary.hidden=!last || stale || last.count===0;
   showEntries(last?.entries ?? []);
  }
  function draw(){
-  const state=last ? stale ? 'stale' : last.count===0 ? 'quiet' : 'ready' : 'unavailable';
+  const state=last ? stale || last.unavailable?.length ? 'stale' : last.count===0 ? 'quiet' : 'ready' : 'unavailable';
   const count=last ? String(last.count) : '?';
   for(const button of triggers){
    button.dataset.state=state;
@@ -480,6 +490,7 @@ function createForYouNotifier(openCard){
    const response=await fetch('/console/for-you.json'+(quota ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);
+   unavailableSources=Array.isArray(value?.unavailable) ? value.unavailable : [];
    if(value?.available===false){last=null;stale=false;return;}
    if(!response.ok || value?.available!==true || !Number.isInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
    last=value;stale=false;
@@ -500,6 +511,7 @@ function createForYouNotifier(openCard){
   opener=button;syncLinks();panel.hidden=false;triggers.forEach(item=>item.setAttribute('aria-expanded','true'));refresh();
  }));
  document.getElementById('close-actions').addEventListener('click',close);
+ panel.querySelector('[data-for-you-retry]').addEventListener('click',refresh);
  function escape(event){
   if(event.key!=='Escape' || panel.hidden) return;
   if(event.target.matches?.('[data-filter-words]') && event.target.value) return;
@@ -627,6 +639,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <section id="action-popover" aria-label="For you actions" hidden>
 <header><strong>For you <span data-panel-count>?</span></strong><button type="button" id="close-actions" aria-label="Close actions">×</button></header>
 <p class="panel-note" role="status" data-for-you-failure>The action count is unavailable.</p>
+<button type="button" data-for-you-retry hidden>Retry</button>
 <p class="panel-note" role="status" data-for-you-empty hidden>No actions required.</p>
 <p class="panel-note" data-for-you-summary hidden>These actions require you now.</p>
 <div data-for-you-entries></div>

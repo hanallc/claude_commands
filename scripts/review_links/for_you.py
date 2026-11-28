@@ -211,7 +211,8 @@ def status_rebuild_reasons(answer: rebuild_row.RebuildAnswer,
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
-         watch: need.SourceWatch | None = None) -> ForYouSnapshot:
+         watch: need.SourceWatch | None = None,
+         skipped_action: Callable[[Path, Exception], None] | None = None) -> ForYouSnapshot:
     """Project both stores and the comparison cache without running a rebuild or a refresh."""
     config = rebuild_config() if config is None else config
     unavailable: list[UnavailableSource] = []
@@ -252,27 +253,36 @@ def read(config: Path | None = None, *,
         return work_by_reference[reference]
 
     rows: list[ForYouRow] = []
+    def skip_action(path: Path, error: Exception) -> None:
+        unavailable.append(UnavailableSource(f"action {path.name}", str(error), partial=True))
+        if skipped_action is not None:
+            skipped_action(path, error)
+
     try:
         store = ActionStore()
-        for record in store.list() if watch is None else store.list(watch=watch.watch):
+        for record in store.list(watch=watch.watch if watch is not None else None, skipped=skip_action):
             rows.append(action_row(record, names.get(record.requested_by, record.requested_by)))
     except (OSError, ValueError, RecursionError) as error:
         unavailable.append(UnavailableSource("actions", str(error)))
 
-    answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch)
+    try:
+        answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch)
+    except (OSError, ValueError, TypeError, RecursionError) as error:
+        answer = rebuild_row.RebuildAnswer((), True, needs=rebuild_row.RebuildNeedsUnavailable(str(error)))
     if watch is not None:
         _watch_completed_requests(watch)
-    pending: tuple[RebuildRequest, ...] = ()
+    pending: list[RebuildRequest] = []
     needs = answer.needs
     if isinstance(needs, rebuild_row.RebuildNeedsNotRead):
         unavailable.append(UnavailableSource("rebuild needs", "The open rebuild records have not been read."))
     elif isinstance(needs, rebuild_row.RebuildNeedsUnavailable):
         unavailable.append(UnavailableSource("rebuild needs", needs.reason, partial=needs.summaries is not None))
-    try:
-        pending = tuple(_request(record, names, waiting_work)
-                        for summary in needs for record in summary.records)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        unavailable.append(UnavailableSource("rebuild needs", str(error)))
+    for summary in needs:
+        for record in summary.records:
+            try:
+                pending.append(_request(record, names, waiting_work))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                unavailable.append(UnavailableSource("rebuild needs", str(error), partial=True))
 
     compared: tuple[str, ...] = ()
     comparison_current = False
@@ -301,8 +311,12 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | set(compared)
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
-    changes = (rebuild_row.read_compared_changes(config, answer, watch=watch)
-               if (include_running_revision and machines) or (include_status_reasons and compared) else {})
+    changes: dict[str, rebuild_row.ComparedChanges] = {}
+    if (include_running_revision and machines) or (include_status_reasons and compared):
+        try:
+            changes = dict(rebuild_row.read_compared_changes(config, answer, watch=watch))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
     rebuild_reasons = status_rebuild_reasons(answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
         active = tuple(sorted((request for request in pending if request.machine == machine),

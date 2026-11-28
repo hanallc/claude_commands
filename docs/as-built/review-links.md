@@ -651,18 +651,20 @@ The log then keeps at least 8 rem of height.
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
-It defaults to Open and keeps the Show, Owner, and Search controls.
-All includes withdrawn actions and their reasons.
+It uses Open and keeps the Owner and Search controls.
+Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Done uses the signed Review form to complete an open manual action through the action store.
-The saved action leaves Open and appears in Done and All at once.
+The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
 The notifier opens the selected action in a live Review document and keeps its drafts.
 If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
+The console badge keeps the count and entries from readable sources.
+The panel names the unavailable sources and offers **Retry**.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
@@ -734,6 +736,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
+The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 These questions have the state Open and retain their previous count totals.
@@ -783,6 +787,7 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The Show row offers All, Open, and Done below the Type row.
+The For you Type hides the Done chip.
 Old Waiting and Validating links select Open.
 Review expands legacy filter names in the query and fragment before it combines them.
 The query wins for names in LIST_QUERY_FIELDS that both sources supply.
@@ -813,8 +818,19 @@ If the index changes during the request, the browser accepts only a body with th
 The refresh keeps the open form when its body has the same version as the new index.
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
-All includes active Review records and all For you actions.
-Done shows completed For you actions.
+All includes active Review records and open For you actions.
+Old completed Change and Investigation links open the saved result or history.
+The filters-hide notice clears when the current filters include the item.
+Older Changes and Questions pages clear save notices when the item leaves the pending set.
+The reply command reads the selected Review record directly.
+An answer to a valid Change row skips a malformed row in the same list and keeps that row.
+Review skips unreadable records and offers **Retry**.
+Each source failure logs once and uses the existing Review save path to file a Bug for morty.
+Every reader names a record by its file and row, so one failure files one Bug.
+If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
+That case can file a duplicate Bug.
+Images and Branches show readable records and name the unavailable source beside **Retry**.
+The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
 **Send feedback** and **Does not work** file a Change on the List.
 Standalone change review links use the same filing path.
