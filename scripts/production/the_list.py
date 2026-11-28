@@ -3026,7 +3026,7 @@ def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState)
         raise ListError("Only a question can be Answered.")
     if (isinstance(kind := item.question_kind, QuestionItemKind) and state is not item.state
             and (kind, item.state, move, state) not in _QUESTION_TRANSITIONS):
-        raise ListError("Close the question while it is Working." if move is QuestionMove.ASKER_CLOSE
+        raise ListError("Close a question only from Working state." if move is QuestionMove.ASKER_CLOSE
                         else "You cannot set a question's state directly.")
 
 
@@ -5165,7 +5165,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if question_item(item) is not NoQuestionItem.ORDINARY:
             if not question_can_mark_read(item, unread_answer_ids(item)) or (
                     update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update):
-                raise ListError("The question changed. Check it again before marking it read.")
+                raise ListError("A new answer arrived. Read it, then press Mark read again.")
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
@@ -5445,6 +5445,11 @@ def has_park_receipt(item: ListItem, request: str) -> bool:
     """Check whether this exact Park request saved."""
     saved = _page_requests(item).get(_request_id(request))
     return isinstance(saved, (PageRequest, PageFeedback)) and saved.action == "park"
+
+
+def has_mark_read_receipt(item: ListItem, request: str, words: str) -> bool:
+    """Check the saved action and words for this Mark read."""
+    return _previous_page_request(item, PageRequest(request, "read", words)) is not NoPageRequest.ABSENT
 
 
 def remove_receipt(item: ListItem, request: str) -> PageRequest | PageFeedback | NoPageRequest:

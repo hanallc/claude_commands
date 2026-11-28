@@ -9596,15 +9596,42 @@ addEventListener('DOMContentLoaded', async () => {
                                                                   list_page.form_secret(self.server.root))
             stale_body = urlencode({"keeper": keeper.id, "id": working.id, "request": old_request,
                                     "token": old_token, "action": "read", "words": words, "until": ""})
-            self.assertEqual(self.post(studio_page.PAGE_PATH, stale_body)[0], 400)
+            status, response = self.post(studio_page.PAGE_PATH, stale_body)
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(response)["reason"],
+                             "A new answer arrived. Read it, then press Mark read again.")
             send.assert_not_called()
-            for _ in range(2):
-                status, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-                self.assertEqual(status, 200, response)
-                result = cast(dict[str, object], json.loads(response))
-                self.assertIs(result["words_saved"], True)
-                self.assertEqual(result["item_state"], "Closed")
-                send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+            _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+            attempt = uuid4().hex
+            headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
+                       review_page.SAVE_ATTEMPT_HEADER: attempt}
+            status, mark, held = self.held_http("POST", studio_page.PAGE_PATH, body.encode(), headers=headers)
+            self.assertEqual((status, mark), (202, "held"), held)
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            self.assertEqual(the_list.load(keeper.id, answered.id), answered)
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, result = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200, result)
+            self.assertIs(result["words_saved"], True)
+            self.assertEqual(result["item_state"], "Closed")
+            report = urlencode({"row": f"{keeper.id}/{answered.id}", "keeper": keeper.id, "id": answered.id,
+                                "request": prefix, "token": token, "feedback": words, "failure_attempt": attempt,
+                                "reason": "The reply was lost."})
+            report_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, report.encode(),
+                                                headers=report_headers)
+            self.assertEqual((status, receipt.get("outcome"), receipt.get("words_saved")), (200, "saved", True))
+            self.assertNotIn("bug", receipt)
+            lost_store = serve.ReviewSaveAttempts(self.root / "lost-attempt-receipts")
+            with patch.object(self.server, "review_attempts", lost_store):
+                status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, report.encode(),
+                                                    headers=report_headers)
+            self.assertEqual((status, receipt), (200, {"outcome": "saved", "words_saved": True}))
+            status, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+            self.assertEqual(status, 200, response)
+            result = cast(dict[str, object], json.loads(response))
+            self.assertIs(result["words_saved"], True)
             send.assert_called_once_with(owner.id, change_page.SENDER, words)
             closed = the_list.load(keeper.id, answered.id)
             self.assertIs(closed.state, the_list.ItemState.CLOSED)

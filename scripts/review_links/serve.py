@@ -1966,7 +1966,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             seconds = conf.read("review_links").whole("undo_seconds")
             server = cast(ReviewLinksServer, self.server)
             if seconds or (request_id and server.send_holds.has_hold(request_id)):
-                attempt = self.review_save_attempt() if route.path == review_page.PAGE_PATH else ''
+                attempt = (self.review_save_attempt()
+                           if route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS else '')
                 with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
                         self.hold_post(route, seconds, request_id, attempt)
@@ -2841,13 +2842,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             change_page.console_folder(server.review_cache.root)))
         return token.isascii() and secrets.compare_digest(token, change_browser.row_token(browser, key))
 
-    def review_failure_fields(self, reason: str, key: str, words: str, attempt: str) -> ReviewSaveFailureFields:
+    def review_failure_fields(self, reason: str, key: str | list_page.ListActionRequest,
+                              words: str, attempt: str) -> ReviewSaveFailureFields:
         """Add the filed Bug's List link to an authenticated failure."""
         server = cast(ReviewLinksServer, self.server)
         result: ReviewSaveFailureFields = {"reason": reason}
         try:
-            card = server.review_cache.failure_card_label(key)
-            failure = review_submissions.ReviewSaveFailure(review_page.PAGE_PATH, card, reason, words, attempt)
+            if isinstance(key, list_page.ListActionRequest):
+                page, card = studio_page.PAGE_PATH, f"{key.keeper}/{key.identity}"
+            else:
+                page, card = review_page.PAGE_PATH, server.review_cache.failure_card_label(key)
+            failure = review_submissions.ReviewSaveFailure(page, card, reason, words, attempt)
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
                 keeper = the_list.producer_id(members, "morty")
@@ -2863,7 +2868,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links Review save Bug: {error}", file=sys.stderr)
         return result
 
-    def review_attempt_fields(self, query: str, extra: frozenset[str]) -> dict[str, list[str]]:
+    def review_attempt_fields(self, query: str, extra: frozenset[str], *,
+                              allow_list_form: bool = False) -> dict[str, list[str]]:
         lengths = self.headers.get_all('Content-Length', [])
         if (query or self.headers.get_content_type() != 'application/x-www-form-urlencoded'
                 or self.headers.get('Transfer-Encoding') or len(lengths) != 1
@@ -2874,19 +2880,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(body) != size:
             raise ValueError('Incomplete Review attempt form.')
         fields = parse_qs(body.decode('utf-8'), keep_blank_values=True, strict_parsing=True)
-        if (fields.keys() != {'row', 'token', 'failure_attempt'} | extra
+        list_form: set[str] = {'keeper', 'id', 'request'} if allow_list_form and 'keeper' in fields else set()
+        if (fields.keys() != {'row', 'token', 'failure_attempt'} | extra | list_form
                 or any(len(values) != 1 for values in fields.values())
                 or not re.fullmatch(r'[0-9a-f]{32}', fields['failure_attempt'][0])):
             raise ValueError('Invalid Review attempt form.')
         return fields
 
     def review_failure_post(self, query: str) -> None:
-        """Receive a failed save or a delivery failure from Review."""
+        """Receive a failed save or a delivery failure from the console."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Report the save from Review."})
             return
         try:
-            fields = self.review_attempt_fields(query, frozenset(('feedback', 'reason')))
+            fields = self.review_attempt_fields(query, frozenset(('feedback', 'reason')), allow_list_form=True)
             if not fields['reason'][0].strip():
                 raise ValueError('Invalid Review save report.')
         except ValueError:
@@ -2896,10 +2903,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = fields['failure_attempt'][0]
         key, words = (fields[field][0] for field in ('row', 'feedback'))
         try:
-            if not self.signed_review_save(fields):
-                self.json_response(403, {"reason": "Report the save from Review."})
-                return
+            source: str | list_page.ListActionRequest = key
+            if 'keeper' in fields:
+                source = list_page.ListActionRequest.read(server.root, fields)
+                if key != f"{source.keeper}/{source.identity}":
+                    raise ValueError("The report names a different List item.")
+            elif not self.signed_review_save(fields):
+                raise ValueError("The Review token does not match the card.")
+        except ValueError:
+            page = "Studio" if 'keeper' in fields else "Review"
+            self.json_response(403, {"reason": f"Report the save from {page}."})
+            return
+        except OSError as error:
+            self.browser_failure(503, "The save outcome is unavailable.", error)
+            return
+        try:
             outcome = server.review_attempts.outcome(attempt, server.delivery_status)
+            if isinstance(source, list_page.ListActionRequest) and outcome in (
+                    ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN, ReviewSaveAttemptState.MISSING):
+                if self.list_mark_read_saved(server, source, words):
+                    outcome = SavedReviewAttempt(True)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The save outcome is unavailable."})
@@ -2913,20 +2936,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         return
                     words = target.words
                 if isinstance(failure := outcome.delivery_outcome, ReviewDeliveryFailure):
-                    report = self.review_failure_fields(failure.message, key, words, failure.failure_attempt)
+                    report = self.review_failure_fields(failure.message, source, words, failure.failure_attempt)
                     if 'bug' in report:
                         result['bug'] = report['bug']
                 self.json_response(200, result)
             case RefusedReviewSave(reason=reason, attempt=refused_attempt):
                 self.json_response(200, {"outcome": "refused", **self.review_failure_fields(
-                    reason, key, words, refused_attempt)})
+                    reason, source, words, refused_attempt)})
             case ReviewSaveAttemptState.MISSING:
                 self.json_response(200, {"outcome": outcome, **self.review_failure_fields(
-                    fields['reason'][0], key, words, attempt)})
+                    fields['reason'][0], source, words, attempt)})
             case ReviewSaveAttemptState.PENDING:
                 self.json_response(202, {"outcome": outcome})
             case ReviewSaveAttemptState():
                 self.json_response(200, {"outcome": outcome})
+
+    @staticmethod
+    def list_mark_read_saved(server: ReviewLinksServer, address: list_page.ListActionRequest, words: str) -> bool:
+        """Recover confirmation from the List item if the attempt has no result."""
+        with server.list_store_access():
+            if not record_store.saved_path_exists(the_list.folder(address.keeper) / f"{address.identity}.md"):
+                return False
+            item = the_list.load(address.keeper, address.identity)
+            return the_list.has_mark_read_receipt(item, address.request, new_item_dialog.optional_feedback(words))
 
     def retry_review_delivery(self, server: ReviewLinksServer, attempt: str, receipt: SavedReviewAttempt,
                               target: ResponseFeedbackDeliveryTarget, delivery_id: str) -> ReviewSaveOutcome:
@@ -3470,19 +3502,41 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
         server = cast(ReviewLinksServer, self.server)
-        fixture = server.mode is ServerMode.LIST_FIXTURE
-        fields: dict[str, list[str]] = {}
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
-            fields = parse_qs(body)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+            return
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        attempt = self.review_save_attempt()
+        if replay:
+            original, separator, held_attempt = body.rpartition("&failure_attempt=")
+            if separator and re.fullmatch(r"[0-9a-f]{32}", held_attempt):
+                body, attempt = original, held_attempt
+        fields = parse_qs(body)
+        if fields.get("action") != ["read"] or server.mode is ServerMode.LIST_FIXTURE:
+            attempt = ""
+        with server.review_attempts.processing(attempt, from_hold=replay) as admission:
+            if admission is not ReviewSaveAdmission.ACCEPTED:
+                self.review_attempt_reply(admission)
+                return
+            self.save_list_action(server, body, fields, attempt)
+
+    def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
+                         attempt: str) -> None:
+        fixture = server.mode is ServerMode.LIST_FIXTURE
+        hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
+        try:
             if not fixture and fields.get("action") == ["retry-words"]:
                 self.list_words_result(server, fields, retry=True)
                 return
             if fixture and fields.get("action") != ["remove"]:
                 raise ValueError("Only Remove is available in this demo.")
+            if attempt and self.headers.get(send_hold.REPLAY_HEADER) == "1":
+                hold_id = server.review_attempts.start_save(attempt)
             with server.list_store_access():
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
@@ -3496,6 +3550,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(400, str(error), error)
             return
         except ValueError as error:
+            server.review_attempts.finish(attempt, RefusedReviewSave(400, str(error), attempt))
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:
@@ -3504,8 +3559,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(503, {"priority_outcome": "unknown",
                                          "reason": "The server has not confirmed the priority save."})
             else:
-                self.browser_failure(503, "The List request could not be saved. Try again.", error)
+                reason = "The List request could not be saved. Try again."
+                server.review_attempts.finish(attempt, RefusedReviewSave(503, reason, attempt))
+                self.browser_failure(503, reason, error)
             return
+        server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
         saved_fields: dict[str, object] = {"detail_unavailable": True} if current is None else dict(current)
         if fixture:
             self.json_response(200, {"state": "saved", "delivery_pending": False, **saved_fields})
@@ -3864,9 +3922,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(status, {"outcome": outcome.value})
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
-        """Let Review report the original form when Undo refuses it."""
+        """Keep the attempt ID so the page can report an Undo refusal."""
         fields = {"reason": reason}
-        if path == review_page.PAGE_PATH and (attempt := self.review_save_attempt()):
+        if (path == review_page.PAGE_PATH or path in LIST_ACTION_PATHS) and (attempt := self.review_save_attempt()):
             server = cast(ReviewLinksServer, self.server)
             server.review_attempts.finish(attempt, RefusedReviewSave(status, reason, attempt))
             fields['failure_attempt'] = attempt

@@ -2537,6 +2537,11 @@ The **Answers** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
+When the action closes the question, its tooltip says “Mark read closes this question.”
+If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
+The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.

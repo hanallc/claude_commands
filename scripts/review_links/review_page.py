@@ -2127,6 +2127,22 @@ const reviewDeliveryRetryPath=''' + json.dumps(DELIVERY_RETRY_PATH) + r''';
 const reviewWordsUnsent='Saved. Your words are still unsent.';
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
+const reviewSaveUnknown='Not saved: The save outcome is not known yet.';
+const reviewUnreadableSave='The server response is unreadable.';
+const saveFailureMessage='Not saved.';
+const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
+ byte=>byte.toString(16).padStart(2,'0')).join('');
+function showSaveBug(status,bug){
+ const existing=status.querySelector('[data-review-bug-link]');
+ if(existing?.getAttribute('href')===bug?.href && existing?.textContent===bug?.label) return;
+ existing?.parentElement.remove();
+ if(!bug) return;
+ const filed=status.ownerDocument.createElement('span'),link=status.ownerDocument.createElement('a');
+ link.dataset.reviewBugLink='';
+ link.href=bug.href;link.textContent=bug.label;
+ filed.append(' ',link,' is filed.');
+ status.append(filed);
+}
 function rememberReviewDeliveryRetry(draft,body){
  const attempt=body.get('failure_attempt');
  if(draft.deliveryRetry?.get('failure_attempt')===attempt) return;
@@ -2512,7 +2528,6 @@ const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
 const reviewSaveUnconfirmed=''' + json.dumps(send_hold.MAY_HAVE_LEFT) + r''';
 const reviewHeldUndone=''' + json.dumps(send_hold.HoldState.UNDONE.value) + r''';
 const reviewHeldMissing=''' + json.dumps(send_hold.HoldState.MISSING.value) + r''';
-const reviewSaveUnknown='Not saved: The save outcome is not known yet.';
 function reviewRequestSignal(){
  const page=document.querySelector('[data-review], [data-list]');
  const cardSettings=document.querySelector('[data-card-settings]');
@@ -2553,7 +2568,7 @@ async function saveReviewAction(data,{
   if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry=new URLSearchParams(data);
   form.showFeedbackRetry(data);
  };
- const attempt=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+ const attempt=newSaveAttempt();
  let conflict=false,confirmed=false,response,result;
  const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
   const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
@@ -2597,7 +2612,7 @@ async function saveReviewAction(data,{
    hold.restore();
     if(carriesOptionalWords) offerFeedbackRetry();
    unconfirmed(reviewSaveUnknown);
-   noteFailure('The server response is unreadable.',true);
+   noteFailure(reviewUnreadableSave,true);
    return;
   }
   confirmed=true;
@@ -3686,10 +3701,7 @@ function createDraftRow(key){
  choice.dataset.reviewChoiceNotice='';
  choice.setAttribute('role','status');
  choice.hidden=true;
- const bug=document.createElement('a'),filed=document.createElement('span');
- bug.dataset.reviewBugLink='';
- filed.append(' ',bug,' is filed.');
- message.textContent='Not saved.';
+ message.textContent=saveFailureMessage;
  const label=document.createElement('label'),words=document.createElement('textarea');
  label.textContent='Your words';
  words.readOnly=true;words.rows=3;
@@ -3699,7 +3711,7 @@ function createDraftRow(key){
  action.addEventListener('click',()=>void sendReviewDraft(key));
  row.dataset.draftListKey=key;
  row.append(title,message,choice,label,action);draftList.append(row);
- return {row,title,message,choice,bug,filed,words,action};
+ return {row,title,message,choice,words,action};
 }
 function renderReviewDrafts(){
  const drafts=[...reviewDrafts].filter(([,record])=>record.edit.draft.feedback);
@@ -3720,11 +3732,7 @@ function renderReviewDrafts(){
   const choice=record.message==='Not saved: '+reviewDraftChoiceChanged ? record.message : '';
   if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
   entry.choice.hidden=!choice;
-  if(bug){
-   if(entry.bug.textContent!==bug.label) entry.bug.textContent=bug.label;
-   if(entry.bug.getAttribute('href')!==bug.href) entry.bug.setAttribute('href',bug.href);
-   if(!entry.filed.isConnected) entry.message.append(entry.filed);
-  }else entry.filed.remove();
+  showSaveBug(entry.message,bug);
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
   const action=record.deliveryRetry ? 'Got it' : record.retry?.label || 'Open the card';

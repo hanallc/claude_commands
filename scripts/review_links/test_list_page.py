@@ -3668,12 +3668,14 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
  const ask=form.querySelector('[value="question"]');
+ check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
  check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='sdlc','Ask a follow-up shows the assignee.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const originalFetch=window.fetch.bind(window);
  let posts=0;
  window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'missing'}));
   if(url!==location.pathname || options?.method!=='POST') return originalFetch(url,options);
   check(options.body.get('words')==='I will use that width.','Mark read sends the words beside it.');
   if(++posts===1) return Promise.resolve(Response.json({state:'read'}));
@@ -3682,12 +3684,54 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  check(!ask.disabled,'Words enable Ask a follow-up.');
  submit.click();
- await until(()=>form.querySelector('[data-send-status]').textContent.includes('unconfirmed'));
+ await until(()=>form.querySelector('[data-send-status]').textContent.startsWith('Not saved'));
  check(words.value==='I will use that width.','An unconfirmed save keeps the draft.');
  submit.click();
  await until(()=>item.dataset.state==='Closed');
  check(words.value==='' && posts===2,'A confirmed save clears the submitted words.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_mark_read_with_an_unconfirmed_reply_files_one_bug(self) -> None:
+        self.file_answered_studio_question()
+        with (self.studio_review_server() as origin,
+              patch.object(change_page, "send_to_staff", return_value="sent")):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();await paint();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const words=form.elements.words,status=form.querySelector('[data-send-status]');
+ const realFetch=window.fetch.bind(window);
+ let report,sendToServer=false;
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath) report=new URLSearchParams(options.body);
+  if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read'){
+   const incomplete=()=>Response.json({state:'read'});
+   return sendToServer ? realFetch(url,options).then(incomplete) : Promise.resolve(incomplete());
+  }
+  return realFetch(url,options);
+ };
+ words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="read"]').click();
+ const bug=()=>status.querySelector('[data-review-bug-link]');
+ await until(bug);
+ check(status.textContent==='Not saved. '+bug().textContent+' is filed.','Use the 495 line and Bug link.');
+ check(words.value==='I will use that width.','Keep the draft when the save is absent.');
+ check(item.dataset.state==='Answered','Keep the question Answered.');
+ const repeated=await realFetch(reviewSaveFailurePath,{method:'POST',body:report});
+ check((await repeated.json()).bug?.href===bug().getAttribute('href'),'The same report returns the same Bug.');
+ sendToServer=true;
+ form.querySelector('[value="read"]').click();
+ await until(()=>!row(1) || row(1).dataset.state==='Closed');
+ check(words.value==='','The saved receipt clears the submitted words.');
+""")
+        question, bug = sorted(the_list.records(MORTY.id, include_closed=True), key=lambda item: item.number)
+        self.assertEqual(question.state, the_list.ItemState.CLOSED)
+        self.assertEqual(bug.title, review_submissions.REVIEW_SAVE_BUG_TITLE)
+        record, = investigation.records(MORTY.id, include_read=True)
+        self.assertIn("Page: " + studio_page.PAGE_PATH, record.question)
+        self.assertIn("I will use that width.", record.question)
 
     def test_question_read_form_takes_priority_over_a_second_waiting_question(self) -> None:
         key = "submission/question/waiting-and-answered"
@@ -3717,6 +3761,33 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         self.assertIn('>Your words</label>', detail)
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('data-waiting-actions', detail)
+
+    def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        caller = the_list.ListCloseCaller(DWIGHT, True)
+        with self.assertRaisesRegex(the_list.ListError, r"Close a question only from Working state\."):
+            _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
+        answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
+        answered_prompt = replace(prompt, answer=answer)
+        destination = investigation.ListDestination(MORTY.id, item.number)
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered_prompt,), item.title, linked=destination, owner=DWIGHT.id,
+                                        members=members)
+        followup = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, DWIGHT.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered_prompt, followup), item.title, linked=destination,
+                                        owner=DWIGHT.id, members=members)
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved["item_state"], "Answered")
+        detail = saved.get("detail_html", "")
+        self.assertIn('value="read">Mark read</button>', detail)
+        self.assertNotIn('aria-description="Mark read closes this question."', detail)
+        self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
+                      the_list.ItemState.WORKING)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
@@ -8540,7 +8611,7 @@ window.fetch=async(_path,options={})=>{
  const first=requests[0];
  check(first?.get('until')==='2026-12-04T00:30:00.000Z','The first save sends the chosen instant');
  now=Date.parse('2026-12-05T13:00:00Z');
- finishPost({status:503,reason:'The save is unconfirmed.'});
+ finishPost({status:503,reason:'The park reply is unavailable.'});
  await flush();await flush();
  check(requests.length===2 && requests[1].toString()===first.toString(),
   'The automatic retry after a service error uses the same ID and instant');

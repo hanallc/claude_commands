@@ -812,6 +812,9 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
     return f'<div class="list-actions list-repair-actions"{"" if repaired else " hidden"}>{works}{not_fixed}</div>'
 
 
+MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+
+
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[the_list.UnreadAnswerId],
@@ -825,11 +828,13 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         ask = (page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
                                       'name="action" value="question" disabled') if route is not None else '')
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
+        tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
+                   if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
         return (f'<form method="post" data-feedback-form data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + '<button name="action" value="read">Mark read</button></div></form>')
+                + ask + f'<button {tooltip}name="action" value="read">Mark read</button></div></form>')
     read = ('<button name="action" value="read">Mark read</button>'
             if (not question and isinstance(entry.item.unread_since, datetime)
                 or the_list.question_can_mark_read(entry.item, unread_answers)) else '')
@@ -1539,8 +1544,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     }
     if isinstance(item.report, the_list.ListReport):
         attributes["report"] = item.report.kind.value
-    if the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY:
-        attributes["question-item"] = ""
+    if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
+        attributes["question-item"] = question_kind.value
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
@@ -3239,6 +3244,12 @@ a.list-top-link{color:var(--accent);overflow-wrap:anywhere;text-decoration:under
  padding-inline:8px
 }
 .list-tell>[data-send-status]:empty{display:none}
+[data-feedback-form] button[value="read"][aria-description]{position:relative}
+[data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
+ content:attr(aria-description);position:absolute;z-index:3;right:0;bottom:calc(100% + 6px);
+ white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
+ border:1px solid var(--ink-3);border-radius:6px;font-size:13px;font-weight:normal;pointer-events:none
+}
 .list-ask{border:1px solid var(--warning);border-radius:8px;padding:12px 14px;margin:0 0 12px}
 .list-ask h3{color:var(--warning);margin:0 0 8px}
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}
@@ -3739,6 +3750,8 @@ function normalizeRepairWords(words){
 const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([field,pattern])=>
  [field,pattern && new RegExp(pattern)]);
 const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + r''';
+const questionFromNate=''' + json.dumps(the_list.QuestionItemKind.FROM_NATE) + r''';
+const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
@@ -3995,9 +4008,13 @@ function syncUnread(item,form,unread,unreadSort){
   : unread && (!form.hasAttribute('data-waiting-actions') ||
    item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true');
  if(!canRead) read?.remove();
- if(canRead && !read){
-  const button=document.createElement('button');button.name='action';button.value='read';
-  button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
+ if(canRead){
+  const button=read ?? document.createElement('button');
+  if(item.dataset.questionItem===questionFromNate && item.dataset.state==='Answered')
+   button.setAttribute('aria-description',markReadCloses);
+  else button.removeAttribute('aria-description');
+  if(read) return;
+  button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
   const remove=form.querySelector('[value="remove"]');
   if(remove) remove.after(button);
   else form.querySelector('.list-actions,.list-tell')?.prepend(button);
@@ -4596,6 +4613,7 @@ function bindFeedbackForm(form,view=tableView){
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
   showActionFailure(notice,view.actionNotice(item));
+  showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,parked:item.dataset.parked,
@@ -4804,6 +4822,7 @@ function bindFeedbackForm(form,view=tableView){
    const action=buttonAction==='park' && scheduleEditor?.words() ? 'schedule'
     : buttonAction==='unpark' && scheduleEditor?.scheduled ? 'unschedule' : preset ? 'park' : buttonAction;
    const questionRead=action==='read' && current.dataset.questionItem!==undefined;
+   const saveAttempt=questionRead ? newSaveAttempt() : '';
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
@@ -4938,17 +4957,31 @@ function bindFeedbackForm(form,view=tableView){
       words.value='';
      return outcome.result;
     }
-    const options={method:'POST',body:data,signal:parkingReceipt || priorityWithWords ? listRequestSignal() : undefined};
+    const options={method:'POST',body:data,
+     signal:questionRead || parkingReceipt || priorityWithWords ? listRequestSignal() : undefined};
+    if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const response=await (action==='works' || usesWords || heldSave
      ? hold.post(actionPath,options,saveAction || asksQuestion ? null : receiver)
      : fetch(actionPath,options));
-    refused=!priorityWithWords && !response.ok && (response.status<500 || (!carriesActionWords && !asksQuestion && !parkingReceipt && action!=='remove'));
-    if(!priorityWithWords && !parkingReceipt) saved=response.ok && !questionRead;
-    const result=await response.json();
-    if(questionRead && response.ok && result.words_saved!==true){
-     throw new Error('The save is unconfirmed.');
+    if(!questionRead){
+     refused=!priorityWithWords && !response.ok && (response.status<500 ||
+      (!carriesActionWords && !asksQuestion && !parkingReceipt && action!=='remove'));
+     if(!priorityWithWords && !parkingReceipt) saved=response.ok;
     }
-    if(questionRead) saved=response.ok;
+    const result=await response.json().catch(error=>{
+     if(questionRead) throw new Error(reviewUnreadableSave);
+     throw error;
+    });
+    if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
+    if(questionRead) refused=!response.ok && response.status<500 &&
+     result?.hold_state!==reviewHeldMissing && !result?.failure_attempt;
+    if(questionRead && response.ok && result?.words_saved!==true){
+     throw new Error(reviewUnreadableSave);
+    }
+    if(questionRead && response.ok){
+     saved=true;
+     linkedReviewDrafts.delete(key);
+    }
     if(saved && view.currentItemRequest(request) && (usesWords || questionRead) &&
        draftStamp===stampAtSubmit && words.value===attempt.words){
      words.value='';
@@ -5068,7 +5101,7 @@ function bindFeedbackForm(form,view=tableView){
     delete item.dataset.undoPending;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
-    if(carriesActionWords && !undone && !refused && (!parkingReceipt || saved))
+    if(carriesActionWords && !undone && !refused && (!questionRead || saved) && (!parkingReceipt || saved))
      void checkActionWords(item,submission,data,{unknown:true});
     focusDraft=undone;
     if(undone) refused=true;
@@ -5086,6 +5119,7 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
+    const unknownRead=questionRead && !refused && !undone;
     const wasHidden=item.hidden;
     let current;
     if(retried || (!refused && (parkingReceipt || action==='remove'))){
@@ -5131,12 +5165,38 @@ function bindFeedbackForm(form,view=tableView){
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
        ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
-      const message=undone ? error.message : prefix+error.message;
+      const message=unknownRead ? reviewSaveUnknown : undone ? error.message : prefix+error.message;
       view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:undone ? 'undone' : 'failure',message});
      }
      // The return animation uses the confirmed sort keys.
      if(!saved && refused && wasHidden && !item.hidden) view.applyAction();
     });
+    if(unknownRead){
+     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
+      request:data.get('request'),token:data.get('token'),feedback:data.get('words'),
+      failure_attempt:saveAttempt,reason:error.message});
+     const edit={draft:{feedback:data.get('words')}};
+     const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,
+      settle(result){
+       if(item.listRequest!==request) return;
+       const row=view.openItem?.dataset.key===key ? view.openItem : item;
+       const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
+       if(!reviewReceiptSavedWords(result)){
+        if(result.outcome==='missing' || result.outcome==='refused') draft.message=saveFailureMessage;
+        if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
+        return;
+       }
+       unconfirmed.delete(attempt);
+       if(drafts.get(key)?.stamp===stampAtSubmit){
+        drafts.set(key,{...drafts.get(key),words:''});
+        if(currentForm?.elements.words.value===attempt.words) currentForm.elements.words.value='';
+       }
+       view.showActionResult(row,submission,'Item '+row.dataset.number,{kind:'success',message:''});
+       refreshAfterListSave(true);
+      }};
+     linkedReviewDrafts.set(key,draft);
+     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
+    }
    }
    finally{
     if(hold.restore()) view.applyAction();
@@ -5598,7 +5658,13 @@ const listHost=window.frameElement?.matches('iframe[data-console-page="list"],if
  ? window.frameElement : null;
 let activeReview,activeListCard,refreshingReview=false;
 const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+function showListReadFailure(notice,draft){
+ if(!draft?.listRead) return;
+ showActionFailure(notice,draft.filedBug ? saveFailureMessage : draft.message);
+ showSaveBug(notice,draft.filedBug);
+}
 const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listRequestSignal,(key,draft,result)=>{
+ if(draft.listRead){draft.settle(result);return;}
  for(const frame of reviewDialog.querySelectorAll('iframe')) frame.reviewDraft?.settled(key,draft,result);
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
