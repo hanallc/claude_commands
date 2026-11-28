@@ -3451,6 +3451,16 @@ function listRequestSignal(){
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
 }
+function clearItemPriorityDisplay(item,keeper){
+ const target=keeper+'/L'+item.dataset.number;
+ for(const link of content.querySelectorAll('[data-top-band] .list-top-link')){
+  if(new URLSearchParams(link.hash.slice(1)).get('item')!==target) continue;
+  const focused=link===document.activeElement && listOwnsFocus();
+  link.closest('[data-top-band]').remove();
+  if(focused) content.querySelector('#list-search').focus({preventScroll:true});
+ }
+ item.querySelector('.list-top-mark')?.remove();
+}
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
  if(saving) return;
@@ -4646,6 +4656,9 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
+     const removedItem=action==='remove' && (schedule?.scope!=='this' || confirmed.state==='Closed');
+     if(saved && item.listRequest===request && (clearsPriority || removedItem))
+      clearItemPriorityDisplay(item,data.get('keeper'));
      if(!clearsAwaitingSnapshot.has(key)){
       const controls=stale ? form : recordDetails(item);
       setCardSubmitting(form,false,controls);
