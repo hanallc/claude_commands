@@ -294,7 +294,8 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
         self.write_executable(self.runner, support.SSH_RUNNER.replace(
             '    elif mode == "runtime-version-mismatch":',
             '    elif mode == "nextest-setup-failed":\n'
-            + '        wire, status = offload.MAC_NEXTTEST_SETUP_FAILURE + "\\nmac_cleanup=0\\n", 101\n'
+            + '        wire = verdict_lines(offload.MAC_NEXTTEST_SETUP_FAILURE) + "mac_cleanup=0\\n"\n'
+            + '        status = 101\n'
             + '    elif mode == "runtime-version-mismatch":'))
         result = self.verify("test", "sample", "--target", "mac",
                              extra={"TEST_SSH_MODES": '{"mac":"nextest-setup-failed"}'})
