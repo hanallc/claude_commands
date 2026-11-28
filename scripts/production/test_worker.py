@@ -254,6 +254,19 @@ class DispatchAgent:
         self.fixture.world.locations[pane]["agent_status"] = "done"
         self.after_complete(pane)
 
+    def question_record(self, pane: str, call: str) -> None:
+        self.append_codex_record(pane, {"type": "response_item", "payload": {
+            "type": "function_call", "call_id": call, "name": "request_user_input",
+            "arguments": json.dumps({"questions": [{"id": "format", "header": "Format", "question": "Which format?"}]}),
+        }})
+
+    def append_codex_record(self, pane: str, record: dict[str, object]) -> None:
+        row = self.row(pane)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        with worker_admission.transcript_source(row, backend).open("a", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps(record) + "\n")
+
     def pane_commands(self, case: unittest.TestCase) -> None:
         run = self.fixture.world.run
         composer = self.fixture.world.composer
@@ -283,6 +296,11 @@ class DispatchAgent:
             return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane)
 
         def command(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:2] == ("agent", "prompt"):
+                pane = arguments[2]
+                if self.fixture.world.locations.get(pane, {}).get("agent_status") == "blocked":
+                    self.fixture.world.commands.append(arguments)
+                    raise herdr.AgentBlocked(f"agent {pane} is blocked and requires interactive input", "agent_blocked")
             result = run(*arguments, deadline=deadline)
             if arguments[:2] == ("pane", "read"):
                 question = self.questions.get(arguments[2], result)
@@ -2140,7 +2158,7 @@ class WorkerCommandTests(unittest.TestCase):
                 worker_name=name, worker_id=opened.row.id, launcher_command=["assign.sh", name], prompt=self.prompt, kind="impl", lens="")
             _ = self.fixture.world.stop(opened.row, self.fixture.world)
         states = worker_panes.observe(self.fixture.parent.id, staff.snapshot())
-        first, second = states
+        _, second = states
         request = self.fixture.world.socket_request
         failed = False
         def fail_one_layout(method: str, **params: object) -> dict[str, object]:
@@ -2152,8 +2170,9 @@ class WorkerCommandTests(unittest.TestCase):
         with patch.object(self.fixture.world, "socket_request", side_effect=fail_one_layout), patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK):
             with redirect_stderr(io.StringIO()) as errors:
                 code = worker.restore(self.fixture.parent.id)
-        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-        self.assertEqual(errors.getvalue().splitlines(), [f"anomaly: {first.row.name}: restore layout unavailable"])
+        self.assertEqual(code, worker.ExitCode.OK)
+        self.assertEqual(errors.getvalue().splitlines(),
+                         [f"herdr {self.fixture.parent.id}: skipped worker layout. restore layout unavailable"])
         resumed = {state.row.id for state in worker_panes.observe(self.fixture.parent.id, staff.snapshot())
                    if isinstance(state, worker_panes.OpenWorker)}
         self.assertIn(second.row.id, resumed)
@@ -4230,6 +4249,7 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(reported=reported):
                 if index == 2:
                     self.agent.append(opened.pane, "assistant", "Which output format must I use?")
+                self.agent.question_record(opened.pane, f"question-{index}")
                 self.agent.questions[opened.pane] = "Which output format must I use?"
                 self.fixture.world.locations[opened.pane]["agent_status"] = "blocked"
                 if not reported:
@@ -4346,8 +4366,10 @@ class WorkerCommandTests(unittest.TestCase):
             with patch.object(self.fixture.world, "run", side_effect=accept_followup):
                 with self.subTest(sequence="holder fallback, answer, repeated answer before DONE"):
                     before = len(self.agent.submitted)
-                    with patch.object(self.fixture.world, "prompt", side_effect=herdr.HerdrCommandNotStarted("not started")):
-                        self.assertEqual(self.command("answer", row.name, "--text", text)[0], worker.ExitCode.UNCERTAIN)
+                    with patch.object(self.fixture.world, "_prompt", side_effect=herdr.HerdrCommandNotStarted("not started")):
+                        code, output, error = self.command("answer", row.name, "--text", text)
+                    self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+                    self.assertIn("answer did not submit: not started", error)
                     self.assertEqual(self.command("answer", row.name, "--text", text), (0, "done\n", ""))
                     for state, code in (("working", worker.ExitCode.BUSY), ("unknown", worker.ExitCode.UNCERTAIN),
                                         ("idle", worker.ExitCode.BUSY)):
@@ -4699,6 +4721,191 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.answers, [])
         self.assertEqual(len(self.agent.submitted), 1)
 
+    def answerable_worker(self, *, status: str = "idle") -> worker_panes.OpenWorker:
+        opened = self.opened()
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        self.agent.append(opened.pane, "assistant", "Which format must I use?")
+        self.agent.questions[opened.pane] = "Which format must I use?"
+        self.fixture.world.locations[opened.pane]["agent_status"] = status
+        return opened
+
+    def assert_blocked_answer_uses_prompt(self, pane: str) -> None:
+        world = self.fixture.world
+        before = len(world.commands)
+        code, output, error = self.command("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+        self.assertIn("answer did not submit", error)
+        self.assertIn("is blocked and requires interactive input", error)
+        commands = world.commands[before:]
+        self.assertEqual([command[:3] for command in commands if command[:2] == ("agent", "prompt")],
+                         [("agent", "prompt", pane)])
+        self.assertFalse(any(command[:2] in (("pane", "send-keys"), ("pane", "send-text")) for command in commands))
+        self.assertEqual(list(self.run_dir.glob(".*.pending-answer.json")), [])
+        self.assertEqual(self.agent.answers, [])
+
+    def test_answer_retries_a_blocked_codex_plain_text_question_when_idle(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.assert_blocked_answer_uses_prompt(opened.pane)
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        (pane, text), = self.agent.answers
+        self.assertEqual(pane, opened.pane)
+        self.assertIn("Use JSON.", text)
+        self.assertIn("DONE ", text)
+
+    def test_answer_uses_a_prompt_after_turn_aborted(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "turn_aborted"}})
+        self.assert_blocked_answer_uses_prompt(opened.pane)
+
+    def test_answer_uses_a_prompt_after_task_complete(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        self.assert_blocked_answer_uses_prompt(opened.pane)
+
+    def test_answer_uses_a_prompt_after_task_started(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "old-format")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_started"}})
+        self.agent.append(opened.pane, "assistant", "Which format must I use?")
+        self.assert_blocked_answer_uses_prompt(opened.pane)
+
+    def test_answer_uses_the_box_for_a_new_call_after_task_started(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "old-format")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_started"}})
+        self.agent.question_record(opened.pane, "new-format")
+        world = self.fixture.world
+        before = len(world.commands)
+        self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        commands = world.commands[before:]
+        self.assertFalse(any(command[:2] == ("agent", "prompt") for command in commands))
+        self.assertEqual([command for command in commands
+                          if command[:2] in (("pane", "send-keys"), ("pane", "send-text"))],
+                         [("pane", "send-keys", opened.pane, "shift+left"),
+                          ("pane", "send-text", opened.pane, "Use JSON."),
+                          ("pane", "send-keys", opened.pane, "enter"),
+                          ("pane", "send-keys", opened.pane, "enter")])
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        self.assertEqual(worker_lifecycle.read_json_object(pending)["question_call"], "new-format")
+
+    def test_answer_allows_retry_after_target_refusal_before_input(self) -> None:
+        opened = self.answerable_worker()
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.agent.answer_inputs[opened.pane] = "Unsent answer"
+        code, output, error = self.command(*answer)
+        self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+        self.assertIn("answer did not submit", error)
+        self.assertIn("would overwrite unsaved input", error)
+        self.assertEqual(list(self.run_dir.glob(".*.pending-answer.json")), [])
+        self.assertEqual(self.agent.answers, [])
+        del self.agent.answer_inputs[opened.pane]
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        self.assertEqual([pane for pane, _ in self.agent.answers], [opened.pane])
+
+    def test_answer_retries_after_prompt_preparation_fails(self) -> None:
+        opened = self.answerable_worker()
+        answer = ("answer", "impl", "--text", "Use JSON.")
+
+        def fail_preparation(_pane: str, _text: str) -> str:
+            self.assertEqual(len(list(self.run_dir.glob(".*.pending-answer.json"))), 1)
+            raise OSError("cannot record the prompt")
+
+        world = self.fixture.world
+        with (patch.object(herdr, "_prepare_prompt", side_effect=fail_preparation),
+              patch.object(world, "_prompt") as transport):
+            code, output, error = self.command(*answer)
+        self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+        self.assertIn("answer did not submit: cannot record the prompt", error)
+        self.assertEqual(list(self.run_dir.glob(".*.pending-answer.json")), [])
+        transport.assert_not_called()
+        self.assertEqual(self.agent.answers, [])
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        self.assertEqual([pane for pane, _ in self.agent.answers], [opened.pane])
+
+    def test_answer_retries_a_prompt_that_herdr_refused_before_input(self) -> None:
+        opened = self.answerable_worker()
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        for refusal in ("agent_not_found", "agent_not_ready"):
+            with self.subTest(refusal=refusal):
+                failure = herdr_types.HerdrFailure(f"herdr agent prompt: {refusal}", refusal)
+                with patch.object(self.fixture.world, "_prompt", side_effect=failure) as transport:
+                    code, output, error = self.command(*answer)
+                transport.assert_called_once()
+                self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+                self.assertIn(f"answer did not submit: herdr agent prompt: {refusal}", error)
+                self.assertEqual(list(self.run_dir.glob(".*.pending-answer.json")), [])
+                self.assertEqual(self.agent.answers, [])
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        self.assertEqual([pane for pane, _ in self.agent.answers], [opened.pane])
+
+    def test_answer_refuses_a_second_answer_when_delivery_is_unknown(self) -> None:
+        _ = self.answerable_worker()
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        timeout = subprocess.TimeoutExpired("herdr agent prompt", 1)
+        with patch.object(self.fixture.world, "_prompt", side_effect=timeout) as transport:
+            code, output, error = self.command(*answer)
+            self.assertEqual((code, output), (worker.ExitCode.UNCERTAIN, ""))
+            self.assertIn("answer delivery unknown", error)
+            (pending,) = self.run_dir.glob(".*.pending-answer.json")
+            saved = pending.read_bytes()
+            code, output, error = self.command(*answer)
+            self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+            self.assertIn("an answer is pending for this input request", error)
+            self.assertEqual(pending.read_bytes(), saved)
+        transport.assert_called_once()
+        self.assertEqual(self.agent.answers, [])
+
+    def test_answer_keeps_a_pending_answer_after_task_started(self) -> None:
+        opened = self.answerable_worker()
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = pending.read_bytes()
+
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_started"}})
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = "idle"
+        with (patch.object(world, "prompt", wraps=world.prompt) as prompt,
+              patch.object(world, "answer_question", wraps=world.answer_question) as box):
+            code, output, error = self.command(*answer)
+        self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+        self.assertIn("an answer is pending for this input request", error)
+        self.assertEqual(pending.read_bytes(), saved)
+        prompt.assert_not_called()
+        box.assert_not_called()
+
+    def test_answer_uses_a_normal_prompt_for_an_idle_open_call(self) -> None:
+        opened = self.answerable_worker()
+        self.agent.question_record(opened.pane, "format")
+        with patch.object(self.fixture.world, "answer_question", wraps=self.fixture.world.answer_question) as box:
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        box.assert_not_called()
+        (pane, text), = self.agent.answers
+        self.assertEqual(pane, opened.pane)
+        self.assertIn("DONE ", text)
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        self.assertEqual(worker_lifecycle.read_json_object(pending)["question_call"], "")
+
+    def test_answer_sends_no_input_with_a_torn_transcript_tail(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        backend = staff.backend(opened.row)
+        assert isinstance(backend, staff.CodexBackend)
+        with worker_admission.transcript_source(opened.row, backend).open("a", encoding="utf-8") as stream:
+            _ = stream.write('{"type": "response_item", "payload":')
+        world = self.fixture.world
+        with (patch.object(world, "answer_question", wraps=world.answer_question) as box,
+              patch.object(world, "prompt", wraps=world.prompt) as prompt):
+            code, output, _ = self.command("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual((code, output), (worker.ExitCode.UNCERTAIN, ""))
+        box.assert_not_called()
+        prompt.assert_not_called()
+        self.assertEqual(list(self.run_dir.glob(".*.pending-answer.json")), [])
+
     def test_answer_uses_prompt_for_an_idle_worker(self) -> None:
         opened = self.opened()
         with self.subTest(answer="resubmit after compaction"):
@@ -4750,6 +4957,8 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.questions[opened.pane] = "Which format?"
         self.fixture.world.locations[opened.pane]["agent_status"] = "blocked"
         with patch.object(self.fixture.world, "answer_question", wraps=self.fixture.world.answer_question) as answer:
+            self.assert_blocked_answer_uses_prompt(opened.pane)
+            self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
             self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
         answer.assert_not_called()
         self.assertEqual(len(self.agent.answers), 1)
@@ -5665,6 +5874,68 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), state_before)
             self.assertEqual(len(self.agent.submitted), 1)
             input_command.assert_not_called()
+
+    def test_assignment_uses_the_newest_pass_for_a_running_status_file(self) -> None:
+        row = self.opened().row
+        availability = worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, self.run_dir)
+
+        def check(requested: str = "") -> worker_panes.CloseAllowed | worker_panes.DispatchHoldsWorker:
+            with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                return replace(availability, status_file=requested).check(row, hold,
+                    retry=worker.AssignmentCheckStage.DELIVERY)
+
+        status = self.run_dir / "impl_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        state = worker_panes.run_state(self.run_dir)
+        passed: dict[str, object] = {
+            "instance_id": "canceled-pass", "worker_id": row.id, "started_at": 10, "status": "canceled",
+        }
+        for path_field in ({"assign_status_file": str(status)},
+                           {"delivery": {"actions": {"status_file": str(status)}}}):
+            with self.subTest(path_field=path_field):
+                canceled = {**passed, **path_field}
+                state["pass"] = {"impl": canceled}
+                atomic_file.write_text_atomic(state_path, json.dumps(state))
+                for requested in ("", str(status)):
+                    self.assertIsInstance(check(requested), worker_panes.CloseAllowed)
+
+                state["pass"] = {"impl": {**canceled, "instance_id": "active-pass", "status": "active"}}
+                atomic_file.write_text_atomic(state_path, json.dumps(state))
+                self.assertIsInstance(check(str(status)), worker_panes.DispatchHoldsWorker)
+
+                state["pass"] = {"newer": {**canceled, "instance_id": "newer-pass",
+                                          "started_at": 20, "status": "completed"}, "impl": canceled}
+                atomic_file.write_text_atomic(state_path, json.dumps(state))
+                self.assertEqual(check(str(status)), worker_panes.DispatchHoldsWorker("the assignment status is running"))
+
+        state["pass"] = {}
+        atomic_file.write_text_atomic(state_path, json.dumps(state))
+        self.assertEqual(check(str(status)), worker_panes.DispatchHoldsWorker("the assignment status is running"))
+
+    def test_cancel_assignment_with_only_a_pass_status_file(self) -> None:
+        row = self.opened().row
+        status = self.run_dir / "impl_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="8", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt,
+                kind="assign", lens="")
+        passed = progress_history.pass_for_finalization(self.run_dir, instance)
+        self.assertEqual(passed["assign_status_file"], str(status))
+        self.assertNotIn("delivery", passed)
+
+        self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        self.assertEqual(status.read_text(), "error\n")
+
+        atomic_file.write_text_atomic(status, "running\n")
+        availability = worker.CheckAssignmentAvailability.for_worker(staff.snapshot(), row, self.run_dir)
+        check = replace(availability, status_file=str(status))
+        with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertIsInstance(check.check(row, hold, retry=worker.AssignmentCheckStage.DELIVERY),
+                                  worker_panes.CloseAllowed)
 
     def test_assignment_recovers_saved_reply_before_checking_running_status(self) -> None:
         self.check_assignment_recovers_done(saved_reply=True)

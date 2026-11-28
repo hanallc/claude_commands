@@ -37,7 +37,7 @@ Add `--dry-run` to print their names without stopping them.
 `agents` runs `scripts/agents/shutdown.py`.
 All lifecycle scripts use `scripts/agents/`.
 
-`agents clone NAME --as NEW` forks a live conversation on the source machine.
+`agents clone NAME NEW_NAME` forks a live conversation on the source machine.
 Use a staff name, saved launch name, staff ID, or native session ID.
 The command refuses a saved launch name that matches multiple sessions on this machine.
 The command requires one proved pane and opens the clone after its source tab on the same Herdr server.
@@ -1083,7 +1083,8 @@ A bare call from a Claude director stays attached.
 `assign.sh` does not detach the commands that its worker starts later.
 
 Survival of a gate run in a Claude background shell is unproved.
-`copies.py run` starts the gate attached, and `merge_gate.py` stops its module groups on TERM or HUP.
+`copies.py run` starts the gate in attached mode.
+`gate.py` stops its module groups on TERM or HUP.
 Before another run, check for a complete saved gate result.
 Put a gate that must survive a restart in a detached run.
 
