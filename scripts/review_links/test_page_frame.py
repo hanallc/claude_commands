@@ -299,16 +299,16 @@ class PageStatusTests(unittest.TestCase):
  await until(()=>!button.disabled);
  check(localStorage.getItem(key(first)) && !second,'A retry that cannot start leaves the original draft.');
  allowRetry=true;
- const setItem=Storage.prototype.setItem;
+ const setItem=owner.Storage.prototype.setItem;
  try{
-  Storage.prototype.setItem=function(name,data){
+  owner.Storage.prototype.setItem=function(name,data){
    if(JSON.parse(data).retryOf) throw new DOMException('Unavailable.', 'QuotaExceededError');
    setItem.call(this,name,data);
   };
   button.click();
   await until(()=>!button.disabled);
   check(!second && localStorage.getItem(key(first)),'Retry waits until it can store the new attempt.');
- }finally{Storage.prototype.setItem=setItem;}
+ }finally{owner.Storage.prototype.setItem=setItem;}
  button.click();
  check(await until(()=>second && !button.disabled),'Retry sends a new attempt.');
  check(localStorage.getItem(key(first)) && localStorage.getItem(key(second)),
@@ -354,7 +354,8 @@ class PageStatusTests(unittest.TestCase):
   queue.add(newer,makeReport(newer,'The newer words.'),refusal);
   queue.discard(pending.get(end==='original' ? original : retry));
   check(cleared.includes(original) && cleared.includes(retry),'Discard clears drafts at both ends of the retry.');
-  check(JSON.parse(localStorage.getItem(prefix+retry))?.discarded,'Discard records the unresolved retry.');
+  check(localStorage.getItem('review-save-discard:'+scope+':'+original)==='1',
+   'Discard stores the marker separately from the unresolved retry.');
   const afterReload=new Map(),visible=[];
   const restored=createPageSaveReports(afterReload,()=>AbortSignal.timeout(500),()=>{},
    {...options,restore:report=>visible.push(report.attempt)});
@@ -372,6 +373,120 @@ class PageStatusTests(unittest.TestCase):
  }
 ''')
 
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check Discard across queues.')
+    def test_two_save_queues_share_discard_after_a_retry_and_late_reply(self) -> None:
+        self.assert_save_report_probe(r'''
+ const original='a'.repeat(32),retry='b'.repeat(32),newer='c'.repeat(32);
+ const scope='two-queues',prefix='review-save-report:'+scope+':';
+ const receipt={outcome:'refused',reason:'The item was locked.',retry:'save'};
+ const frame=document.createElement('iframe'),discarded=[];
+ frame.hidden=true;
+ document.body.append(frame);
+ const make=(attempt,retryOf)=>({...pageSaveReport(new URLSearchParams({
+  page:'studio',action:'read',item:request.item,token:'proof',failure_attempt:attempt,
+  words_kind:'words',words:request.words.text
+ })),retryOf});
+ const makeQueue=(pending,visible,clock=window)=>createPageSaveReports(pending,()=>AbortSignal.timeout(500),
+  report=>visible.push(report.attempt),{scope,clock,restore:report=>visible.push(report.attempt),
+   discardDraft:report=>{if(clock===frame.contentWindow) discarded.push(report.attempt);},
+   send:async()=>Response.json({outcome:'unknown'})});
+ const first=new Map(),second=new Map(),visible=[];
+ const studio=makeQueue(first,[]),source=make(original);
+ studio.stage(source,true);
+ const review=makeQueue(second,visible,frame.contentWindow);
+ await review.flush();
+ review.stage(make(retry,original),true);
+ review.stage(make(newer),true);
+ const store=Storage.prototype.setItem;
+ try{
+  Storage.prototype.setItem=()=>{throw new DOMException('Storage unavailable.', 'QuotaExceededError');};
+  check(studio.discard(source)===false,'Discard reports a storage failure.');
+  check(!source.discarded,'A failed Discard keeps the draft.');
+ }finally{Storage.prototype.setItem=store;}
+ studio.discard(source);
+ visible.length=0;
+ review.confirm(retry,receipt);
+ review.add(original,make(original),receipt);
+ check(await until(()=>discarded.includes(original) && discarded.includes(retry)),
+  'Discard notifies the other window about both attempts.');
+ check(!visible.includes(original) && !visible.includes(retry),'A late reply in the other queue cannot restore words.');
+ const restored=[],queue=makeQueue(new Map(),restored);
+ await queue.flush();
+ check(restored.join(',')===newer,'Reload retains only the separate edit with identical words.');
+ check(localStorage.getItem(prefix+retry),'The discarded retry still needs a Bug.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check independent Bug reports.')
+    def test_confirmed_retry_keeps_the_original_bug_report_until_it_finishes(self) -> None:
+        self.assert_save_report_probe(r'''
+ const first='a'.repeat(32),next='b'.repeat(32),checked=[];
+ const prefix='review-save-report:unfinished-bug:',pending=new Map();
+ const refused={outcome:'refused',reason:'The item was locked.',retry:'save'};
+ let published=false;
+ const queue=createPageSaveReports(pending,()=>AbortSignal.timeout(500),()=>{},{
+  scope:'unfinished-bug',send:async(_url,{body})=>{
+   checked.push(body.get('failure_attempt'));
+   return Response.json(published ? {...refused,bug:{label:'Bug 50',href:'/console/studio.html#L50'}} : refused);
+  }});
+ const make=(attempt,retryOf)=>({...pageSaveReport(new URLSearchParams({
+  page:'studio',action:'read',item:request.item,token:'proof',failure_attempt:attempt,
+  words_kind:'words',words:request.words.text
+ })),retryOf});
+ queue.add(first,make(first),refused);
+ await queue.flush();
+ queue.stage(make(next,first),true);
+ queue.confirm(next,{outcome:'saved',words_saved:true});
+ check(localStorage.getItem(prefix+first),'A confirmed retry keeps an unfinished predecessor report.');
+ checked.length=0;
+ published=true;
+ await queue.flush();
+ check(checked.join(',')===first && !localStorage.getItem(prefix+first),
+  'The predecessor checks its own Bug and removes its report after publication.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check simultaneous retries.')
+    def test_two_save_queues_admit_one_successor(self) -> None:
+        self.assert_save_report_probe(r'''
+ const original='a'.repeat(32),first='b'.repeat(32),second='c'.repeat(32);
+ const scope='retry-race',prefix='review-save-report:'+scope+':',checks=[];
+ const refusal={outcome:'refused',reason:'The item was locked.',retry:'save',
+  bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ let release,entered=0,sends=0,successor;
+ const both=new Promise(resolve=>release=resolve);
+ const send=async(_url,{body})=>{
+  const attempt=body.get('failure_attempt');
+  checks.push(attempt);
+  return Response.json(attempt===original ? refusal : {outcome:'pending'});
+ };
+ const makeQueue=()=>createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{scope,send});
+ const make=(attempt,retryOf)=>({...pageSaveReport(new URLSearchParams({
+  page:'studio',action:'read',item:request.item,token:'proof',failure_attempt:attempt,
+  words_kind:'words',words:request.words.text
+ })),retryOf});
+ const one=makeQueue();
+ one.add(original,make(original),refusal);
+ const two=makeQueue();
+ const adapter=(queue,attempt)=>({save:async(_request,valid)=>{
+  if(++entered===2) release();
+  await Promise.race([both,new Promise((_,reject)=>setTimeout(()=>reject(new Error('The second check did not start.')),1500))]);
+  const next=make(attempt,original);
+  if(!await queue.beginRetry(next,valid)) return false;
+  check(JSON.parse(localStorage.getItem(prefix+attempt)).draftId===original,
+   'The successor is durable before the POST starts.');
+  sends++;
+  successor=attempt;
+  queue.add(attempt,next);
+  return true;
+ }});
+ await Promise.all([one.retry(original,()=>true,adapter(one,first)),two.retry(original,()=>true,adapter(two,second))]);
+ check(sends===1 && Number(Boolean(localStorage.getItem(prefix+first)))+
+  Number(Boolean(localStorage.getItem(prefix+second)))===1,'Two queues admit one successor.');
+ checks.length=0;
+ await two.retry(original,()=>true,{save:()=>{sends++;}});
+ check(sends===1 && checks.includes(successor) && !checks.includes(original),
+  'A second Retry checks the active successor.');
+''')
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restored queue ownership.')
     def test_register_restore_keeps_the_report_queue_and_display_adapter(self) -> None:
         self.assert_save_report_probe(r'''
@@ -380,7 +495,7 @@ class PageStatusTests(unittest.TestCase):
  const body=new URLSearchParams({row:request.item,token:'proof',feedback:request.words.text,
   failure_attempt:attempt,reason});
  localStorage.setItem('review-save-report:legacy-review:'+attempt,
-  JSON.stringify({body:body.toString(),action:'read',result:saved,reviewDraft:{}}));
+  JSON.stringify({body:body.toString(),action:'read',result:saved,reviewDraft:{retry:{}}}));
  let checks=0;
  window.fetch=async(url,options)=>{
   if(url!==reviewSaveFailurePath) return realFetch(url,options);

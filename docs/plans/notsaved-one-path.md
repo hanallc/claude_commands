@@ -65,26 +65,38 @@ Call `savePageAction(request, view)`, which returns `Promise<SaveOutcome>` for t
 Set `X-Review-Save-Attempt` on the native POST. Keep the same ID through transport retries and hold replay.
 Send the report on refusal, delivery failure, or an uncertain reply. Treat `SendUndone` as `undone`.
 An HTTP error alone cannot prove that the save failed.
-Keep one record per attempt in localStorage. Store the action, receipt-check body, and last confirmed outcome, reason, and Bug.
-Track report completion separately from draft retention. Check incomplete reports on reload and reconnect, with a delay of at most 30 seconds.
-Stop automatic checks when the result needs no Bug or identifies a published, closed, or removed Bug.
-Restore the action and its Retry after reload. Include actions without words. Keep any retained words available to copy.
-Register a restored Retry with `savePageAction.registerRestore(page, action, retry)`.
+Store the receipt-check body and the last confirmed outcome, reason, and Bug in localStorage for each attempt.
+Give each submitted edit a `draftId`, including an action without words. Use the same ID for its retries.
+Give each separate submission and its edits a new ID, even when the words match.
+Review and Studio share a Review report queue in the top window. Each view supplies its own display and retry operations.
+
+Restore retained words and actions after reload. Keep the words available to copy.
+Every Retry checks the receipt before it can send. A failed or inconclusive check keeps the last confirmed result.
+Choose one operation from the current receipt and the adapter's supported operations.
+Use the normal save operation when the receipt permits a save. A missing optional-words request can use this operation.
+Use a delivery operation when a receipt confirms a delivery failure and supplies a retry path.
+Register generic page adapters with `savePageAction.registerRestore(page, action, retry)`.
 The handler receives `retry({page, action, item, attempt, words, body}, kind, retrySave)` after a receipt check.
-Use a valid form and the retained words. Return `false` to keep the restored line if Retry cannot start.
-Keep the owning queue and display handler when the restored line changes.
-Studio loads the linked Review card before it retries the action. A missing or changed card keeps the draft.
-Accept confirmed native results before the next receipt check. Use the same acceptance for native replies and receipt checks.
-Keep the last confirmed result during a failed or inconclusive receipt check.
-Keep Retry available in that state. Run the native retry only when the current check permits it.
-Use this check for the live Review draft list, the Review words Retry, and restored Review drafts.
-Open an unsent draft in its card. Send again after Undo as a new attempt.
-Keep the earlier draft while the new attempt is unknown. Check the new attempt before another native send.
-Store the new attempt and its confirmed result before it takes the draft. A callback return does not confirm a save.
-Delete the draft only after a receipt confirms its words for that attempt and edit, or the user discards it.
-Discard clears the original draft and every retry that shares it. Keep the Discard mark when a late reply arrives.
-Continue receipt checks and Bug reporting for discarded drafts.
-Keep words after Undo and after a save with `words_saved=false`. Keep newer edits independent of earlier attempts.
+Return `false` if preparation fails. Keep the draft and show why Retry could not start.
+For a Review save retry from Studio, load the current card and check its action and recipients.
+A Review delivery retry uses the saved request and requires no form.
+Send response feedback through `/console/review-delivery-retry`.
+Send optional action words through the original Review route with `feedback_retry=1`.
+Keep the original signed request fields for optional action words, including the revision and applicable Later value.
+
+Serialize retry admission across windows. Store the successor before the new POST.
+Keep the earlier draft while the successor is unknown. Check the successor before another native send.
+Use a confirmed result to transfer the draft to the successor. Keep an earlier attempt's unfinished Bug report.
+Apply the same result checks to native replies and receipt replies.
+Stop automatic checks for each attempt when its own result needs no Bug or identifies a published, closed, or removed Bug.
+Check unfinished reports on reload and reconnect. Use a delay of at most 30 seconds between checks.
+Keep the draft after Undo or a save that leaves its words unsent. Open an unsent draft in its card.
+Send again after Undo as a new attempt.
+End draft retention when a receipt confirms the draft's words or the user discards it.
+Store a Discard marker by draft ID outside the attempt records. Report a failed marker write and keep the draft.
+Read the marker before restoring words, writing a result, or admitting Retry.
+Tell the attached views about Discard. Keep the marker after report cleanup.
+Continue receipt checks and Bug reporting for discarded drafts. Keep newer edits independent.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
 Review keeps its card status line and the separate `Not saved.` line in its open draft list.
