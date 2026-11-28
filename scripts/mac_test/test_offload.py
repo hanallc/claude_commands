@@ -2147,6 +2147,29 @@ with patch.object(os, "rename", side_effect=pause_before_move), patch.object(rem
         self.assertFalse(fixed.exists())
         self.assertEqual(self.events_for("rsync"), [])
 
+    def test_fixed_mac_offload_uses_the_fixed_checkout_when_a_busy_mirror_has_no_output(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+
+        with build_folders.mac_mirror_hold(
+            legacy.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=legacy.parent.parent,
+        ) as lease:
+            self.assertIsInstance(lease, int)
+            for target_state in ("absent", "empty"):
+                with self.subTest(target=target_state):
+                    if target_state == "empty":
+                        legacy.mkdir()
+                    self.clear_events()
+
+                    result = self.command(call_id=f"busy-{target_state}")
+
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assert_wire("passed", "")
+                    self.assertTrue(fixed.parent.is_dir())
+                    self.assertTrue(self.events_for("rsync"))
+                    self.assertEqual(legacy.exists(), target_state == "empty")
+                    if target_state == "empty":
+                        self.assertEqual(list(legacy.iterdir()), [])
+
     def test_fixed_mac_offload_does_not_move_a_replacement_mirror_target(self) -> None:
         legacy, fixed = self.legacy_target_paths()
         legacy.mkdir()
@@ -2191,8 +2214,46 @@ with patch.object(os, "rename", side_effect=replace_mirror_before_move), patch.o
         self.assertFalse(fixed.exists())
         self.assertEqual(self.events_for("rsync"), [])
 
+    def test_fixed_mac_offload_returns_a_replacement_target_to_the_mirror(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+        legacy.mkdir()
+        _ = (legacy / "warm").write_bytes(b"Cargo output")
+        saved = legacy.with_name("original-target")
+        inode = legacy.stat().st_ino
+        stub = FIXED_FOLDER_HOLDER.replace(
+            "with patch.object(remote, ",
+            f"""
+rename = os.rename
+target = Path({str(legacy)!r})
+mirror = target.parent.stat()
+
+def replace_target_before_move(source, destination, **options):
+    if source == "target" and os.path.samestat(os.fstat(options["src_dir_fd"]), mirror):
+        rename(target, {str(saved)!r})
+        target.mkdir()
+        (target / "replacement").write_bytes(b"Different output")
+    return rename(source, destination, **options)
+
+with patch.object(os, "rename", side_effect=replace_target_before_move), patch.object(remote, """,
+        )
+        self.write_executable(self.stub_directory / "fixed-folder-holder", stub)
+
+        self.assert_declined(self.command(), "disk")
+        self.assertEqual((legacy / "replacement").read_bytes(), b"Different output")
+        self.assertEqual(saved.stat().st_ino, inode)
+        self.assertEqual((saved / "warm").read_bytes(), b"Cargo output")
+        self.assertFalse(fixed.exists())
+        self.assertEqual(self.events_for("rsync"), [])
+
     def test_fixed_mac_offload_refuses_a_device_mismatch_before_rename(self) -> None:
         legacy, fixed = self.legacy_target_paths()
+        self.assert_fixed_mac_offload_refuses_a_device_mismatch(legacy, fixed, legacy.parent)
+
+    def test_fixed_mac_offload_refuses_a_target_on_another_device_than_its_mirror(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+        self.assert_fixed_mac_offload_refuses_a_device_mismatch(legacy, fixed, legacy)
+
+    def assert_fixed_mac_offload_refuses_a_device_mismatch(self, legacy: Path, fixed: Path, mount: Path) -> None:
         legacy.mkdir()
         _ = (legacy / "warm").write_bytes(b"Cargo output")
         stub = FIXED_FOLDER_HOLDER.replace(
@@ -2201,11 +2262,11 @@ with patch.object(os, "rename", side_effect=replace_mirror_before_move), patch.o
 import stat
 original_fstat = os.fstat
 rename = os.rename
-mirror = Path({str(legacy.parent)!r}).stat()
+mounted = Path({str(mount)!r}).stat()
 
 def stat_on_other_device(descriptor):
     info = original_fstat(descriptor)
-    if not os.path.samestat(info, mirror):
+    if not os.path.samestat(info, mounted):
         return info
     fields = list(info)
     fields[stat.ST_DEV] = info.st_dev + 1
