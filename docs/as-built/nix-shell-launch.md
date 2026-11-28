@@ -83,7 +83,7 @@ Launchers use `resolve_program` to find the absolute path before calling `exec`.
 
 | Path | Integration |
 | --- | --- |
-| `herdr/herdr.py` | `launch_agent` checks `ensure(cwd, base_env)` before `open_tab`. It returns `AgentLaunched(pane, outcome)` or a typed `Refused`; refusal creates no pane and starts no agent. |
+| `herdr/herdr.py` | `launch_agent` calls `ensure(cwd, base_env)` before `open_tab`. If the shell check fails, Herdr reports the failure and starts with the base environment. |
 | `production/add_unit.py` | Unit launches use `launch_agent`. Account moves and watchdog recovery use the shared stop and resume path. |
 | `production/add_showrunner.py` | Child showrunners use `launch_agent`. |
 | `agents/restart.py` | Record-driven restarts prepare the saved cwd and account environment before `restore_server`, then use `launch_prepared_agent`. Refusal retains the record. |
@@ -106,9 +106,6 @@ marks are then applied. Herdr retains ownership of its pane shell and identity.
 Account moves also pass their explicit variable removals through the choke
 point; inherited values and direnv exports cannot put those variables back.
 The existing `start_agent` APIs retain their signatures and prompt proof.
-When the shell check succeeds and `IN_NIX_SHELL` has a value, Herdr creates a temporary proof for the resolved directory.
-Herdr passes its path to the pane in `NIX_ENV_PREPARED_DIRECTORY` and removes the proof when the start attempt ends.
-The server and its control commands receive no mark.
 
 Before tool setup or record access, `verify.sh` repairs a missing nix shell.
 When `IN_NIX_SHELL` is empty or unset, it sets `VERIFY_NIX_ENV_REEXEC` and re-execs
@@ -151,8 +148,8 @@ Helpers retain these values until the agent starts.
 The system puts `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
 `--bare` keeps the caller's account and passes the original arguments to the executable.
 It also keeps the caller's `CLAUDE_CODE_REMOTE_MEMORY_DIR`.
-It skips the shell check only if `IN_NIX_SHELL` has a value and it can consume the proof for the resolved current directory.
-The next start checks the shell again. The executable receives no mark.
+Each bare start checks the shell in its current directory.
+A bare start in a Herdr pane checks the shell again after Herdr's check.
 `resolve_program` skips launchers and returns the full path to the executable.
 An explicit override must resolve to an executable before the shell loads.
 

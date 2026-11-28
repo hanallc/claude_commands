@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures
-from scripts.lib import models_registry, nix_env
+from scripts.lib import models_registry
 from scripts.lib.probe_session import PROBE_ENV
 
 
@@ -373,21 +373,6 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(accounts.main(["exec", "--bare", "claude", *arguments]), 0)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *arguments]))
-
-    def test_bare_exec_checks_the_prepared_directory_and_shell_proof(self) -> None:
-        program = fixtures.installed_program(self.home, "codex")
-        for prepared, shell, expected_loads in ((self.folder, "impure", 0),
-                                               (self.folder.parent, "impure", 1), (self.folder, "", 1)):
-            with (self.subTest(prepared=prepared, shell=shell),
-                  nix_env.prepared_launch(prepared) as proof,
-                  patch.dict(os.environ, {**proof, "IN_NIX_SHELL": shell}),
-                  patch.object(self.loader, "ensure", return_value=fixtures.FakeNoEnvrc(dict(os.environ))) as ensure,
-                  patch.object(os, "execvpe") as launch):
-                self.assertEqual(accounts.main(["exec", "--bare", "codex"]), 0)
-                self.assertEqual(ensure.call_count, expected_loads)
-                launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                self.assertEqual((launched, argv), (program, [program]))
-                self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, environment)
 
     def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
         for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),

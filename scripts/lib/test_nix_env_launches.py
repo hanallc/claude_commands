@@ -95,16 +95,14 @@ class HerdrLaunchTests(NixFixture):
             result = herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", [], herdr.NoOpeningPrompt(), 100, agent="fixture")
         self.assertIsInstance(result, herdr.AgentLaunched)
         self.assertEqual(opened.call_args.args[3], str(self.work))
-        environment = dict(cast(dict[str, str], opened.call_args.args[4]))
-        self.assertFalse(Path(environment.pop(nix_env.PREPARED_DIRECTORY_ENV)).exists())
-        self.assertEqual(environment, {
+        self.assertEqual(opened.call_args.args[4], {
             "IN_NIX_SHELL": "pure", "NIX_LDFLAGS": "-Lfixture",
             "PYTHONPATH": str(ROOT / "scripts/lib/session_python_startup"),
         })
         started.assert_called_once()
         _ = self.continued(lambda: herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", [], herdr.NoOpeningPrompt(), 100, agent="fixture"))
 
-    def test_second_bare_start_in_the_same_pane_loads_the_changed_shell(self) -> None:
+    def test_bare_start_in_a_herdr_pane_checks_the_shell_again(self) -> None:
         envrc = self.envrc(self.work)
         self.script(self.bin / "codex", 'import os\nprint(os.environ["PROJECT_SETTING"])\n')
         program = [sys.executable, str(ROOT / "scripts/accounts/accounts.py"), "exec", "--bare", "codex"]
@@ -112,16 +110,11 @@ class HerdrLaunchTests(NixFixture):
         def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
             environment = cast(dict[str, str], opened.call_args.args[4])
             pane = {**environment, "DIRENV_DIFF": json.dumps({"PROJECT_SETTING": "updated"})}
-            first = subprocess.run(program, cwd=self.work, env=pane, capture_output=True, text=True,
-                                   timeout=TEST_HANG_GUARD_SECS, check=True)
-            self.assertEqual(first.stdout.strip(), "prepared")
-            self.assertEqual(self.direnv_calls(), [])
-
-            _ = envrc.write_text("use flake\nexport PROJECT_SETTING=updated\n")
-            second = subprocess.run(program, cwd=self.work, env=pane, capture_output=True, text=True,
-                                    timeout=TEST_HANG_GUARD_SECS, check=True)
-            self.assertEqual(second.stdout.strip(), "updated")
-            self.assertEqual(self.direnv_calls()[-1], {"args": ["export", "json"], "cwd": str(self.work)})
+            launched = subprocess.run(program, cwd=self.work, env=pane, capture_output=True, text=True,
+                                      timeout=TEST_HANG_GUARD_SECS, check=True)
+            self.assertEqual(launched.stdout.strip(), "updated")
+            exports = [entry for entry in self.direnv_calls() if entry["args"] == ["export", "json"]]
+            self.assertEqual(exports, [{"args": ["export", "json"], "cwd": str(self.work)}])
             return herdr.PromptSubmissionNotRequired()
 
         shell = {**self.env, "IN_NIX_SHELL": "impure", "PROJECT_SETTING": "prepared"}
@@ -204,9 +197,7 @@ class HerdrLaunchTests(NixFixture):
             _ = herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", [],
                                    herdr.NoOpeningPrompt(), 100, agent="fixture", unset_environment=frozenset({"REMOVE_ME"}))
         self.assertNotIn("REMOVE_ME", cast(dict[str, str], ensure.call_args.args[1]))
-        environment = dict(cast(dict[str, str], opened.call_args.args[4]))
-        self.assertFalse(Path(environment.pop(nix_env.PREPARED_DIRECTORY_ENV)).exists())
-        self.assertEqual(environment, {
+        self.assertEqual(opened.call_args.args[4], {
             "IN_NIX_SHELL": "pure",
             "PYTHONPATH": str(ROOT / "scripts/lib/session_python_startup"),
         })
@@ -228,22 +219,21 @@ class HerdrLaunchTests(NixFixture):
             accounts.NamedAccount("claude3", self.home / ".claude3")))
 
 
-    def test_failed_shell_check_does_not_pass_an_inherited_prepared_directory_to_the_pane(self) -> None:
-        handoff = {nix_env.PREPARED_DIRECTORY_ENV: str(self.work), "IN_NIX_SHELL": "impure"}
-        with (patch.dict("os.environ", handoff),
+    def test_failed_shell_check_keeps_the_inherited_shell_and_starts_the_agent(self) -> None:
+        with (patch.dict("os.environ", {"IN_NIX_SHELL": "impure"}),
               patch.object(nix_env, "ensure", return_value=nix_env.Refused("blocked")) as ensure,
               patch.object(herdr, "open_tab", return_value="pane") as opened,
-              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()),
-              redirect_stderr(io.StringIO())):
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started,
+              redirect_stderr(io.StringIO()) as errors):
             result = herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", ["--resume", "sid"],
                                         herdr.NoOpeningPrompt(), 100, agent="unit")
         self.assertIsInstance(result, herdr.AgentLaunched)
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0], self.work)
-        self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, cast(dict[str, str], ensure.call_args.args[1]))
         environment = cast(dict[str, str], opened.call_args.args[4])
         self.assertEqual(environment["IN_NIX_SHELL"], "impure")
-        self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, environment)
+        self.assertIn(f"herdr {self.work}: environment is unavailable:", errors.getvalue())
+        started.assert_called_once()
 
     def test_herdr_sessions_refusal_prints_one_line_and_opens_nothing(self) -> None:
         reason = "nix_env: fixture: missing shell"

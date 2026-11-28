@@ -18,6 +18,7 @@ from typing import cast, override
 import unittest
 from unittest.mock import patch
 
+from scripts.accounts.nix_env_fake import installed_program
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.direct import worker_state
@@ -156,9 +157,10 @@ class ClaudeTurnWaitTests(unittest.TestCase):
     def test_wait_uses_the_configured_poll_interval(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = (root / "direct.conf").write_text("claude_worker_poll_secs=0.25\n")
+        program = installed_program(root, "claude")
         turn = claude_worker.ClaudeTurn("fixture", root, root, root / "prompt",
             root / "summary", root / "log", "", "", "", "", False,
-            {"CONF_DIR": str(root), "CLAUDE_BIN": "fixture-claude"})
+            {"CONF_DIR": str(root), "CLAUDE_BIN": program})
         delivered = claude_worker.Delivered("fixture-native", claude_worker.TurnsNotCounted())
         with (patch.object(claude_worker, "_status", side_effect=["busy", "idle"]),
               patch.object(claude_worker, "_refresh_log"),

@@ -37,7 +37,7 @@ import subprocess
 import math
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
@@ -1285,23 +1285,20 @@ def json_items(value: object, context: str) -> list[object]:
 
 
 def child_environment(environment: dict[str, str]) -> dict[str, str]:
-    """Remove launch proofs, retired identity hints, and NO_COLOR from child processes."""
+    """Remove retired identity hints and NO_COLOR from child processes."""
     return {key: value for key, value in legacy_identity.without_legacy_identity(staff.child_environment(environment)).items()
-            if key not in (nix_env.PREPARED_DIRECTORY_ENV, "NO_COLOR")}
+            if key != "NO_COLOR"}
 
 
 def _pane_environment(environment: dict[str, str]) -> dict[str, str]:
     """The pane's terminal owns TERM and COLORTERM."""
     pane = {key: value for key, value in child_environment(environment).items() if key not in ("TERM", "COLORTERM")}
-    prepared = environment.get(nix_env.PREPARED_DIRECTORY_ENV)
-    if prepared:
-        pane[nix_env.PREPARED_DIRECTORY_ENV] = prepared
     pane["HERDR_AGENT_PANE"] = "1"
     return pane
 
 
 def unmarked_environment() -> dict[str, str]:
-    """Remove legacy labels and launch proofs from inherited child environments."""
+    """Remove legacy labels and NO_COLOR from inherited child environments."""
     return child_environment(dict(os.environ))
 
 
@@ -7011,7 +7008,6 @@ class PreparedAgentEnvironment:
     env: dict[str, str]
     unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS
     claude_home: pane_launch.ImplicitClaudeHome | pane_launch.SelectedClaudeAccount = pane_launch.SelectedClaudeAccount.USE_SELECTION
-    nix_shell_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -7085,7 +7081,7 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
 
 def prepare_agent_environment(cwd: str, environment: dict[str, str],
                               unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS) -> PreparedAgentEnvironment | nix_env.Refused:
-    """Load the environment once before the launch."""
+    """Load the shell before Herdr starts the agent."""
     directory = Path(cwd).resolve()
     loaded = nix_env.ensure(directory, agent_base_environment(environment, unset_environment))
     if isinstance(loaded, nix_env.Refused):
@@ -7094,14 +7090,12 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     else:
         launch_environment = {key: value for key, value in loaded.env.items()
                               if key not in unset_environment
-                              and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", nix_env.PREPARED_DIRECTORY_ENV}}
+                              and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}}
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
-    nix_shell_checked = not isinstance(loaded, nix_env.Refused) and bool(launch_environment.get("IN_NIX_SHELL"))
     return PreparedAgentEnvironment(directory, launch_environment,
-                                    unset_environment | (os.environ.keys() - launch_environment.keys()),
-                                    nix_shell_checked=nix_shell_checked)
+                                    unset_environment | (os.environ.keys() - launch_environment.keys()))
 
 
 def prepare_session_environment(session_id: str, cwd: str, environment: dict[str, str],
@@ -7156,12 +7150,8 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
                           codex: CodexConversations | CodexLaunchRead = CodexLaunchRead.CURRENT,
                           client: Herdr | LaunchClientSource = LaunchClientSource.NEW) -> AgentLaunched:
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
-    handoff = nix_env.prepared_launch(prepared.directory) if prepared.nix_shell_checked else nullcontext[dict[str, str]]({})
-    with reboot_lock(), handoff as proof:
-        environment = dict(prepared.env)
-        _ = environment.pop(nix_env.PREPARED_DIRECTORY_ENV, None)
-        environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
-        environment.update(proof)
+    with reboot_lock():
+        environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
         prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
@@ -7259,7 +7249,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV, nix_env.PREPARED_DIRECTORY_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '
