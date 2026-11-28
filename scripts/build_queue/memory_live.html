@@ -196,28 +196,29 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
   padding: 10px 12px; border-radius: 8px;
   background: var(--ink); color: var(--bg); font-size: 0.85rem; line-height: 1.45; }
 .tip :is(dt, dd) { overflow-wrap: anywhere; }
-.tip dt { text-align: left; }
+.tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-.tip:has(dd.call) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.call > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; white-space: normal; }
 .tip dd.call span { display: inline-block; width: max-content; max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 #tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
-.tip:has(dd.folder) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
+@media (min-width: 900px) {
+  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
+}
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
 #tip > .tip:has(.program-memory) { max-height: none; }
-.tip dt, .tip dd { white-space: normal; overflow-wrap: anywhere; }
+.tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
 @media (min-width: 20rem) {
@@ -228,7 +229,7 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
   --program-past: color-mix(in srgb, var(--agents) 72%, var(--bg));
   --program-muted: color-mix(in srgb, var(--bg) 68%, var(--ink));
   --program-rule: color-mix(in srgb, var(--bg) 22%, var(--ink));
-  grid-column: 1 / -1; width: min(344px, calc(100vw - 40px)); padding-left: 0;
+  grid-column: 1 / -1; min-width: min(344px, calc(100vw - 40px)); padding-left: 0;
   text-align: left; white-space: normal; font-size: .75rem;
 }
 .program-memory .program-key { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 4px 0 6px; font-weight: 600; }
@@ -249,7 +250,11 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
 .program-axis { stroke: var(--program-rule); }
 .program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
 .program-marker { stroke: var(--program-muted); opacity: .65; }
-.program-times { display: flex; justify-content: space-between; width: 69%; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
+@media (min-width: 900px) {
+  #tip > .tip:has(.program-memory) { width: min(36rem, var(--tip-width, 36rem)); max-width: min(36rem, var(--tip-width, 36rem)); }
+  .tip .program-memory { min-width: 0; }
+}
+.program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 .seg-remote { background: var(--remote-memory); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
    mac-linux is the Linux guest on the Mac, so it takes the mac color. hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
@@ -2365,15 +2370,17 @@ function placeTipAt(tip, x, y, fit, anchor) {
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const folderTip = tip.querySelector(':scope > .tip:has(dd.folder)');
-  if (folderTip) {
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  if (wideTip) {
     tip.style.left = "0px";
-    folderTip.style.zoom = "";
-    const scale = Math.min(1, Math.max(1, clientWidth - 2 * inset) / folderTip.getBoundingClientRect().width);
-    if (scale < 1) folderTip.style.zoom = scale;
-    folderTip.style.maxHeight = `${Math.floor(maxHeight / scale)}px`;
+    wideTip.style.zoom = "";
+    const widthLimit = parseFloat(getComputedStyle(wideTip).maxWidth);
+    const scale = Math.min(1, Math.max(1, widthLimit) / wideTip.getBoundingClientRect().width);
+    if (scale < 1) wideTip.style.zoom = scale;
+    // A tooltip that scrolls as a whole keeps its card at full height.
+    wideTip.style.maxHeight = getComputedStyle(tip).overflowY === "auto" ? "" : `${Math.floor(maxHeight / scale)}px`;
   }
-  const {width: w, height: h} = (folderTip || tip).getBoundingClientRect();
+  const {width: w, height: h} = (wideTip || tip).getBoundingClientRect();
   const rightEdge = clientWidth - w - inset;
   const above = y - h - 14;
   let left = x - w / 2;
@@ -2441,6 +2448,10 @@ function hoverTips(tip, content, fit, getAnchor) {
 }
 // shared:step-tip:end
 const programMemoryMarkup = new WeakMap();
+// A step tooltip with program memory is 36rem wide on a 900 px viewport; its charts fill the 552 px content width.
+const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
+// The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
+const programPlotRight = width => width - 106;
 function programSeconds(ms) { return `${Math.round(ms / 1000)} s`; }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
 function programValues(live, past, amounts, hanaDuration = null) {
@@ -2455,10 +2466,11 @@ function programValues(live, past, amounts, hanaDuration = null) {
     ...(hanaDuration != null ? [['Past hana crate', programSeconds(hanaDuration)]] : []),
   ];
 }
-function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading) {
+function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading, width) {
   const plotTop = bands.length ? 20 : 9;
   const base = bands.length ? 79 : 67;
-  const left = 4, right = 238;
+  const left = 4, right = programPlotRight(width);
+  const labelX = right + 7;
   const x = ms => left + ms / axisEnd * (right - left);
   const y = bytes => base - bytes / memoryMax * (base - plotTop);
   const coords = ([ms, bytes], factor = 1) => [x(ms * factor).toFixed(2), y(bytes).toFixed(2)];
@@ -2482,7 +2494,7 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       ? Math.max(7, Math.min(peakY, reserveY - 12))
       : Math.min(base - 1, Math.max(peakY, reserveY + 12));
     peakLabel = dot(peak, peakSeries, peakSeries === 'past' ? 1 : scale, 3) +
-      `<text class="${peakSeries}" x="245" y="${labelY}">${esc(peakReading.text)} peak</text>`;
+      `<text class="${peakSeries}" x="${labelX}" y="${labelY}">${esc(peakReading.text)} peak</text>`;
   }
   let crateBands = '';
   if (bands.length) {
@@ -2492,14 +2504,14 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       `<rect class="program-crate" x="${x(start)}" y="1" width="${Math.max(1, x(end) - x(start))}" height="${base - 1}"/>`).join('') +
       `<text class="past" x="${center}" y="9" text-anchor="middle">hana crate</text>`;
   }
-  return `<svg viewBox="0 0 344 ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
+  return `<svg viewBox="0 0 ${width} ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
     ${crateBands}${rule(base, 'axis')}
-    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="245" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
+    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="${labelX}" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
     ${last ? `<line class="program-marker" x1="${x(last[0] * scale)}" x2="${x(last[0] * scale)}" y1="${plotTop}" y2="${base}"/>` : ''}
     ${lines(past, 'past', 1)}${lines(live, 'live', scale)}${peakLabel}${last ? dot(last, 'live', scale, 3.5) : ''}
   </svg>`;
 }
-function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts) {
+function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts, width) {
   const last = live.segments.at(-1)?.at(-1);
   const pastDuration = past?.duration_ms ?? 0;
   const scaled = name === 'Compile' && pastDuration > 0 && live.duration_ms > 0 && !!last;
@@ -2514,12 +2526,14 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
     ...values.map(([label, value]) => field(label, value))].filter(row => row.value);
   return `<dd class="program-memory group"><section class="program-phase">
     <div class="program-heading"><h2>${name}</h2></div>
-    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak)}
-    <div class="program-times"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
+    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
+    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
-  if (programMemoryMarkup.has(memory)) return programMemoryMarkup.get(memory);
+  const width = programChartWidth();
+  const cached = programMemoryMarkup.get(memory);
+  if (cached?.width === width) return cached.html;
   const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
     live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
@@ -2528,9 +2542,9 @@ function programMemoryHtml(memory, amounts) {
   ])) + `<dd class="program-memory">
     <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
   </dd>` +
-    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile) +
-    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test);
-  programMemoryMarkup.set(memory, html);
+    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
+    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test, width);
+  programMemoryMarkup.set(memory, {width, html});
   return html;
 }
 let displayedQueue = null;
