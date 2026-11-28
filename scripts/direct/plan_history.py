@@ -132,7 +132,7 @@ def _read_run_history(path: Path) -> CompleteRunHistory | IncompleteRunHistory:
     for line in lines:
         try:
             event = cast(object, json.loads(line))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             event = None
         if not isinstance(event, dict):
             complete = False

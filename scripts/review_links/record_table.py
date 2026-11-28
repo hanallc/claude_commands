@@ -1219,7 +1219,7 @@ function showHiddenActionResults(items){
 /** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
 function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
+ actionNotices.set(key,{message,hiddenMessage,kind,revision:options.itemRevision?.(item)});
  if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
  const status=recordDetails(item)?.querySelector('[data-send-status]');
  if(status) showActionFailure(status,message);
@@ -1625,6 +1625,15 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   for(const gap of windowGaps.splice(0)) gap.remove();
   for(const node of mounted.values()){resize?.unobserve(node);options.unmount?.(node);node.remove();}
   mounted.clear();measured.clear();content=contentProxy();
+  if(options.itemRevision){
+   for(const [key,notice] of actionNotices){
+    if(notice.kind!=='failure') continue;
+    const item=itemWithKey(key);
+    if(item && options.itemRevision(item)===notice.revision) continue;
+    actionNotices.delete(key);
+    if(latestActionFailure?.key===key) latestActionFailure=null;
+   }
+  }
   keepOpenRow();
   if(sharedWords()){query=previous;filterControl.setWords(words(),query);}
   bind();if(draw) applyRows(query!==previousQuery);

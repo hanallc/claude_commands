@@ -51,7 +51,7 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_submissions
+from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -766,6 +766,76 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(words, source.read_text())
                 self.assertEqual(status.slots(page, row).question,
                                  change_page.AnsweredQuestion(original.question_id, original.text, words))
+
+    def test_answer_question_saves_without_reading_a_bad_unrelated_question(self) -> None:
+        key = self.file_user_question()
+        unrelated = self.file_user_question("Which other layout works?")
+        item = next(item for item in review_items.read(self.root) if item.key == key)
+        other = next(item for item in review_items.read(self.root) if item.key == unrelated)
+        assert isinstance(item.source, review_items.QuestionSource)
+        assert isinstance(other.source, review_items.QuestionSource)
+        path = other.source.record.path
+
+        status = change_page.DeliveryStatus(self.root)
+        question = "Which layout is ready?"
+        delivery, _ = review_actions.question_action(item, "question", question, status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        delivery = review_actions.track_question(delivery, key, question, status)
+        change_page.deliver(delivery, status)
+        slots = status.slots(delivery.page, delivery.row)
+        assert isinstance(slots.question, change_page.OpenQuestion)
+        broken = b"---\n\xff\n"
+        _ = path.write_bytes(broken)
+        answer = "The wide layout is ready."
+        with (patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)),
+              self.assertNoLogs(review_items.__name__, level="WARNING")):
+            self.assertEqual(change_page.main([
+                "answer-question", "--item", key, "--question", slots.question.question_id, "--text", answer,
+            ]), 0)
+        self.assertIn(answer, item.source.record.path.read_text())
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(slots.question.question_id, question, answer))
+        self.assertEqual(path.read_bytes(), broken)
+
+    def test_answer_question_skips_a_bad_change_row_in_the_same_list(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        request = status.ask(self.page, "C1", "Which check passed?")
+        assert isinstance(request, change_page.QuestionDelivery)
+        original = self.review_list.read_text()
+        other = next(line for line in original.splitlines() if line.startswith("| C2 |"))
+        broken = "| C2 | Too few cells |"
+        _ = self.review_list.write_text(original.replace(other, broken))
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("page-owner/C1", snapshot.records)
+        self.assertNotIn("page-owner/C2", snapshot.records)
+        self.assertTrue(any("C2" in notice for notice in snapshot.notices))
+        reply = "The first check passed."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(reply)):
+            self.assertTrue(change_page.answer_item("page-owner/C1", reply, request.question_id, status))
+        self.assertIn(reply, self.review_list.read_text())
+        self.assertIn(broken, self.review_list.read_text())
+
+    def test_legacy_question_reply_saves_when_a_neighbor_hides_its_number(self) -> None:
+        key = self.file_user_question()
+        sibling = self.file_user_question("Which other layout works?")
+        items = {item.key: item for item in review_items.read(self.root)}
+        selected, other = items[key].source, items[sibling].source
+        assert isinstance(selected, review_items.QuestionSource)
+        assert isinstance(other, review_items.QuestionSource)
+        record = selected.record
+        record.item["followup"] = update_registration.PendingFollowup(
+            text="Which layout is ready?", sent="2026-11-12T12:01")
+        update_registration.write_question_record(record)
+        _ = other.record.path.write_bytes(b"---\n\xff\n")
+        answer = "The wide layout is ready."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)):
+            self.assertEqual(change_page.main(["answer-question", "--item", key, "--text", answer]), 0)
+        saved = update_registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("review_id", saved.item)
+        self.assertNotIn("followup", saved.item)
+        self.assertEqual(saved.item.get("followups"), [{"followup": "Which layout is ready?", "reply": answer}])
 
     def test_native_decision_replies_refuse_a_record_closed_during_review(self) -> None:
         from scripts.lib.user_zone import user_zone

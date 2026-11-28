@@ -64,6 +64,12 @@ class UnavailableSource:
     source: str
     reason: str
     partial: bool = False
+    record_label: str = field(default="", kw_only=True)
+
+    @property
+    def label(self) -> str:
+        """Name the failed record or its source."""
+        return self.record_label or self.source
 
 
 @dataclass(frozen=True)
@@ -302,25 +308,38 @@ _requests_lock = Lock()
 _confirmed_requests: dict[Path, rebuild_row.OpenRebuildNeeds] = {}
 
 
-def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource]
+def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource],
+                  skipped_action: Callable[[Path, Exception], None] | None
                   ) -> tuple[tuple[UserAction, ...], CountPartRead[int]]:
     try:
         store = ActionStore()
     except (OSError, ValueError) as error:
         unavailable.append(UnavailableSource("actions", str(error)))
         return (), MissingCountPart()
+    skipped: list[tuple[Path, Exception]] = []
+
+    def skip(path: Path, error: Exception) -> None:
+        skipped.append((path, error))
+
     with _actions_lock:
         folder = store.folder.absolute()
+        confirmed = _confirmed_open_actions.get(folder)
+        fallback = MissingCountPart() if confirmed is None else KeptCountPart(confirmed)
         try:
-            records = store.list() if watch is None else store.list(watch=watch.watch)
+            records = store.list(watch=watch.watch if watch is not None else None, skipped=skip)
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
-            if folder in _confirmed_open_actions:
-                return (), KeptCountPart(_confirmed_open_actions[folder])
-            return (), MissingCountPart()
+            return (), fallback
         count = sum(record.status == "open" for record in records)
-        _confirmed_open_actions[folder] = count
-        return records, CurrentCountPart(count)
+        if not skipped:
+            _confirmed_open_actions[folder] = count
+            return records, CurrentCountPart(count)
+    for path, error in skipped:
+        unavailable.append(UnavailableSource("actions", str(error), partial=bool(records),
+                                            record_label=f"action {path.name}"))
+        if skipped_action is not None:
+            skipped_action(path, error)
+    return records, ReadableCountPart(count) if records else fallback
 
 
 def _read_rebuild_requests(needs: rebuild_row.RebuildNeedsRead, names: Mapping[str, str],
@@ -374,7 +393,8 @@ def _compared_machines(answer: rebuild_row.RebuildAnswer) -> AvailableCountPart[
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
-         watch: need.SourceWatch | None = None) -> ForYouSnapshot:
+         watch: need.SourceWatch | None = None,
+         skipped_action: Callable[[Path, Exception], None] | None = None) -> ForYouSnapshot:
     """Project both stores and the comparison cache without running a rebuild or a refresh."""
     config = rebuild_config() if config is None else config
     unavailable: list[UnavailableSource] = []
@@ -415,11 +435,14 @@ def read(config: Path | None = None, *,
         work_by_reference[reference] = f"{name}: {work}"
         return work_by_reference[reference]
 
-    records, actions_count = _read_actions(watch, unavailable)
+    records, actions_count = _read_actions(watch, unavailable, skipped_action)
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
 
     with _requests_lock:
-        answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch)
+        try:
+            answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            answer = rebuild_row.RebuildAnswer((), True, needs=rebuild_row.RebuildNeedsUnavailable(str(error)))
         pending, requests_count, needs = _read_rebuild_requests(answer.needs, names, waiting_work, unavailable)
     compared_count = _compared_machines(answer)
     if watch is not None:
@@ -439,8 +462,12 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
-    changes = (rebuild_row.read_compared_changes(config, answer, watch=watch)
-               if (include_running_revision and machines) or (include_status_reasons and compared) else {})
+    changes: dict[str, rebuild_row.ComparedChanges] = {}
+    if (include_running_revision and machines) or (include_status_reasons and compared):
+        try:
+            changes = rebuild_row.read_compared_changes(config, answer, watch=watch)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
     visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
     visible_answer = replace(answer, compared=compared_machines, needs=needs)

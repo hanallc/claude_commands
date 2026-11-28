@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.lib import atomic_file, conf, file_lock
@@ -213,6 +213,7 @@ class CompleteForYouPayload(TypedDict):
     available: Literal[True]
     count: int
     entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
 
 
 class StaleForYouPayload(TypedDict):
@@ -223,6 +224,7 @@ class StaleForYouPayload(TypedDict):
     stale: Literal[True]
     kept_parts: tuple[for_you.ForYouCountPart, ...]
     entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
 
 
 class PartialForYouPayload(StaleForYouPayload):
@@ -235,6 +237,7 @@ class UnavailableForYouPayload(TypedDict):
     """The console has no count to show."""
 
     available: Literal[False]
+    unavailable: NotRequired[list[str]]
 
 
 type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
@@ -261,22 +264,31 @@ def for_you_payload() -> ForYouPayload:
     """Read the shared action sources without changing their stores."""
     snapshot = for_you.read(include_running_revision=False)
     count = snapshot.open_count
-    if isinstance(count, for_you.UnavailableOpenCount):
-        return {"available": False}
+    unavailable = list(dict.fromkeys(source.label for source in snapshot.unavailable))
+    open_rows = [row for row in snapshot.rows if row.status == "open"]
     entries: list[ForYouEntry] = []
-    for row in (row for row in snapshot.rows if row.status == "open"):
-        if len(entries) == 2:
-            break
+    for row in open_rows[:2]:
         place = review_place(row.key)
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
                         "machine": row.machine, "requested_by": row.requested_by, "href": place_query("review", place)})
-    if isinstance(count, for_you.PartialOpenCount):
-        return {"available": True, "count": count.value, "stale": True, "partial": True,
-                "kept_parts": count.affected_parts, "entries": entries}
-    if isinstance(count, for_you.StaleOpenCount):
-        return {"available": True, "count": count.value, "stale": True, "kept_parts": count.kept_parts,
-                "entries": entries}
-    return {"available": True, "count": count.value, "entries": entries}
+    payload: ForYouPayload
+    if isinstance(count, for_you.UnavailableOpenCount):
+        if open_rows:
+            payload = {"available": True, "count": len(open_rows), "stale": True, "partial": True,
+                       "kept_parts": (), "entries": entries}
+        else:
+            payload = {"available": False}
+    elif isinstance(count, for_you.PartialOpenCount):
+        payload = {"available": True, "count": count.value, "stale": True, "partial": True,
+                   "kept_parts": count.affected_parts, "entries": entries}
+    elif isinstance(count, for_you.StaleOpenCount):
+        payload = {"available": True, "count": count.value, "stale": True,
+                   "kept_parts": count.kept_parts, "entries": entries}
+    else:
+        payload = {"available": True, "count": count.value, "entries": entries}
+    if unavailable:
+        payload["unavailable"] = unavailable
+    return payload
 
 
 def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
@@ -416,9 +428,11 @@ function createForYouNotifier(openCard){
  const entries=panel.querySelector('[data-for-you-entries]');
  const failure=panel.querySelector('[data-for-you-failure]'),empty=panel.querySelector('[data-for-you-empty]');
  const summary=panel.querySelector('[data-for-you-summary]');
+ const retry=panel.querySelector('[data-for-you-retry]');
  const countKey='console.for-you.count';
  let count=null,lastEntries=[],state='pending',reading=false,completionPending=false,opener=null,displayed='';
  let fallbackCount=null,fallbackEntries=[];
+ let unavailableSources=[],readFailed=false;
  try{
   const saved=JSON.parse(localStorage.getItem(countKey));
   if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;state='stale';}
@@ -464,7 +478,9 @@ function createForYouNotifier(openCard){
   const heading=panel.querySelector('[data-panel-count]');
   const text=count===null ? '' : String(count);
   if(heading.textContent!==text) heading.textContent=text;
-  showActionFailure(failure,state==='stale' ? 'The action count is stale.' : '');
+  const sourceNotice=unavailableSources.length ? 'Unavailable sources · '+unavailableSources.join(', ')+'.' : '';
+  showActionFailure(failure,sourceNotice || (state==='stale' ? 'The action count is stale.' : ''));
+  retry.hidden=!readFailed && state!=='stale' && !sourceNotice;
   empty.hidden=state!=='quiet';
   summary.hidden=state!=='ready';
   showEntries(lastEntries);
@@ -494,28 +510,32 @@ function createForYouNotifier(openCard){
  async function refresh(){
   if(reading || document.visibilityState!=='visible') return;
   reading=true;completionPending=false;
+  let sources=[];
   try{
    const response=await fetch('/console/for-you.json'+(quota ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);
+   sources=Array.isArray(value?.unavailable) ? value.unavailable : [];
    if(value?.available===false) fallbackEntries=[];
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
+   readFailed=false;
    count=value.count;lastEntries=value.entries;
    const partial=value.partial===true;
    const stale=value.stale===true || partial;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
-   state=stale && !comparisonOnly ? 'stale' : count===0 ? 'quiet' : 'ready';
+   state=sources.length || (stale && !comparisonOnly) ? 'stale' : count===0 ? 'quiet' : 'ready';
    if(!partial){fallbackCount=count;fallbackEntries=lastEntries;}
    if(!stale){
     try{localStorage.setItem(countKey,String(count));}catch(_){}
    }
   }catch(error){
+   readFailed=true;
    count=fallbackCount;lastEntries=fallbackEntries;
    state=count===null ? 'pending' : 'stale';
   }
   finally{
-   reading=false;draw();
+   unavailableSources=sources;reading=false;draw();
    if(completionPending) refresh();
   }
  }
@@ -530,6 +550,7 @@ function createForYouNotifier(openCard){
   opener=button;syncLinks();panel.hidden=false;triggers.forEach(item=>item.setAttribute('aria-expanded','true'));refresh();
  }));
  document.getElementById('close-actions').addEventListener('click',close);
+ retry.addEventListener('click',refresh);
  function escape(event){
   if(event.key!=='Escape' || panel.hidden) return;
   if(event.target.matches?.('[data-filter-words]') && event.target.value) return;
@@ -656,6 +677,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <section id="action-popover" aria-label="For you actions" hidden>
 <header><strong>For you <span data-panel-count></span></strong><button type="button" id="close-actions" aria-label="Close actions">×</button></header>
 <p class="panel-note" role="status" data-for-you-failure hidden></p>
+<button type="button" data-for-you-retry hidden>Retry</button>
 <p class="panel-note" role="status" data-for-you-empty hidden>No actions required.</p>
 <p class="panel-note" data-for-you-summary hidden>These actions require you now.</p>
 <div data-for-you-entries></div>

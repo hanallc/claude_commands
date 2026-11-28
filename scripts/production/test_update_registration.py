@@ -741,6 +741,43 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual(self.question_rows(), [])
         self.assertNotIn(words, question.read_text())
 
+    def test_selected_reply_refuses_an_unreadable_question_before_and_after_review(self) -> None:
+        self.file_question()
+        title = "Choose the layout"
+        answer = "Use the layout settings."
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            scope = read_production("example")
+            _ = registration.followup(scope, title, "Where is the setting?")
+            identities = registration.QuestionStaff.read()
+            selected, = registration.question_records(scope, identities)
+            path = selected.path
+            saved = path.read_bytes()
+            registration_line = next(line for line in saved.splitlines() if line.startswith(b"registration: "))
+            cases = (
+                (b"---\n\xff\n", OSError, "Cannot read record"),
+                (saved.replace(registration_line, b"registration: {}", 1),
+                 registration.RegistrationFailure, "invalid question registration"),
+            )
+            for broken, error, reason in cases:
+                with (self.subTest(reason=reason),
+                      mock.patch.object(review, "review_question",
+                                        return_value=review.QuestionAccepted(answer)) as reader):
+                    _ = path.write_bytes(broken)
+                    with self.assertRaisesRegex(error, reason) as refusal:
+                        _ = registration.prepare_reply_record(selected, answer, "alpha", identities=identities)
+                    self.assertIn(str(path), str(refusal.exception))
+                    self.assertEqual(path.read_bytes(), broken)
+                    reader.assert_not_called()
+
+                    _ = path.write_bytes(saved)
+                    save = registration.prepare_reply_record(selected, answer, "alpha", identities=identities)
+                    _ = path.write_bytes(broken)
+                    with self.assertRaisesRegex(error, reason) as refusal:
+                        save()
+                    self.assertIn(str(path), str(refusal.exception))
+                    self.assertEqual(path.read_bytes(), broken)
+                    reader.assert_called_once()
+
     def test_reply_saves_the_reason_when_the_console_reviewer_times_out(self) -> None:
         self.file_question()
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):

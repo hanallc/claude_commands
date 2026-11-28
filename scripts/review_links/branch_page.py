@@ -81,6 +81,12 @@ class BranchListing:
 
 
 @dataclass(frozen=True)
+class UnavailableBranchRow:
+    position: int
+    saved: object
+
+
+@dataclass(frozen=True)
 class BranchPage:
     repository: Path
     rows: tuple[MergedUnitBranch | MergedUnownedBranch, ...]
@@ -88,6 +94,8 @@ class BranchPage:
     publisher: staff.StaffId
     folder: Path
     unowned_total: int = 0
+    unavailable: tuple[UnavailableBranchRow, ...] = ()
+    kept_unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -392,6 +400,34 @@ def list_branches(repository: Path, record: staff.StaffSnapshot,
     return BranchListing(tuple(rows), len(unowned))
 
 
+def read_branch_row(raw: object) -> MergedUnitBranch | MergedUnownedBranch:
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid branch row.")
+    row = cast(dict[str, object], raw)
+    common = ("name", "tip", "commit_date", "merge", "merge_date")
+    keys = common if row.get("section") == "unowned" else (*common, "unit")
+    expected = {*keys, "section"}
+    if row.get("section") == "unit":
+        expected.add("unit_status")
+    if set(row) != expected or not all(isinstance(row[key], str) and row[key] for key in keys):
+        raise ValueError("Invalid branch row.")
+    name, tip, commit_date, merge, merge_date = (cast(str, row[key]) for key in common)
+    _ = datetime.fromisoformat(commit_date) <= datetime.fromisoformat(merge_date)
+    if row["section"] == "unowned":
+        return MergedUnownedBranch(name, tip, commit_date, merge, merge_date)
+    if row["section"] != "unit" or not isinstance(row["unit_status"], dict):
+        raise ValueError("Invalid unit status.")
+    status = cast(dict[str, object], row["unit_status"])
+    if status == {"state": "not active"}:
+        unit_status = InactiveUnit()
+    elif (set(status) == {"state", "branch"} and status["state"] == "active"
+          and isinstance(status["branch"], str) and status["branch"]):
+        unit_status = ActiveUnitBranch(status["branch"])
+    else:
+        raise ValueError("Invalid unit status.")
+    return MergedUnitBranch(name, cast(str, row["unit"]), tip, commit_date, merge, merge_date, unit_status)
+
+
 def page_at(root: Path, request_path: str) -> BranchPage:
     match = re.fullmatch(r"/([a-z0-9]{6})/branches\.html", urlsplit(request_path).path)
     if match is None:
@@ -413,40 +449,23 @@ def page_at(root: Path, request_path: str) -> BranchPage:
             and isinstance(token, str) and token and isinstance(raw_rows, list)):
         raise ValueError("invalid branch manifest")
     rows: list[MergedUnitBranch | MergedUnownedBranch] = []
-    for raw in cast(list[object], raw_rows):
-        if not isinstance(raw, dict):
-            raise ValueError("invalid branch row")
-        row = cast(dict[str, object], raw)
-        common_keys = ("name", "tip", "commit_date", "merge", "merge_date")
-        if row.get("section") == "unowned":
-            if (set(row) != {*common_keys, "section"}
-                    or not all(isinstance(row[key], str) and row[key] for key in common_keys)):
-                raise ValueError("invalid branch row")
-            rows.append(MergedUnownedBranch(*(cast(str, row[key]) for key in common_keys)))
-            continue
-        keys = ("name", "unit", "tip", "commit_date", "merge", "merge_date")
-        if (row.get("section") != "unit" or set(row) != {*keys, "unit_status", "section"}
-                or not all(isinstance(row[key], str) and row[key] for key in keys)):
-            raise ValueError("invalid branch row")
-        raw_status = row["unit_status"]
-        if not isinstance(raw_status, dict):
-            raise ValueError("invalid unit status")
-        status_fields = cast(dict[str, object], raw_status)
-        if status_fields == {"state": "not active"}:
-            unit_status = InactiveUnit()
-        elif (set(status_fields) == {"state", "branch"} and status_fields["state"] == "active"
-              and isinstance(status_fields["branch"], str) and status_fields["branch"]):
-            unit_status = ActiveUnitBranch(status_fields["branch"])
-        else:
-            raise ValueError("invalid unit status")
-        rows.append(MergedUnitBranch(*(cast(str, row[key]) for key in keys), unit_status=unit_status))
+    unavailable: list[UnavailableBranchRow] = []
+    for position, raw in enumerate(cast(list[object], raw_rows), 1):
+        try:
+            rows.append(read_branch_row(raw))
+        except (ValueError, TypeError, KeyError):
+            unavailable.append(UnavailableBranchRow(position, raw))
     unowned_count = sum(isinstance(row, MergedUnownedBranch) for row in rows)
     if unowned_count > 10 or unowned_count > unowned_total:
         raise ValueError("invalid no-owner branch count")
-    kept = kept_branches()
+    try:
+        kept = kept_branches()
+    except (OSError, ValueError, RecursionError):
+        return BranchPage(Path(repository), tuple(rows), token, staff.StaffId(publisher), folder,
+                          unowned_total, tuple(unavailable), kept_unavailable=True)
     available = tuple(row for row in rows if not isinstance(row, MergedUnownedBranch) or row.name not in kept)
     return BranchPage(Path(repository), available, token, staff.StaffId(publisher), folder,
-                      unowned_total - (len(rows) - len(available)))
+                      unowned_total - (len(rows) - len(available)), tuple(unavailable))
 
 
 def current_folder(root: Path, slug: str) -> Path:
@@ -480,7 +499,8 @@ def branch_heading(failure: str) -> str:
 
 
 def unavailable_page() -> bytes:
-    return change_page.document(branch_heading("This branch page is not available."), "Branches to delete")
+    return change_page.document(branch_heading("This branch page is not available.") + '<p><a href="">Retry</a></p>',
+                                "Branches to delete")
 
 
 def empty_page(failure: str = "") -> bytes:
@@ -489,8 +509,14 @@ def empty_page(failure: str = "") -> bytes:
 
 
 def render(page: BranchPage, *, failure: str = "", action: str = "") -> bytes:
+    unreadable = ', '.join(str(row.position) for row in page.unavailable)
+    notice = (f'<p role="status">Unavailable branch rows · {unreadable}. '
+              + '<a href="">Retry</a></p>') if unreadable else ''
+    if page.kept_unavailable:
+        notice += f'<p role="status">Cannot read {KEPT}. <a href="">Retry</a></p>'
     if not page.rows:
-        return empty_page(failure)
+        return (change_page.document(branch_heading(failure) + notice, "Branches to delete") if notice
+                else empty_page(failure))
     names = staff_names.read()
     unit_label = names.role_label("unit", "Unit:")
     unit_rows: list[str] = []
@@ -508,12 +534,13 @@ def render(page: BranchPage, *, failure: str = "", action: str = "") -> bytes:
         rows.append(f'''<section><label><input type="checkbox" name="branch" value="{name}" checked>
 <strong>{name}</strong></label><p>{owner}Last commit: {render_date(row.commit_date, date_class)}
 Merged into main: {html.escape(row.merge[:12])} · {render_date(row.merge_date, date_class)}</p></section>''')
-    content = branch_heading(failure)
+    content = branch_heading(failure) + notice
     action_attribute = f' action="{html.escape(action, quote=True)}"' if action else ""
     unowned_heading = f"Merged, no owner recorded ({len(unowned_rows)} of {page.unowned_total})"
+    disabled = " disabled" if page.kept_unavailable else ""
     content += f'''<p>Clear each branch that you want to keep.</p>
 <form method="post"{action_attribute}><input type="hidden" name="token" value="{html.escape(page.token, quote=True)}">
-{"".join(unit_rows)}<h2>{unowned_heading}</h2>{"".join(unowned_rows)}<button>Delete</button></form>'''
+{"".join(unit_rows)}<h2>{unowned_heading}</h2>{"".join(unowned_rows)}<button{disabled}>Delete</button></form>'''
     styles = b"""
 :root{--date-in-order:#166534;--date-out-of-order:#b91c1c}
 @media(prefers-color-scheme:dark){:root{--date-in-order:#86efac;--date-out-of-order:#fca5a5}}
@@ -527,6 +554,8 @@ def submit(page: BranchPage, body: str) -> BranchDeletion:
     fields = parse_qs(body, keep_blank_values=True)
     if fields.get("token") != [page.token]:
         raise ValueError("invalid branch form token")
+    if page.kept_unavailable:
+        raise ValueError(f"Cannot read {KEPT}. Retry before deleting branches.")
     selected = tuple(dict.fromkeys(fields.get("branch", [])))
     listed = {row.name: row for row in page.rows}
     if any(name not in listed for name in selected):
@@ -627,7 +656,10 @@ def publish_for(repository: Path, publisher: staff.StaffId) -> PublishedBranchPa
 
 
 def write_manifest(page: BranchPage) -> None:
-    manifest = {"repository": str(page.repository), "rows": [asdict(row) for row in page.rows],
+    rows: list[object] = [asdict(row) for row in page.rows]
+    for unavailable in page.unavailable:
+        rows.insert(unavailable.position - 1, unavailable.saved)
+    manifest = {"repository": str(page.repository), "rows": rows,
                 "token": page.token, "unowned_total": page.unowned_total, "publisher": page.publisher}
     atomic_file.write_bytes_atomic(page.folder / MANIFEST, json.dumps(manifest).encode("utf-8"), mode=0o600)
 
