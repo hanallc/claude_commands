@@ -473,6 +473,7 @@ try {
   let killRowListed = true;
   let killOfferAvailable = true;
   let submittedItem;
+  const newItemReplies = [];
   let proofPageVersion = 'first';
   let queueFixture = null;
   let queuePost;
@@ -508,7 +509,7 @@ try {
           res.end('{}');
         } else {
           submittedItem = payload;
-          res.end(JSON.stringify({id:'Q1'}));
+          res.end(JSON.stringify(newItemReplies.shift() ?? {id:'Q1'}));
         }
       } else {
         res.end(JSON.stringify({token:'proof-token',recipients:[
@@ -2063,6 +2064,9 @@ try {
         await evaluate("document.querySelector('#kill-submit').click()");
         await posted;
         assert.equal(killPost.words, 'Fixture words');
+        const reloadWithKillPending = await evaluate(`({
+          open:document.querySelector('#kill-dialog').open, allowed:canReloadPage()
+        })`);
         killPostReply(killedResult);
         await evaluate('window.killSubmit');
         const submitted = await evaluate('canReloadPage()');
@@ -2122,6 +2126,58 @@ try {
           const result = await saved;
           return {words, id:result.detail.id, open:dialog.open, reload:canReloadPage()};
         })()`), {words:'Keep these words', id:'Q1', open:false, reload:true});
+
+        newItemReplies.push({}, {id:'Q2', attachment_warning:'The saved screenshot is missing.'}, {id:'Q3'});
+        await openNewItem();
+        await call('Input.insertText', {text:'Confirm this send'});
+        await evaluate(`(async () => {
+          const dialog = document.querySelector('#review-new-item');
+          const send = dialog.querySelector('[type="submit"]');
+          const retry = new Promise(resolve => {
+            const observer = new MutationObserver(() => {
+              if (send.disabled || send.textContent !== 'Retry') return;
+              observer.disconnect();
+              resolve();
+            });
+            observer.observe(send, {childList:true, attributes:true});
+          });
+          send.click();
+          await retry;
+          dialog.querySelector('[data-later-draft]').click();
+          dialog.querySelector('textarea').select();
+        })()`);
+        const originalItem = submittedItem;
+        await call('Input.insertText', {text:'Keep the separate edit'});
+        assert.deepEqual(await evaluate(`(async () => {
+          const dialog = document.querySelector('#review-new-item');
+          dialog.querySelector('[data-later-draft]').click();
+          const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
+          dialog.querySelector('[type="submit"]').click();
+          const result = await saved;
+          return {id:result.detail.id, warning:!dialog.querySelector('[data-saved-confirmation]').hidden};
+        })()`), {id:'Q2', warning:true});
+        assert.deepEqual(submittedItem, originalItem, 'Retry must send the original item.');
+        const reloadWithSeparateEdit = await evaluate(`(() => {
+          const dialog = document.querySelector('#review-new-item');
+          dialog.querySelector('[data-done]').click();
+          const words = dialog.querySelector('textarea').value;
+          dialog.querySelector('[data-cancel]').click();
+          return {words, open:dialog.open, allowed:canReloadPage()};
+        })()`);
+        await openNewItem();
+        assert.deepEqual(await evaluate(`(async () => {
+          const dialog = document.querySelector('#review-new-item');
+          const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
+          dialog.querySelector('[type="submit"]').click();
+          const result = await saved;
+          return {id:result.detail.id, allowed:canReloadPage()};
+        })()`), {id:'Q3', allowed:true});
+        assert.equal(submittedItem.words, 'Keep the separate edit');
+        assert.notEqual(submittedItem.request_id, originalItem.request_id);
+        assert.deepEqual({reloadWithKillPending, reloadWithSeparateEdit}, {
+          reloadWithKillPending:{open:false, allowed:false},
+          reloadWithSeparateEdit:{words:'Keep the separate edit', open:false, allowed:false},
+        });
       }
 
       async function checkQueueDrag(navigate, evaluate, call) {
