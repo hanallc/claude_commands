@@ -6349,6 +6349,112 @@ class PageTextTests(unittest.TestCase):
 
 
 class BuildsPageProofTests(unittest.TestCase):
+    def test_queue_move_and_undo_use_the_shared_report_after_a_lost_reply(self) -> None:
+        page = memory_feed.page_document(1)
+        start = page.index("const queueMovePath =")
+        queue = page[start:page.index('$("queue-action").addEventListener', start)]
+        script = """
+const assert = require("node:assert/strict");
+globalThis.crypto = require("node:crypto").webcrypto;
+globalThis.window = globalThis;
+window.addEventListener = () => {};
+globalThis.setTimeout = () => 0;
+const location = {origin:"http://localhost",href:"http://localhost/memory_live.html"};
+const document = {activeElement:null};
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id,{hidden:true,textContent:"",children:[],
+    classList:{toggle(){}},setAttribute(){},append(...parts){this.children.push(...parts);},
+    replaceChildren(){this.children=[];this.textContent="";},ownerDocument:{
+      createElement(){return {addEventListener(_event,run){this.click=run;}};}
+    }});
+  return elements.get(id);
+}
+const rowId = "a".repeat(32);
+const row = {move:{row_id:rowId},title:{unit:"builds",step:"check"},place:2};
+const access = {token:"native",highlight_seconds:1,report_tokens:{
+  move:{[rowId]:"move-report"},undo:{[rowId]:"undo-report"}
+}};
+const latest = {move_revision:"revision-1",waiters:[row]};
+function queueWithOrder(reading,line) {
+  return {...reading,move_revision:line.revision,waiters:[{...row,place:line.place}]};
+}
+const ownerText = value => value;
+const publicText = value => value;
+const pageRefresh = {refresh:async()=>{}};
+function renderWalk() {}
+function showKillResults() {}
+function fitLabels() {}
+const ledger = new Map();
+const posts = [];
+const reports = [];
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+const reply = (status,payload) => ({status,ok:status<300,json:async()=>payload});
+let loseBeforeWrite = false;
+async function fetch(path, options) {
+  if (path === "/console/review-save-failure") {
+    const body = Object.fromEntries(options.body);
+    reports.push(body);
+    assert.equal(body.token,access.report_tokens[body.action][rowId]);
+    assert.equal(body.item,rowId);
+    assert.equal(body.words_kind,"no_words");
+    return reply(200,ledger.has(body.failure_attempt) ? {outcome:"saved",words_saved:false}
+      : {outcome:"missing",reason:"The server has no record of this save.",retry:"save"});
+  }
+  assert.equal(path,queueMovePath);
+  if (options.method !== "POST") return reply(200,access);
+  const payload = JSON.parse(options.body);
+  const id = options.headers["X-Review-Save-Attempt"];
+  posts.push(payload);
+  assert.match(id,/^[0-9a-f]{32}$/);
+  assert.equal(payload.request_id,id);
+  assert.equal(payload.token,"native");
+  if (ledger.has(id)) return reply(200,ledger.get(id));
+  if (loseBeforeWrite) {
+    loseBeforeWrite=false;
+    throw new Error("The request did not arrive.");
+  }
+  const result = {kind:"QueueMoved",row_id:rowId,
+    line:{revision:"revision-"+(ledger.size+2),members:[row.move],place:ledger.size+1}};
+  ledger.set(id,result);
+  throw new Error("The reply did not arrive.");
+}
+globalThis.fetch=fetch;
+""" + page_frame.PAGE_SAVE_ACTION_SCRIPT + queue + """
+async function check() {
+  queueAccess=access;
+  loseBeforeWrite=true;
+  const move = {kind:"QueueMoveRequest",destination:{kind:"QueueHeadDrop"}};
+  await sendQueueMove(row,latest,move);
+  await tick();
+  assert.equal(posts.length,1);
+  assert.equal(ledger.size,0);
+  const notice = $("queue-save-notice");
+  assert.equal(notice.textContent,"Not saved.");
+  await notice.children.at(-1).click();
+  await tick();
+  assert.equal(ledger.size,1);
+  assert.equal(notice.hidden,true);
+  assert.equal($("queue-status").textContent,"builds · check moved from 2 to 1");
+  assert.notEqual(posts[0].request_id,posts[1].request_id);
+  assert.deepEqual(posts[1],posts[2]);
+  assert.equal(queueAction.label,"Undo");
+  queueAction.run();
+  await tick();
+  assert.equal(ledger.size,2);
+  assert.equal(notice.hidden,true);
+  assert.equal(queueAction,null);
+  assert.equal(posts[3].move_request_id,posts[1].request_id);
+  assert.deepEqual(posts[3],posts[4]);
+  assert.deepEqual(reports.map(report=>report.action),["move","move","move","undo"]);
+}
+check().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        result = subprocess.run([executable, "-e", script], capture_output=True, text=True,
+                                timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_only_a_nightly_lease_selects_all_page_proof_views(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory) / "checkout"

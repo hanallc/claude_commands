@@ -763,6 +763,7 @@ small .aws-point { cursor: help; }
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
     </div>
+    <p id="queue-save-notice" hidden></p>
     <p class="pressure-reason" id="cap-reason"></p>
     <div class="walk-key">
       <span class="key" data-tip="waiting"><span class="sw waiting"></span>Waiting step, memory it needs</span>
@@ -3250,6 +3251,7 @@ let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
 let queueAction = null;
+let queueSubmission = null;
 
 function queueMessage(text, action = null) {
   clearTimeout(queueMessageTimer);
@@ -3275,10 +3277,15 @@ function queueReading(d) {
   return queueWithOrder(d, queueReply.line);
 }
 
+async function readQueueAccess() {
+  const response = await fetch(queueMovePath, {cache:"no-store"});
+  return response.ok ? await response.json() : {};
+}
+
 function showQueue(d) {
   if (d.move_revision && queueAccess === null) {
     queueAccess = {};
-    void fetch(queueMovePath, {cache:"no-store"}).then(response => response.ok ? response.json() : {})
+    void readQueueAccess()
       .then(access => { queueAccess = access; if (latest) showQueue(latest); }).catch(() => {});
   }
   if (!queueDrag && !queueSending) showWalk(queueReading(d));
@@ -3362,44 +3369,117 @@ function queuePlace(reading, id, revision) {
   return reading.waiters.find(row => row.move?.row_id === id)?.place ?? 0;
 }
 
-async function sendQueueMove(row, reading, request, id = queueRequestId()) {
+function showSavedQueueMove(row, reading, result, id, undo, previousRevisions) {
+  const revision = reading.move_revision;
+  const rowId = row.move.row_id;
+  if (result) queueReply = {line:result.line, previousRevisions};
+  queueHighlight = rowId;
+  clearTimeout(queueHighlightTimer);
+  queueHighlightTimer = setTimeout(() => {
+    queueHighlight = "";
+    if (latest) showQueue(latest);
+  }, queueAccess.highlight_seconds * 1000);
+  const {unit, step} = row.title ?? olderStepTitle(row);
+  const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
+  const from = queuePlace(reading, rowId, revision);
+  const to = result ? queuePlace(queueReading(latest), rowId, result.line.revision) : 0;
+  queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
+    undo ? null : {label:"Undo", run:() => {
+      const current = queueReading(latest);
+      if (current.queueReady === false || !current.move_revision || !current.waiters.some(item =>
+        item.move?.row_id === rowId && item.move.movable !== false)) {
+        queueMessage("Undo not available");
+        return;
+      }
+      void sendQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id});
+    }});
+}
+
+async function sendQueueMove(row, reading, request, id = "") {
   const revision = reading.move_revision;
   if (queueSending) return;
   queueSending = true;
   const undo = request.kind === "QueueUndoRequest";
+  const action = undo ? "undo" : "move";
+  const rowId = row.move.row_id;
+  const submission = {};
+  queueSubmission = submission;
   const previousRevisions = queueReply?.line.revision === revision
     ? [...queueReply.previousRevisions, revision] : [revision];
+  const post=(url,headers,requestId,token)=>fetch(url,{method:"POST",
+    headers:{"Content-Type":"application/json",...headers},
+    body:JSON.stringify({...request,request_id:requestId,row_id:rowId,revision,token})});
   queueMessage(undo ? "Restoring the queue place…" : "Saving the queue place…");
   try {
-    const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:id, row_id:row.move.row_id, revision, token:queueAccess.token})});
+    if (queueAccess.report_tokens) {
+      let token = queueAccess.report_tokens[action]?.[rowId];
+      if (!token) {
+        const access = await readQueueAccess();
+        if (access.token) queueAccess = access;
+        token = access.report_tokens?.[action]?.[rowId];
+      }
+      if (!token) {
+        queueMessage("The queue action is unavailable. Refresh Builds.");
+        return;
+      }
+      const notice = $("queue-save-notice");
+      let postedHeaders, nativeReply;
+      async function recoverSavedMove() {
+        if (!nativeReply) {
+          try {
+            const access = await readQueueAccess();
+            if (access.token) {
+              if (queueSubmission === submission) queueAccess = access;
+              const replay = await post(queueMovePath, postedHeaders, id, access.token);
+              if (replay.ok) nativeReply = readMovedQueue(await replay.json(), rowId);
+            }
+          } catch {}
+        }
+        if (queueSubmission !== submission) return;
+        showSavedQueueMove(row, reading, nativeReply, id, undo, previousRevisions);
+        if (!queueSending) void pageRefresh.refresh(true);
+      }
+      await globalThis.savePageAction({page:"builds",action,item:rowId,token,words:{kind:"no_words"},
+        url:queueMovePath,post:(url,headers)=>{
+          postedHeaders = headers;
+          id = headers["X-Review-Save-Attempt"];
+          return post(url,headers,id,queueAccess.token);
+        },readReply:async response=>{
+          const result = await response.json();
+          if (response.ok) {
+            nativeReply = readMovedQueue(result,rowId);
+            if (nativeReply) return {outcome:"saved",words_saved:false};
+          } else if (response.status === 409 && typeof result?.line?.revision === "string"
+                     && result.line.revision !== revision) {
+            queueReply = {line:result.line,previousRevisions,conflict:true};
+          }
+          return {kind:"check_receipt"};
+        },retry:async kind=>{
+          if (kind !== "save" || queueSubmission !== submission) return;
+          const current = queueReading(latest);
+          if (current.queueReady === false || current.move_revision !== revision) {
+            queueMessage("The queue changed. Select the place again.");
+            return;
+          }
+          const access = await readQueueAccess().catch(() => ({}));
+          if (queueSubmission !== submission) return;
+          if (access.token && access.report_tokens) queueAccess = access;
+          await sendQueueMove(row,reading,request);
+        }},{notice,onOutcome:result=>{
+          if (queueSubmission !== submission) return;
+          if (result.outcome === "saved") void recoverSavedMove();
+          else queueMessage("");
+        }});
+      return;
+    }
+    id ||= queueRequestId();
+    const response = await post(queueMovePath, {}, id, queueAccess.token);
     const result = await response.json();
     if (response.status === 409) {
       if (result.line.revision !== revision) queueReply = {line:result.line, previousRevisions, conflict:true};
       queueMessage(result.reason);
     } else if (response.ok) {
-      queueReply = {line:result.line, previousRevisions};
-      queueHighlight = row.move.row_id;
-      clearTimeout(queueHighlightTimer);
-      queueHighlightTimer = setTimeout(() => {
-        queueHighlight = "";
-        if (latest) showQueue(latest);
-      }, queueAccess.highlight_seconds * 1000);
-      const {unit, step} = row.title ?? olderStepTitle(row);
-      const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
-      const updated = queueReading(latest);
-      const from = queuePlace(reading, row.move.row_id, revision);
-      const to = queuePlace(updated, row.move.row_id, result.line.revision);
-      queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
-        undo ? null : {label:"Undo", run:() => {
-          const current = queueReading(latest);
-          if (current.queueReady === false || !current.move_revision || !current.waiters.some(item =>
-            item.move?.row_id === row.move.row_id && item.move.movable !== false)) {
-            queueMessage("Undo not available");
-            return;
-          }
-          void sendQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id});
-        }});
+      showSavedQueueMove(row, reading, result, id, undo, previousRevisions);
     } else if (response.status === 503) {
       queueMessage(result.reason, {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
     } else {
@@ -3407,12 +3487,18 @@ async function sendQueueMove(row, reading, request, id = queueRequestId()) {
     }
   } catch {
     queueMessage("The queue could not confirm the move.",
-      {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+      queueAccess.report_tokens ? null : {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
   } finally {
     queueSending = false;
     if (latest) showQueue(latest);
     void pageRefresh.refresh(true);
   }
+}
+
+function readMovedQueue(result, rowId) {
+  if (result?.kind !== "QueueMoved" || result.row_id !== rowId || typeof result.line?.revision !== "string"
+      || !Array.isArray(result.line.members)) return null;
+  return result;
 }
 
 $("queue-action").addEventListener("click", () => queueAction?.run());
@@ -3662,7 +3748,7 @@ document.addEventListener("click", event => {
 });
 $("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
 $("kill-words").addEventListener("input", event => {
-  if (killConfirmation?.offer.report_token && typeof globalThis.savePageAction === "function")
+  if (killConfirmation?.offer.report_token)
     killDrafts.set(killConfirmation.reference, {text:event.target.value});
 });
 $("kill-dialog").addEventListener("close", () => {
@@ -3689,7 +3775,7 @@ async function submitKill({reference, offer, token}, draft) {
     kill_number: String(item.number)});
   killItems.set(reference, item);
   showKillResults();
-  if (offer.report_token && typeof globalThis.savePageAction === "function") {
+  if (offer.report_token) {
     killDrafts.set(reference, draft);
     const noticeId = `kill-save-notice-${reference}`;
     let notice = $(noticeId);

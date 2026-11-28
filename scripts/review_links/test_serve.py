@@ -390,6 +390,151 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+class BuildsSavePostTests(unittest.TestCase):
+    def test_move_post_requires_operator_access_and_the_matching_attempt_id(self) -> None:
+        request = admission_wire.QueueMoveRequest("a" * 32, "b" * 32, "c" * 32, admission_wire.QueueHeadDrop())
+        body = cast(dict[str, object], json.loads(admission_wire.encode_record(request)))
+        del body["code_version"]
+        handler = object.__new__(serve.ReviewLinksHandler)
+        server = object.__new__(serve.ReviewLinksServer)
+        server.new_item_token = "native-token"
+        server.mode = serve.ServerMode.LIVE
+        handler.server = server
+        handler.client_address = ("127.0.0.1", 1234)
+
+        def post(attempt: str, token: str = server.new_item_token, extra: bytes = b"") -> None:
+            payload = json.dumps({**body, "token": token}).encode()
+            handler.rfile = BytesIO(payload)
+            handler.headers = parse_headers(BytesIO(
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload) + len(extra)}\r\n".encode()
+                + f"{review_page.SAVE_ATTEMPT_HEADER}: {attempt}\r\n\r\n".encode()))
+            handler.queue_move_post("")
+
+        with (socket.socket() as connection, patch.object(handler, "tailscale_refusal", return_value=""),
+              patch.object(handler, "same_origin", return_value=False) as origin,
+              patch.object(serve, "builds_operator", return_value=False) as operator,
+              patch.object(handler, "tracked_queue_move") as track, patch.object(handler, "json_response") as reply):
+            handler.connection = connection
+            post(request.request_id)
+            reply.assert_called_with(403, {"reason": "Queue moves require the operator's Tailscale account."})
+            origin.return_value = True
+            post(request.request_id)
+            reply.assert_called_with(403, {"reason": "Queue moves require the operator's Tailscale account."})
+            operator.return_value = True
+            post(request.request_id, "wrong-token")
+            reply.assert_called_with(403, {"reason": "The queue move token expired. Refresh Builds."})
+            post("f" * 32)
+            reply.assert_called_with(400, {"reason": "The save attempt ID must match the queue request ID."})
+            post(request.request_id, extra=b"x")
+            reply.assert_called_with(400, {"reason": "Incomplete queue move request."})
+            track.assert_not_called()
+            post(request.request_id)
+            track.assert_called_once_with(request, conf.read_or_repository("build_queue").number("move_timeout_seconds"))
+
+    def test_builds_issues_report_tokens_only_for_the_rows_and_actions_on_its_operator_get(self) -> None:
+        row, held, reference = "a" * 32, "b" * 32, "c" * 64
+        reading = {"move_revision": "d" * 32, "walk": [{"kill_ref": reference}], "outside_queue": [],
+                   "waiters": [{"move": {"row_id": row}}, {"move": {"row_id": held, "movable": False}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempts = saves.SaveAttempts(root / "attempts")
+            memory_feed.register_queue_saves(attempts, root)
+            kill_action.KillActions(root).register_save(attempts)
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            server.root = root
+            server.new_item_token = "new-item-token"
+            handler.server = server
+            handler.command = "GET"
+            with (patch.object(serve, "published_builds_reading", return_value=reading) as published,
+                  patch.object(handler, "queue_move_allowed", side_effect=(False, True)),
+                  patch.object(handler, "json_response") as reply):
+                handler.queue_move_token("")
+                reply.assert_called_with(403, {"reason": "Queue moves require the operator's Tailscale account."})
+                published.assert_not_called()
+                handler.queue_move_token("")
+                status, result = cast(tuple[int, dict[str, object]], reply.call_args.args)
+                tokens = cast(dict[str, dict[str, str]], result["report_tokens"])
+                self.assertEqual((status, result["token"]), (200, server.new_item_token))
+                self.assertEqual({key: set(items) for key, items in tokens.items()},
+                                 {"move": {row}, "undo": {row}, "kill": {reference}})
+                page = saves.PageId("builds")
+                for action, item in (("move", row), ("undo", row), ("kill", reference)):
+                    kind = saves.ActionKind(action)
+                    identity = saves.ItemIdentity(item)
+                    self.assertTrue(attempts.authorize(page, kind, identity, tokens[action][item]))
+                    self.assertFalse(attempts.authorize(page, kind, identity, server.new_item_token))
+                self.assertFalse(attempts.authorize(page, saves.ActionKind("undo"), saves.ItemIdentity(row),
+                                                     tokens["move"][row]))
+                self.assertFalse(attempts.authorize(page, saves.ActionKind("move"), saves.ItemIdentity(held),
+                                                     tokens["move"][row]))
+
+    def test_move_and_undo_recover_lost_replies_without_writing_twice(self) -> None:
+        from scripts.build_queue import admission_client, admission_records
+
+        row, revision = "a" * 32, "b" * 32
+        move_id, undo_id, missing_id, conflict_id = ("c" * 32, "d" * 32, "e" * 32, "f" * 32)
+        move = admission_wire.QueueMoveRequest(move_id, row, revision, admission_wire.QueueHeadDrop())
+        undo = admission_wire.QueueUndoRequest(undo_id, row, revision, move_id)
+        conflict = replace(undo, request_id=conflict_id)
+        missing = replace(move, request_id=missing_id)
+        line = admission_records.QueueMoveLine(revision, (admission_records.QueueMoveMember(row),))
+        moved = admission_wire.QueueMoved(row, line, 2, 1)
+        undone = admission_wire.QueueMoved(row, line, 1, 2)
+        refused = admission_wire.QueueMoveConflict(line, "The queue changed.")
+        ledger: dict[str, admission_wire.QueueMoved | admission_wire.QueueMoveConflict] = {}
+
+        def submit(request: admission_wire.QueueMoveRequest | admission_wire.QueueUndoRequest, _timeout: float
+                   ) -> admission_wire.QueueMoveConflict:
+            if request == conflict:
+                ledger[request.request_id] = refused
+                return refused
+            ledger[request.request_id] = moved if request == move else undone
+            raise TimeoutError("the reply was lost")
+
+        def read(key: str) -> admission_wire.QueueMoved | admission_wire.QueueMoveConflict | memory_feed.QueueMoveReceiptAbsent:
+            return ledger.get(key, memory_feed.QueueMoveReceiptAbsent.UNRECORDED)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            handler.server = server
+
+            def restart() -> saves.SaveAttempts:
+                attempts = saves.SaveAttempts(root / "attempts")
+                memory_feed.register_queue_saves(attempts, root)
+                server.review_attempts = attempts
+                return attempts
+
+            attempts = restart()
+            with (patch.object(admission_client, "move_queue", side_effect=submit) as native,
+                  patch.object(memory_feed, "read_queue_move_receipt", side_effect=read),
+                  patch.object(handler, "json_response") as reply):
+                for request, result in ((move, moved), (undo, undone)):
+                    saved = memory_feed.queue_save_attempt(request)
+                    with self.assertRaises(TimeoutError):
+                        handler.tracked_queue_move(request, 3)
+                    attempts = restart()
+                    for _ in range(2):
+                        self.assertEqual(attempts.outcome(*saved.target(), saved.attempt, saved.words), saves.Saved(False))
+                    handler.tracked_queue_move(request, 3)
+                    reply.assert_called_with(200, json.loads(admission_wire.encode_record(result)))
+                    with self.assertRaises(saves.AttemptMismatch):
+                        handler.tracked_queue_move(replace(request, revision="0" * 32), 3)
+                saved = memory_feed.queue_save_attempt(conflict)
+                handler.tracked_queue_move(conflict, 3)
+                reply.assert_called_with(409, json.loads(admission_wire.encode_record(refused)))
+                self.assertEqual(attempts.outcome(*saved.target(), saved.attempt, saved.words),
+                                 saves.Refused(refused.reason, "none"))
+                saved = memory_feed.queue_save_attempt(missing)
+                self.assertIs(attempts.outcome(*saved.target(), saved.attempt, saved.words), saves.SaveState.MISSING)
+                handler.tracked_queue_move(missing, 3)
+                reply.assert_called_with(409, {"reason": "Check the queue request receipt."})
+                self.assertEqual(native.call_args_list, [call(move, 3), call(undo, 3), call(conflict, 3)])
+
+
 class DisksSavePostTests(unittest.TestCase):
     def test_measure_post_replays_its_receipt_without_starting_a_second_measure(self) -> None:
         from scripts.disks import disks_page

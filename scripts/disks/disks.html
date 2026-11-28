@@ -708,7 +708,7 @@ function showMeasureAnswer(answer,force) {
 let measureSave;
 async function askMeasure(current,force=false) {
   const token=settings.measure_report_token;
-  const tracked=token && typeof globalThis.savePageAction==="function";
+  const tracked=Boolean(token);
   const post=(url,headers,body)=>fetch(url,{method:"POST",body,
     headers:{"Content-Type":"application/x-www-form-urlencoded",...headers}});
   const body=force ? "force=1" : "";

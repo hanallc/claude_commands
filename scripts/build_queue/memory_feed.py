@@ -8,6 +8,7 @@ except FileNotFoundError:
 
 import argparse
 import hashlib
+import hmac
 import html
 import importlib
 import json
@@ -23,7 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, assert_never, cast, final, overload
@@ -86,7 +87,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import change_browser, change_page, console_theme, page_frame, review_link, save_attempts
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -341,7 +342,7 @@ def page_document(interval_seconds: float) -> str:
     page = (page_frame.template(source, "Builds", "builds")
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
-            .replace("__PAGE_SAVE_ACTION_SCRIPT__", cast(str, getattr(page_frame, "PAGE_SAVE_ACTION_SCRIPT", "")))
+            .replace("__PAGE_SAVE_ACTION_SCRIPT__", page_frame.PAGE_SAVE_ACTION_SCRIPT)
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     return page.replace('</head>', staff_names.script({}) + '</head>', 1)
 
@@ -351,6 +352,58 @@ page_html = page_document
 
 class QueueMoveReceiptAbsent(Enum):
     UNRECORDED = "queue move receipt is unrecorded"
+
+
+class QueueSaveAction(StrEnum):
+    MOVE = "move"
+    UNDO = "undo"
+
+
+def queue_report_token(browser: change_page.ReviewBrowser, action: QueueSaveAction, row_id: str) -> str:
+    return change_browser.row_token(browser, f"builds/{action}/{row_id}")
+
+
+def register_queue_saves(attempts: save_attempts.SaveAttempts, review_root: Path) -> None:
+    def register(action: QueueSaveAction) -> None:
+        def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
+            if re.fullmatch(r"[0-9a-f]{32}", item) is None or not token.isascii():
+                return False
+            try:
+                browser = change_page.ReviewBrowser(
+                    *change_browser.browser_manifest(change_page.console_folder(review_root)))
+            except (OSError, ValueError):
+                return False
+            return hmac.compare_digest(token, queue_report_token(browser, action, item))
+
+        attempts.register(save_attempts.PageId("builds"), save_attempts.ActionKind(action),
+                          authorize, read_queue_save_receipt)
+
+    register(QueueSaveAction.MOVE)
+    register(QueueSaveAction.UNDO)
+
+
+def queue_save_attempt(request: wire.QueueMoveRequest | wire.QueueUndoRequest) -> save_attempts.SaveAttempt:
+    action = QueueSaveAction.UNDO if isinstance(request, wire.QueueUndoRequest) else QueueSaveAction.MOVE
+    digest = hashlib.sha256(wire.encode_record(request).encode()).hexdigest()
+    return save_attempts.SaveAttempt(
+        save_attempts.PageId("builds"), save_attempts.ActionKind(action), save_attempts.ItemIdentity(request.row_id),
+        save_attempts.AttemptId(request.request_id), save_attempts.NoWords(), save_attempts.NativeReceipt(request.request_id),
+        save_attempts.AdmittedPayloadDigest(digest), save_attempts.DirectSave(), save_attempts.SaveState.PENDING)
+
+
+def queue_save_outcome(result: wire.QueueMoved | wire.QueueMoveConflict | wire.Refused) -> save_attempts.Saved | save_attempts.Refused:
+    if isinstance(result, wire.QueueMoved):
+        return save_attempts.Saved(False)
+    return save_attempts.Refused(result.reason, "save" if isinstance(result, wire.Refused) else "none")
+
+
+def read_queue_save_receipt(attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
+    if not isinstance(attempt.receipt, save_attempts.NativeReceipt) or attempt.receipt.request_key != attempt.attempt:
+        return save_attempts.SaveState.UNKNOWN
+    result = read_queue_move_receipt(attempt.receipt.request_key)
+    if isinstance(result, QueueMoveReceiptAbsent) or isinstance(result, wire.QueueMoved) and result.row_id != attempt.item:
+        return save_attempts.SaveState.UNKNOWN
+    return queue_save_outcome(result)
 
 
 def read_queue_move_receipt(request_id: str) -> wire.QueueMoved | wire.QueueMoveConflict | QueueMoveReceiptAbsent:

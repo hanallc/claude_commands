@@ -80,13 +80,20 @@ class ListedKillRows(NamedTuple):
     outside: frozenset[str]
 
 
-def listed_kill_rows() -> ListedKillRows:
-    """Read all listed Kill references and identify the outside rows."""
+def published_builds_reading() -> dict[str, object]:
     folder = memory_files.configured_output_folder(conf.read("memory_feed"))
     data = cast(object, json.loads((folder / memory_files.DATA_NAME).read_bytes()))
     if not isinstance(data, dict):
         raise ValueError("the Builds reading is not an object")
-    reading = cast(dict[str, object], data)
+    return cast(dict[str, object], data)
+
+
+def listed_kill_rows() -> ListedKillRows:
+    """Read all listed Kill references and identify the outside rows."""
+    return builds_kill_rows(published_builds_reading())
+
+
+def builds_kill_rows(reading: dict[str, object]) -> ListedKillRows:
     queued: set[str] = set()
     outside: set[str] = set()
     for table, references in (("walk", queued), ("outside_queue", outside)):
@@ -100,6 +107,30 @@ def listed_kill_rows() -> ListedKillRows:
             if isinstance(reference, str) and re.fullmatch(r"[0-9a-f]{64}", reference):
                 references.add(reference)
     return ListedKillRows(frozenset(queued | outside), frozenset(outside))
+
+
+def builds_report_tokens(root: Path) -> dict[str, dict[str, str]]:
+    reading = published_builds_reading()
+    browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
+    rows = reading.get("waiters")
+    movable: set[str] = set()
+    if "move_revision" in reading and isinstance(rows, list):
+        for row in cast(list[object], rows):
+            if not isinstance(row, dict):
+                continue
+            move = cast(dict[str, object], row).get("move")
+            if not isinstance(move, dict):
+                continue
+            fields = cast(dict[str, object], move)
+            row_id = fields.get("row_id")
+            if (fields.get("movable", True) is True and isinstance(row_id, str)
+                    and re.fullmatch(r"[0-9a-f]{32}", row_id)):
+                movable.add(row_id)
+    return {
+        **{action.value: {row: memory_feed.queue_report_token(browser, action, row) for row in sorted(movable)}
+           for action in memory_feed.QueueSaveAction},
+        "kill": {ref: kill_action.kill_report_token(browser, ref) for ref in sorted(builds_kill_rows(reading).listed)},
+    }
 
 
 def published_console_page(root: Path, path: str) -> str:
@@ -1789,7 +1820,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": "The current runs are unavailable."})
         else:
             snapshot: dict[str, object] = {"token": server.new_item_token, "listed": sorted(listed),
-                                           "offers": offers, "results": results, "refresh_seconds": refresh_seconds}
+                                           "offers": {ref: offer for ref, offer in offers.items() if offer.get("report_token")},
+                                           "results": results, "refresh_seconds": refresh_seconds}
             if outside:
                 snapshot["outside"] = sorted(outside)
             self.json_response(200, snapshot)
@@ -1842,8 +1874,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         try:
             if attempt:
-                from scripts.review_links import save_attempts
-
                 save = kill_action.kill_save_attempt(attempt, reference, words, body)
                 attempts = server.review_attempts
                 with attempts.processing(save) as admitted:
@@ -2904,7 +2934,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
             return
         server = cast(ReviewLinksServer, self.server)
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight})
+        try:
+            tokens = builds_report_tokens(server.root)
+        except (OSError, ValueError) as error:
+            print(f"review-links Builds report tokens: {error}", file=sys.stderr)
+            tokens = {}
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight,
+                                 "report_tokens": tokens})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")
@@ -2926,7 +2962,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             previous_timeout = connection.gettimeout()
             connection.settimeout(timeout)
             try:
-                payload = cast(object, json.loads(self.rfile.read(length)))
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("Incomplete queue move request.")
+                payload = cast(object, json.loads(body))
             finally:
                 connection.settimeout(previous_timeout)
             if not isinstance(payload, dict):
@@ -2947,14 +2986,44 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             identities = (request.request_id, request.row_id, request.revision, *other_ids)
             if any(not re.fullmatch(r"[0-9a-f]{32}", key) for key in identities):
                 raise ValueError("Invalid queue move identity.")
+            attempt = self.native_save_attempt_id()
+            if attempt and attempt != request.request_id:
+                raise ValueError("The save attempt ID must match the queue request ID.")
         except (ValueError, TypeError, TimeoutError, RecursionError) as error:
             self.json_response(400, {"reason": str(error)})
             return
         try:
+            if attempt:
+                self.tracked_queue_move(request, timeout)
+                return
             result = admission_client.move_queue(request, timeout)
-        except (OSError, ValueError) as error:
+        except save_attempts.AttemptMismatch as error:
+            self.json_response(409, {"reason": str(error)})
+            return
+        except (OSError, ValueError, admission.AdmissionUnavailable) as error:
             self.browser_failure(503, "The queue could not confirm the move. Refresh Builds.", error)
             return
+        self.queue_move_reply(result)
+
+    def tracked_queue_move(self, request: admission.QueueMoveRequest | admission.QueueUndoRequest, timeout: float) -> None:
+        attempts = cast(ReviewLinksServer, self.server).review_attempts
+        save = memory_feed.queue_save_attempt(request)
+        with attempts.processing(save) as admitted:
+            if admitted is save_attempts.SaveAdmission.ACCEPTED:
+                result = admission_client.move_queue(request, timeout)
+                attempts.finish(save, memory_feed.queue_save_outcome(result))
+            elif admitted in (save_attempts.SaveState.MISSING, save_attempts.SaveState.PENDING):
+                self.json_response(409, {"reason": "Check the queue request receipt."})
+                return
+            else:
+                result = memory_feed.read_queue_move_receipt(request.request_id)
+                if (isinstance(result, memory_feed.QueueMoveReceiptAbsent)
+                        or isinstance(result, admission.QueueMoved) and result.row_id != request.row_id):
+                    self.json_response(409, {"reason": "Check the queue request receipt."})
+                    return
+        self.queue_move_reply(result)
+
+    def queue_move_reply(self, result: admission.QueueMoved | admission.QueueMoveConflict | admission.Refused) -> None:
         if isinstance(result, admission.Refused):
             self.json_response(503, {"reason": result.reason})
         else:
@@ -3471,8 +3540,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields = parse_qs(body.decode("utf-8"))
             force = fields.get("force") == ["1"]
             if attempt:
-                from scripts.review_links import save_attempts
-
                 server = cast(ReviewLinksServer, self.server)
                 save = disks_page.measure_save_attempt(attempt, body)
                 attempts = server.review_attempts
@@ -3775,9 +3842,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay)
-        if hasattr(self.review_attempts, "register"):
-            self.kill_actions.register_save(self.review_attempts)
-            disks_page.register_measure_save(self.review_attempts, self.root)
+        memory_feed.register_queue_saves(self.review_attempts, self.root)
+        self.kill_actions.register_save(self.review_attempts)
+        disks_page.register_measure_save(self.review_attempts, self.root)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return

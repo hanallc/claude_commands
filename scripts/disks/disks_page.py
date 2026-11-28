@@ -14,16 +14,13 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.build_queue import memory_files
 from scripts.lib import conf, file_lock, session_folder
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.review_links import change_browser, change_page, console_theme, page_frame, review_link
-from scripts.review_links import staff_names
-
-if TYPE_CHECKING:
-    from scripts.review_links import save_attempts
+from scripts.review_links import save_attempts, staff_names
 
 PAGE_NAME = "disks.html"
 DATA_FILE = "disks.json"
@@ -111,8 +108,6 @@ def measure_report_token(root: Path) -> str:
 
 
 def register_measure_save(attempts: save_attempts.SaveAttempts, root: Path) -> None:
-    from scripts.review_links import save_attempts
-
     def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
         if item != MEASURE_NAME or not token.isascii():
             return False
@@ -132,8 +127,6 @@ def register_measure_save(attempts: save_attempts.SaveAttempts, root: Path) -> N
 
 
 def measure_save_attempt(attempt: str, body: bytes) -> save_attempts.SaveAttempt:
-    from scripts.review_links import save_attempts
-
     return save_attempts.SaveAttempt(
         save_attempts.PageId("disks"), save_attempts.ActionKind(MEASURE_NAME), save_attempts.ItemIdentity(MEASURE_NAME),
         save_attempts.AttemptId(attempt), save_attempts.NoWords(), save_attempts.NativeReceipt(attempt),
@@ -191,7 +184,7 @@ def publish(folder: Path, settings: PageSettings) -> Path:
     page = (page_frame.template(source, "Disks", "disks")
             .replace("__STEP_TIP_STYLE__", tip.style).replace("__STEP_TIP_SCRIPT__", tip.script)
             .replace("__DISKS_SETTINGS__", json.dumps(settings).replace("</", "<\\/")))
-    page = page.replace("__PAGE_SAVE_ACTION_SCRIPT__", cast(str, getattr(page_frame, "PAGE_SAVE_ACTION_SCRIPT", "")))
+    page = page.replace("__PAGE_SAVE_ACTION_SCRIPT__", page_frame.PAGE_SAVE_ACTION_SCRIPT)
     page = page.replace('</head>', staff_names.script(session_name_registry(current_session_folders())) + '</head>', 1)
     folder.mkdir(parents=True, exist_ok=True)
     page_path = folder / PAGE_NAME
@@ -209,10 +202,7 @@ def page_url() -> str:
     """Publish the page with the current config, and return its URL for config/console.conf."""
     root = review_link.review_root().resolve()
     settings = page_settings()
-    try:
-        settings["measure_report_token"] = measure_report_token(root)
-    except (OSError, ValueError) as error:
-        print(f"disks: measure report token: {error}", file=sys.stderr)
+    settings["measure_report_token"] = measure_report_token(root)
     page = publish(output_folder(), settings)
     return review_link.snapshot_url(root, page.resolve())
 
@@ -313,7 +303,13 @@ def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], N
         if not force and measure_is_current(folder, now):
             accepted = MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
         else:
-            accepted = reserve_measure(folder, launch)
+            def launch_for_save(target: int, lock: file_lock.ExclusiveLock) -> None:
+                try:
+                    launch(target, lock)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise MeasureLaunchRefused("The measure could not start.") from error
+
+            accepted = reserve_measure(folder, launch_for_save)
         write_measure_receipt(path, attempt, accepted)
         return accepted
 
@@ -326,10 +322,7 @@ def reserve_measure(folder: Path, launch: Callable[[int, file_lock.ExclusiveLock
     try:
         target = published_generation(folder) + 1
         write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
-        try:
-            launch(target, lock)
-        except (OSError, subprocess.SubprocessError) as error:
-            raise MeasureLaunchRefused("The measure could not start.") from error
+        launch(target, lock)
     finally:
         lock.close()
     return MeasureRequest(MeasureStart.STARTED, target)

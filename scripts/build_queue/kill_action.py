@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, final
+from typing import Literal, NotRequired, TypedDict, cast, final
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
@@ -35,9 +35,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import staff
-
-if TYPE_CHECKING:
-    from scripts.review_links import save_attempts
+from scripts.review_links import change_browser, change_page, save_attempts
 
 
 PATH = "/console/build-kill"
@@ -45,6 +43,10 @@ PROC = Path("/proc")
 CARGO_PROGRAMS = frozenset({"cargo", "cargo-nextest", "cargo-tile-real"})
 RECOVERY_THREAD = "build kill recovery"
 BUILD_STEPS = CARGO_BUILD_VERBS | {"cargo", "cargo-nextest", "fmt"}
+
+
+def kill_report_token(browser: change_page.ReviewBrowser, reference: str) -> str:
+    return change_browser.row_token(browser, f"builds/kill/{reference}")
 
 
 @dataclass(frozen=True)
@@ -522,8 +524,6 @@ class SavedKillAction:
 
 
 def kill_save_attempt(attempt: str, reference: str, words: str, body: bytes) -> save_attempts.SaveAttempt:
-    from scripts.review_links import save_attempts
-
     text = save_attempts.SubmittedWords(words) if words else save_attempts.NoWords()
     return save_attempts.SaveAttempt(
         save_attempts.PageId("builds"), save_attempts.ActionKind("kill"), save_attempts.ItemIdentity(reference),
@@ -533,8 +533,6 @@ def kill_save_attempt(attempt: str, reference: str, words: str, body: bytes) -> 
 
 
 def kill_save_outcome(result: KillResult | NoStopRoute, words_saved: bool) -> save_attempts.SaveOutcome:
-    from scripts.review_links import save_attempts
-
     if isinstance(result, NoStopRoute):
         return save_attempts.Refused("The run or its stop route changed.", "none")
     match result["stop"]:
@@ -672,16 +670,12 @@ class KillActions:
         return hmac.new(self._key, data, sha256).hexdigest()
 
     def register_save(self, attempts: save_attempts.SaveAttempts) -> None:
-        from scripts.review_links import save_attempts
-
         attempts.register(save_attempts.PageId("builds"), save_attempts.ActionKind("kill"),
                           self.authorize_report, self.read_save_receipt)
 
     def report_token(self, reference: str) -> str:
-        from scripts.review_links import change_browser, change_page
-
         browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(self._root)))
-        return change_browser.row_token(browser, f"builds/kill/{reference}")
+        return kill_report_token(browser, reference)
 
     def authorize_report(self, reference: str, token: str) -> bool:
         if re.fullmatch(r"[0-9a-f]{64}", reference) is None or not token.isascii():
@@ -692,8 +686,6 @@ class KillActions:
             return False
 
     def read_save_receipt(self, attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
-        from scripts.review_links import save_attempts
-
         if not isinstance(attempt.receipt, save_attempts.NativeReceipt) or attempt.receipt.request_key != attempt.attempt:
             return save_attempts.SaveState.UNKNOWN
         try:
