@@ -2409,7 +2409,12 @@ A refresh keeps focus on the same top item link. If that link is gone, focus mov
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
 The Studio snapshot supplies the bands and row flags.
 When Remove reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+Studio also updates the row and blocks form submissions when the panel reopened during Remove.
+Studio keeps the reopened panel's draft.
+A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
+The List refuses new Tell requests for Closed items and can deliver saved requests.
 After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.

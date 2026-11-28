@@ -4245,9 +4245,10 @@ function bindFeedbackForm(form){
   const notFixed=form.querySelector('[value="not works"]');
   const works=form.querySelector('[value="works"]'),repairActions=form.querySelector('.list-repair-actions');
   const syncTell=()=>{
+   const closed=closedKeys.has(key);
    const repaired=item.dataset.state==='Repaired';
    const retryRepair=repairRequests.get(key);
-   const canReject=Boolean(notFixed && (repaired || retryRepair));
+   const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;
    if(works) works.hidden=!repaired || Boolean(retryRepair);
    if(notFixed) notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key) ||
@@ -4258,7 +4259,7 @@ function bindFeedbackForm(form){
    tell.textContent='Tell '+name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
-   tell.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+   tell.disabled=closed || Boolean(form.dataset.sending) || !words.value.trim();
    if(ask) ask.disabled=tell.disabled;
   };
   // Keep the signed update and recipient from the rendered form.
@@ -4290,7 +4291,7 @@ function bindFeedbackForm(form){
   bindActionWordsRetries(item,form);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
-  if(clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  if(closedKeys.has(key) || clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
   retain();
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -4309,7 +4310,7 @@ function bindFeedbackForm(form){
    event.preventDefault();
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
-   if(!tableView.canSubmit(form,formKey) || current!==tableView.openItem || !content.contains(current) ||
+   if(closedKeys.has(key) || !tableView.canSubmit(form,formKey) || current!==tableView.openItem || !content.contains(current) ||
     clearsAwaitingSnapshot.has(key) || cardSubmitBlocked(form,tableView.rowFading(key))) return;
    if(item!==current){item=current;confirmed=confirmation();}
    const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
@@ -4340,7 +4341,7 @@ function bindFeedbackForm(form){
    const schedule=scheduleEditor?.data(action);
    if(scheduleEditor?.repeating && (changesParking || action==='remove')){
     schedule.scope=action==='start-now' ? 'this' : await scheduleEditor.scope(action,schedule);
-    if(!schedule.scope || !tableView.canSubmit(form,formKey) || !form.isConnected) return;
+    if(!schedule.scope || closedKeys.has(key) || !tableView.canSubmit(form,formKey) || !form.isConnected) return;
    }
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
@@ -4453,15 +4454,16 @@ function bindFeedbackForm(form){
       words.value='';
      return outcome.result;
     }
-    const options={method:'POST',body:data,signal:parkingReceipt || priorityWithWords ? listRequestSignal() : undefined};
+    const options={method:'POST',body:data,
+     signal:parkingReceipt || priorityWithWords || clearsPriority ? listRequestSignal() : undefined};
     const receiver=action==='works' ? sendActionReceiver(form,data)
      : action==='tell' ? attempt.recipientName : current.dataset.sendReceiver;
     const response=await (action==='works' || usesWords || heldSave
      ? hold.post(actionPath,options,saveAction ? null : receiver)
      : fetch(actionPath,options));
-    refused=!priorityWithWords && !response.ok && (response.status<500 ||
+    refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
      (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
-    if(!priorityWithWords && !parkingReceipt) saved=response.ok;
+    if(!priorityWithWords && !parkingReceipt && !clearsPriority) saved=response.ok;
     if(saved && tableView.currentItemRequest(request) && usesWords &&
        draftStamp===stampAtSubmit && words.value===attempt.words){
      words.value='';
@@ -4490,8 +4492,9 @@ function bindFeedbackForm(form){
     let result;
     try{result=await post();}
     catch(error){
-     if(!parkingReceipt || refused || error instanceof SendUndone) throw error;
-     await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
+     if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
+     if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
+     if(clearsPriority && item.listRequest!==request) return;
      retried=true;
      result=await post();
     }
@@ -4508,12 +4511,14 @@ function bindFeedbackForm(form){
      retainDraft();persistDraft();
      return;
     }
-    clearConfirmedDraft();
+    const reopened=stale && tableView.openItem?.dataset.key===key;
+    if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
     if(stale){
-     if(tableView.openItem?.dataset.key===key) return;
+     if(reopened && !removeConfirmedClosed) return;
      hold.restore();
      tableView.preserveRecordRowTop(()=>{
-      applySavedState(result,{metadataOnly:true});
+      const currentForm=reopened && recordDetails(item).querySelector('[data-feedback-form]');
+      (currentForm?.applySavedState ?? applySavedState)(result,{metadataOnly:!reopened});
       if(action==='unpark') showUnparkResult(result);
       else tableView.applyAction();
      });
@@ -4604,7 +4609,7 @@ function bindFeedbackForm(form){
     }
     const wasHidden=item.hidden;
     let current;
-    if(retried || (!refused && (parkingReceipt || action==='remove'))){
+    if((!refused || retried) && (parkingReceipt || action==='remove')){
      try{
       const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper')});
       if(parkingReceipt || action==='remove') query.set('park-request',attempt.request);
@@ -4625,18 +4630,17 @@ function bindFeedbackForm(form){
      if(parkingReceipt || action==='remove'){
       if(current){
        applySavedState(current,{metadataOnly:true});
+       removeConfirmedClosed=action==='remove' && current.item_state==='Closed';
        const receipt=action==='remove' ? current.remove_request_saved : current.park_request_saved;
        confirmedByReadback=receipt===true || !scopedRemove && confirmed.state==='Closed';
        restore=!confirmedByReadback && confirmed.state!=='Closed';
        if(confirmedByReadback){
         saved=true;
-        removeConfirmedClosed=action==='remove' && current.item_state==='Closed';
         if(action!=='remove' || receipt===true) clearConfirmedDraft();
        }
-       if(!stale){
-        presentListDetail(item,current);
-        if(confirmedByReadback) closeSavedCard();
-       }
+       if(!stale) presentListDetail(item,current);
+       if(!stale && confirmedByReadback) closeSavedCard();
+       else if(removeConfirmedClosed) tableView.closeCard(key);
        if(confirmedByReadback) tableView.applyAction();
       }else{
        syncConfirmed(stale);
@@ -4659,11 +4663,12 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     if(saved && item.listRequest===request && (clearsPriority || removeConfirmedClosed))
+     if(item.listRequest===request && (removeConfirmedClosed || (clearsPriority && saved)))
       clearItemPriorityDisplay(item,data.get('keeper'));
      if(!clearsAwaitingSnapshot.has(key)){
-      const controls=stale ? form : recordDetails(item);
-      setCardSubmitting(form,false,controls);
+      const closed=closedKeys.has(key);
+      const controls=stale && !closed ? form : recordDetails(item);
+      setCardSubmitting(form,closed,controls);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale) retainDraft();

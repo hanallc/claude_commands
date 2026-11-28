@@ -1620,10 +1620,20 @@ if(example.filterOn){
     def test_browser_studio_remove_of_the_last_run_clears_the_priority_after_reopening_the_panel(self) -> None:
         self.check_studio_remove_state("last-run")
 
-    def check_studio_remove_state(self, case: Literal["receipt", "reply", "missing-state", "scoped", "last-run"]) -> None:
-        if case in ("scoped", "last-run"):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_closed_remove_updates_the_reopened_row_and_keeps_the_draft(self) -> None:
+        self.check_studio_remove_state("last-run-state")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_closed_readback_clears_priority_without_a_scoped_receipt(self) -> None:
+        self.check_studio_remove_state("no-scoped-receipt")
+
+    def check_studio_remove_state(self, case: Literal["receipt", "reply", "missing-state", "scoped", "last-run",
+                                                   "last-run-state", "no-scoped-receipt"]) -> None:
+        last_run = case in ("last-run", "last-run-state")
+        if case in ("scoped", "no-scoped-receipt") or last_run:
             start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
-            rule = repeat_rule.parse("FREQ=DAILY;COUNT=1" if case == "last-run" else "FREQ=DAILY")
+            rule = repeat_rule.parse("FREQ=DAILY;COUNT=1" if last_run else "FREQ=DAILY")
             series = the_list.ScheduledSeries(start, rule, the_list.series_run_limit())
             item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
                                 changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
@@ -1635,13 +1645,16 @@ if(example.filterOn){
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
  const row=document.querySelector('[data-list-item]'),toggle=row.querySelector('.list-toggle');
- const lost=testCase==='receipt' || testCase==='scoped',closed=testCase==='last-run';
+ const lastRun=testCase.startsWith('last-run'),noReceipt=testCase==='no-scoped-receipt';
+ const lost=testCase==='receipt' || testCase==='scoped' || noReceipt,closed=lastRun || noReceipt;
  const saved={item_state:closed ? 'Closed' : testCase==='scoped' ? 'Scheduled' : 'New'};
- if(lost) saved.remove_request_saved=true;
- let post,reply,snapshot,reads=0;
+ if(lost) saved.remove_request_saved=!noReceipt;
+ const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
+ let post,reply,snapshot,reads=0,posts=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
+   posts++;
    post=options.body;
    if(lost) return Promise.reject(new Error('The Remove reply was lost.'));
    if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
@@ -1668,7 +1681,12 @@ if(example.filterOn){
     : band.getClientRects().length && mark.isConnected && !empty.getClientRects().length;
    if(!correct) failures.push('The priority band and flag reflect the Remove reply '+stage+'.');
   };
-  recordDetails(row).querySelector('[value="remove"]').click();
+  const draft='Keep these words.';
+  if(noReceipt || testCase==='last-run-state'){
+   form().elements.words.value=draft;
+   form().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  form().querySelector('[value="remove"]').click();
   if(testCase==='scoped' || closed){
    const scope=closed ? 'this' : 'all';
    const dialog=document.querySelector('.list-schedule-dialog[open]');
@@ -1677,7 +1695,7 @@ if(example.filterOn){
    await studioUntil(()=>post,'Remove sends the chosen scope.');
    if(post.get('scope')!==scope) failures.push('Remove uses the chosen scope.');
   }
-  if(closed){
+  if(lastRun){
    await studioUntil(()=>reply,'The last run has a pending Remove.');
    toggle.click();
    toggle.click();
@@ -1685,12 +1703,34 @@ if(example.filterOn){
    reply();
   }
   await studioUntil(()=>snapshot,'Remove requests a snapshot.');
-  if(lost && (reads!==1 || recordIsOpen(row)))
+  if(lost && (reads!==1 || (!noReceipt && recordIsOpen(row))))
    failures.push('The Remove receipt confirms the action and closes the panel.');
+  if(testCase==='last-run-state' && (row.dataset.state!=='Closed' ||
+      row.querySelector('.list-state').textContent!=='Closed' || !row.hidden || form().elements.words.value!==draft))
+   failures.push('The Closed reply updates the reopened row and keeps its draft.');
+  if(noReceipt){
+   const notice=document.querySelector('[data-hidden-action-status]');
+   if(row.dataset.state!=='Closed' || form().elements.words.value!==draft ||
+      !notice.textContent.includes('Save not confirmed:'))
+    failures.push('Readback confirms closure and keeps the unconfirmed draft.');
+  }
   checkPriority('before the snapshot');
   snapshot(new Response('',{status:503}));
   await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
   checkPriority('after the failed snapshot');
+  if(testCase==='last-run'){
+   const reopened=form(),tell=reopened.querySelector('[value="tell"]');
+   if(!tell.disabled) failures.push('Closure keeps Tell disabled after cleanup.');
+   reopened.elements.words.value='Words after closure.';
+   reopened.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+   if(!tell.disabled) failures.push('New words cannot enable Tell after closure.');
+   toggle.click();
+   toggle.click();
+   if(row.dataset.state!=='Closed' || !tell.disabled)
+    failures.push('Opening the panel again cannot restore the old state or controls.');
+   reopened.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:tell}));
+   if(posts!==1) failures.push('The closed item sends no Tell request.');
+  }
  }catch(error){failures.push(String(error));}
  await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -1807,7 +1847,16 @@ if(example.filterOn){
     def test_browser_studio_releases_a_retained_clear_form_after_refresh(self) -> None:
         self.check_stale_clear_form("retained")
 
-    def check_stale_clear_form(self, case: Literal["saved", "saved-failure", "stale", "reassign", "empty", "failure", "retained"]) -> None:
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_retries_the_signed_clear_after_a_lost_reply(self) -> None:
+        self.check_stale_clear_form("lost-reply")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_clear_stops_after_one_lost_reply_retry(self) -> None:
+        self.check_stale_clear_form("lost-twice")
+
+    def check_stale_clear_form(self, case: Literal["saved", "saved-failure", "stale", "reassign", "empty", "failure",
+                                                 "retained", "lost-reply", "lost-twice"]) -> None:
         item = self.add("Clear this priority", number=264)
         root = self.root / "reviews"
         named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
@@ -1818,7 +1867,7 @@ if(example.filterOn){
             _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
         elif case != "retained":
             _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
-            if case not in ("saved", "saved-failure"):
+            if case not in ("saved", "saved-failure", "lost-reply"):
                 _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN)
@@ -1834,14 +1883,16 @@ if(example.filterOn){
  const emptyBand=()=>document.querySelector('[data-top-band="none"]');
  const cleared=id=>!top(id) && !row().querySelector('.list-top-mark') && emptyBand().getClientRects().length &&
   emptyBand().textContent.includes('No top priority item');
- const saved=testCase==='saved' || testCase==='saved-failure';
+ const lost=testCase.startsWith('lost-'),saved=testCase==='saved' || testCase==='saved-failure' || testCase==='lost-reply';
  const draft=testCase==='empty' ? '' : 'Keep my words.';
  const snapshots=[],posts=[];
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
    posts.push(options.body);
-   if(posts.length>1) return new Promise(()=>{});
+   if(lost && (posts.length===1 || testCase==='lost-twice'))
+    return Promise.reject(new Error('The Clear reply was lost.'));
+   if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
    return Promise.resolve(saved ? Response.json(SAVED_STATE) :
     Response.json({reason:'The top priority changed.'},{status:400}));
   }
@@ -1871,8 +1922,10 @@ if(example.filterOn){
   }
   if(posts[0].get('words')!=='') failures.push('Clear does not submit the draft.');
   clear.click();
-  if(posts.length!==1) failures.push('Clear cannot retry before the snapshot applies.');
-  if(testCase==='failure' || testCase==='saved-failure'){
+  if(posts.length!==(lost ? 2 : 1)) failures.push('Clear sends one retry only after a lost reply.');
+  if(lost && posts[0].toString()!==posts[1]?.toString())
+   failures.push('Clear retries with its original request and signature.');
+  if(testCase==='failure' || testCase==='saved-failure' || lost){
    snapshots[0](new Response('',{status:503}));
    await studioUntil(()=>document.querySelector('[data-page-status]').dataset.state==='Failed','Studio reports the failed refresh.');
    if(!clear.disabled || !initial.isConnected) failures.push('A failed refresh keeps Clear disabled.');
@@ -1886,7 +1939,7 @@ if(example.filterOn){
   const updated=form();
   if(!recordIsOpen(row()) || updated.elements.words.value!==draft)
    failures.push('The refreshed form keeps the item open and keeps its draft.');
-  if(testCase==='saved'){
+  if(testCase==='saved' || testCase==='lost-reply'){
    if(updated.querySelector('[value="clear-top"]') || !updated.querySelector('[value="top"]:enabled') ||
       top(producer) || row().querySelector('.list-top-mark'))
     failures.push('The snapshot clears the band and flag and enables Make top priority.');
