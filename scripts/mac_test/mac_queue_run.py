@@ -431,11 +431,49 @@ class NoLegacyMacTargetMove:
 
 
 @dataclass(frozen=True)
-class PinnedLegacyMacTargetMove:
-    """The holder has checked both directories under their leases."""
+class PopulatedLegacyMacTarget:
+    """The mirror and its nonempty target are open."""
 
     mirror_fd: int
+    target_fd: int
+
+
+@dataclass(frozen=True)
+class PinnedLegacyMacTargetMove:
+    """The holder has checked the source and destination under their leases."""
+
+    source: PopulatedLegacyMacTarget
     checkout_fd: int
+
+    def rename(self) -> None:
+        """Move the checked target and return any replacement to the mirror."""
+        from scripts.lib import build_folders
+
+        try:
+            os.rename("target", "target", src_dir_fd=self.source.mirror_fd, dst_dir_fd=self.checkout_fd)
+        except OSError as error:
+            raise build_folders.LegacyTargetMoveRefused from error
+        moved = os.stat("target", dir_fd=self.checkout_fd, follow_symlinks=False)
+        if not os.path.samestat(moved, os.fstat(self.source.target_fd)):
+            os.rename("target", "target", src_dir_fd=self.checkout_fd, dst_dir_fd=self.source.mirror_fd)
+            raise build_folders.LegacyTargetMoveRefused
+
+
+def _open_populated_legacy_target(
+    mirror: Path, opened: contextlib.ExitStack,
+) -> PopulatedLegacyMacTarget | NoLegacyMacTargetMove:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        mirror_fd = os.open(mirror, flags)
+        _ = opened.callback(os.close, mirror_fd)
+        target_fd = os.open("target", flags, dir_fd=mirror_fd)
+    except FileNotFoundError:
+        return NoLegacyMacTargetMove()
+    _ = opened.callback(os.close, target_fd)
+    with os.scandir(target_fd) as entries:
+        if next(entries, None) is None:
+            return NoLegacyMacTargetMove()
+    return PopulatedLegacyMacTarget(mirror_fd, target_fd)
 
 
 def _prepare_legacy_mac_target_move(
@@ -452,34 +490,30 @@ def _prepare_legacy_mac_target_move(
     mirror = root / mirror_name
     if mirror.resolve() != mirror:
         raise build_folders.LegacyTargetMoveRefused
+    with contextlib.ExitStack() as probe:
+        candidate = _open_populated_legacy_target(mirror, probe)
+        if isinstance(candidate, NoLegacyMacTargetMove):
+            return candidate
     lease = opened.enter_context(build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.EXCLUSIVE, root=root))
     if isinstance(lease, build_folders.NotInMacMirror) or mirror.resolve() != mirror:
         raise build_folders.LegacyTargetMoveRefused
 
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        mirror_fd = os.open(mirror, flags)
-        _ = opened.callback(os.close, mirror_fd)
-        target_fd = os.open("target", flags, dir_fd=mirror_fd)
-    except FileNotFoundError:
-        return NoLegacyMacTargetMove()
-    try:
-        with os.scandir(target_fd) as entries:
-            if next(entries, None) is None:
-                return NoLegacyMacTargetMove()
-    finally:
-        os.close(target_fd)
-    if not build_folders.has_mac_mirror_mark(mirror_fd):
+    source = _open_populated_legacy_target(mirror, opened)
+    if isinstance(source, NoLegacyMacTargetMove):
+        return source
+    if not build_folders.has_mac_mirror_mark(source.mirror_fd):
         raise build_folders.LegacyTargetMoveRefused
 
-    checkout_fd = os.open(checkout, flags)
+    checkout_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     _ = opened.callback(os.close, checkout_fd)
-    if os.fstat(mirror_fd).st_dev != os.fstat(checkout_fd).st_dev:
+    checkout_device = os.fstat(checkout_fd).st_dev
+    if (os.fstat(source.target_fd).st_dev != checkout_device
+            or os.fstat(source.mirror_fd).st_dev != checkout_device):
         raise build_folders.LegacyTargetMoveRefused
     try:
         _ = os.stat("target", dir_fd=checkout_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return PinnedLegacyMacTargetMove(mirror_fd, checkout_fd)
+        return PinnedLegacyMacTargetMove(source, checkout_fd)
     raise build_folders.LegacyTargetMoveRefused
 
 
@@ -525,8 +559,8 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
                 write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
                 if isinstance(move, PinnedLegacyMacTargetMove):
                     try:
-                        os.rename("target", "target", src_dir_fd=move.mirror_fd, dst_dir_fd=move.checkout_fd)
-                    except OSError:
+                        move.rename()
+                    except build_folders.LegacyTargetMoveRefused:
                         move_refused = True
             if separator and not move_refused:
                 _ = build_folders.fixed_cargo_folder(checkout)
