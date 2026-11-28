@@ -2150,7 +2150,16 @@ function rememberReviewDeliveryRetry(draft,body){
 }
 function createReviewSaveReports(drafts,requestSignal,changed){
  const pending=drafts.pendingSaveReports ??= new Map();
- let active=false,retry=false,filingTimer;
+ function removeReport(attempt){
+  clearTimeout(pending.get(attempt)?.retryTimer);
+  pending.delete(attempt);
+ }
+ function add(attempt,report){
+  removeReport(attempt);
+  const queued={...report,checking:false,retryDelay:2000};
+  pending.set(attempt,queued);
+  void checkReport(attempt,queued);
+ }
  function presentOutcome(key,draft,result){
   if(reviewReceiptSavedWords(result)){
    draft.notice?.remove();
@@ -2163,7 +2172,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
  }
  async function retryDelivery(key,draft){
   const body=draft.deliveryRetry,edit=draft.edit,attempt=body.get('failure_attempt');
-  pending.delete(attempt);
+  removeReport(attempt);
   let result;
   try{
    const response=await fetch(reviewDeliveryRetryPath,{method:'POST',body,signal:requestSignal()});
@@ -2183,52 +2192,47 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    report.set('feedback',edit.draft.feedback);
    report.set('reason',failure || 'The sender has not confirmed delivery.');
    draft.failureAttempt=attempt;
-   pending.set(attempt,{body:report,edit});
-   void flush();
+   add(attempt,{body:report,edit});
   }
  }
- async function flush(){
-  if(!pending.size) return;
-  if(active){retry=true;return;}
-  clearTimeout(filingTimer);
-  active=true;
-  retry=false;
-  let retryFiling=false;
+ async function checkReport(attempt,report){
+  if(report.checking || pending.get(attempt)!==report) return;
+  clearTimeout(report.retryTimer);
+  report.checking=true;
   try{
-   for(const [attempt,report] of pending){
-    const response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});
-    if(response.status>=500) break;
-    if(!response.ok) continue;
-    const result=await response.json();
-    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) continue;
-    const bug=result.bug;
-    const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-    const needsBug=result.bug_pending===true && !filedBug;
-    retryFiling ||= needsBug;
-    if(!needsBug) pending.delete(attempt);
-    const key=report.body.get('row'),draft=drafts.get(key);
-    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) continue;
-    if(!reviewReceiptSavedWords(result)){
-     draft.filedBug=filedBug;
-     if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
-     if(result.outcome==='undone') draft.message='This send was undone.';
-     if(result.outcome==='saved'){
-      const failure=reviewReplyDeliveryFailure(result);
-      draft.message=failure || reviewWordsUnsent;
-      if(!failure) delete draft.retry;
-      if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-      if(!needsBug) delete draft.failureAttempt;
-     }
+   const response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});
+   if(!response.ok) return;
+   const result=await response.json();
+   if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
+   const bug=result.bug;
+   const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
+   const needsBug=result.bug_pending===true && !filedBug;
+   if(!needsBug) removeReport(attempt);
+   const key=report.body.get('row'),draft=drafts.get(key);
+   if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
+   if(!reviewReceiptSavedWords(result)){
+    draft.filedBug=filedBug;
+    if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
+    if(result.outcome==='undone') draft.message='This send was undone.';
+    if(result.outcome==='saved'){
+     const failure=reviewReplyDeliveryFailure(result);
+     draft.message=failure || reviewWordsUnsent;
+     if(!failure) delete draft.retry;
+     if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
+     if(!needsBug) delete draft.failureAttempt;
     }
-    presentOutcome(key,draft,result);
    }
+   presentOutcome(key,draft,result);
   }catch{}finally{
-   active=false;
-   if(retry) void flush();
-   else if(retryFiling) filingTimer=setTimeout(flush,2000);
+   report.checking=false;
+   if(pending.get(attempt)===report){
+    report.retryTimer=setTimeout(()=>void checkReport(attempt,report),report.retryDelay);
+    report.retryDelay=Math.min(report.retryDelay*2,16000);
+   }
   }
  }
- return {flush,retryDelivery,get active(){return active;},add(attempt,report){pending.set(attempt,report);void flush();}};
+ const flush=()=>Promise.all([...pending].map(([attempt,report])=>checkReport(attempt,report)));
+ return {flush,retryDelivery,add,get active(){return [...pending.values()].some(report=>report.checking);}};
 }
 '''
 

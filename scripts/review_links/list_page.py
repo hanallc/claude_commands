@@ -5185,14 +5185,19 @@ function bindFeedbackForm(form,view=tableView){
      const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,
       settle(result){
        if(item.listRequest!==request) return;
-       const row=view.openItem?.dataset.key===key ? view.openItem : item;
+       const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+       const tableRow=tableView.openItem?.dataset.key===key ? tableView.openItem : rowIn(content,key) ?? item;
+       const row=card?.item ?? tableRow,resultView=card?.view ?? tableView;
+       const label='Item '+row.dataset.number;
+       const showResult=notice=>{
+        if(card && view===tableView) tableView.showActionResult(tableRow,undefined,label,notice);
+        resultView.showActionResult(row,undefined,label,notice);
+       };
        const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
        if(!reviewReceiptSavedWords(result)){
         if(result.outcome==='missing' || result.outcome==='refused'){
          draft.message=saveFailureMessage;
-         const label='Item '+row.dataset.number;
-         view.showActionResult(row,undefined,label,
-          {kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
+         showResult({kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
         }
         if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
         return;
@@ -5202,7 +5207,7 @@ function bindFeedbackForm(form,view=tableView){
         drafts.set(key,{...drafts.get(key),words:''});
         if(currentForm?.elements.words.value===attempt.words) currentForm.elements.words.value='';
        }
-       view.showActionResult(row,submission,'Item '+row.dataset.number,{kind:'success',message:''});
+       showResult({kind:'success',message:''});
        refreshAfterListSave(true);
       }};
      linkedReviewDrafts.set(key,draft);
@@ -5826,7 +5831,8 @@ function listOverlayView(item){
  const current=()=>activeListCard?.item===item;
  const notice=message=>{
   actionMessage=message;
-  showActionFailure(recordDetails(item).querySelector('[data-send-status]'),message);
+  const status=recordDetails(item).querySelector('[data-send-status]');
+  if(status) showActionFailure(status,message);
  };
  const update=change=>{
   change(item,recordDetails(item));

@@ -3746,6 +3746,54 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_mark_read_receipt_updates_the_reopened_linked_item(self) -> None:
+        self.file_answered_studio_question()
+        source = self.add("Read the linked question", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
+        with (self.studio_review_server() as origin,
+              patch.object(change_page, "send_to_staff", return_value="sent")):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ row(2).querySelector('.list-toggle').click();
+ const link=recordDetails(row(2)).querySelector('[data-list-linked-card]');
+ link.click();
+ const form=()=>dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+ const status=()=>form().querySelector('[data-send-status]');
+ const original=form(),words='I will use that width.';
+ const realFetch=window.fetch.bind(window);
+ let release,receipt;
+ const reportReady=new Promise(resolve=>{
+  window.fetch=(url,options)=>{
+   if(url===reviewSaveFailurePath) return new Promise(done=>{
+    release=async()=>{
+     const response=await realFetch(url,options);
+     receipt=await response.clone().json();
+     done(response);
+    };
+    resolve();
+   });
+   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+    return realFetch(url,options).then(()=>Response.json({state:'read'}));
+   return realFetch(url,options);
+  };
+ });
+ original.elements.words.value=words;
+ original.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ original.querySelector('[value="read"]').click();
+ await reportReady;await paint();
+ close();link.click();
+ const reopened=form();
+ check(dialog.open && reopened!==original && !original.isConnected,'Open a new dialog for the same item.');
+ check(status().textContent===reviewSaveUnknown && reopened.elements.words.value===words,
+  'The reopened dialog shows the pending save and the draft.');
+ await release();await paint();
+ check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
+ check(dialog.open && form()===reopened && status().hidden && !status().textContent,
+  'Clear the unknown outcome in the reopened dialog.');
+ check(reopened.elements.words.value==='','Clear the saved words in the reopened dialog.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_with_an_unconfirmed_reply_files_one_bug(self) -> None:
         self.file_answered_studio_question()
         with (self.studio_review_server() as origin,

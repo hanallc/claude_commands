@@ -2543,6 +2543,7 @@ The path checks the save receipt and files a Bug for morty if the save did not r
 After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
+Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
@@ -3409,6 +3410,8 @@ Closing or removing the List item makes the next failure file a new Bug with a n
 A repeat report for the same save attempt omits the link when its List item is closed.
 The card and its inline draft can show the refusal before Bug filing.
 If Bug filing fails, the entry stays visible and the browser retries the report.
+Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
+An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.
 The server keeps one record for each save. Review and the List use it to check the save outcome.
 The server refuses the action if it cannot persist the pending attempt before the save.
@@ -3422,7 +3425,7 @@ If transmission fails after it starts, Review reports an unknown outcome until t
 On restart, the replay guard marks an unresolved hold as interrupted.
 Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
-A status check retries each pending or unknown report.
+A page refresh or reconnect can check a pending report before its timer expires.
 A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.

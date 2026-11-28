@@ -9599,10 +9599,22 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({**address, "action": "read", "words": words, "until": ""})
         attempt = uuid4().hex
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        status, mark, held = self.held_http("POST", studio_page.PAGE_PATH, body.encode(), headers={
-            **headers, send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt})
-        self.assertEqual((status, mark), (202, "held"))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        original_holds = self.server.send_holds
+        answering = original_holds.answering
+        # The client can read the reply before the handler finishes.
+        reply_lock = threading.Lock()
+
+        @contextmanager
+        def answering_hold() -> Generator[None]:
+            with reply_lock, answering():
+                yield
+
+        with patch.object(original_holds, "answering", answering_hold):
+            status, mark, held = self.held_http("POST", studio_page.PAGE_PATH, body.encode(), headers={
+                **headers, send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertEqual((status, mark), (202, "held"))
+            with reply_lock:
+                self.assertTrue(original_holds.stop_if_idle())
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
         guard = send_hold.released_file(send_hold.REPLAY_GUARD_RESPONSE)
         atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(guard))

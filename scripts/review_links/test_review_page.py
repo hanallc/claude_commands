@@ -1129,6 +1129,60 @@ window.fetch=(url,options)=>{
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_bug_filing_retries_after_503_and_a_network_error(self) -> None:
+        self.check_not_saved_list(r"""
+  const fixtureFetch=window.fetch,realTimeout=window.setTimeout,reports=[];
+  window.setTimeout=(callback,delay,...args)=>realTimeout(callback,delay>=1000 ? delay/10 : delay,...args);
+  window.fetch=async(url,options)=>{
+   if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
+   reports.push(new URLSearchParams(options.body));
+   if(reports.length===1) return Response.json({outcome:'refused',reason:'Save refused.',bug_pending:true});
+   if(reports.length===2) return Response.json({reason:'Service unavailable.'},{status:503});
+   if(reports.length===3) throw new TypeError('Connection lost.');
+   return Response.json({outcome:'refused',reason:'Save refused.',
+    bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+  };
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>requests.length===1,'Got it did not submit.');
+  const attempt='b'.repeat(32);
+  refuse(0,400,'Save refused.',attempt);
+  await until(()=>entry(key)?.querySelector('a')?.textContent==='Bug 43','Bug filing did not recover.');
+  check(reports.length===4 && reports.every(report=>report.get('failure_attempt')===attempt),
+   'Each report uses the same save attempt.');
+  check(entry(key).querySelector('p').textContent==='Not saved. Bug 43 is filed.' &&
+   entry(key).querySelector('textarea').value===words,'Show the Bug link and keep the words.');
+  await reviewSaveReports.flush();
+  check(reports.length===4,'Stop the reports when the Bug link exists.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_bug_reports_retry_independently(self) -> None:
+        self.check_not_saved_list(r"""
+  const fixtureFetch=window.fetch,blocked='a'.repeat(32),ready='b'.repeat(32);
+  let finishBlocked,blockedReports=0,readyReports=0;
+  window.fetch=async(url,options)=>{
+   if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
+   const attempt=options.body.get('failure_attempt');
+   if(attempt===blocked){
+    blockedReports++;
+    return new Promise(resolve=>{finishBlocked=()=>resolve(Response.json({outcome:'undone'}));});
+   }
+   readyReports++;
+   return Response.json(readyReports===1 ? {outcome:'missing',bug_pending:true} :
+    {outcome:'missing',bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+  };
+  const report=attempt=>({body:new URLSearchParams({row:key,failure_attempt:attempt})});
+  reviewSaveReports.add(blocked,report(blocked));
+  reviewSaveReports.add(ready,report(ready));
+  await until(()=>readyReports===2,'The blocked report stopped the other report from retrying.');
+  check(blockedReports===1 && reviewSaveReports.active,'The first report is still in flight.');
+  finishBlocked();
+  await until(()=>!reviewSaveReports.active,'The reports did not finish.');
+  await reviewSaveReports.flush();
+  check(blockedReports===1 && readyReports===2,'Undo and the Bug link stop their reports.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_reports_a_lost_save_after_reconnect(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,attempts=[],reports=[];
