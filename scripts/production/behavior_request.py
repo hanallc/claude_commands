@@ -113,7 +113,6 @@ def list_question_words(item: the_list.ListItem, keeper: staff.StaffId) -> Itera
     questions = {question.question_id: question for question in item.questions}
     questions.update((event.what.question.question_id, event.what.question)
                      for event in item.log if isinstance(event.what, the_list.QuestionClosed))
-    status = change_page.DeliveryStatus(review_link.review_root())
     for event in item.log:
         receipt = event.what
         if event.source != the_list.PAGE_SOURCE or not isinstance(receipt, the_list.QuestionRequestReceipt):
@@ -123,6 +122,7 @@ def list_question_words(item: the_list.ListItem, keeper: staff.StaffId) -> Itera
             continue
         saved = the_list.list_question_target(keeper, item, question.recipient_id(keeper)).saved(question)
         try:
+            status = change_page.DeliveryStatus(review_link.review_root())
             attempt = change_page.read_question_attempt(status.path(saved.page(), saved.source.row))
         except (OSError, ValueError):
             continue
@@ -136,10 +136,14 @@ def list_image_words(event: the_list.ImageAnswerChange, item: str, keeper: staff
         return
     line = event.what.partition("\n")[0]
     identity = line.partition(": ")[0].removeprefix("Image ")
-    if (not image_store.IDENTITY.fullmatch(identity) or line != images.approval_line(identity)
-            or not images.matches_list_approval(review_link.review_root(), identity, item, keeper, event)):
+    if not image_store.IDENTITY.fullmatch(identity) or line != images.approval_line(identity):
         return
-    yield NateWords(line, event.time)
+    try:
+        verified = images.matches_list_approval(review_link.review_root(), identity, item, keeper, event)
+    except (OSError, ValueError):
+        return
+    if verified:
+        yield NateWords(line, event.time)
 
 
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:

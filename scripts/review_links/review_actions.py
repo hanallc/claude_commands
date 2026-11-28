@@ -694,16 +694,17 @@ def submission_list_receipt(saved: review_submissions.SavedSubmission,
     record = saved.record
     fields: dict[str, object] = {}
     try:
-        destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
-        if isinstance(destination, investigation.ListDestination):
-            fields["list_number"] = destination.number
         if isinstance(record, investigation.Investigation) and record.belongs_on_list:
+            if isinstance(record.list_destination, investigation.ListDestination):
+                fields["list_number"] = record.list_destination.number
             item = submission_report_row(saved)
             assert isinstance(item, the_list.ListItem)
-        elif isinstance(destination, investigation.ListDestination):
-            item = the_list.load(destination.keeper, f"L{destination.number}")
         else:
-            return fields
+            destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+            if not isinstance(destination, investigation.ListDestination):
+                return fields
+            fields["list_number"] = destination.number
+            item = the_list.load(destination.keeper, f"L{destination.number}")
     except (OSError, ValueError) as error:
         print(f"review-links New item receipt: {error}", file=sys.stderr)
         return fields

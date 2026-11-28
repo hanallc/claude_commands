@@ -1126,13 +1126,16 @@ Both actions retain the current filters.
 
 #### Reply tokens for New item
 
-The native Question, Proposal, Investigation or Bug stores `review_submission.reply_token_nonce` and
-`review_submission.reply_token_sha256`.
+Review stores each reply proof in `review-reply-proofs` under the showrunner state folder.
+The default folder is `~/.local/state/showrunner/review-reply-proofs`.
+The item number and request ID identify the proof after an item moves.
+The reply wait revision in the note selects the proof for each follow-up.
+Review saves the new proof before it changes the note and retains the previous proof.
+The store also holds staff question request keys for retry.
 Each new item or wait gets a random nonce.
 Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
-The note stores only the nonce and the SHA-256 hash for this token.
 The reply command hashes its token and compares the hashes in constant time.
-Either machine can verify a reply from the note alone.
+The server refuses the reply if the proof is missing.
 
 Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
 The default path is `~/.local/state/review-links/reply-token.key`.
@@ -1143,8 +1146,8 @@ natedev creates the key once when it needs to mint a token.
 On first use, the Mac copies the key from natedev over SSH and checks its size before saving it.
 If another process saves the key first, the Mac reads that file.
 Both servers keep the existing key if they cannot read it or if it has an invalid size.
-New delivery records store the submission key and hash.
-The sender reads the nonce from the note and checks the derived token against the hash before sending it.
+New delivery records store the submission key and a reply exchange ID.
+The sender reads the proof from the state store and checks the derived token before sending it.
 If token derivation fails during delivery, the server records a delivery failure and returns HTTP 503.
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
@@ -1156,7 +1159,7 @@ Use the delivered `change_page.py answer-question` command for every New item ty
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
-The command reads the reply proof from the native item and renews a legacy proof if necessary.
+The command reads the proof from the state store and renews a legacy proof if necessary.
 The command refuses unknown items and items that no longer wait for a reply.
 
 Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.

@@ -124,6 +124,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 </script>"""
         probe = br"""<script>
 (async()=>{
+ if(location.pathname!=='/accounts') return;
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));

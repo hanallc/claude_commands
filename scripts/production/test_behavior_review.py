@@ -65,6 +65,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         super().setUp()
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
         self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
+        self.environment["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
         config = self.root / "config"
         _ = self.write(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
         self.environment["CONF_DIR"] = str(config)
