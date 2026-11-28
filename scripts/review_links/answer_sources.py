@@ -1609,6 +1609,7 @@ def resolve_legacy_question_destination(
 
     transferred = False
     has_receipt = False
+    moved_source_key = ""
     if folder is not None:
         has_receipt = any((folder / name).exists() for name in ("receipt.json", "pending.json", "move.json", "moved.json"))
         transferred = (folder / "moved.json").exists() or (folder / "move.json").exists()
@@ -1617,21 +1618,24 @@ def resolve_legacy_question_destination(
             if isinstance(submission, new_item_dialog.ReviewSubmission):
                 try:
                     recipient = new_item_dialog.request_recipient(new_item_dialog.SubmissionKind.QUESTION, request)
-                except new_item_dialog.SubmissionError:
+                except record_store.SubmissionError:
                     recipient = record.owner
                 transferred = transferred or recipient != record.owner
                 if (folder / "moved.json").is_file():
                     address = review_submissions.SubmissionAddress(new_item_dialog.SubmissionKind.QUESTION, recipient, request)
                     try:
-                        original = _moved_question_link(folder / "moved.json", record, address, submission.request_digest)
+                        moved_source_key = _moved_question_link(
+                            folder / "moved.json", record, address, submission.request_digest)
                     except (OSError, ValueError):
                         return QuestionRoute.UNRESOLVED
-                    if original:
-                        created = _linked_destinations(links.created, (original,))
-                        original_rows = created or _linked_destinations(links.current, (original,))
+                    if moved_source_key:
+                        created = _linked_destinations(links.created, (moved_source_key,))
+                        original_rows = created or _linked_destinations(links.current, (moved_source_key,))
                         if len(original_rows) == 1:
                             primary = origin if created else the_list.NoQuestionItem.ORDINARY
                             return ResolvedQuestionDestination(original_rows[0], primary)
+                        if original_rows:
+                            return QuestionRoute.UNRESOLVED
                 try:
                     receipt = review_submissions._read_request_file(folder / "receipt.json", folder.name)  # pyright: ignore[reportPrivateUsage]
                 except (OSError, ValueError):
@@ -1642,6 +1646,12 @@ def resolve_legacy_question_destination(
 
     if isinstance(exchange, the_list.ExchangeDestination):
         return ResolvedQuestionDestination(exchange.destination, the_list.NoQuestionItem.ORDINARY)
+    if (studio is StudioRouteOwner.STUDIO_SEND and studio_route is QuestionRoute.STAGED_STUDIO
+            and moved_source_key and not move_markers
+            and not _linked_destinations(links.current, keys)
+            and not any(key in links.filed_sources or the_list.exchange_filing_started(key)
+                        for key in (origin.source_key, moved_source_key))):
+        return QuestionRoute.STAGED_STUDIO
     if transferred or move_markers:
         return QuestionRoute.UNRESOLVED
     if origin.source_key in links.filed_sources or the_list.exchange_filing_started(origin.source_key):

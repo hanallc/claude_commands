@@ -2398,10 +2398,10 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     for owner in owners:
         keeper = staff.StaffId(owner.name)
         path = folder(keeper)
-        if sources is not None:
-            sources.append(path)
         try:
             if owner.is_symlink() or not owner.is_dir():
+                continue
+            if not staff.is_valid_staff_id(keeper) and not record_store.saved_path_exists(path):
                 continue
             physical = list_folder_identity(keeper)
             if aliases is not None:

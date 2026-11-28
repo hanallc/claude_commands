@@ -301,7 +301,7 @@ def studio_question_target(item: review_items.ReviewItem) -> StudioQuestionTarge
 def studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                            action: Literal['answer', 'question'], words: str,
                            status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
-                           target: StudioQuestionTarget
+                           target: StudioQuestionTarget, save: change_browser.ExactQuestionSave,
                            ) -> tuple[change_page.MessageDelivery, str]:
     question = change_browser.WaitingQuestion(item.key, '', record, update_registration.question_source(route.production),
                                               record.owner, '')
@@ -321,14 +321,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
         opened = change_page.OpenQuestion(identity, words.strip(), change_page.NoDelivery())
     page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
 
-    def save() -> None:
+    def write_answer() -> None:
         with the_list.locked_item(target.keeper, f'L{target.number}') as current:
             if current.owner != target.owner:
                 raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
             change_browser.save_question_record(route.production, question, action, words,
-                                                change_browser.SelectedQuestionSave(), before_write=lambda: None)
+                                                save, before_write=lambda: None)
 
-    return save_delivery(page, target.owner, save, status, opened), words
+    return save_delivery(page, target.owner, write_answer, status, opened), words
 
 
 @dataclass(frozen=True)

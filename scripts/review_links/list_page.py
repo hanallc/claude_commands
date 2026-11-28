@@ -3983,6 +3983,7 @@ function bindFeedbackForm(form,view=tableView){
     if(clearWords) words.value='';
     drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
+    identity(fresh);
     retiredDraft=true;
     if(clearWords) persistDraft();
    };
@@ -4037,7 +4038,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     const options={method:'POST',body:data,signal:parkingReceipt ? listRequestSignal() : undefined};
     const response=await (action==='works' || usesWords || heldSave
-     ? hold.post(actionPath,options,saveAction || asksQuestion ? null : receiver)
+     ? hold.post(actionPath,options,saveAction ? null : receiver)
      : fetch(actionPath,options));
     refused=!response.ok && (response.status<500 || (!asksQuestion && !parkingReceipt && action!=='remove'));
     if(!parkingReceipt) saved=response.ok && !questionRead;

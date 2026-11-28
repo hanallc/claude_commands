@@ -978,10 +978,10 @@ class ReviewSnapshotCache:
             item = review_items.normalize_times(item, current.zone)
             record_assets = retain_record_assets(item, change_page.DeliveryStatus(self.root), sources)
             assets.update(record_assets)
-            if (stamps is not None and current.records.get(key) == item and members == current.members
-                    and all(current.source_stamps.get(path) == stamp for path, stamp in stamps.items())
+            if (stamps is not None and previous_key == key and previous == item and members == current.members
                     and key not in current.unavailable_cards
                     and all(assets.get(asset) == current.assets.get(asset) for asset in asset_keys)):
+                # The directory can change when another record changes. Keep its stamp for the full scan.
                 return current
             records[key] = item
             origin = review_items.submission_origin(item)
@@ -1650,17 +1650,18 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
             if not words.strip():
                 raise question_record.AnswerRefused('enter an answer')
             action = cast(change_page.QuestionOutcome, outcome)
+            save = change_browser.ExactQuestionSave(validate)
             if isinstance(studio_target, review_actions.StudioQuestionTarget) and outcome in ('answer', 'question'):
                 delivery, answer = review_actions.studio_question_action(
-                    item, source.record, outcome, words, status, route, studio_target)
+                    item, source.record, outcome, words, status, route, studio_target, save)
             elif 'review_submission' in source.record.item:
                 delivery, answer = review_actions.sent_question_action(
-                    item, source.record, route.production, action, words, status)
+                    item, source.record, route.production, action, words, status, verify_revision=validate)
             else:
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.SelectedQuestionSave(), route=route)
+                    question, action, words, status, save=save, route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):

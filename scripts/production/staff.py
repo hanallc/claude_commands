@@ -136,7 +136,8 @@ STAFF_ROOT = StaffRoot()
 BACKEND_UNAVAILABLE = BackendUnavailable()
 
 
-def _valid_id(value: str) -> bool:
+def is_valid_staff_id(value: str) -> bool:
+    """Recognize a current or legacy staff ID."""
     try:
         _ = native_id(value)
         return True
@@ -536,7 +537,7 @@ class StaffRow:
         if not {"id", "kind", "name", "parent"} <= set(fields):
             raise StaffUnreadable("staff row must contain id, kind, name and parent")
         staff_id, kind, name, parent = (fields[key] for key in ("id", "kind", "name", "parent"))
-        if not isinstance(staff_id, str) or not _valid_id(staff_id):
+        if not isinstance(staff_id, str) or not is_valid_staff_id(staff_id):
             raise StaffUnreadable("invalid staff id")
         if not isinstance(kind, str) or kind not in _KINDS:
             raise StaffUnreadable("invalid staff kind")
@@ -548,10 +549,10 @@ class StaffRow:
             unit_type = UnitDetails(raw_type)
         if not isinstance(name, str):
             raise StaffUnreadable("staff name must be a string")
-        if parent is not None and (not isinstance(parent, str) or not _valid_id(parent)):
+        if parent is not None and (not isinstance(parent, str) or not is_valid_staff_id(parent)):
             raise StaffUnreadable("invalid staff parent id")
         current = fields.get("current_session", staff_id)
-        if not isinstance(current, str) or not _valid_id(current):
+        if not isinstance(current, str) or not is_valid_staff_id(current):
             raise StaffUnreadable("invalid current session")
         run = fields.get("run")
         if "run" in fields and (not isinstance(run, str) or not run):
@@ -886,7 +887,7 @@ def _seed_fields(value: object, keys: set[str]) -> dict[str, object]:
 
 
 def _seed_id(value: object) -> StaffId:
-    if not isinstance(value, str) or not _valid_id(value):
+    if not isinstance(value, str) or not is_valid_staff_id(value):
         raise StaffRefused("invalid staff id in seed input")
     return StaffId(value)
 
@@ -1404,7 +1405,7 @@ def _parent_kinds(kind: Kind) -> tuple[Kind, ...]:
 
 def validate_name(kind: Kind, name: str) -> None:
     """Check a staff name before a caller writes its operation journal."""
-    if not name or _valid_id(name) or name != name.strip() or "/" in name or any(
+    if not name or is_valid_staff_id(name) or name != name.strip() or "/" in name or any(
         ord(character) < 32 or ord(character) == 127 for character in name
     ):
         raise StaffRefused(f"invalid short staff name: {name!r}")
@@ -1436,7 +1437,7 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         if row.id in indexed or row.id in unknown:
             raise StaffRefused(f"duplicate staff id: {row.id}")
         indexed[row.id] = row
-        if not _valid_id(row.current_session):
+        if not is_valid_staff_id(row.current_session):
             raise StaffRefused(f"{row.id}: invalid current session")
         if row.current_session in sessions:
             raise StaffRefused(f"duplicate current session: {row.current_session}")
@@ -1642,7 +1643,7 @@ def _found_backends(rows: Sequence[StaffRow],
 
 def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
     pending = fields.get("pending_retire", [])
-    if not isinstance(pending, list) or any(not isinstance(item, str) or not _valid_id(item)
+    if not isinstance(pending, list) or any(not isinstance(item, str) or not is_valid_staff_id(item)
                                              for item in cast(list[object], pending)):
         raise StaffUnreadable("invalid pending retirement ids")
     inputs = fields.get("inputs", [])
@@ -2835,7 +2836,7 @@ def retire_pending() -> tuple[StaffId, ...]:
     """Retire unheld units before showrunners, returning the remaining ids."""
     if not is_owner():
         value = _remote(["retire-pending"])
-        if not isinstance(value, list) or any(not isinstance(item, str) or not _valid_id(item)
+        if not isinstance(value, list) or any(not isinstance(item, str) or not is_valid_staff_id(item)
                                                for item in cast(list[object], value)):
             raise StaffUnreadable("invalid pending retirement ids")
         return tuple(StaffId(item) for item in cast(list[str], value))
