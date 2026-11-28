@@ -426,30 +426,42 @@ def run_smoke_copy(command: list[str]) -> int:
     return 0
 
 
-def _populated_legacy_target(source: Path) -> bool:
-    """Check for output in a plain target directory."""
+def _populated_legacy_target(root: Path, mirror: Path) -> bool:
+    """Check for output in the registered mirror target."""
     from scripts.lib import build_folders
 
+    if root.is_symlink() or mirror.is_symlink() or mirror.resolve() != mirror:
+        raise build_folders.LegacyTargetMoveRefused
+    source = mirror / "target"
     try:
         mode = source.lstat().st_mode
     except FileNotFoundError:
         return False
+    except NotADirectoryError as error:
+        raise build_folders.LegacyTargetMoveRefused from error
     if not stat.S_ISDIR(mode) or source.resolve() != source:
         raise build_folders.LegacyTargetMoveRefused
     with os.scandir(source) as entries:
-        return next(entries, None) is not None
+        if next(entries, None) is None:
+            return False
+    if not build_folders.has_mac_mirror_mark(mirror):
+        raise build_folders.LegacyTargetMoveRefused
+    return True
 
 
 def _move_legacy_mac_target(root: Path, mirror_name: str, checkout: Path) -> None:
     """Move Cargo output while the fixed folder and mirror leases are held."""
     from scripts.lib import build_folders
 
-    source = root / mirror_name / "target"
-    if not _populated_legacy_target(source):
+    mirror = root / mirror_name
+    if not _populated_legacy_target(root, mirror):
         return
-    with build_folders.mac_mirror_hold(source.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=root):
-        if not _populated_legacy_target(source):
+    with build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.EXCLUSIVE, root=root) as lease:
+        if isinstance(lease, build_folders.NotInMacMirror):
+            raise build_folders.LegacyTargetMoveRefused
+        if not _populated_legacy_target(root, mirror):
             return
+        source = mirror / "target"
         destination = checkout / "target"
         if os.path.lexists(destination) or source.stat().st_dev != checkout.stat().st_dev:
             raise build_folders.LegacyTargetMoveRefused
@@ -477,19 +489,12 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     repository, separator, legacy_mirror = repository_request.partition("/")
     name = build_folders.build_repository_name(repository)
     with build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit) as checkout:
-        if separator:
-            root, _, mirror_name = legacy_mirror.rpartition("/")
-            if not claim_state.valid_mac_path_component(mirror_name):
-                raise ValueError("the legacy mirror name is invalid")
-            mirror_root = MacMirrorRoot.parse("~/" + root).local_path().resolve()
-            try:
-                _move_legacy_mac_target(mirror_root, mirror_name, checkout)
-            except build_folders.LegacyTargetMoveRefused:
-                return build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS
-        _ = build_folders.fixed_cargo_folder(checkout)
+        if not separator:
+            _ = build_folders.fixed_cargo_folder(checkout)
         fence = record.with_suffix(".lock")
         fence.parent.mkdir(parents=True, exist_ok=True)
         marker = build_folders.copy_keep_file(checkout)
+        move_refused = False
         with fence.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
@@ -500,16 +505,28 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
                 return 1
             write_text_atomic(record, str(checkout.resolve()) + "\n", new_file_mode=0o600)
             write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
+            if separator:
+                root, _, mirror_name = legacy_mirror.rpartition("/")
+                try:
+                    if not claim_state.valid_mac_path_component(mirror_name):
+                        raise build_folders.LegacyTargetMoveRefused
+                    mirror_root = MacMirrorRoot(root).local_path()
+                    _move_legacy_mac_target(mirror_root, mirror_name, checkout)
+                except (conf.Unusable, build_folders.LegacyTargetMoveRefused):
+                    move_refused = True
+                if not move_refused:
+                    _ = build_folders.fixed_cargo_folder(checkout)
         # Release the dispatch fence before the receiver or test can start.
-        print("build_folder_confirmed", flush=True)
-        if sys.stdin.read(1) != "\n":
-            return 1
+        if not move_refused:
+            print("build_folder_confirmed", flush=True)
+            if sys.stdin.read(1) != "\n":
+                return 1
         with retire_fixed_offload_fence(fence):
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()
             sync_folder(record.parent)
-        return 0
+        return build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS if move_refused else 0
 
 
 class SavedSmokeFolder(TypedDict):
