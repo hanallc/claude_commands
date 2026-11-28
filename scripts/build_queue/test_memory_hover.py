@@ -2670,7 +2670,7 @@ const SECONDS = 5;
 const fetch = url => { calls.push(String(url).split("?")[0]); return new Promise(() => {}); };
 const setInterval = () => 0, clearInterval = () => {}, setTimeout = () => 0, clearTimeout = () => {};
 const performance = {now:()=>0,getEntriesByType:()=>[]};
-const document = {visibilityState:'visible',querySelector:()=>null,addEventListener:()=>{}};
+const document = {visibilityState:'visible',querySelector:()=>null,querySelectorAll:()=>[],addEventListener:()=>{}};
 const addEventListener = (kind, handler) => { listeners.push(handler); };
 window.addEventListener = addEventListener;
 const listener = event => listeners.forEach(run=>run(event));
@@ -2699,7 +2699,7 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
-const document = {visibilityState: "hidden", querySelector: selector =>
+const document = {visibilityState: "hidden", querySelectorAll: () => [], querySelector: selector =>
   selector === 'meta[name="builds-page-version"]' ? {content: "v1"} : null};
 const location = {pathname: "/memory_live.html", reload: () => { reloads++; }};
 const window = {frameElement: null};
@@ -2742,6 +2742,7 @@ void check();
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
         loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];
 const handlers = {};
@@ -2755,7 +2756,10 @@ const performance = {now:()=>0,getEntriesByType:()=>[]};
 const parts = {};
 const line = {dataset:{statusOptions:'{}'},querySelectorAll:()=>[],querySelector:selector=>
   parts[selector] ||= {hidden:false,textContent:'',classList:{toggle(){}}}};
-const document = {visibilityState:'visible',querySelector:()=>line,addEventListener:()=>{}};
+const outside = {closest: () => null};
+const document = {visibilityState:'visible',querySelector:selector=>selector === '[data-page-status]' ? line : null,
+  querySelectorAll:()=>[],
+  activeElement:outside,hasFocus:()=>true,addEventListener:()=>{}};
 const badge = {hidden: true};
 const $ = () => badge;
 const listeners = {};
@@ -2764,10 +2768,9 @@ const addEventListener = (kind, handler) => {
   handlers[kind] = event => listeners[kind].forEach(run=>run(event));
 };
 window.addEventListener = addEventListener;
-""" + page_frame.REFRESH_SCRIPT + loop + """
+""" + page_frame.REFRESH_SCRIPT + text_fields + loop + """
 const steps = [];
 const record = label => steps.push([label, calls.length, badge.hidden]);
-const outside = {closest: () => null};
 const press = (target, extra) => handlers.keydown({code: "Space", repeat: false, target, preventDefault() {}, ...extra});
 record("loaded");
 press(outside, {});

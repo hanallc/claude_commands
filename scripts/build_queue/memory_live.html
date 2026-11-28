@@ -2562,10 +2562,6 @@ const textFieldTypes = new Set(["textarea", "text", "search", "tel", "url", "ema
 function isTextField(element) {
   return (element?.matches?.("input, textarea") && textFieldTypes.has(element.type)) || element?.isContentEditable;
 }
-function keepsReportFocus(element) {
-  return isTextField(element) || element?.closest("dialog[open]");
-}
-
 function captureReportView() {
   const active = document.activeElement;
   const focus = active?.closest('[data-move-id], [data-tip], [data-owner-key], [id]');
@@ -2585,18 +2581,17 @@ function captureReportView() {
   const focusedRow = active?.closest('.wrow, tr[data-tip]');
   const candidates = [...document.querySelectorAll('.wrow[data-tip], main > section[id]')];
   const anchor = [tipRow, focusedRow].find(inView) || candidates.find(element => inView(element) && element.getBoundingClientRect().top >= 0);
-  const focusSelector = keepsReportFocus(active) ? ''
-    : day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
+  const focusSelector = day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
     : active?.matches?.('.row-add') ? selector(focus) + ' .row-add' : active !== document.body ? selector(focus) : '';
   return {anchor: selector(anchor), top: anchor?.getBoundingClientRect().top,
-    focus: focusSelector,
+    active, focus: focusSelector,
     details: [...document.querySelectorAll('details')].map(element => [selector(element), element.open])};
 }
 function restoreReportView(view) {
   for (const [selector, open] of view.details) {
     if (selector) document.querySelector(selector)?.toggleAttribute('open', open);
   }
-  if (view.focus && !keepsReportFocus(document.activeElement)) {
+  if (view.focus && !view.active?.isConnected) {
     document.querySelector(view.focus)?.focus({preventScroll: true});
   }
   const anchor = view.anchor && document.querySelector(view.anchor);
@@ -4262,11 +4257,13 @@ function setPaused(on) {
   pageRefresh.restart();
   if (!on) { void pageRefresh.refresh(true); void reloadWhenPageChanges(); }
 }
+function acceptsSpace(element) {
+  return isTextField(element) || element?.closest?.("input, textarea, select, button, summary, [contenteditable]");
+}
 addEventListener("keydown", event => {
   if (event.defaultPrevented || event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   // Space activates a focused control.
-  if (isTextField(document.activeElement) ||
-      event.target.closest?.("input, textarea, select, button, summary, [contenteditable]")) return;
+  if (acceptsSpace(document.activeElement) || acceptsSpace(event.target)) return;
   event.preventDefault();
   setPaused(!paused);
 });
@@ -4304,9 +4301,40 @@ async function loadReport(version,current) {
 }
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
+const newItemDialogs = 'dialog:is(#review-new-item, [data-new-item-draft])';
+const savedNewItems = new WeakSet();
+const originalEditableText = new WeakMap();
+document.addEventListener("review-item-saved", event => {
+  const dialog = event.target.closest?.(newItemDialogs);
+  if (dialog && (!dialog.open || dialog.querySelector('[data-saved-confirmation]:not([hidden])'))) {
+    savedNewItems.add(dialog);
+  }
+});
+document.addEventListener("reset", event => {
+  const dialog = event.target.closest?.(newItemDialogs);
+  if (dialog) savedNewItems.delete(dialog);
+});
+document.addEventListener("beforeinput", event => {
+  const field = event.target;
+  if (field.isContentEditable && !originalEditableText.has(field)) originalEditableText.set(field, field.innerText);
+});
+function hasUnsentDraft() {
+  // New item keeps a draft when its dialog closes. Kill discards its draft on close.
+  for (const dialog of document.querySelectorAll(newItemDialogs)) {
+    if (dialog.querySelector('form[aria-busy="true"]') || (!savedNewItems.has(dialog) &&
+        (dialog.querySelector('textarea[name="words"]')?.value || dialog.querySelector('[data-previews]:not([hidden])')))) {
+      return true;
+    }
+  }
+  return [...document.querySelectorAll('input:not([type="search"]), textarea, [contenteditable]')].some(field => {
+    if (field.closest("dialog")) return false;
+    if (field.isContentEditable) return originalEditableText.has(field) && field.innerText !== originalEditableText.get(field);
+    return isTextField(field) && field.value !== field.defaultValue;
+  });
+}
 function canReloadPage() {
   return !consoleHidden() && !paused && !pageReloading && !document.querySelector("dialog[open]") &&
-    ![...document.querySelectorAll("input, textarea")].some(field => isTextField(field) && field.value !== field.defaultValue);
+    !hasUnsentDraft();
 }
 async function reloadWhenPageChanges() {
   if (!canReloadPage()) return;
@@ -4332,7 +4360,7 @@ addEventListener("message", event => {
     reloadWhenPageChanges();
   }
   if (event.source === parent && event.origin === location.origin && event.data === "console-space" &&
-      !(document.hasFocus() && isTextField(document.activeElement))) setPaused(!paused);
+      !(document.hasFocus() && acceptsSpace(document.activeElement))) setPaused(!paused);
 });
 </script>
 </body>
