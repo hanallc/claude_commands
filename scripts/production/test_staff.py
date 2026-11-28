@@ -1684,6 +1684,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), before)
 
     def test_seed_and_pending_retirement_keep_a_unit_with_a_worktree(self) -> None:
+        _ = self.enterContext(mock.patch.object(production_lifecycle, "local_machine", return_value=remote.local_machine()))
         runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), self.root / "doc.md")
         checkout = self.root / "retirement/checkout"
         tree = self.root / "models"

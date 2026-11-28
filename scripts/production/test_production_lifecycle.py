@@ -103,12 +103,15 @@ class LifecycleTests(LifecycleFixture):
 
     @override
     def showrunner(self, production_name: str, *, live: bool = False) -> None:
-        super().showrunner(production_name, live=live)
+        super().showrunner(production_name)
         if live:
-            path = self.state / "sessions" / f"{os.getpid()}.json"
-            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-            fields.update(updatedAt=1, procStart=session_records.process_start(os.getpid()), tmux="", formerNames=[])
-            self.write(path, json.dumps(fields))
+            owner = next(row for row in staff.find(kind="showrunner") if row.name == production_name)
+            pid = fake_unit_host.live_pid(self)
+            self.write(self.state / "sessions" / f"{pid}.json", json.dumps({
+                "pid": pid, "sessionId": owner.current_session, "name": f"{production_name}-name",
+                "messagingSocketPath": str(self.root / f"{production_name}.sock"),
+                "updatedAt": 1, "procStart": session_records.process_start(pid), "tmux": "", "formerNames": [],
+            }))
 
     def test_move_and_reverse_keep_the_original_cargo_liner_log_in_main(self) -> None:
         target = staff.rename(self.owner_id(), CARGO_LINER_PRODUCTION)

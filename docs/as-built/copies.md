@@ -202,6 +202,14 @@ Registration replaces the current path's record first, so reuse clears its remov
 A failed retry keeps the mark and prints one anomaly without failing the copy.
 A successful retry removes the record.
 Removal requires a zero status marker from the remote command before it deletes the local record.
+The caller uses `git_timeout_seconds` for the removal SSH command.
+It reserves time for SSH startup, child termination, and the reply.
+It passes the remaining allowance in `COPIES_REMOVAL_DEADLINE_SECONDS`.
+The receiver starts one monotonic deadline from that allowance.
+Older receivers ignore the environment value.
+The receiver uses its configured timeout when the environment value is absent.
+Both claim readers, the record lock, and the receipt read use the time left.
+An expired deadline keeps the mirror and any pending receipt.
 Authentication failures and remote removal refusals raise `RemoteMirrorKept`.
 Receipt-based mirror removal checks the current authority receipt while it holds the mirror lease.
 Mirror hosts that do not own the staff record read it from natedev over SSH.

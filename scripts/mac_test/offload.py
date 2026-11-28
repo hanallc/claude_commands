@@ -3262,7 +3262,6 @@ def claimed_run(
             if isinstance(copied, TreeCopyFailed):
                 return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
             copy_seconds = elapsed_seconds(copy_started)
-            copies.register_remote(request_mirror(config, request, repository))
             release_allowed = False
             probe = probe_mac(controller, config, repository, request.target, request.slot)
             if isinstance(probe, UnresolvedSlotStartup):
@@ -3288,6 +3287,9 @@ def claimed_run(
                 observe_cleanup(evidence, checked)
                 report_leftover_check(checked, request)
                 return declined("disk", started)
+            release_allowed = True
+            copies.register_remote(request_mirror(config, request, repository))
+            release_allowed = False
         else:
             probe = probe_mac(controller, config, repository, request.target, request.slot)
             if isinstance(probe, (UnavailableProbe, UnresolvedSlotStartup)):

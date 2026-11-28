@@ -8,7 +8,7 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 import hashlib
 from importlib import import_module
@@ -17,8 +17,12 @@ import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import subprocess
+import time
 from typing import Protocol, cast
+
+from scripts.lib import process_group
 
 
 class ClaimState(Protocol):
@@ -148,8 +152,10 @@ class ClaimSnapshot:
 
 
 def read_claims(timeout: float) -> ClaimSnapshot:
-    """Read local and natedev claims; release each admission lock before the caller continues."""
-    processes: list[subprocess.Popen[str]] = []
+    """Read both claim sources within one timeout or the enclosing operation deadline."""
+    from scripts.agents import worker_lifecycle
+
+    deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
     remote_source = Path(__file__).read_text().replace(
@@ -165,51 +171,69 @@ def read_claims(timeout: float) -> ClaimSnapshot:
          "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)],
     )
     try:
-        try:
-            for command in commands:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                           stderr=subprocess.DEVNULL, text=True)
-                processes.append(process)
-                if process.stdout is None or not select.select([process.stdout], [], [], timeout)[0]:
-                    raise ValueError("claim reply unavailable")
-                value = cast(object, json.loads(cast(str, process.stdout.readline())))
-                if process.wait(timeout=timeout) != 0:
-                    raise ValueError("claim reader failed")
-                if not isinstance(value, dict):
-                    raise ValueError("claim reply invalid")
-                reply = cast(dict[str, object], value)
-                repositories = reply.get("repositories")
-                leases = reply.get("mirrors")
-                if not isinstance(repositories, list) or not isinstance(leases, list):
-                    raise ValueError("claim reply invalid")
-                for lease in cast(list[object], leases):
-                    if not isinstance(lease, dict):
-                        raise ValueError("mirror lease invalid")
-                    fields = cast(dict[str, object], lease)
-                    host, path, session = fields.get("host"), fields.get("path"), fields.get("session")
-                    if not isinstance(host, str) or not isinstance(path, str) or not isinstance(session, str):
-                        raise ValueError("mirror lease invalid")
-                    mirrors.append(HeldMirror(MirrorIdentity(host, path), session))
-                for name in cast(list[object], repositories):
-                    if not isinstance(name, str) or (name != "*" and (Path(name).name != name or name in (".", ".."))):
-                        raise ValueError("claim scope invalid")
-                    names.add(name)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            names = {"*"}
+        for command in commands:
+            value = claim_reader_reply(command, deadline)
+            if not isinstance(value, dict):
+                raise ValueError("claim reply invalid")
+            reply = cast(dict[str, object], value)
+            repositories = reply.get("repositories")
+            leases = reply.get("mirrors")
+            if not isinstance(repositories, list) or not isinstance(leases, list):
+                raise ValueError("claim reply invalid")
+            for lease in cast(list[object], leases):
+                if not isinstance(lease, dict):
+                    raise ValueError("mirror lease invalid")
+                fields = cast(dict[str, object], lease)
+                host, path, session = fields.get("host"), fields.get("path"), fields.get("session")
+                if not isinstance(host, str) or not isinstance(path, str) or not isinstance(session, str):
+                    raise ValueError("mirror lease invalid")
+                mirrors.append(HeldMirror(MirrorIdentity(host, path), session))
+            for name in cast(list[object], repositories):
+                if not isinstance(name, str) or (name != "*" and (Path(name).name != name or name in (".", ".."))):
+                    raise ValueError("claim scope invalid")
+                names.add(name)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        names = {"*"}
+    return ClaimSnapshot(frozenset(names), tuple(mirrors))
+
+
+def claim_reader_reply(command: list[str], deadline: float) -> object:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(command, 0)
+    # Keep time to kill and reap the reader within the same deadline.
+    reply_deadline = deadline - min(0.25, remaining / 10)
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+    output = process.stdout
+    assert output is not None
+    try:
+        line = bytearray()
+        while True:
+            remaining = reply_deadline - time.monotonic()
+            if remaining <= 0 or not select.select([output], [], [], remaining)[0]:
+                raise subprocess.TimeoutExpired(command, max(0, remaining))
+            chunk = os.read(output.fileno(), 65536)
+            before_newline, newline, _ = chunk.partition(b"\n")
+            line.extend(before_newline)
+            if newline or not chunk:
+                break
+        if process.wait(timeout=max(0, reply_deadline - time.monotonic())) != 0:
+            raise ValueError("claim reader failed")
+        return cast(object, json.loads(line))
     finally:
-        for process in processes:
+        try:
+            if process.poll() is None:
+                try:
+                    process_group.send_process_group(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                _ = process.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            output.close()
             if process.stdin is not None:
                 process.stdin.close()
-            if process.poll() is None:
-                process.terminate()
-            try:
-                _ = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                _ = process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
-    return ClaimSnapshot(frozenset(names), tuple(mirrors))
 
 
 def serve() -> int:

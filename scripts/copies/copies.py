@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO, cast, override
 from urllib.parse import unquote, urlsplit
 
 
+from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
     process_group, process_start, scratch, session_folder,
@@ -2716,6 +2717,11 @@ class RemoteHostUnreachable(CopyError):
     """The removal command could not connect to the mirror host."""
 
 
+# Leave time for SSH startup, child termination, and the receiver reply.
+MIRROR_REMOVAL_REPLY_RESERVE_SECONDS = 2.0
+MIRROR_REMOVAL_DEADLINE_ENV = "COPIES_REMOVAL_DEADLINE_SECONDS"
+
+
 def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.RetiredCopyCleanupRequest:
     from scripts.production import staff
 
@@ -2728,14 +2734,17 @@ def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.Ret
 def remove_remote_mirror(mirror: RemoteMirror, *,
                          retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
     request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
+    allowance = load_config().git_timeout_seconds
+    reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
     options = ["--host", mirror.host]
     if not isinstance(request, OrdinaryCopyRemoval):
         options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
-    command = remote_copies_command("mirror-remove", mirror, *options)
+    command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
+               remote_copies_command("mirror-remove", mirror, *options))
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
     try:
         answer = subprocess.run(["ssh", "-o", "BatchMode=yes", mirror.host, command],
-                                capture_output=True, text=True, timeout=load_config().git_timeout_seconds)
+                                capture_output=True, text=True, timeout=allowance)
     except subprocess.TimeoutExpired as error:
         raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
     if answer.returncode:
@@ -2787,19 +2796,32 @@ def clear_mirror_content(tree: Path, pending: dict[str, object]) -> None:
 @contextmanager
 def mirror_metadata_locks(tree: Path) -> Generator[floor_claims.ClaimSnapshot]:
     """Read claims, then lock the record while the caller holds the mirror lease."""
-    claims = floor_claims.read_claims(load_config().git_timeout_seconds)
-    with file_lock.exclusive(floor_claims.record_lock_path(tree)):
+    deadline = worker_lifecycle.effective_deadline()
+    if deadline == worker_lifecycle.NO_LOCK_DEADLINE:
+        timeout = load_config().git_timeout_seconds
+    else:
+        timeout = max(0, deadline - time.monotonic())
+    claims = floor_claims.read_claims(timeout)
+    if deadline != worker_lifecycle.NO_LOCK_DEADLINE and "*" in claims.repositories:
+        raise CopyError(f"{tree}: busy; claim evidence unavailable")
+    with floor_claims.record_lock_path(tree).open("a", encoding="utf-8") as lock:
+        worker_lifecycle.acquire_flock(lock)
         yield claims
 
 
 def mirror_remove(args: CopyArguments) -> int:
+    started = time.monotonic()
+    allowance = removal_allowance_seconds()
     tree = floor_claims.mirror_local_path(args.path)
-    with ExitStack() as hold:
-        try:
-            _ = hold.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.EXCLUSIVE))
-        except BlockingIOError as error:
-            raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
-        return remove_leased_mirror(tree, args)
+    try:
+        with worker_lifecycle.operation_deadline(deadline=started + allowance), ExitStack() as hold:
+            try:
+                _ = hold.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.EXCLUSIVE))
+            except BlockingIOError as error:
+                raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
+            return remove_leased_mirror(tree, args)
+    except worker_lifecycle.OperationDeadlineExpired as error:
+        raise CopyError(f"{tree}: busy; {error}") from error
 
 
 def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
@@ -2815,6 +2837,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                     raise CopyError(str(error)) from error
                 if request.current_receipt(staff.mirror_authority_snapshot()) is None:
                     raise CopyError(f"{tree}: copy cleanup authorization is no longer current")
+            if time.monotonic() >= worker_lifecycle.effective_deadline():
+                raise worker_lifecycle.OperationDeadlineExpired("mirror removal deadline expired")
             if (not tree.exists() and not authority.exists() and not scratch.removal_mark(tree).exists()
                     and not scratch.cargo_removal_mark(tree).exists()):
                 return 0
@@ -3362,6 +3386,20 @@ class CopyArguments(argparse.Namespace):
     pid: int = 0
     verify_pid: int = 0
     scratch: bool = False
+
+
+def removal_allowance_seconds() -> float:
+    value = os.environ.get(MIRROR_REMOVAL_DEADLINE_ENV)
+    if value is None:
+        return load_config().git_timeout_seconds
+    message = f"{MIRROR_REMOVAL_DEADLINE_ENV}: expected a finite positive allowance"
+    try:
+        allowance = float(value)
+    except ValueError as error:
+        raise CopyError(message) from error
+    if not math.isfinite(allowance) or allowance <= 0:
+        raise CopyError(message)
+    return allowance
 
 
 def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:

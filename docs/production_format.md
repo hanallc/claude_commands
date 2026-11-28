@@ -225,9 +225,11 @@ If cleanup fails, use the retry command in the report.
 For an old record, use `/agents retire STAFF_ID`.
 The command checks the recorded branch on the unit machine, in the production checkout, and on the fetch origin.
 It keeps the rows if a checkout remains or a branch tip is unmerged or unreadable.
+Removing a retired unit record also removes its worker rows.
 Under the staff operation lock, it rechecks checkout absence, then the origin tip, then writes the staff record.
 The two checks share a deadline of half the staff operation lock limit.
-The command keeps Git refs and folders.
+The command keeps Git refs, production checkout files, and busy copies.
+It removes idle registered copies after it writes the copy cleanup receipt.
 When the authority cannot confirm the result, run the retry command in the report.
 
 A unit keeps its reviewer when its plan run ends.

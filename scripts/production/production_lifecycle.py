@@ -661,7 +661,13 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
     if isinstance(location, staff.RemovedWorktree) and isinstance(location.branch, staff.ParkedBranch):
         names.append(location.branch.value)
     try:
-        saved = shutdown.saved_retirement(row) if location.machine == local_machine() else {}
+        local = location.machine == local_machine()
+        if not local:
+            try:
+                local = shutdown.unit_machine_is_local(location.machine)
+            except conf.Unusable:
+                pass
+        saved = shutdown.saved_retirement(row) if local else {}
         if saved:
             branch, checkout = str(saved["branch"]), Path(str(saved["checkout"]))
             if (not checkout.is_absolute()

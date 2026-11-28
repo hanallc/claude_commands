@@ -649,7 +649,7 @@ def isolated_source_readers() -> Generator[None]:
 
 # Execute the real CLI against a different temp file: this is the owner, not a
 # canned response, so remote reads, writes, and error mapping must all agree.
-FAKE_SSH = """import json, os, runpy, shlex, sys
+FAKE_SSH = """import json, os, runpy, shlex, socket, sys
 from pathlib import Path
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -674,7 +674,6 @@ if command[:2] != ['~/.claude/scripts/lib/py', '~/.claude/scripts/production/sta
 if '--json' not in command[2:]:
     raise SystemExit('remote staff call requires --json')
 if os.environ.get('STAFF_TEST_OWNER_PORT') and not os.environ.get('STAFF_TEST_LOCK_NOTICE'):
-    import socket
     request = dict(arguments=[os.environ['STAFF_TEST_SCRIPT'], *command[2:]], environment=dict(os.environ),
                    directory=os.getcwd(), stdin=sys.stdin.read())
     with socket.create_connection(('127.0.0.1', int(os.environ['STAFF_TEST_OWNER_PORT']))) as connection:
@@ -685,6 +684,7 @@ if os.environ.get('STAFF_TEST_OWNER_PORT') and not os.environ.get('STAFF_TEST_LO
     sys.stdout.write(result['stdout'])
     sys.stderr.write(result['stderr'])
     raise SystemExit(result['status'])
+socket.gethostname = lambda: 'natedev'
 from scripts.production.staff_test_support import source_environment
 os.environ['STAFF_FILE'] = os.environ['STAFF_TEST_OWNER_FILE']
 source = Path(os.environ['STAFF_TEST_OWNER_SOURCE'])
@@ -732,7 +732,8 @@ def run_staff_owner_request(connection: socket.socket, request: StaffOwnerReques
     sys.platform = "linux"
     output, errors = io.StringIO(), io.StringIO()
     status = 0
-    with redirect_stdout(output), redirect_stderr(errors), isolated_source_readers():
+    with (redirect_stdout(output), redirect_stderr(errors), isolated_source_readers(),
+          mock.patch.object(socket, "gethostname", return_value=staff.OWNER_MACHINE)):
         observe_operation_lock()
         try:
             _ = runpy.run_path(sys.argv[0], run_name="__main__")

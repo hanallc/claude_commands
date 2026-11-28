@@ -4275,19 +4275,22 @@ fi
                         return subprocess.CompletedProcess(args, status, reply.getvalue(), "")
                     return cast(Callable[..., subprocess.CompletedProcess[str]], run)(args, **kwargs)
 
+                started = time.monotonic()
                 with (mock.patch.dict(os.environ), mock.patch.object(remote, "local_machine", return_value="linux-mirror"),
                       mock.patch.object(subprocess, "run", side_effect=receiver_ssh), redirect_stderr(io.StringIO()) as errors):
                     del os.environ["STAFF_FILE"]
                     receiver_code = copies.main(["mirror-remove", "--path", mirror.path, "--owner", owner, "--repository", "hana",
                         "--session", mirror.session, "--host", mirror.host,
                         "--cleanup-token", receipt.token, "--cleanup-machine", receipt.machine])
-                self.assertEqual(receiver_code, 0, errors.getvalue())
-                self.assertFalse(Path(mirror.path).exists())
-            code, output = self.retire()
-            self.assertEqual(code, 0, output)
-            self.assertIn("copy cleanup complete", output)
-            self.assertFalse(Path(mirror.path).exists())
-            self.assertFalse(copies.remote_record_path(mirror).exists())
+                receiver = (f"{time.monotonic() - started:.3f}s; receiver result: {receiver_code}; "
+                            f"timeout source: {errors.getvalue() or 'none'}")
+                self.assertEqual(receiver_code, 0, receiver)
+                self.assertFalse(Path(mirror.path).exists(), receiver)
+            code, output, diagnostic = self.retire_with_mirror_diagnostic()
+            self.assertEqual(code, 0, diagnostic)
+            self.assertIn("copy cleanup complete", output, diagnostic)
+            self.assertFalse(Path(mirror.path).exists(), diagnostic)
+            self.assertFalse(copies.remote_record_path(mirror).exists(), diagnostic)
             self.assertNotIn(row.id, staff.snapshot().retirement_cleanup)
             _ = fixture_member("unit", name=row.name, parent=row.parent, worktree=row.worktree, runtime_id=row.id)
             self.assertEqual(publish_mirror(mirror), 0)
@@ -4392,16 +4395,40 @@ fi
         self.assertTrue(self.worktree.exists())
         self.assertTrue(copies.remote_record_path(mirror).exists())
 
+    def retire_with_mirror_diagnostic(self) -> tuple[int, str, str]:
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        attempts: list[str] = []
+
+        def observe(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if arguments[0] != "ssh" or "; copies_status=" not in arguments[-1]:
+                return run(arguments, **options)
+            started = time.monotonic()
+            try:
+                reply = run(arguments, **options)
+            except subprocess.TimeoutExpired as error:
+                attempts.append(f"{time.monotonic() - started:.3f}s; receiver result unavailable; " +
+                                f"timeout source: caller SSH ({error.timeout}s); stderr: {error.stderr!r}")
+                raise
+            attempts.append(f"{time.monotonic() - started:.3f}s; receiver result: " +
+                            f"{reply.returncode} {reply.stdout.strip()!r}; timeout source: {reply.stderr or 'none'}")
+            return reply
+
+        started = time.monotonic()
+        with mock.patch.object(subprocess, "run", side_effect=observe):
+            code, output = self.retire()
+        diagnostic = f"retirement elapsed {time.monotonic() - started:.3f}s\n" + "\n".join(attempts)
+        return code, output, f"{output}\n{diagnostic}"
+
     def test_retirement_removes_an_idle_remote_mirror_through_the_remote_command(self) -> None:
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with local_remote_transport(self.root):
             _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
-            code, output = self.retire()
-        self.assertEqual(code, 0, output)
-        self.assertFalse(Path(mirror.path).exists())
-        self.assertFalse(copies.remote_record_path(mirror).exists())
+            code, _, diagnostic = self.retire_with_mirror_diagnostic()
+        self.assertEqual(code, 0, diagnostic)
+        self.assertFalse(Path(mirror.path).exists(), diagnostic)
+        self.assertFalse(copies.remote_record_path(mirror).exists(), diagnostic)
 
 @final
 class WorkerRenameTests(StaffTestCase):

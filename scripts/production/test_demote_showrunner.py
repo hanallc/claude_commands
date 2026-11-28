@@ -539,6 +539,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assert_no_actions(before)
 
     def test_refuses_unmerged_branches_and_accepts_merged_or_missing_branches(self) -> None:
+        _ = self.enterContext(mock.patch.object(production_lifecycle, "local_machine", return_value=remote.local_machine()))
         commit = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "unmerged work")
         for name in ("handoff-a", "handoff-b"):
             _ = self.git("branch", name, commit)
@@ -554,9 +555,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         }))
         _ = self.git("branch", "journal-work", commit)
         before = self.staff_file.read_bytes()
-        for remote in (False, True):
-            with self.subTest(remote=remote):
-                if remote:
+        for on_origin in (False, True):
+            with self.subTest(remote=on_origin):
+                if on_origin:
                     _ = self.git("push", "origin", "handoff-a", "handoff-b")
                     for name in ("handoff-a", "handoff-b"):
                         _ = self.git("branch", "-D", name)
@@ -611,6 +612,48 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual(code, 2, errors)
             self.assertIn("unmerged branches: handoff-a", errors)
             self.assert_no_actions(before)
+
+        _ = self.git("branch", "-D", "handoff-a")
+        _ = self.git("update-ref", "refs/heads/journal-work", local_tip)
+        production_lifecycle.wrap_branch_path(row).unlink()
+        location = row.worktree
+        assert isinstance(location, staff.RemovedWorktree)
+        with (mock.patch.object(production_lifecycle, "local_machine", return_value="NateDev"),
+              mock.patch.object(shutdown, "local_machine", return_value="NateDev")):
+            with (self.subTest(machine="natedev", hostname="NateDev"),
+                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                local_row = staff.set_worktree(row.id, replace(location, machine="natedev"), expected=location)
+                before = self.staff_file.read_bytes()
+                code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 2, errors)
+                self.assertIn("unmerged branches: journal-work", errors)
+                self.assert_no_actions(before)
+
+            with (self.subTest(machine="mac", hostname="NateDev"),
+                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                remote_row = staff.set_worktree(row.id, replace(location, machine="mac"), expected=local_row.worktree)
+                before = self.staff_file.read_bytes()
+                with mock.patch.object(shutdown, "saved_retirement", wraps=shutdown.saved_retirement) as journal_reads:
+                    code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 0, errors)
+                self.assertNotIn(mock.call(remote_row), journal_reads.call_args_list)
+                self.assert_no_actions(before)
+
+            with self.subTest(machine="NateDev", hostname="NateDev", machines_config="unreadable"):
+                _ = staff.set_worktree(row.id, replace(location, machine="NateDev"), expected=remote_row.worktree)
+                before = self.staff_file.read_bytes()
+                unreadable = self.root / "unreadable-machines.conf"
+                unreadable.mkdir()
+                config_path = conf.path
+
+                def fixture_config_path(file: str | Path) -> Path:
+                    return unreadable if file == "machines" else config_path(file)
+
+                with mock.patch.object(conf, "path", side_effect=fixture_config_path):
+                    code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 2, errors)
+                self.assertIn("unmerged branches: journal-work", errors)
+                self.assert_no_actions(before)
 
     def test_unknown_retirement_facts_print_one_anomaly_without_refusal(self) -> None:
         row = fixture_member("unit", name="unknown", parent=self.child.id,

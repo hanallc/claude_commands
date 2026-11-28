@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import fcntl
 import io
@@ -18,10 +18,12 @@ import subprocess
 import sys
 import tempfile
 from threading import Event
+import time
 from typing import ClassVar, TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.agents import worker_lifecycle
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, placement
 from scripts.production import staff
@@ -32,7 +34,7 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
-from scripts.lib import build_folders, conf, scratch
+from scripts.lib import build_folders, conf, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fork_test_support import ForkChildren
@@ -44,6 +46,12 @@ from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
 from scripts.build_targets import target_config
 from scripts.production.cli_fixture import ImmutableGitSeed
+
+
+def removal_command(request: str) -> tuple[dict[str, str], list[str]]:
+    assignment, _, _, *arguments = shlex.split(request)
+    key, value = assignment.split("=", 1)
+    return {key: value}, arguments
 
 
 @contextmanager
@@ -351,9 +359,10 @@ class RemoteEntryTests(unittest.TestCase):
             request, separator, _ = arguments[-1].partition("; copies_status=")
             if arguments[0] != "ssh" or not separator:
                 return run(arguments, **options)
-            command = shlex.split(request)[2:]
+            environment, command = removal_command(request)
             self.assertEqual(command[0], "mirror-remove")
-            with (mock.patch.object(floor_claims, "read_claims", return_value=snapshot),
+            with (mock.patch.dict(os.environ, environment),
+                  mock.patch.object(floor_claims, "read_claims", return_value=snapshot),
                   mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
                   redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
                 status = copies.main(command)
@@ -374,12 +383,13 @@ class RemoteEntryTests(unittest.TestCase):
             if arguments[0] != "ssh" or "; copies_status=" not in arguments[-1]:
                 return run(arguments, **options)
             command_text = arguments[-1].partition("; copies_status=")[0]
-            command = shlex.split(command_text)[2:]
+            environment, command = removal_command(command_text)
             timeout = cast(float, options["timeout"])
 
             def remove() -> int:
                 os.chdir(self.root)
-                return copies.main(command)
+                with mock.patch.dict(os.environ, environment):
+                    return copies.main(command)
 
             with ForkChildren() as children:
                 try:
@@ -1028,8 +1038,168 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
                     _ = pending.result(timeout=TEST_HANG_GUARD_SECS)
                 except TimeoutError:
                     self.fail("the sweep did not exit after cancellation")
-        copies.remove_trees("alpha")
-        self.assertFalse(Path(mirror.path).exists())
+        remove = copies.remove_remote_mirror
+        attempts: list[str] = []
+
+        def observe(selected: copies.RemoteMirror) -> None:
+            started = time.monotonic()
+            try:
+                remove(selected)
+            except copies.RemoteHostUnreachable as error:
+                attempts.append(f"{time.monotonic() - started:.3f}s; receiver result unavailable; " +
+                                f"timeout source: caller SSH; {error}")
+                raise
+            except copies.CopyError as error:
+                attempts.append(f"{time.monotonic() - started:.3f}s; receiver result: {error}; " +
+                                "timeout source: receiver diagnostic")
+                raise
+            attempts.append(f"{time.monotonic() - started:.3f}s; receiver result: rc=0; timeout source: none")
+
+        with mock.patch.object(copies, "remove_remote_mirror", side_effect=observe):
+            try:
+                copies.remove_trees("alpha")
+            except copies.CopyError as error:
+                self.fail("\n".join((str(error), *attempts)))
+        self.assertFalse(Path(mirror.path).exists(), "\n".join(attempts))
+
+    def test_remote_removal_bounds_claim_readers_and_receipt_checks(self) -> None:
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
+        config = Path(os.environ["COPIES_CONFIG"])
+        _ = write_config_fixture(config, "git_timeout_seconds=8\n")
+        allowance = copies.load_config().git_timeout_seconds
+        with self.subTest(wait="mixed receiver versions"):
+            mirror = self.mirror_record(path=self.root / "wire-test")
+            words: list[str] = []
+
+            def receive(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(options["timeout"], allowance)
+                words.extend(shlex.split(command[-1].partition("; copies_status=")[0]))
+                return subprocess.CompletedProcess(command, 0, "rc=0\n", "")
+
+            with (mock.patch.object(subprocess, "run", side_effect=receive),
+                  mock.patch.object(copies, "unregister_remote")):
+                copies.remove_remote_mirror(mirror)
+            self.assertNotIn("--deadline-seconds", words)
+            self.assertEqual(words[0], "COPIES_REMOVAL_DEADLINE_SECONDS=6.0")
+            with (mock.patch.dict(os.environ),
+                  mock.patch.object(time, "monotonic", return_value=100.0),
+                  mock.patch.object(copies, "remove_leased_mirror", return_value=0),
+                  mock.patch.object(worker_lifecycle, "operation_deadline",
+                                    wraps=worker_lifecycle.operation_deadline) as deadline):
+                _ = os.environ.pop("COPIES_REMOVAL_DEADLINE_SECONDS", None)
+                self.assertEqual(copies.main(words[3:]), 0)
+            deadline.assert_called_once_with(deadline=100.0 + allowance)
+
+        launcher = self.root / ".claude/scripts/lib/py"
+        original = launcher.with_name("py-original")
+        _ = launcher.rename(original)
+        _ = launcher.write_text(f"#!{sys.executable} -S\n" + '''import os
+from pathlib import Path
+import sys
+import time
+
+arguments = sys.argv[1:]
+program = Path(arguments[0]).name
+case = Path(os.environ["REMOVAL_CASE"])
+
+def record(name):
+    (case / name).write_text(str(os.getpid()))
+
+def hold():
+    time.sleep(12)
+    raise SystemExit(1)
+
+if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
+    record("receiver.pid")
+    os.environ["REMOVAL_RECEIVER"] = "1"
+    del os.environ["STAFF_FILE"]
+    os.chdir(Path(__file__).resolve().parents[2])
+    command = ("import runpy, socket, sys; socket.gethostname = lambda: 'mirror-host'; "
+               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    os.execv(sys.executable, [sys.executable, "-S", "-c", command, *arguments])
+if os.environ.get("REMOVAL_RECEIVER"):
+    if program == "floor_claims.py" or (program == "-c" and "def read_claims(" in arguments[1]):
+        reader = "local" if program == "floor_claims.py" else "remote"
+        record(reader + ".pid")
+        if case.name == "combined":
+            time.sleep(2 if reader == "local" else 4.5)
+        elif case.name == "partial" and reader == "local":
+            os.write(1, b'{"repositories":')
+            hold()
+        elif case.name == "exit" and reader == "local":
+            os.write(1, b'{"repositories": [], "mirrors": []}\\n')
+            hold()
+        elif case.name == "fits":
+            time.sleep(0.15)
+    elif program == "staff.py":
+        record("receipt.pid")
+        if case.name == "receipt":
+            hold()
+        os.environ["STAFF_FILE"] = os.environ["REMOVAL_STAFF_FILE"]
+original = str(Path(__file__).with_name("py-original"))
+os.execv(original, [original, *arguments])
+''')
+        launcher.chmod(0o755)
+        owner = staff.native_id("11111111-1111-4111-8111-111111111111")
+        parent = staff.native_id("22222222-2222-4222-8222-222222222222")
+        receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
+        request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
+        staff_file = Path(os.environ["STAFF_FILE"])
+        for name, started, refusal in (
+            ("combined", "remote", "claim evidence unavailable"),
+            ("partial", "local", "claim evidence unavailable"),
+            ("exit", "local", "claim evidence unavailable"),
+            ("record", "remote", "timed out acquiring lock"),
+            ("receipt", "receipt", "staff remote deadline expired"),
+            ("fits", "receipt", ""),
+        ):
+            with self.subTest(wait=name):
+                case = self.root / name
+                case.mkdir()
+                tree = self.mirror.with_name(name)
+                mirror = self.mirror_record(owner, tree)
+                write_text_atomic(staff_file, staff.StaffSnapshot(()).encode())
+                _ = fixture_member("showrunner", name="removal", runtime_id=parent)
+                member = fixture_member("unit", name=name, parent=parent, runtime_id=owner)
+                self.assertEqual(member.id, owner)
+                self.assertEqual(publish_mirror(mirror), 0)
+                write_text_atomic(staff_file, staff.StaffSnapshot(
+                    (), retirement_cleanup={owner: receipt}).encode())
+                lock_path = floor_claims.record_lock_path(tree)
+                hold = file_lock.exclusive(lock_path) if name == "record" else nullcontext()
+                with (mock.patch.dict(os.environ, {"REMOVAL_CASE": str(case),
+                                                  "REMOVAL_STAFF_FILE": str(staff_file)}), hold):
+                    before = time.monotonic()
+                    error = None
+                    try:
+                        with copies.remote_lease(mirror):
+                            copies.remove_remote_mirror(mirror, retirement=request)
+                    except copies.CopyError as caught:
+                        error = caught
+                    elapsed = time.monotonic() - before
+                children = ", ".join(sorted(path.stem for path in case.glob("*.pid")))
+                diagnostic = f"{elapsed:.3f}s of {allowance}s; receiver result: {error}; children: {children}"
+                self.assertLess(elapsed, allowance, diagnostic)
+                self.assertTrue((case / (started + ".pid")).exists(), diagnostic)
+                if refusal:
+                    self.assertIsInstance(error, copies.CopyError, diagnostic)
+                    self.assertNotIsInstance(error, copies.RemoteHostUnreachable, diagnostic)
+                    self.assertIn(refusal, str(error), diagnostic)
+                else:
+                    self.assertIsNone(error, diagnostic)
+                self.assertEqual(tree.exists(), bool(refusal), diagnostic)
+                self.assertEqual(copies.remote_record_path(mirror).exists(), bool(refusal), diagnostic)
+                self.assertEqual(staff.snapshot().retirement_cleanup[owner], receipt)
+                for path in case.glob("*.pid"):
+                    pid = int(path.read_text())
+                    self.assertIsInstance(process_identity.proc_table_start(pid, Path("/proc")),
+                                          process_identity.Gone, f"{path.name}: {diagnostic}")
+                with (copies.remote_lease(mirror),
+                      build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.EXCLUSIVE)):
+                    for path in (lock_path, floor_claims.mirror_lock_path(tree),
+                                 floor_claims.mirror_parent_lock_path(tree)):
+                        with file_lock.exclusive(path, wait=False) as status:
+                            self.assertIs(status, file_lock.LockResult.ACQUIRED, diagnostic)
 
     def test_doc_checkout_uses_only_the_copy_owner_reply(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "direct/verify.sh").read_text()

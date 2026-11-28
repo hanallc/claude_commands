@@ -468,11 +468,13 @@ class RemoteCopiesTests(unittest.TestCase):
             request, separator, _ = command[-1].partition("; copies_status=")
             if command[0] != "ssh" or not separator:
                 return run(command, **options)
-            arguments = shlex.split(request)[2:]
+            assignment, _, _, *arguments = shlex.split(request)
+            key, value = assignment.split("=", 1)
             self.assertEqual(arguments[0], "mirror-remove")
             claims = floor_claims.ClaimSnapshot(frozenset())
             processes = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
-            with (mock.patch.object(floor_claims, "read_claims", return_value=claims),
+            with (mock.patch.dict(os.environ, {key: value}),
+                  mock.patch.object(floor_claims, "read_claims", return_value=claims),
                   mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
                   redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
                 status = copies.main(arguments)
