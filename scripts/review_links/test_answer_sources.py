@@ -34,7 +34,7 @@ from scripts.production import (
 from scripts.production.issues import Issue
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
-    question_path, question_record,
+    question_path, question_record, reply_proofs,
     reply_tokens, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, encode, rows
@@ -58,7 +58,7 @@ SECOND_REPLY = SECOND_ASK + timedelta(hours=1)
 
 
 def origin(request: str) -> new_item_dialog.ReviewSubmission:
-    return new_item_dialog.ReviewSubmission(request, "1" * 64, new_item_dialog.NoEvidence(), (), "2" * 64)
+    return new_item_dialog.ReviewSubmission(request, "1" * 64, new_item_dialog.NoEvidence(), ())
 
 
 def answered_question(identity: str, asked: datetime, answered: datetime) -> question_record.Question:
@@ -561,10 +561,10 @@ class AnswerSourceTests(unittest.TestCase):
         withdrawals: list[Future[update_registration.OutstandingItem]] = []
 
         @contextmanager
-        def observe_lock(target: Path) -> Generator[None]:
+        def observe_lock(target: Path, *, existing_only: bool = False) -> Generator[None]:
             if current_thread() is not migration_thread and target == outstanding:
                 waiting.set()
-            with original_lock(target):
+            with original_lock(target, existing_only=existing_only):
                 yield
 
         with ThreadPoolExecutor(max_workers=1) as threads:
@@ -927,8 +927,12 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertNotIn(key, {entry["key"] for entry in review_page.build_snapshot(self.review).entries})
 
     def test_keyed_staff_ask_retry_files_the_existing_question(self) -> None:
+        request = reply_proofs.StaffQuestionRequestKey("the-same-request")
         key = self.native("keyed", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
-                                    "request_key": "the-same-request"})
+                                    "review_id": "Q1"})
+        identity = reply_proofs.StaffQuestionIdentity(OWNER.id, "Q1")
+        with reply_proofs.publishing(identity, reply_proofs.NoteProof(request=request)):
+            pass
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         saved, = update_registration.selected_question_records([path], (), None)
         scope = update_registration.ProducerQuestions(OWNER)
@@ -936,7 +940,7 @@ class AnswerSourceTests(unittest.TestCase):
         with patch.object(update_registration, "keyed_question", return_value=saved):
             result = update_registration.ask(scope, saved.item["text"], parts, "", update_registration.Ranking(),
                 identities=update_registration.QuestionStaff.for_record(MEMBERS),
-                outgoing=update_registration.KeyedStaffQuestion("the-same-request"))
+                outgoing=update_registration.KeyedStaffQuestion(request))
         self.assertEqual(result, saved)
         item, = the_list.records(KEEPER.id)
         self.assertEqual(item.filed_exchanges[0].source_key, key)

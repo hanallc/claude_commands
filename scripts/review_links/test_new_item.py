@@ -746,7 +746,7 @@ class NewItemServerTests(unittest.TestCase):
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
               mock.patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=write),
-              mock.patch.object(change_page, "send_to_staff") as send):
+              mock.patch.object(change_page, "send_to_staff", return_value=None) as send):
             cases: tuple[tuple[new_item_dialog.SubmissionKind | Literal["enhancement"], str], ...] = (
                 (new_item_dialog.SubmissionKind.BUG, "list"), ("enhancement", "review"))
             for kind, page in cases:
@@ -773,7 +773,7 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual((receipt["list_owner"], receipt["list_producer"], receipt["reply_owner"]),
                                          (owner.name, producer.name, producer.id))
                         self.assertEqual(writes, [(f"L{number}", str(number), owner.id, producer.id)])
-                    send.assert_called_once()
+                    self.assertCountEqual([call.args[0] for call in send.call_args_list], [producer.id, owner.id])
 
     def test_self_filed_items_give_the_owner_a_scoped_reply_from_both_entry_points(self) -> None:
         server = test_serve.ReviewLinksServerTests()
@@ -1270,7 +1270,7 @@ class ListFilingRecoveryTests(unittest.TestCase):
         _ = path.write_text(absent.encode(), encoding="utf-8")
         with redirect_stderr(io.StringIO()) as errors:
             reply = self.server.new_item_http(self.body, finished=True)
-        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(reply.status, 200, errors.getvalue())
         saved = cast(dict[str, object], json.loads(reply.body))
         self.assertNotIn("list_number", saved)
         self.assertIn(f"{self.producer}: The producer has no current producer staff row.", errors.getvalue())

@@ -2367,6 +2367,9 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                                                  confirm=repair or separate_words or feedback.studio_save_notice,
                                                  pending_recipients=pending_recipients if feedback.carries_action_words else None)
         if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
+            if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
+                outcome = change_page.FailedDelivery(
+                    feedback.request, source, item.id, "The owner did not receive the Studio notice.")
             return feedback
         if isinstance(delivery, review_actions.StudioNoticeDelivery):
             row = f"{item.id}/Studio/{feedback.request}"

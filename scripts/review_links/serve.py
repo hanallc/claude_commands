@@ -2176,6 +2176,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             with change_page.file_change_actions(review_actions.file_change_work):
                 delivery, answer = change_browser.submit(browser, body, server.delivery_status)
+        except review_items.ReviewRecordChanged as error:
+            self.browser_failure(409, str(error), error)
+            return
         except change_review.VerdictDurabilityUnconfirmed as error:
             try:
                 self.browser_failure(503, "The verdict was written. Durability is unconfirmed.", error)

@@ -405,7 +405,8 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
             if current.owner != target.owner:
                 raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
             change_browser.save_question_record(route.production, question, action, words,
-                                                change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None)
+                                                change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None,
+                                                recipient=target.owner)
 
     return save_delivery(page, target.owner, lambda _key: save(), status, opened), words
 
@@ -745,17 +746,21 @@ def submission_list_receipt(saved: review_submissions.SavedSubmission,
                             members: staff.StaffSnapshot) -> dict[str, object]:
     """Read the List receipt from the verified destination."""
     record = saved.record
-    destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
-    if isinstance(record, investigation.Investigation) and record.belongs_on_list:
-        item = submission_report_row(saved)
-        assert isinstance(item, the_list.ListItem)
-    elif isinstance(destination, investigation.ListDestination):
-        try:
+    fields: dict[str, object] = {}
+    try:
+        destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+        if isinstance(destination, investigation.ListDestination):
+            fields["list_number"] = destination.number
+        if isinstance(record, investigation.Investigation) and record.belongs_on_list:
+            item = submission_report_row(saved)
+            assert isinstance(item, the_list.ListItem)
+        elif isinstance(destination, investigation.ListDestination):
             item = the_list.load(destination.keeper, f"L{destination.number}")
-        except (OSError, ValueError):
-            return {"list_number": destination.number}
-    else:
-        return {}
+        else:
+            return fields
+    except (OSError, ValueError) as error:
+        print(f"review-links New item receipt: {error}", file=sys.stderr)
+        return fields
     owner = item.owner.value if isinstance(item.owner, the_list.UnassignedOwner) else review_items.name(item.owner, members)
     return {"list_number": item.number, "list_owner": owner, "list_producer": review_items.name(item.producer, members)}
 
@@ -827,41 +832,46 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
 
 def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
                                    record: update_registration.QuestionRecord) -> None:
+    from scripts.review_links import answer_sources
+
     with update_registration.wrap_question_locks(record.owner):
         reservation = review_submissions.list_filing_reservation(saved)
-        if not record_store.saved_path_exists(reservation.with_name("list-filing.json")):
+        path = reservation.with_name("list-filing.json")
+        if not record_store.saved_path_exists(path):
             if record_store.saved_path_exists(reservation):
                 raise OSError(f"Cannot find the reserved List route for {saved.id}.")
             return
         saved_route = review_submissions.list_filing_route(saved)
-        if isinstance(saved_route, review_submissions.NoListFiling) and not record_store.saved_path_exists(
-                reservation.with_name("first-message.json")):
-            return
+        if isinstance(saved_route, review_submissions.NoListFiling):
+            if not record_store.saved_path_exists(reservation.with_name("first-message.json")):
+                return
+            if _read_question_filing_fields(path).keys() == {"skipped"}:
+                return
         members = staff.snapshot()
         if (not record_store.saved_path_exists(reservation)
                 and record_store.list_keeper(conf.read_or_repository("console"), members) is None):
             def save_fallback() -> None:
                 if isinstance(saved_route, review_submissions.NoListFiling):
                     return
-                path = reservation.with_name("list-filing.json")
                 reason = "The List has no active producer."
                 fields = _read_question_filing_fields(path)
                 atomic_file.write_text_atomic(path, json.dumps({**fields, "skipped": reason}) + "\n", new_file_mode=0o600)
                 print(f"Review List filing {saved.id}: {reason}", file=sys.stderr)
 
-            finish = cast(Callable[[update_registration.QuestionRecord, Callable[[], None]], None],
-                          import_module("scripts.review_links.answer_sources").finish_studio_question_without_keeper)
-            finish(record, save_fallback)
+            answer_sources.finish_studio_question_without_keeper(record, save_fallback)
             return
 
         def file_row() -> investigation.ListDestination:
             route = _refresh_studio_question_route(saved, reservation, saved_route, members)
             return _add_submission_list_row(saved, route, reservation)
 
-        file_question = cast(Callable[[update_registration.QuestionRecord, Path,
-                                       Callable[[], investigation.ListDestination], staff.StaffSnapshot], None],
-                             import_module("scripts.review_links.answer_sources").file_list_submission_question)
-        file_question(record, reservation, file_row, members)
+        def skip_unavailable_producer(error: the_list.UnavailableListProducer) -> None:
+            if not isinstance(saved_route, dict):
+                raise error
+            _skip_submission_list_filing(saved, reservation, str(error), saved_route)
+
+        answer_sources.file_list_submission_question(
+            record, reservation, file_row, members, skip_unavailable_producer=skip_unavailable_producer)
 
 
 def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:

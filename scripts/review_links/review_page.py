@@ -1810,6 +1810,15 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
             assert isinstance(source, review_items.QuestionSource)
             route = change_browser.question_route(source.record, members)
             studio_target = validate_revision(item, members, question_route=route)
+
+            def validate_question() -> ReviewItem:
+                latest_members = staff.snapshot()
+                current = review_items.read_current(root, retained, latest_members)
+                current_route = (route if current == item and latest_members == members
+                                 else change_browser.QuestionRouteReading.RESOLVE)
+                _ = validate_revision(current, latest_members, question_route=current_route)
+                return current
+
             if outcome not in item.actions:
                 raise question_record.AnswerRefused('choose an action on this card')
             if not words.strip():
@@ -1817,15 +1826,15 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
             action = cast(change_page.QuestionOutcome, outcome)
             if isinstance(studio_target, review_actions.StudioQuestionTarget) and outcome in ('answer', 'question'):
                 delivery, answer = review_actions.studio_question_action(
-                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate)
+                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question)
             elif 'review_submission' in source.record.item:
                 delivery, answer = review_actions.sent_question_action(
-                    item, source.record, route.production, action, words, status, verify_revision=validate)
+                    item, source.record, route.production, action, words, status, verify_revision=validate_question)
             else:
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_question), route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):

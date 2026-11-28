@@ -38,12 +38,12 @@ function fixtureUndo(){
   }
  };
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
- async function undo(){
+ async function undo(expected='Saved.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   const current=toast();
   const button=current.querySelector('button');
-  if(current.querySelector('span').textContent!=='Saved.' || button.textContent!=='Undo')
-   throw new Error('The toast must say Saved and offer Undo.');
+  if(current.querySelector('span').textContent!==expected || button.textContent!=='Undo')
+   throw new Error('The toast must say '+expected+' and offer Undo.');
   button.click();
   await until(()=>!current.isConnected,'The Undo toast did not close.');
  }

@@ -725,7 +725,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             response = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(response.status, 200, response.body)
         saved = cast(dict[str, str], json.loads(response.body))
-        self.assertEqual(set(saved), {"id", "key", "version"})
+        self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
+        self.assertEqual(saved["reply_owner"], producer.id)
         self.assertEqual(cache.get().records[saved["key"]].owner, producer.id)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
@@ -1280,7 +1281,7 @@ addEventListener('DOMContentLoaded', async () => {
                         response = self.request(response.headers["location"])
                     self.assertEqual(response.status, 200, response.body)
                     # The Studio document keeps the List New item flow.
-                    owner_page = serve.CONSOLE_DOCUMENTS.get(path, page)
+                    owner_page = "studio" if page in ("list", "studio") else serve.CONSOLE_DOCUMENTS.get(path, page)
                     self.assertIn(f'data-page-owner="{owner_page}"'.encode(), response.body)
                     self.assertIn(f'aria-label="New item for {owner.name}"'.encode(), response.body)
                     documents[index] = response.body.replace(b"</body>", probe + b"</body>")
@@ -1686,14 +1687,15 @@ addEventListener('DOMContentLoaded', async () => {
         case = self.review_fixture()
         default = case.ready_submission_recipient()
         morty = fixture_member("producer", name="morty")
-        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\nowner.default={default.id}\n")
+        _ = write_config_fixture(conf.path("console"),
+                                 f"page.list.owner={morty.id}\npage.studio.owner={morty.id}\nowner.default={default.id}\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         listing = self.request(studio_page.PAGE_PATH)
         self.assertEqual(listing.status, 200)
-        self.assertIn(b'data-page-owner="list"', listing.body)
+        self.assertIn(b'data-page-owner="studio"', listing.body)
         self.assertNotIn(b'data-list-new', listing.body)
         self.assertEqual(listing.body.count(b'data-owner-new aria-label='), 1)
-        owner_control = listing.body.partition(b'data-page-owner="list">')[2].partition(b"</div>")[0]
+        owner_control = listing.body.partition(b'data-page-owner="studio">')[2].partition(b"</div>")[0]
         self.assertRegex(owner_control, rb'data-color-text="role.producer"[^>]*>morty</span>')
         self.assertIn(b'aria-label="New item for morty"', listing.body)
         self.assertEqual(listing.body.count(b'<dialog id="review-new-item"'), 1)
@@ -3342,7 +3344,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn("Answer: " + words, [event.words for event in answered.log])
             with patch.object(cache, "get", return_value=rebuilt):
                 card = self.request(review_page.PAGE_PATH + "?" + urlencode({"body": saved["key"]}))
-            if kind == new_item_dialog.SubmissionKind.INVESTIGATION:
+            if kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.INVESTIGATION):
                 self.assertNotIn(answered.key, {entry["key"] for entry in rebuilt.entries})
                 handoff = answered.exchange_handoff
                 assert isinstance(handoff, review_items.FiledReviewExchange)
@@ -6426,7 +6428,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(response.status, 200, response.body)
         saved = cast(dict[str, object], json.loads(response.body))
         row, = the_list.records(keeper.id)
-        self.assertEqual(set(saved), {"id", "key", "version", "list_number"})
+        self.assertEqual(set(saved), {"id", "key", "version", "list_number", "reply_owner"})
+        self.assertEqual(saved["reply_owner"], owner.id)
         self.assertEqual(saved["list_number"], row.number)
         assert isinstance(row.report, the_list.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
@@ -6461,7 +6464,8 @@ addEventListener('DOMContentLoaded', async () => {
         failed_lookup.assert_called_once()
         self.assertEqual(response.status, 200, response.body)
         saved = cast(dict[str, str], json.loads(response.body))
-        self.assertEqual(set(saved), {"id", "key", "version"})
+        self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
+        self.assertEqual(saved["reply_owner"], owner.id)
         row, = the_list.records(keeper.id)
         assert isinstance(row.report, the_list.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
@@ -7436,8 +7440,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_review_words_retry_reports_saved_after_the_row_is_removed(self) -> None:
         case = self.review_fixture()
-        record = case.investigation(False)
-        record = investigation.answer(record.owner, record.id, 'The first result passed.')
+        record = case.legacy_investigation()
         key = review_items.investigation_record_key(record)
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -7776,7 +7779,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_review_reports_whether_each_action_saved_words(self) -> None:
         case = self.review_fixture(changes=2)
-        report = case.investigation()
+        report = case.legacy_investigation()
         investigation_key = f'investigation/{report.owner}/{report.id}'
         question = case.question()
         change = 'page-owner/C2'
@@ -7784,23 +7787,24 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = case.status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
-        self.assertTrue(change_page.answer_item(change, 'The check passed.', pending.question_id, case.status))
+        with patch.object(answer_sources, 'file_saved_review'):
+            self.assertTrue(change_page.answer_item(change, 'The check passed.', pending.question_id, case.status))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         with (patch.object(self.server, 'review_cache', cache),
               patch.object(self.server, 'delivery_status', case.status),
               patch.object(change_page, 'deliver')):
-            for key, action, words, expected in (
-                (investigation_key, 'read', 'I checked the repair.', True),
-                (question, 'answer', 'marked read', True),
-                (change, 'read', 'These words are still a draft.', False),
+            for key, action, words, answer, expected in (
+                (investigation_key, 'read', 'I checked the repair.', 'marked read', True),
+                (question, 'answer', 'Use the wide layout.', 'Use the wide layout.', True),
+                (change, 'read', 'These words are still a draft.', 'marked read', False),
             ):
                 with self.subTest(key=key, action=action):
                     form = case.card_body(cache.get(), key, action, words)
                     status, body = self.post(review_page.PAGE_PATH, form)
                     self.assertEqual(status, 200, body)
                     result = cast(dict[str, object], json.loads(body))
-                    self.assertEqual(result['answer'], 'marked read')
+                    self.assertEqual(result['answer'], answer)
                     self.assertIs(result.get('words_saved'), expected)
             form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'The saved verdict.')
             with patch.object(cache, 'publish_record', side_effect=OSError('Publication failed.')):
@@ -8871,7 +8875,7 @@ addEventListener('DOMContentLoaded', async () => {
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
 
     def test_response_followup_uses_the_same_owner_and_got_it_closes_the_question(self) -> None:
-        case = self.review_fixture()
+        case = self.review_fixture(list_keeper=False)
         owner = fixture_member("producer", name="item-producer")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         kind = new_item_dialog.SubmissionKind.QUESTION
@@ -8941,7 +8945,7 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
 
     def test_response_got_it_sends_words_and_closes_the_question(self) -> None:
-        case = self.review_fixture()
+        case = self.review_fixture(list_keeper=False)
         owner = fixture_member('producer', name='item-producer')
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
@@ -8970,7 +8974,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(review_events.decode(closed.item.get('review_log', ''))[-1].words, 'feedback sent: '+words)
 
     def test_response_reports_delivery_failure_with_undo_off(self) -> None:
-        case = self.review_fixture()
+        case = self.review_fixture(list_keeper=False)
         owner = fixture_member('producer', name='item-producer')
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
@@ -9225,12 +9229,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(saved.parked_until, until)
             notice, = the_list.feedback_requests(saved).values()
             self.assertEqual(notice.state, "pending")
-            self.assertTrue(case.status.has_deferred_alerts())
+            self.assertFalse(case.status.has_deferred_alerts())
             self.server.retry_studio_notices()
             self.server.retry_studio_notices()
         self.assertEqual(send.call_count, tries + 1)
         self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
-        route.assert_called_once()
+        route.assert_not_called()
         self.assertEqual(the_list.feedback_requests(the_list.load(row.keeper, row.item.id))[notice.request].state, "sent")
 
     def test_submit_snapshot_returns_the_studio_later_delivery(self) -> None:
@@ -12304,9 +12308,9 @@ addEventListener('DOMContentLoaded', async () => {
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path) -> None:
+        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object]) -> None:
             try:
-                recover(ledger)
+                recover(ledger, send_notice=send_notice)
             finally:
                 finished.set()
 

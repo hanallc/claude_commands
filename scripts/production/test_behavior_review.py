@@ -1019,8 +1019,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         scope = update_registration.ProducerQuestions(self.producer)
         records = update_registration.native_question_records(scope, self.identities, strict=True)
         by_id = {record.item.get("review_id"): record for record in records}
-        self.assertEqual(by_id[first.question_id].item.get("request_key"), key)
-        self.assertEqual(by_id[second.question_id].item.get("request_key"), second_key)
+        for identity, expected in ((first.question_id, key), (second.question_id, second_key)):
+            self.assertNotIn("request_key", by_id[identity].item)
+            proof = reply_proofs.read(reply_proofs.StaffQuestionIdentity(self.producer.id, identity))
+            self.assertEqual(proof.request, expected)
         self.assertEqual(by_id[second.question_id].item["text"], title)
         self.assertTrue(all(record.status == "open" for record in records))
 

@@ -360,7 +360,7 @@ class ReviewPageTests(unittest.TestCase):
         new_revision = review_page.record_revision(retained_question, initial.assets, staff.snapshot())
         self.assertNotEqual(old_revision, new_revision)
         refreshed = review_page.build_snapshot(self.root)
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, 'This item changed'):
+        with self.assertRaisesRegex(review_items.ReviewRecordChanged, review_page.REVIEW_REVISION_CHANGED):
             _ = review_page.submit(self.root, original, self.status, snapshot=refreshed)
         current = self.card_body(refreshed, renamed_key, 'feedback', 'Keep this draft.')
         delivery, _ = review_page.submit(self.root, current+'&'+urlencode({'receiver': renamed.name}),
@@ -386,7 +386,7 @@ class ReviewPageTests(unittest.TestCase):
         _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
         refreshed = review_page.build_snapshot(self.root)
         self.assertEqual(initial.records[moved_key], refreshed.records[moved_key])
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, 'This item changed'):
+        with self.assertRaisesRegex(review_items.ReviewRecordChanged, review_page.REVIEW_REVISION_CHANGED):
             _ = review_page.submit(self.root, original, self.status, snapshot=refreshed)
         self.assertEqual(source.record.path.read_bytes(), retained)
         markup = refreshed.body(moved_key).decode()
@@ -586,7 +586,7 @@ window.fetch=(url,options)=>{
  document.querySelector('[data-sort="3"]').click();
  const place=()=>{
   const params=new URLSearchParams(location.hash.slice(1));
-  for(const field of ['item','linked','reveal']) params.delete(field);
+  for(const field of ['item','item-kind','linked','reveal']) params.delete(field);
   return params.toString();
  };
  const form=await openCard(rows().find(item=>item.dataset.key===row.dataset.key));
@@ -620,15 +620,16 @@ window.fetch=(url,options)=>{
   'The Response leaves the view after one submit.');
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
   selected('type')===responses && selected('show')===chip('show','all') && words.value==='which layout',
-  'The Response submit keeps each filter and the sort.');
+  'The Response submit keeps each filter and the sort. '+JSON.stringify({
+   before,after:place(),owner:filterControl.ownerId(selected('owner')),expectedOwner:row.dataset.owner,
+   type:selected('type').dataset.filterValue,show:selected('show').dataset.filterValue,words:words.value}));
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_response_followup_hides_the_card_when_undo_shows(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
-        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        _ = self.file_response(owner.id)
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
@@ -815,8 +816,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_refresh_keeps_unsent_words_when_a_response_disappears(self) -> None:
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
-        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        _ = self.file_response(owner.id)
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[];
@@ -849,8 +849,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_missing_response_shows_the_refusal_with_a_copy_of_the_words(self) -> None:
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
-        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        _ = self.file_response(owner.id)
         markup = browser_markup(self.root)
         probe = r"""<script>
 (async()=>{
@@ -894,8 +893,7 @@ window.fetch=(url,options)=>{
     def check_response_refusal_notice(self, *, retry: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
-        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        _ = self.file_response(owner.id)
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
@@ -1801,8 +1799,10 @@ function installCardTransport(view){
             '>Ask a question</button>', '>Ask question</button>')}}
         action_index = cast(dict[str, object], json.loads(cast(str, initial['index'])))
         action_index['version'] = 'action-changed'
+        without_ask, removed = re.subn(r'<button\b[^>]*\bvalue="question"[^>]*>Ask question</button>', '', initial_bodies[key])
+        self.assertEqual(removed, 1)
         action_changed = {**initial, 'version': action_index['version'], 'index': json.dumps(action_index), 'bodies': {
-            **initial_bodies, key: initial_bodies[key].replace('<button name="outcome" value="question">Ask question</button>', '')}}
+            **initial_bodies, key: without_ask}}
         steps = r"""
   const fetchSnapshot=window.fetch,posts=[];
   window.fetch=(url,options)=>options?.method==='POST'
@@ -1968,8 +1968,7 @@ function installCardTransport(view){
     def test_not_saved_list_keeps_undo_a_direct_child_of_the_page_and_modal(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
-        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        _ = self.file_response(owner.id)
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],host=top.document;
@@ -2073,7 +2072,7 @@ function installCardTransport(view){
         for kind in investigation.InvestigationKind:
             request = self.submission_request(new_item_dialog.SubmissionKind(kind.value), unit.id)
             origin = new_item_dialog.ReviewSubmission(
-                request.request_id, 'a'*64, request.evidence, (), 'b'*64)
+                request.request_id, 'a'*64, request.evidence, ())
             reports.append(investigation.file(owner.id, request.words, request.words, kind=kind,
                                                waiting_why='The owner checks the report.', submission=origin))
         snapshot = review_page.build_snapshot(self.root)
@@ -8620,7 +8619,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 with self.subTest(kind=kind, words=words):
                     report = investigation.file(owner, 'Check the result', 'Which result passed?',
                                                 waiting_why='The owner must check the result.', kind=kind)
-                    report = investigation.answer(report.owner, report.id, 'The first result passed.')
+                    with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                        report = investigation.answer(report.owner, report.id, 'The first result passed.')
                     item = review_page.build_snapshot(self.root).records[review_items.investigation_record_key(report)]
                     self.assert_optional_action_words(item, 'read', words)
                     self.assertIs(investigation.load(report.owner, report.id).state, investigation.InvestigationState.READ)
@@ -8648,8 +8648,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
     def test_review_action_words_retry_after_a_failed_send(self) -> None:
         _, efficiency = self.decisions()
-        record = self.investigation(False)
-        record = investigation.answer(record.owner, record.id, 'The first result passed.')
+        record = self.legacy_investigation()
         read = review_items.investigation_record_key(record)
         later = self.question('Check the other result?')
         until = (datetime.now(user_zone()) + timedelta(days=1)).isoformat()
@@ -8683,8 +8682,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
     def test_review_retry_ignores_a_later_date_for_read_and_decline(self) -> None:
         _, efficiency = self.decisions()
-        record = self.investigation(False)
-        record = investigation.answer(record.owner, record.id, 'The first result passed.')
+        record = self.legacy_investigation()
         read = review_items.investigation_record_key(record)
         until = (datetime.now(user_zone()) + timedelta(days=1)).isoformat()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -9989,12 +9987,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   for(const action of ['later','validate']){
    const form=await readyReviewCard(row());
    form.elements.feedback.value='Keep these words.';
+   const receiver=sendActionReceiver(form,new URLSearchParams({outcome:action,feedback:form.elements.feedback.value}));
    if(action==='later'){
     form.querySelector('[data-later-toggle]').click();
     form.querySelector('[data-later-preset="soon"]').click();
    }else form.querySelector('[value="validate"]').click();
    check(!row(),action+' hides the card at once.');
-   await undo();
+   await undo(action==='later' ? (receiver ? 'Sent to '+receiver+'.' : 'Sent.') : 'Saved.');
    await until(()=>row() && recordIsOpen(row()) &&
     recordDetails(row()).querySelector('[value="validate"]:enabled'),action+' did not restore the open card.');
    check(initial()===order && row().dataset.state===state,action+' restores the card order and state.');

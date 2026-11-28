@@ -79,6 +79,10 @@ class UnavailableListProducer(ListError):
     """The producer cannot take a new List assignment."""
 
 
+class RetiredListProducer(UnavailableListProducer):
+    """A retired producer cannot take an open List item."""
+
+
 _NO_CURRENT_PRODUCER_ROW = "The producer has no current producer staff row."
 
 
@@ -365,7 +369,8 @@ class PageFeedback:
     @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "park" and self.origin is PageNoticeOrigin.STUDIO)
-                or (self.action == "read" and next_step_go_id(self.request) is None))
+                or (self.action == "read" and next_step_go_id(self.request) is None
+                    and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
     def key(self) -> PageRequest:
         return PageRequest(self.request, self.action, self.words, self.form_words, self.parked_until)
@@ -2408,7 +2413,7 @@ def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.
         if producer is None or producer.kind != "producer":
             raise UnavailableListProducer(f"{identity}: {_NO_CURRENT_PRODUCER_ROW}")
         if isinstance(producer.retirement, staff.RetiredProducer):
-            raise UnavailableListProducer(f"{producer.name}: retired producer. Choose an active producer.")
+            raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
 
 
 def _stored_log_line(entry: ItemChange) -> str:

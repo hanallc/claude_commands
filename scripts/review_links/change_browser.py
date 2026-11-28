@@ -870,7 +870,7 @@ def skip_question(production: update_registration.QuestionScope, question: Waiti
 
 
 def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, outcome: change_page.QuestionOutcome,
-                               words: str) -> None:
+                               words: str, recipient: staff.StaffId) -> None:
     """Save the selected queue record with its checked route."""
     production = route.production
     if outcome == "skip":
@@ -893,7 +893,8 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
             text = question.record.item["text"]
             raise update_registration.RegistrationFailure("followup", f"{text}: a follow-up already waits for the asker's reply")
         reason = review_events.require_waiting_why(words)
-        item["followup"] = update_registration.PendingFollowup(text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"))
+        item["followup"] = update_registration.PendingFollowup(
+            text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"), recipient=recipient)
         item["waiting_why"] = reason
 
     _ = update_registration.write_selected_item(question.record, production, "followup", record_followup)
@@ -1085,7 +1086,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             else:
                 claim_delivery()
                 if checked_route:
-                    save_checked_queue_outcome(route, question, outcome, words)
+                    save_checked_queue_outcome(route, question, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)
                     recipient = question_receiver(question.owner, outcome, saved_relay)

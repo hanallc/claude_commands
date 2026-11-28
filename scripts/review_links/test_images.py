@@ -2620,7 +2620,7 @@ class ImagesServerTests(ImagesFixture):
             if release.wait(TEST_HANG_GUARD_SECS):
                 recover(status)
 
-        def list_recovered(_ledger: Path) -> None:
+        def list_recovered(_ledger: Path, **_options: object) -> None:
             completed.set()
 
         with (patch.object(change_page, 'recover_pending', side_effect=recover_after_first_read),

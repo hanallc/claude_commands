@@ -1155,6 +1155,7 @@ window.fetch=async (path,options={})=>{
   send.click();
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden);
+  await until(dialog,()=>!send.disabled);
   await frame();
   check(sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
         'Both retries use the original draft and capture key.');

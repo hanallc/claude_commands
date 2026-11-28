@@ -2100,22 +2100,27 @@ def finish_studio_question_without_keeper(record: update_registration.QuestionRe
 
 def file_list_submission_question(record: update_registration.QuestionRecord,
                                   reservation: Path, file_row: Callable[[], investigation.ListDestination],
-                                  members: staff.StaffSnapshot) -> None:
+                                  members: staff.StaffSnapshot, *,
+                                  skip_unavailable_producer: Callable[[the_list.UnavailableListProducer], None]) -> None:
     """File the question under the recipient locks before the first notice."""
     origin = _native_question_origin(record)
     key = origin.source_key
     with the_list.lock_exchange_source(key):
         route = _resolve_current_question_destination(record, origin, studio=StudioRouteOwner.STUDIO_SEND)
-        if route in (QuestionRoute.NEW, QuestionRoute.STAGED_STUDIO):
-            destination = file_row()
-        elif isinstance(route, (ResolvedQuestionDestination, UnfinishedQuestionReservation)):
-            destination = route.destination
-            if isinstance(route, UnfinishedQuestionReservation):
-                reserved = the_list.review_reservation(reservation)
-                if isinstance(reserved, investigation.ListDestination) and the_list.same_destination(reserved, destination):
-                    destination = file_row()
-        else:
-            raise OSError(f"Cannot resolve the List destination for {key}.")
+        try:
+            if route in (QuestionRoute.NEW, QuestionRoute.STAGED_STUDIO):
+                destination = file_row()
+            elif isinstance(route, (ResolvedQuestionDestination, UnfinishedQuestionReservation)):
+                destination = route.destination
+                if isinstance(route, UnfinishedQuestionReservation):
+                    reserved = the_list.review_reservation(reservation)
+                    if isinstance(reserved, investigation.ListDestination) and the_list.same_destination(reserved, destination):
+                        destination = file_row()
+            else:
+                raise OSError(f"Cannot resolve the List destination for {key}.")
+        except the_list.UnavailableListProducer as error:
+            skip_unavailable_producer(error)
+            return
 
     if not record.path.is_file():
         raise OSError(f"Cannot find the saved question {key}.")
