@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +19,7 @@ from typing import cast
 
 from scripts.accounts import accounts
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, models_registry, nix_env
+from scripts.lib import agent_program, conf, models_registry, nix_env
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
@@ -101,13 +100,14 @@ def _environment(turn: ClaudeTurn) -> Generator[dict[str, str]]:
 
 def _binary(environment: Mapping[str, str]) -> str:
     binary = environment.get("CLAUDE_BIN", "")
-    if not binary:
-        preferred = Path.home() / ".local/bin/claude"
-        binary = str(preferred) if os.access(preferred, os.X_OK) else shutil.which("claude", path=environment.get("PATH")) or ""
-    if not binary:
+    if binary:
+        return binary
+    path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
+    try:
+        return agent_program.resolve_program("claude", environment={**environment, "PATH": path})
+    except FileNotFoundError as error:
         print("claude_worker: no claude binary found.", file=sys.stderr)
-        raise _LaunchFailed(127)
-    return binary
+        raise _LaunchFailed(127) from error
 
 
 def _validate(turn: ClaudeTurn, environment: Mapping[str, str]) -> str:

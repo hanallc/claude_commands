@@ -25,6 +25,10 @@ CODEX_MODELS_CACHE_FILE="${CODEX_MODELS_CACHE_FILE:-$HOME/.codex/models_cache.js
 CODEX_CATALOG_SYNC_STATE_FILE="${CODEX_CATALOG_SYNC_STATE_FILE:-$HOME/.local/state/codex-agent-catalog-sync/last_success}"
 CODEX_PACER_TIER_FILE="${CODEX_PACER_TIER_FILE:-$HOME/.local/state/codex-pacer/tier}"
 
+_agents_program() {
+    "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/agent_program.py" "$1"
+}
+
 # Resolve the signed-in workers account rather than an inherited CODEX_HOME.
 agents_workers_home() {
     "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../.." <<'PY'
@@ -320,7 +324,7 @@ _agents_model_slug() {
 }
 
 _agents_model_slug_from_table() {
-    local family="$1" word="$2" model cache_text catalog minimum version
+    local family="$1" word="$2" model cache_text catalog minimum version program
     if ! _models_registry_has_key "$family.families" "$word"; then
         printf '%s' "$word"
         return 0
@@ -337,7 +341,8 @@ _agents_model_slug_from_table() {
             | [$target, ([.models[]? | select(.id == $target)
                 | .min_claude_code_version][0] // "")] | @tsv
         ' "${catalogs[@]}" 2>/dev/null)" \
-            && version="$(claude --version 2>/dev/null)"; then
+            && program="$(_agents_program claude 2>/dev/null)" \
+            && version="$("$program" --version 2>/dev/null)"; then
             IFS=$'\t' read -r model minimum <<< "$cache_text"
             version="${version%%[[:space:]]*}"
             if jq -en --arg installed "$version" --arg minimum "$minimum" '

@@ -28,7 +28,7 @@ agents_exec_main() {
     local prompt_file="$4"
     local output_file="$5"
     local log_file="$6"
-    local script_dir prompt family_args_line claude_code workers_home extraction_code
+    local script_dir prompt family_args_line claude_code workers_home extraction_code program
     local -a family_args extra_args command
 
     if [[ ! -f "$prompt_file" ]]; then
@@ -60,7 +60,8 @@ agents_exec_main() {
             workers_home="$(agents_workers_home)" || return 1
             family_args_line="$(agents_codex_args)"
             read -r -a family_args <<< "$family_args_line"
-            command=(env "CODEX_HOME=$workers_home" codex exec "${family_args[@]}")
+            program="$(_agents_program codex)" || return 1
+            command=(env "CODEX_HOME=$workers_home" "$program" exec "${family_args[@]}")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi
@@ -109,7 +110,8 @@ agents_exec_main() {
             # Every Claude print launch sets CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1.
             # An is_error result or errors array gives ERROR: <reason> and exit 1.
             # The output holds the final answer. The log holds the complete event stream.
-            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec "$(command -v claude)" --print)
+            program="$(_agents_program claude)" || return 1
+            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec "$program" --print)
             if [[ "$mode" == "write" ]]; then
                 command+=(--dangerously-skip-permissions)
             else

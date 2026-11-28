@@ -130,7 +130,6 @@ import os
 import re
 import selectors
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
@@ -153,7 +152,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import conf, models_registry, process_start
+from scripts.lib import agent_program, conf, models_registry, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -193,7 +192,6 @@ from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefus
                          parse_user_action, SessionLine, split_session, session_prefix, typed_texts)  # noqa: E402
 
 STATE = review_hold.message_state_directory()
-CLAUDE = Path.home() / ".local" / "bin" / "claude"
 SESSIONS = Path.home() / ".claude" / "sessions"
 USER_CHANNEL = Path(__file__).resolve().parent.parent / "notify" / "pushover.py"
 # On the remote host: its own interpreter shim and copy of this script.
@@ -3847,9 +3845,11 @@ def _unaccepted_relay(forward: RelayForward, reason: str, *, queue_if_unsent: bo
 
 
 def claude_binary() -> str | None:
-    if os.access(CLAUDE, os.X_OK):
-        return str(CLAUDE)
-    return shutil.which("claude")
+    path = os.pathsep.join((str(Path.home() / ".local/bin"), os.environ.get("PATH", os.defpath)))
+    try:
+        return agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})
+    except FileNotFoundError:
+        return None
 
 
 @dataclass(frozen=True)

@@ -321,6 +321,46 @@ class ExecLaunchShellTests(unittest.TestCase):
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
 
+    def test_account_and_bare_exec_skip_launchers_and_start_the_installed_program(self) -> None:
+        launchers = Path(accounts.__file__).resolve().parent / "bin"
+        for arguments, tool in ((["claude1"], "claude"), (["workers"], "codex"),
+                                (["--bare", "claude"], "claude"), (["--bare", "codex"], "codex")):
+            program = fixtures.installed_program(self.home, tool)
+            shell = {**os.environ, "PATH": str(launchers), "IN_NIX_SHELL": "impure"}
+            with (self.subTest(arguments=arguments),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")) as ensure,
+                  patch.object(os, "execvpe") as launch):
+                self.assertTrue(os.access(launchers / tool, os.X_OK))
+                self.assertEqual(accounts.main(["exec", *arguments, "argument with spaces"]), 0)
+                ensure.assert_called_once_with(self.folder, os.environ)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+
+    def test_bare_exec_preserves_the_callers_account_and_codex_update_arguments(self) -> None:
+        account = {"CLAUDE_CONFIG_DIR": str(self.home / ".claude7"), "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
+                   "CODEX_HOME": str(self.home / ".codex7")}
+        shell = {**os.environ, "CLAUDE_CONFIG_DIR": "project-account", "CODEX_HOME": "project-home"}
+        for tool, arguments in (("claude", ["--print", "hello"]), ("codex", ["update", "--force"])):
+            program = fixtures.installed_program(self.home, tool)
+            with (self.subTest(tool=tool), patch.dict(os.environ, account),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool, *arguments]), 0)
+                launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((launched, argv), (program, [program, *arguments]))
+                self.assertEqual({key: environment[key] for key in account}, account)
+
+    def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
+        for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),
+                                   (["claude1"], "--bare requires claude or codex without an account label")):
+            error = io.StringIO()
+            with (self.subTest(arguments=arguments), redirect_stderr(error),
+                  patch.object(self.loader, "ensure") as ensure, patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", *arguments]), 2)
+                self.assertEqual(error.getvalue(), f"accounts: {message}\n")
+                ensure.assert_not_called()
+                launch.assert_not_called()
+
     def test_wrapper_path_falls_back_to_installed_program_and_refuses_wrapper_only(self) -> None:
         wrapper = Path(fixtures.installed_program(self.root / "wrappers", "claude"))
         _ = wrapper.write_text('#!/bin/sh\nexec python3 -m lib.nix_env exec "$@"\n')

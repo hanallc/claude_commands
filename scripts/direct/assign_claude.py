@@ -17,7 +17,7 @@ from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
 from scripts.direct import claude_worker, phase_reservation, worker_state
-from scripts.lib import models_registry
+from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import session_staff, staff, worker_admission
 
@@ -118,8 +118,9 @@ def _claim(launch: ClaudeLaunch, name: str, env: dict[str, str]) -> None:
         claim.unlink(missing_ok=True)
         if stale or (status.exists() and status.read_text().strip() == "implementing"):
             _ = status.write_text("error\n")
-        claude = env.get("CLAUDE_BIN") or str(Path.home() / ".local/bin/claude")
         try:
+            search_path = os.pathsep.join((str(Path.home() / ".local/bin"), env.get("PATH", os.defpath)))
+            claude = env.get("CLAUDE_BIN") or agent_program.resolve_program("claude", environment={**env, "PATH": search_path})
             result = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True, text=True)
             rows = cast(list[ClaudeAgentRecord], json.loads(result.stdout))
         except (OSError, ValueError):

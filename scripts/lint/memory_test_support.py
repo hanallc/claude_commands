@@ -218,7 +218,6 @@ TEST_CONFIG_DEFAULTS = {
     "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
-        "alert_timeout_seconds=30\n"
     ),
     "notify.conf": "review_timeout_seconds=30\n",
     "postmaster.conf": (

@@ -505,6 +505,7 @@ class CommandLine(argparse.Namespace):
     alerts: MoveAlerts = "user"
     claude_args: list[str] = []
     probe: bool = False
+    bare: bool = False
     session: str = ""
     source: str = ""
     target: str = ""
@@ -1615,11 +1616,7 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    try:
-        program = resolve_program("codex", environment=environment)
-        os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
-    except OSError as error:
-        raise AccountsError(f"accounts: could not start codex: {error}") from error
+    return _exec_agent("codex", arguments, environment)
 
 
 @dataclass(frozen=True)
@@ -1719,6 +1716,22 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     for name in prepared.remove:
         _ = environment.pop(name, None)
     environment.update(prepared.variables)
+    return _exec_claude(arguments, environment, probe=probe)
+
+
+def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
+    environment = launch_shell_environment(Path.cwd())
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"):
+        if name in os.environ:
+            environment[name] = os.environ[name]
+        else:
+            _ = environment.pop(name, None)
+    if tool == "codex":
+        return _exec_agent("codex", arguments, environment)
+    return _exec_claude(arguments, environment)
+
+
+def _exec_claude(arguments: list[str], environment: dict[str, str], *, probe: bool = False) -> int:
     for name in tuple(environment):
         if name.startswith("SHOWRUNNER_"):
             _ = environment.pop(name, None)
@@ -1728,16 +1741,21 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         environment[PROBE_ENV] = "1"
         for name in NATIVE_ID_MARKS:
             _ = environment.pop(name, None)
+    return _exec_agent("claude", arguments, environment)
+
+
+def _exec_agent(tool: Literal["claude", "codex"], arguments: list[str], environment: dict[str, str]) -> int:
     try:
-        program = resolve_program("claude", environment=environment)
-        if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
-            os.execvpe(str(SCRIPTS / "lib" / "py"), [str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "lib" / "relaunch.py"),
-                                      "run", "--", program, *arguments], models_registry.agent_environment(environment))
-        else:
-            arguments = models_registry.claude_arguments(arguments, environment)
-            os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
+        program = resolve_program(tool, environment=environment)
+        if tool == "claude":
+            if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
+                arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
+                program = str(SCRIPTS / "lib" / "py")
+            else:
+                arguments = models_registry.claude_arguments(arguments, environment)
+        os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
     except OSError as error:
-        raise AccountsError(f"accounts: could not start claude: {error}") from error
+        raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
 
 def _validate_role(role: str) -> None:
@@ -7466,6 +7484,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = placer.add_argument("--explain", action="store_true")
     exec_command = commands.add_parser("exec")
     _ = exec_command.add_argument("--probe", action="store_true", help="mark the session as a throwaway probe: no shutdown, restart or move for it ever pushes to the phone")
+    _ = exec_command.add_argument("--bare", action="store_true", help="launch claude or codex with the current account")
     _ = exec_command.add_argument("label")
     _ = exec_command.add_argument("claude_args", nargs=argparse.REMAINDER)
     move_command = commands.add_parser("move")
@@ -7614,6 +7633,12 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             print(placement_report(account_config=account_config))
             return 0
         if options.action == "exec":
+            if options.bare:
+                if options.probe:
+                    raise AccountsError("accounts: --bare cannot be used with --probe")
+                if options.label == "claude" or options.label == "codex":
+                    return _exec_bare(options.label, options.claude_args) or 0
+                raise AccountsError("accounts: --bare requires claude or codex without an account label")
             return exec_account(options.label, options.claude_args, probe=options.probe, account_config=account_config) or 0
         if options.action == "move":
             if options.session == "workers":

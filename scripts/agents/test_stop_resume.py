@@ -2727,9 +2727,11 @@ class StopResumeTests(unittest.TestCase):
     def test_pane_command_trusts_the_codex_folder(self) -> None:
         folder = str(self.root / 'a.b "folder"')
         entry = pane_record.launch("w1:p2", "thread", folder, {"CODEX_HOME": "/account"}, ["codex"], kind="codex")
-        command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
-            herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
-        self.assertEqual(command[-4:], ["-c", 'projects={' + json.dumps(folder)
+        program = str(self.root / "bin" / "codex")
+        with patch.object(agent_program, "resolve_program", return_value=program):
+            command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
+                herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
+        self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
     def __init__(self, methodName: str = "runTest") -> None:

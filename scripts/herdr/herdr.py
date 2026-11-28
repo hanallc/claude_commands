@@ -7098,7 +7098,7 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
 
 def prepare_session_environment(session_id: str, cwd: str, environment: dict[str, str],
                                 unset_variables: frozenset[str]) -> PreparedAgentEnvironment | nix_env.Refused:
-    """Use the healer's environment only for its selected session and folder."""
+    """Use a prepared environment only for the selected session and folder."""
     if (os.environ.get(nix_env.HEAL_SESSION_ENV) == session_id
             and os.environ.get(nix_env.HEAL_DIRECTORY_ENV) == str(Path(cwd).resolve())):
         launch_environment = agent_base_environment(environment, unset_variables)

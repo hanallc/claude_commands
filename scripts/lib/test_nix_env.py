@@ -731,14 +731,11 @@ class NixConfigTests(NixFixture):
                                  nix_env.Refused(f"nix_env: {self.work}: direnv timed out after {timeout} s"))
                 self.assertEqual(run.call_args.kwargs["timeout"], timeout)
 
-    def test_shipped_config_supplies_the_settings_used_by_nix_and_heal(self) -> None:
+    def test_shipped_config_supplies_the_settings_used_by_nix_env(self) -> None:
         path = ROOT / "config/nix_env.conf"
         settings = conf.read(path)
         values = settings.values()
-        for key in ("trusted_home_folders", "trusted_home_prefix", "heal_state_directory", "session_directory_glob"):
+        for key in ("trusted_home_folders", "trusted_home_prefix"):
             with self.subTest(key=key):
                 self.assertEqual(settings.text(key), values[key])
-        for key in ("command_timeout_seconds", "restart_interval_seconds", "relaunch_launch_seconds",
-                    "relaunch_confirmation_seconds", "alert_timeout_seconds"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.number(key), float(values[key]))
+        self.assertEqual(settings.number("command_timeout_seconds"), float(values["command_timeout_seconds"]))
