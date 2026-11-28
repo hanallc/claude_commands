@@ -22,9 +22,9 @@ from scripts.direct import pass_record, progress_history, recorder_state
 from scripts.lib import conf, file_lock, unit_runs, urgency
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
-from scripts.production import behavior_check, behavior_request, staff, update_registration, worker
+from scripts.production import behavior_check, behavior_request, nate_turns, staff, update_registration, worker
 from scripts.production.production_doc import Refusal
-from scripts.review_links import images, review_events, review_link
+from scripts.review_links import images, reply_proofs, review_events, review_link
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ Search only for the listed behaviors. Do not make a list of other designs.
 Run each shell command to completion in one tool call.
 For exec_command, use `timeout --kill-after=1s 20s` and set `yield_time_ms` to 25000.
 Never call `write_stdin`. Do not start interactive or background commands.
-If a search times out, split its input into smaller groups and search each group.
+If the transcript search fails or times out, report the blocker.
 
 The checker's code root is `{checker_root}`.
 Use this command to check the import paths.
@@ -212,11 +212,13 @@ Use these sources:
 2. Question records and change review verdicts.
    Read `{checker_root}/scripts/production/update_registration.py` for the question record code.
    Follow the store paths in the showrunner documents and the showrunner state root.
-3. User turns in Claude session transcripts. Do not count assistant, tool, or peer messages.
-   Use `{checker_root}/scripts/lib/transcripts.py` to find distinct paths.
-   Read plain and compressed transcripts with `with contextlib.closing(transcript_lines(Path(path))) as lines:`.
-   Use `rg --search-zip --files-with-matches --hidden --no-ignore` on groups of transcript paths.
-   Select files by terms for the affected behaviors. Parse only those files for matching user turns.
+3. Nate's typed turns in Claude transcripts. Do not count assistant, tool, or peer messages.
+   Run this search in one tool call.
+   `timeout --kill-after=1s 20s {transcript_search} -- 'PATTERN'`
+   Replace PATTERN with a case-insensitive regular expression for the affected behavior.
+   Each JSON row gives the transcript path, line number, timestamp, and text.
+   Cite the transcript path from the row.
+   Do not write a transcript parser or loop over transcript batches in a tool cell.
 4. Commit messages in {repo}.
 5. ~/.claude/docs/decision_criteria.md and memory files that quote Nate.
 6. Nate's Images page answers in {image_answers}/*.json.
@@ -373,10 +375,12 @@ def prepare_review(change: behavior_check.GitRange, part: ReviewPart, folder: Pa
     assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(test_file),
                                      datetime.now(timezone.utc).isoformat(),
                                      str(reply), astra_work.StandaloneWork())
+    scripts = CHECKER_ROOT / "scripts"
     return astra_work.header_line(assignment) + part.instructions.format(
         test_file=test_file, diff_file=diff_file, state_root=state_root(), repo=change.repo,
         checker_root=CHECKER_ROOT, checker_root_shell=shlex.quote(str(CHECKER_ROOT)),
-        image_answers=images.decision_root(review_link.review_root()))
+        image_answers=images.decision_root(review_link.review_root()),
+        transcript_search=shlex.join([str(scripts / "lib/py"), str(scripts / "production/nate_turns.py")]))
 
 
 class ReviewNeedsDispatch:
@@ -566,7 +570,7 @@ def recover_question(key: str) -> (
         return behavior_check.NoReview.MISSING
     identities = update_registration.QuestionStaff.read()
     scope = update_registration.question_scope(owner, identities.record)
-    record = update_registration.keyed_question(scope, identities, key)
+    record = update_registration.keyed_question(scope, identities, reply_proofs.StaffQuestionRequestKey(key))
     if record is None:
         return behavior_check.NoReview.MISSING
     waiting = waiting_question(record)
@@ -587,7 +591,7 @@ def ask(key: str, parts: update_registration.QuestionParts, reference: str) -> b
         scope = update_registration.question_scope(owner, identities.record)
     record = update_registration.ask(scope, parts["ask"], parts, unit,
                                      update_registration.Ranking(urgency.Urgency(urgency.BLOCKS)),
-                                     identities=identities, outgoing=update_registration.KeyedStaffQuestion(key))
+                                     identities=identities, outgoing=update_registration.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey(key)))
     return waiting_question(record)
 
 
@@ -595,7 +599,7 @@ def question_answer(key: str, owner: str, number: str) -> (
     behavior_check.Waiting | behavior_check.Answered | behavior_check.InvalidAnswer
 ):
     record = update_registration.numbered_question(staff.StaffId(owner), number)
-    if record is None or record.owner != owner or record.item.get("request_key") != key:
+    if record is None or record.owner != owner or update_registration.question_request(record) != reply_proofs.StaffQuestionRequestKey(key):
         raise behavior_check.BehaviorCheckError(f"Cannot read the behavior question {number}.")
     if record.status != "closed":
         return behavior_check.Waiting(number, owner)
@@ -765,6 +769,10 @@ def run(change: behavior_check.GitRange, tests: behavior_check.ChangedTests, key
         if saved is not behavior_check.NoReview.MISSING:
             return report(key, saved)
         plan = review_plan(change, tests)
+        try:
+            nate_turns.refresh_index()
+        except OSError as error:
+            print(f"behavior_check: cannot refresh the transcript index: {error}", file=sys.stderr)
         results = collect_reviews(change, key, plan, path, lock)
         failed = [result for result in results if isinstance(result, ReviewFailure)]
         for failure in failed:

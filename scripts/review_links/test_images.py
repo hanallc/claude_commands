@@ -106,9 +106,14 @@ class ImagesFixture(unittest.TestCase):
         image_store.write_answers(directory, saved)
         shutil.rmtree(directory / saved["id"])
 
-    def list_item(self) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem]:
+    def configure_list(self) -> staff.StaffRow:
         self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.temporary / "state")}))
         keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(self.temporary / "config" / "console.conf", f"page.list.owner={keeper.id}\n")
+        return keeper
+
+    def list_item(self) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem]:
+        keeper = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
         item = the_list.add(keeper.id, "Check the picture", owner=keeper.id, source="nate",
                             changes={"producer": producer.id, "state": the_list.ItemState.WAITING_FOR_NATE})
@@ -1197,8 +1202,7 @@ class ImagesTests(ImagesFixture):
                                  "Should we keep the new panel?\nLook for:\n- Check the counts.")
 
     def test_linked_answers_save_before_delivery_and_survive_owner_delete(self) -> None:
-        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.temporary / "state")}))
-        morty = fixture_member("producer", name="morty")
+        morty = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
         owner = self.owner
         assert owner is not None

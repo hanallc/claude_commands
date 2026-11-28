@@ -19,11 +19,27 @@ The PR script checks the range from the merge base to the PR head.
 It reads the head and base again before merge and supplies the checked head to GitHub.
 
 A clear record names the saved reviewer reply.
-The reviewer filters transcript files before parsing them.
-The prompt gives the checker's absolute code root and paths to the transcript reader and question record code.
-The reviewer starts isolated Python from the checker's code root before it imports the checker modules.
+The prompt gives the checker's absolute code root and the path to the question record code.
+The reviewer starts isolated Python from the checker's code root to import the checker modules.
 It passes the imports to Python with `-c` so the shell needs no temporary file.
 The reviewer runs each command in one tool call without `write_stdin`.
+
+The reviewer searches Claude transcripts in one tool call.
+Run `scripts/lib/py scripts/production/nate_turns.py -- 'PATTERN'` from the repository.
+The command matches a case-insensitive regular expression against typed turns.
+Each JSON row gives the transcript path, line number, timestamp, and text.
+The search shares the gate's typed turn filter and checks the same Claude project roots.
+Before reviewer dispatch, `behavior_check.py` refreshes `nate-turns.json` in the showrunner state folder.
+The index stores the typed turns, size, modification time, device, and inode for each path.
+For a plain transcript, it also stores the byte offset and line count after the last complete line.
+A lock protects refreshes. The writer replaces the private index in one atomic write.
+The search reads a complete index without a lock.
+Both operations resume at the saved offset when a plain transcript grows on the same device and inode.
+They read new, shrunk, and replaced transcripts from the start. They also read changed archives from the start.
+They wait for a newline before they count or parse a partial line.
+If the index is missing, corrupt, or old, the search reads the transcripts into memory. It never writes the index.
+The refresh and search skip deleted transcripts and retry the compressed file if retention removed the plain file.
+
 For a `requested` finding, the reviewer quotes one source message.
 If several messages contain relevant words, the reviewer quotes the newest message that sets the behavior.
 The gate checks the finding for each changed test.
