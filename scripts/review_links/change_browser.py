@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import change_review, change_routing, next_item, staff, update_registration
+from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
 from scripts.production.issues import frontmatter
 from scripts.production.change_routing import UnavailableProduction
@@ -31,6 +32,7 @@ from scripts.statusline import rebuild_row
 
 MANIFEST = change_page.BROWSER_MANIFEST
 FOLDER = "/(" + change_page.CONSOLE_FOLDER + "|[a-z0-9]{6})"
+_NO_FOLLOWUP_DELIVERY = change_page.NoDelivery()
 
 
 @dataclass(frozen=True)
@@ -269,7 +271,8 @@ def verdict_receivers(owner: change_routing.ChangeOwner, members: staff.StaffSna
 
 def action_receiver(receivers: Mapping[str, page_frame.SendReceiver], outcome: str,
                     words: str) -> page_frame.SendReceiver:
-    action = "works-with-words" if outcome == "works" and words.strip() else outcome
+    route = outcome + "-with-words"
+    action = route if words.strip() and route in receivers else outcome
     return receivers.get(action, page_frame.SendWithoutName.UNAVAILABLE)
 
 
@@ -850,7 +853,9 @@ def save_outcome(production: update_registration.QuestionScope, question: Waitin
     text = question.record.item["text"]
     if outcome in ("answer", "feedback"):
         return update_registration.answer(production, text, identities=identities, only_open=True)
-    if outcome in ("followup", "question"):
+    if outcome == "question":
+        return update_registration.followup(production, text, words, identities=identities, recipient=question.owner)
+    if outcome == "followup":
         return update_registration.followup(production, text, words, identities=identities)
     skip_question(production, question)
     return update_registration.answer_relay(production, production.name, update_registration.question_asker(
@@ -896,7 +901,8 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 def save_question_record(production: update_registration.QuestionScope, question: WaitingQuestion,
                          outcome: change_page.QuestionOutcome, words: str,
                          save: ExactQuestionSave | SelectedQuestionSave, *,
-                         before_write: Callable[[], None]) -> None:
+                         before_write: Callable[[], None],
+                         recipient: staff.StaffId | change_page.NoDelivery = _NO_FOLLOWUP_DELIVERY) -> None:
     """Validate and write one canonical question under its owner's lock."""
     path = update_registration.outstanding_path(production)
     superseded = ''
@@ -923,8 +929,10 @@ def save_question_record(production: update_registration.QuestionScope, question
         if outcome in ('answer', 'feedback'):
             current = replace(current, status='closed')
         elif outcome in ('followup', 'question'):
+            assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
-            item['followup'] = update_registration.PendingFollowup(text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'))
+            item['followup'] = update_registration.PendingFollowup(
+                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')
@@ -961,15 +969,9 @@ class QuestionQueueSave:
 QUESTION_QUEUE_SAVE = QuestionQueueSave()
 
 
-def question_relay(record: update_registration.QuestionRecord, production: update_registration.QuestionScope,
-                   identities: update_registration.QuestionStaff) -> update_registration.AnswerRelay:
-    return update_registration.answer_relay(production, production.name, update_registration.question_asker(
-        record.item, update_registration.OpenItemWithoutAsker(), identities), identities)
-
-
 def question_receiver(owner: staff.StaffId, outcome: change_page.QuestionOutcome,
                       relay: update_registration.AnswerRelay) -> staff.StaffId:
-    return relay.recipient if outcome not in ("feedback", "question") and isinstance(relay.recipient, str) else owner
+    return owner if outcome in ("feedback", "question") else relay.recipient_or_owner(owner)
 
 
 class QuestionRouteReading(Enum):
@@ -1078,7 +1080,8 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
 
         try:
             if not isinstance(save, QuestionQueueSave):
-                save_question_record(production, question, outcome, words, save, before_write=claim_delivery)
+                save_question_record(production, question, outcome, words, save, before_write=claim_delivery,
+                                     recipient=recipient)
             else:
                 claim_delivery()
                 if checked_route:

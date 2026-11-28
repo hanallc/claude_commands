@@ -26,6 +26,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from enum import Enum
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -182,7 +183,32 @@ class NoImageQuestionDispatch:
 
 class ScopedReplyCommand(TypedDict):
     key: str
-    token_sha256: str
+    exchange: NotRequired[str]
+    token_sha256: NotRequired[str]
+
+
+def scoped_reply_exchange(command: ScopedReplyCommand) -> str:
+    return command.get("exchange", command.get("token_sha256", ""))
+
+
+class ReviewMarkReadProof(TypedDict):
+    """Find the native record that must hold the delivery key."""
+
+    path: str
+
+
+class ReviewMessageSaveState(Enum):
+    SAVED = "saved"
+    NOT_SAVED = "not saved"
+    UNKNOWN = "unknown"
+
+
+class ReviewActionFeedback(TypedDict):
+    """Keep the result of an action while its words await confirmation."""
+
+    answer: str
+    delivered: bool
+    mark_read: NotRequired[ReviewMarkReadProof]
 
 
 class StoredReviewMessage(TypedDict):
@@ -195,6 +221,7 @@ class StoredReviewMessage(TypedDict):
     image_question_dispatch: NotRequired[ImageQuestionDispatch]
     submission_request: NotRequired[str]
     submission_delivered: NotRequired[bool]
+    action_feedback: NotRequired[ReviewActionFeedback]
     scoped_reply: NotRequired[ScopedReplyCommand]
 
 
@@ -364,6 +391,13 @@ class ReviewMessagePage(ReviewPage):
     """A Review record and its saved message use the existing delivery slots."""
 
     saved: StoredReviewMessage
+
+    def needs_confirmation(self) -> bool:
+        return bool(self.saved.get("submission_request")) or "action_feedback" in self.saved
+
+    def delivery_confirmed(self) -> bool:
+        feedback = self.saved.get("action_feedback")
+        return bool(self.saved.get("submission_delivered")) or (feedback is not None and feedback["delivered"])
 
 
 class QuestionAnswerRefused(question_record.AnswerRefused):
@@ -1410,6 +1444,24 @@ class DeliveryStatus:
             return False
         return receipt == intent.attempt
 
+    def review_save_state(self, page: ReviewMessagePage, row: str, intent: DeliveryIntent) -> ReviewMessageSaveState:
+        """Check the receipt or the delivery key in the native Mark read log."""
+        if page.saved["saved"] or self.has_review_save_receipt(page, row, intent):
+            return ReviewMessageSaveState.SAVED
+        feedback = page.saved.get("action_feedback")
+        proof = feedback.get("mark_read") if feedback is not None else None
+        if proof is None:
+            return ReviewMessageSaveState.UNKNOWN
+        try:
+            record = investigation.read_review_record(Path(proof["path"]))
+        except FileNotFoundError:
+            return ReviewMessageSaveState.NOT_SAVED
+        key = review_delivery_key(page.review_list, row, intent.attempt)
+        if record.state is investigation.InvestigationState.READ and any(
+                event.feedback_request_id == key for event in record.log):
+            return ReviewMessageSaveState.SAVED
+        return ReviewMessageSaveState.NOT_SAVED
+
     def failed_delivery(self, page: ReviewPage, row: str) -> FailedDelivery | NoFailedDelivery:
         """Read a failure unless an earlier send may have reached the owner."""
         failed = self.closeout_fields(page, row).get("failed_delivery")
@@ -1460,7 +1512,7 @@ class DeliveryStatus:
                       file=sys.stderr)
                 return False
             failed = fields.get("failed_delivery")
-            if not (isinstance(page, ReviewMessagePage) and page.saved.get("submission_request")
+            if not (isinstance(page, ReviewMessagePage) and page.needs_confirmation()
                     and failed is not None and failed["attempt"] == intent.attempt):
                 self.finish_intent_locked(delivery, slots, intent)
                 return False
@@ -1771,7 +1823,7 @@ class DeliveryStatus:
                     tracked_question = is_change_question(delivery, slots, current)
                     self.record_result_locked(delivery, result, alerts, question_relayed=question_relayed)
                     if isinstance(result, FailedDelivery) and ((tracked_question and not question_relayed) or (
-                            isinstance(page, ReviewMessagePage) and page.saved.get("submission_request"))):
+                            isinstance(page, ReviewMessagePage) and page.needs_confirmation())):
                         return
                     self.finish_intent_locked(delivery, slots, current)
                     return
@@ -1786,8 +1838,12 @@ class DeliveryStatus:
             updated = replace(slots, validation=ValidationRequested(intent.attempt, intent.feedback))
         else:
             updated = slots.updated(intent.kind, NoDelivery())
-        if intent.kind == "verdict" and isinstance(page, ReviewMessagePage) and page.saved.get("submission_request"):
-            page = replace(page, saved={**page.saved, "submission_delivered": True})
+        if intent.kind == "verdict" and isinstance(page, ReviewMessagePage):
+            if "action_feedback" in page.saved:
+                feedback: ReviewActionFeedback = {**page.saved["action_feedback"], "delivered": True}
+                page = replace(page, saved={**page.saved, "action_feedback": feedback})
+            elif page.saved.get("submission_request"):
+                page = replace(page, saved={**page.saved, "submission_delivered": True})
         self.write_slots(page, row, updated)
         if is_change_question(delivery, slots, intent) or (
                 intent.kind == "verdict" and isinstance(page, (ReviewMessagePage, UserQuestionPage))):
@@ -2835,6 +2891,7 @@ def review_delivery_key(source: Path, row: str, attempt: str, *, purpose: str = 
 def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], str], tries: int,
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
+                      pending_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
@@ -2847,11 +2904,16 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         for target in remaining:
             try:
                 result = send_to_staff(target, sender, message() if callable(message) else message, key=key)
-                if result == "pending" and confirm:
-                    failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
+                if result == "pending":
+                    if confirm:
+                        failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
+                    elif pending_recipients is not None:
+                        pending_recipients.add(target)
                 if result == "skipped" and skipped is not None:
                     skipped.add(target)
-            except errors as error:
+            except Exception as error:
+                if not isinstance(error, errors):
+                    raise
                 failure = UnconfirmedDelivery if confirm and isinstance(error, UnconfirmedSend) else DeliveryFailure
                 failures.append(failure(target, str(error)))
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
@@ -2937,15 +2999,15 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                 if followup is not None and followup['text'] == question.text:
                     if 'review_submission' not in current.item:
                         return
-                    submission = new_item_dialog.read_submission(current.item['review_submission'])
-                    if reply_tokens.matches_reference(submission.reply_token_sha256, question.question_id):
+                    submission = update_registration.review_submission(current)
+                    if new_item_dialog.matches_reply_reference(submission, question.question_id):
                         return
         elif isinstance(page, ReviewMessagePage):
             if path.parent.name in ('investigations', 'archive') and re.fullmatch(r"I\d+", row):
                 item = investigation.read_review_record(path)
                 if item.id == row and item.state == investigation.InvestigationState.OPEN:
                     if (not isinstance(item.submission, new_item_dialog.ReviewSubmission)
-                            or reply_tokens.matches_reference(item.submission.reply_token_sha256, question.question_id)):
+                            or new_item_dialog.matches_reply_reference(item.submission, question.question_id)):
                         return
             elif path.name.endswith('.review.json'):
                 reviews = delivery_state.read_fields(path)
@@ -2958,7 +3020,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                 if proposal_issue.pending_review_reply(issue):
                     submission = proposal_issue.review_submission(issue)
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
-                            or reply_tokens.matches_reference(submission.reply_token_sha256, question.question_id)):
+                            or new_item_dialog.matches_reply_reference(submission, question.question_id)):
                         return
         elif any(record["#"] == row and not record.get("Verdict") for record in change_review.review_rows(path)):
             return
@@ -3046,9 +3108,11 @@ def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
             raise ReportAwaitingList("The current report is unavailable.") from error
     else:
         proof = review_submissions.current_reply_proof(key)
-    if proof.sha256 != scoped["token_sha256"]:
-        raise reply_tokens.UnavailableReplyToken("The note has a different reply token.")
-    return scoped_reply_message(scoped["key"], proof, prefix + separator)
+    if not isinstance(proof, reply_tokens.ReplyTokenProof):
+        raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
+    if not reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(scoped_reply_exchange(scoped))):
+        raise reply_tokens.UnavailableReplyToken("The reply proof changed.")
+    return scoped_reply_message(key, proof, prefix + separator)
 
 
 def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent,
@@ -3216,7 +3280,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     tracked_review = False
     page = delivery.page
     studio = studio_review_delivery(page)
-    confirm = studio or (isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request")))
+    confirm = studio or (isinstance(page, ReviewMessagePage) and page.needs_confirmation())
     tries, pause = 0, 0.0
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
@@ -3511,13 +3575,13 @@ def recover_review_messages(status: DeliveryStatus) -> None:
                 saved = fields.get('review_message')
                 if saved is None:
                     continue
-                if saved.get('submission_delivered'):
-                    continue
                 source = Path(saved['source'])
                 row = saved.get('row',source.stem)
                 if row.startswith((IMAGE_QUESTION_ROW_PREFIX, "List item ")):
                     continue
                 page = ReviewMessagePage(source,source.parent,(row,),'',saved)
+                if page.delivery_confirmed():
+                    continue
                 slots = status.slots(page,row)
                 if not saved['saved']:
                     if row.startswith(IMAGE_QUESTION_ROW_PREFIX):
@@ -3525,7 +3589,11 @@ def recover_review_messages(status: DeliveryStatus) -> None:
                         continue
                     if not isinstance(slots.verdict, DeliveryIntent):
                         continue
-                    if not status.has_review_save_receipt(page, row, slots.verdict):
+                    save_state = status.review_save_state(page, row, slots.verdict)
+                    if save_state is ReviewMessageSaveState.NOT_SAVED:
+                        status.clear_locked(page, row, slots, 'verdict')
+                        continue
+                    if save_state is ReviewMessageSaveState.UNKNOWN:
                         print(f'review-links recovery {path.name}: review save state unknown; message kept',
                               file=sys.stderr)
                         continue
@@ -3679,7 +3747,7 @@ def resend_submission_reply(reference: str) -> str:
             raise question_record.AnswerRefused("The item is not waiting for a reply.")
         if isinstance(saved.record, investigation.Investigation):
             _ = require_report_list_item(saved.record)
-        command = scoped_reply_message(saved.key, saved.details.reply_proof)
+        command = scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key))
         try:
             send_to_staff(saved.owner, SENDER, f"Reply command for {saved.id}.\n\n{command.text}")
         except SEND_ERRORS as error:
