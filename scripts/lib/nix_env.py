@@ -18,14 +18,41 @@ except FileNotFoundError:
 import os
 import stat
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Generator, Mapping
     from scripts.lib.conf import ConfigRead
 
 PREPARED_DIRECTORY_ENV = "NIX_ENV_PREPARED_DIRECTORY"
+_PREPARED_DIRECTORY_LINK = "directory"
+
+
+@contextmanager
+def prepared_launch(directory: Path) -> Generator[dict[str, str]]:
+    """Give one start proof of the shell check for this directory."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="nix-env-") as temporary:
+        (Path(temporary) / _PREPARED_DIRECTORY_LINK).symlink_to(directory, target_is_directory=True)
+        yield {PREPARED_DIRECTORY_ENV: temporary}
+
+
+def consume_prepared_directory(directory: Path, environment: Mapping[str, str]) -> bool:
+    """Use the proof once, and only in the directory that Herdr checked."""
+    prepared = environment.get(PREPARED_DIRECTORY_ENV, "")
+    if not environment.get("IN_NIX_SHELL") or not Path(prepared).is_absolute():
+        return False
+    proof = Path(prepared) / _PREPARED_DIRECTORY_LINK
+    try:
+        if proof.readlink() == directory.resolve():
+            proof.unlink()
+            return True
+    except OSError:
+        pass
+    return False
 
 
 class Loaded(NamedTuple):

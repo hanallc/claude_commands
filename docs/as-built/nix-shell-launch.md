@@ -90,9 +90,9 @@ Launchers use `resolve_program` to find the absolute path before calling `exec`.
 | `agents/stop_resume.py` | Shared resume runs the account exec command in the session's pane. The exec path prepares the launch shell. |
 | `herdr/herdr_sessions.py` | Standalone starts and resumes use `launch_agent`. |
 | `direct/claude_worker.py` | Calls `nix_env.ensure` once in the assign process. The settings and the Claude start use the same loaded environment. |
-| `agents/agent_exec.sh` | Claude and Codex runs use `exec` in the requested directory. |
+| `agents/agent_exec.sh` | Claude and Codex runs use `exec` in the requested directory. Codex gets the selected account after the shell loads. |
 | `accounts/accounts.py` | `exec` calls `launch_shell_environment(cwd)`. The helper restores the caller's `HOME`. On a shell refusal, it prints `accounts: anomaly: <reason>` and starts with the caller's environment. |
-| `cli_agent/cli_agent.sh` | Claude and Codex launches use `exec` in the caller's directory. |
+| `cli_agent/cli_agent.sh` | Claude and Codex launches use `exec` in the caller's directory. Codex gets the selected account after the shell loads. |
 | `notify/review.py` | Loads the current directory's env before the Claude reviewer starts; refusal returns an unreviewed result. |
 | `make_a_worktree/direnv_allow.sh` | Thin, silent-on-success `ensure` call; failure retains the helper's stderr and exit status. `commands/make_a_worktree.md` requires stopping on failure. |
 
@@ -106,8 +106,9 @@ marks are then applied. Herdr retains ownership of its pane shell and identity.
 Account moves also pass their explicit variable removals through the choke
 point; inherited values and direnv exports cannot put those variables back.
 The existing `start_agent` APIs retain their signatures and prompt proof.
-A successful shell check records the resolved directory in `NIX_ENV_PREPARED_DIRECTORY` when `IN_NIX_SHELL` has a value.
-Herdr passes the mark to the pane. The mark stays out of the server and its control commands.
+When the shell check succeeds and `IN_NIX_SHELL` has a value, Herdr creates a temporary proof for the resolved directory.
+Herdr passes its path to the pane in `NIX_ENV_PREPARED_DIRECTORY` and removes the proof when the start attempt ends.
+The server and its control commands receive no mark.
 
 Before tool setup or record access, `verify.sh` repairs a missing nix shell.
 When `IN_NIX_SHELL` is empty or unset, it sets `VERIFY_NIX_ENV_REEXEC` and re-execs
@@ -149,9 +150,11 @@ Helpers retain these values until the agent starts.
 `scripts/accounts/bin/claude` and `scripts/accounts/bin/codex` call `accounts.py exec --bare`.
 The system puts `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
 `--bare` keeps the caller's account and passes the original arguments to the executable.
-It skips the shell check only if `IN_NIX_SHELL` has a value and the prepared directory matches the resolved current directory.
-It removes the mark before starting the executable.
+It also keeps the caller's `CLAUDE_CODE_REMOTE_MEMORY_DIR`.
+It skips the shell check only if `IN_NIX_SHELL` has a value and it can consume the proof for the resolved current directory.
+The next start checks the shell again. The executable receives no mark.
 `resolve_program` skips launchers and returns the full path to the executable.
+An explicit override must resolve to an executable before the shell loads.
 
 ## Configuration
 

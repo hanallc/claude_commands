@@ -1735,16 +1735,15 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
 
 
 def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
-    from scripts.lib.nix_env import PREPARED_DIRECTORY_ENV
+    from scripts.lib.nix_env import PREPARED_DIRECTORY_ENV, consume_prepared_directory
 
     directory = Path.cwd()
-    prepared = os.environ.get(PREPARED_DIRECTORY_ENV)
-    if prepared and os.environ.get("IN_NIX_SHELL") and prepared == str(directory.resolve()):
+    if consume_prepared_directory(directory, os.environ):
         environment = dict(os.environ)
     else:
         environment = launch_shell_environment(directory)
     _ = environment.pop(PREPARED_DIRECTORY_ENV, None)
-    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"):
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CODEX_HOME"):
         if name in os.environ:
             environment[name] = os.environ[name]
         else:

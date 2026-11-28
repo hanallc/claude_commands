@@ -32,9 +32,9 @@ def resolve_program(tool: Literal["claude", "codex"], *, environment: Mapping[st
     path = environment.get("PATH", os.defpath)
     if override:
         found = shutil.which(override, path=path or os.curdir)
-        if found is None and os.sep not in override:
-            return override
-        program = Path(found or override).absolute()
+        if found is None:
+            raise PermissionError(f"{tool.upper()}_BIN is not executable: {override}")
+        program = Path(found).absolute()
         if _is_launcher(program):
             raise PermissionError(f"{tool.upper()}_BIN points to a launcher: {program}")
         return str(program)

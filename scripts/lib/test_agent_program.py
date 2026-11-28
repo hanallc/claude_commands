@@ -48,6 +48,17 @@ class AgentProgramTests(unittest.TestCase):
             with patch.object(agent_program, "_LAUNCHER_DIRECTORY", launcher.parent), patch.dict(os.environ, {"HOME": str(home)}):
                 self.assertEqual(agent_program.resolve_program("claude", environment={"PATH": str(aliases)}), program)
 
+    def test_resolver_requires_an_executable_override_before_shell_loading(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        program = root / "claude"
+        _ = program.write_text("#!/bin/sh\nexit 99\n")
+        environment = {"PATH": str(root)}
+        for override in ("claude", str(program)):
+            with self.subTest(override=override), self.assertRaisesRegex(PermissionError, "CLAUDE_BIN is not executable"):
+                _ = agent_program.resolve_program("claude", environment=environment, override=override)
+        program.chmod(0o700)
+        self.assertEqual(agent_program.resolve_program("claude", environment=environment, override="claude"), str(program))
+
     def test_cli_prints_the_installed_path_and_reports_a_missing_program(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -16,8 +16,7 @@ from unittest.mock import patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures
-from scripts.lib import models_registry
-from scripts.lib.nix_env import PREPARED_DIRECTORY_ENV
+from scripts.lib import models_registry, nix_env
 from scripts.lib.probe_session import PROBE_ENV
 
 
@@ -341,8 +340,9 @@ class ExecLaunchShellTests(unittest.TestCase):
 
     def test_bare_exec_preserves_the_callers_account_and_codex_update_arguments(self) -> None:
         account = {"CLAUDE_CONFIG_DIR": str(self.home / ".claude7"), "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
-                   "CODEX_HOME": str(self.home / ".codex7")}
-        shell = {**os.environ, "CLAUDE_CONFIG_DIR": "project-account", "CODEX_HOME": "project-home"}
+                   "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(self.home / ".claude"), "CODEX_HOME": str(self.home / ".codex7")}
+        shell = {**os.environ, "CLAUDE_CONFIG_DIR": "project-account", "CODEX_HOME": "project-home",
+                 "CLAUDE_CODE_REMOTE_MEMORY_DIR": "project-memory"}
         for tool, arguments in (("claude", ["--print", "hello"]), ("codex", ["update", "--force"])):
             program = fixtures.installed_program(self.home, tool)
             with (self.subTest(tool=tool), patch.dict(os.environ, account),
@@ -379,14 +379,15 @@ class ExecLaunchShellTests(unittest.TestCase):
         for prepared, shell, expected_loads in ((self.folder, "impure", 0),
                                                (self.folder.parent, "impure", 1), (self.folder, "", 1)):
             with (self.subTest(prepared=prepared, shell=shell),
-                  patch.dict(os.environ, {PREPARED_DIRECTORY_ENV: str(prepared), "IN_NIX_SHELL": shell}),
+                  nix_env.prepared_launch(prepared) as proof,
+                  patch.dict(os.environ, {**proof, "IN_NIX_SHELL": shell}),
                   patch.object(self.loader, "ensure", return_value=fixtures.FakeNoEnvrc(dict(os.environ))) as ensure,
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(accounts.main(["exec", "--bare", "codex"]), 0)
                 self.assertEqual(ensure.call_count, expected_loads)
                 launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
                 self.assertEqual((launched, argv), (program, [program]))
-                self.assertNotIn(PREPARED_DIRECTORY_ENV, environment)
+                self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, environment)
 
     def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
         for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),

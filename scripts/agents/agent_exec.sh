@@ -62,7 +62,7 @@ agents_exec_main() {
             read -r -a family_args <<< "$family_args_line"
             program="$(_agents_program codex)" || return 1
             [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
-            command=(env "CODEX_HOME=$workers_home" "$script_dir/../lib/py" "$script_dir/../lib/nix_env.py" exec "$program" exec "${family_args[@]}")
+            command=("$script_dir/../lib/py" "$script_dir/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" exec "${family_args[@]}")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi

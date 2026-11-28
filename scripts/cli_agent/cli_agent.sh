@@ -55,7 +55,7 @@ cli_agent_run() {
             if [[ -n "$invocation" ]]; then
                 agent_args+=("$invocation")
             fi
-            CODEX_HOME="$workers_home" exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" "${agent_args[@]}"
             ;;
         claude)
             source "$CLI_AGENT_DIR/../agents/claude_account.sh"

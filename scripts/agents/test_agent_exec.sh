@@ -115,7 +115,7 @@ run_dry() {
 
 # Keep command discovery independent of the machine's installed Claude binary.
 claude_command="$SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec $TEST_DIR/bin/claude"
-codex_command="cd $WORKING_DIR && env CODEX_HOME=$HOME/.codex1 $SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec $TEST_DIR/bin/codex"
+codex_command="cd $WORKING_DIR && $SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec /usr/bin/env CODEX_HOME=$HOME/.codex1 $TEST_DIR/bin/codex"
 
 test_codex_dry_runs() {
     local codex_write codex_readonly bare_command tier_command

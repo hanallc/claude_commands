@@ -37,7 +37,7 @@ import subprocess
 import math
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
@@ -7011,6 +7011,7 @@ class PreparedAgentEnvironment:
     env: dict[str, str]
     unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS
     claude_home: pane_launch.ImplicitClaudeHome | pane_launch.SelectedClaudeAccount = pane_launch.SelectedClaudeAccount.USE_SELECTION
+    nix_shell_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -7094,13 +7095,13 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
         launch_environment = {key: value for key, value in loaded.env.items()
                               if key not in unset_environment
                               and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", nix_env.PREPARED_DIRECTORY_ENV}}
-        if launch_environment.get("IN_NIX_SHELL"):
-            launch_environment[nix_env.PREPARED_DIRECTORY_ENV] = str(directory)
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
+    nix_shell_checked = not isinstance(loaded, nix_env.Refused) and bool(launch_environment.get("IN_NIX_SHELL"))
     return PreparedAgentEnvironment(directory, launch_environment,
-                                    unset_environment | (os.environ.keys() - launch_environment.keys()))
+                                    unset_environment | (os.environ.keys() - launch_environment.keys()),
+                                    nix_shell_checked=nix_shell_checked)
 
 
 def prepare_session_environment(session_id: str, cwd: str, environment: dict[str, str],
@@ -7155,9 +7156,13 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
                           codex: CodexConversations | CodexLaunchRead = CodexLaunchRead.CURRENT,
                           client: Herdr | LaunchClientSource = LaunchClientSource.NEW) -> AgentLaunched:
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
-    prepared = replace(prepared, env={**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))},
-                       unset_environment=prepared.unset_environment - {"PYTHONPATH"})
-    with reboot_lock():
+    handoff = nix_env.prepared_launch(prepared.directory) if prepared.nix_shell_checked else nullcontext[dict[str, str]]({})
+    with reboot_lock(), handoff as proof:
+        environment = dict(prepared.env)
+        _ = environment.pop(nix_env.PREPARED_DIRECTORY_ENV, None)
+        environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
+        environment.update(proof)
+        prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       codex=codex, client=client)
