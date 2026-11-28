@@ -3497,6 +3497,7 @@ let nextKillRead = 0;
 let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
+let pendingKillPosts = 0;
 const killItems = new Map();
 
 function killStatusCell(cell) {
@@ -3683,6 +3684,7 @@ $("kill-form").addEventListener("submit", async event => {
   $("kill-dialog").close();
   showKillResults();
   let reason = "";
+  pendingKillPosts++;
   try {
     const reply = fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
@@ -3691,6 +3693,8 @@ $("kill-form").addEventListener("submit", async event => {
     if (!response.ok) reason = payload.reason || "The request failed.";
   } catch {
     reason = "The request failed.";
+  } finally {
+    pendingKillPosts--;
   }
   if (killItems.get(reference) !== item) return;
   if (reason) {
@@ -4301,31 +4305,13 @@ async function loadReport(version,current) {
 }
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
-const newItemDialogs = 'dialog:is(#review-new-item, [data-new-item-draft])';
-const savedNewItems = new WeakSet();
 const originalEditableText = new WeakMap();
-document.addEventListener("review-item-saved", event => {
-  const dialog = event.target.closest?.(newItemDialogs);
-  if (dialog && (!dialog.open || dialog.querySelector('[data-saved-confirmation]:not([hidden])'))) {
-    savedNewItems.add(dialog);
-  }
-});
-document.addEventListener("reset", event => {
-  const dialog = event.target.closest?.(newItemDialogs);
-  if (dialog) savedNewItems.delete(dialog);
-});
 document.addEventListener("beforeinput", event => {
   const field = event.target;
   if (field.isContentEditable && !originalEditableText.has(field)) originalEditableText.set(field, field.innerText);
 });
 function hasUnsentDraft() {
-  // New item keeps a draft when its dialog closes. Kill discards its draft on close.
-  for (const dialog of document.querySelectorAll(newItemDialogs)) {
-    if (dialog.querySelector('form[aria-busy="true"]') || (!savedNewItems.has(dialog) &&
-        (dialog.querySelector('textarea[name="words"]')?.value || dialog.querySelector('[data-previews]:not([hidden])')))) {
-      return true;
-    }
-  }
+  if (window.reviewNewItem?.hasUnsentDraft) return true;
   return [...document.querySelectorAll('input:not([type="search"]), textarea, [contenteditable]')].some(field => {
     if (field.closest("dialog")) return false;
     if (field.isContentEditable) return originalEditableText.has(field) && field.innerText !== originalEditableText.get(field);
@@ -4333,8 +4319,8 @@ function hasUnsentDraft() {
   });
 }
 function canReloadPage() {
-  return !consoleHidden() && !paused && !pageReloading && !document.querySelector("dialog[open]") &&
-    !hasUnsentDraft();
+  return !consoleHidden() && !paused && !pageReloading && pendingKillPosts === 0 &&
+    !document.querySelector("dialog[open]") && !hasUnsentDraft();
 }
 async function reloadWhenPageChanges() {
   if (!canReloadPage()) return;
