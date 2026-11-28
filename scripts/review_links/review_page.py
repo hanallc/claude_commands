@@ -943,12 +943,11 @@ class ReviewSnapshotCache:
             if not remote_staff:
                 members = staff.snapshot()
             path = saved.path
-            stamps = {source: source_stamp(source) for source in (path, path.parent)}
             try:
                 if isinstance(saved.record, investigation.Investigation) and saved.record.belongs_on_list:
                     with staff.supplied_snapshot(members):
                         review_actions.ensure_submission_list_item(saved.address)
-                    stamps[path] = source_stamp(path)
+                stamps = {source: source_stamp(source) for source in (path, path.parent)}
                 projected = review_items.submission_item(saved, members)
                 previous_key = current.submission_keys.get(saved.request_id, projected.key)
                 previous = current.records.get(previous_key)
