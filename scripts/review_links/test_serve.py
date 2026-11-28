@@ -80,7 +80,7 @@ from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
+from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group
 from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -13141,46 +13141,45 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.add(owner, "Read the omitted review", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
-        with patch.dict(os.environ, {"NEXT_STATE_DIR": str(self.root / "fixture-next")}):
-            queue = urgency.queue_state_path(change.queue)
-            queue.parent.mkdir()
-            _ = queue.write_text("invalid JSON", encoding="utf-8")
-            cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
-            self.assertNotIn(change.key, cache.get().records)
-            with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
-                  patch.object(self.server, "delivery_status", case.status), patch.object(list_page, "deliver"),
-                  patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
-                page = self.request(studio_page.PAGE_PATH)
-                self.assertEqual(page.status, 200)
-                self.assertIn(b"Checking linked reviews", page.body)
-                self.assertNotIn(b"Reviews done", page.body)
-                read.assert_not_called()
-                updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
-                read.assert_called_once()
-                request = uuid4().hex
-                fields = {"keeper": owner, "id": item.id, "request": request, "words": "Which check passed?",
-                          "until": "", "token": list_page.request_token(case.root, owner, item.id, request),
-                          "action": "question"}
-                read.reset_mock()
-                status, body = self.post(list_page.PAGE_PATH, urlencode(fields))
-                self.assertEqual(status, 200)
-                read.assert_called_once()
-                recovery = urlencode({"item-state": item.id, "keeper": owner})
-                read.reset_mock()
-                recovered = self.request(f"{list_page.PAGE_PATH}?{recovery}")
-                self.assertEqual(recovered.status, 200)
-                read.assert_called_once()
-                for source, response in (("action", body), ("recovery", recovered.body)):
-                    with self.subTest(source=source):
-                        saved = cast(list_page.SavedActionState, json.loads(response))
-                        self.assertEqual(saved["waiting_for_answer"], "true")
-                        panel = saved.get("waiting_details_html", "")
-                        self.assertIn("1 change for you", saved.get("review_summary_html", ""))
-                        self.assertIn("1 change for you", panel)
-                        self.assertIn(f">{change.id}</a>", panel)
-                        self.assertNotIn(list_page.REVIEW_UNAVAILABLE, panel)
-            self.assertEqual(updates.status, 200)
-            self.assertIn(b"1 change for you", updates.body)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        records = cache.get().records
+        self.assertIn(change.key, records)
+        partial = {key: record for key, record in records.items() if key != change.key}
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(cache, "linked_records", return_value=partial),
+              patch.object(self.server, "delivery_status", case.status), patch.object(list_page, "deliver"),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            page = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(page.status, 200)
+            self.assertIn(b"Checking linked reviews", page.body)
+            self.assertNotIn(b"Reviews done", page.body)
+            read.assert_not_called()
+            updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+            read.assert_called_once()
+            request = uuid4().hex
+            fields = {"keeper": owner, "id": item.id, "request": request, "words": "Which check passed?",
+                      "until": "", "token": list_page.request_token(case.root, owner, item.id, request),
+                      "action": "question"}
+            read.reset_mock()
+            status, body = self.post(list_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(status, 200)
+            read.assert_called_once()
+            recovery = urlencode({"item-state": item.id, "keeper": owner})
+            read.reset_mock()
+            recovered = self.request(f"{list_page.PAGE_PATH}?{recovery}")
+            self.assertEqual(recovered.status, 200)
+            read.assert_called_once()
+            for source, response in (("action", body), ("recovery", recovered.body)):
+                with self.subTest(source=source):
+                    saved = cast(list_page.SavedActionState, json.loads(response))
+                    self.assertEqual(saved["waiting_for_answer"], "true")
+                    panel = saved.get("waiting_details_html", "")
+                    self.assertIn("1 change for you", saved.get("review_summary_html", ""))
+                    self.assertIn("1 change for you", panel)
+                    self.assertIn(f">{change.id}</a>", panel)
+                    self.assertNotIn(list_page.REVIEW_UNAVAILABLE, panel)
+        self.assertEqual(updates.status, 200)
+        self.assertIn(b"1 change for you", updates.body)
 
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)

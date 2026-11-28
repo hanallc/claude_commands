@@ -2400,10 +2400,37 @@ class ChangePageTests(unittest.TestCase):
         self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.reply_token))
         recorded = update_registration.read_question_record(native.path, owner.id)
         path, forms, _ = self.browser('questions')
-        fields = self.browser_fields(forms, change_browser.question_key(recorded), 'feedback', 'The result is clear.')
+        row = change_browser.question_key(recorded)
+        self.assertNotIn(row, forms.rows)
+        # Test the native writer directly after the answer moves to the List.
+        words = 'The result is clear.'
+        question = change_browser.WaitingQuestion(row, owner.name, recorded, owner, owner.id, 'nate')
+        receipts = change_page.NativePageWrites(self.root)
+        body = urlencode({'row': row, 'outcome': 'feedback', 'feedback': words})
+        attempt = uuid4().hex
+        key = change_page.native_request_key(path, body, attempt)
+        receipt = change_page.NativePageWrite(receipts, key)
+        status = change_page.DeliveryStatus(self.root)
+        receipt.authorize()
         with fail_native_receipt_publication() as attempted:
-            self.assertEqual(self.native_receipt_post(path, fields, 200), {'outcome': 'saved', 'words_saved': True})
+            try:
+                delivery, result = change_browser.submit_question(question, 'feedback', words, status, receipt=receipt)
+                self.assertEqual(result, 'feedback sent')
+                receipt.saved(True, delivery)
+                receipt.delivered(True, change_page.deliver_with_outcome(delivery, status))
+            finally:
+                receipt.close()
         self.assertTrue(attempted.is_set())
+        with (patch.object(atomic_file, 'write_text_atomic') as write,
+              patch.object(change_page, 'send_message') as send):
+            self.assertEqual(receipts.read(key, status), {'outcome': 'saved', 'words_saved': True})
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body, uuid4().hex), status),
+                             {'outcome': 'missing'})
+            self.assertEqual(receipts.read(change_page.native_request_key(path, body + '&extra=1', attempt), status),
+                             {'outcome': 'missing'})
+        write.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual([recipient for recipient, _, message in self.messages if words in message], [owner.name])
 
     def test_change_receipt_reads_the_dispatch_completed_by_recovery(self) -> None:
         body = urlencode(self.answer('C1', 'question', 'Which check passed?'))

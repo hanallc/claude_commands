@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, ClassVar, Literal, cast, final, override
-from unittest.mock import Mock, ThreadingMock, patch
+from unittest.mock import ANY, Mock, ThreadingMock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -6385,7 +6385,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         root = self.root / "reviews"
         with patch.object(list_page, "read_linked_reviews", return_value=reviews) as read, patch.object(list_page, "counts_strip", return_value=""):
             body = list_page.render(root).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once_with(root, members=staff.snapshot(), sources=ANY)
         for item, (identities, expected) in zip(items, cases):
             with self.subTest(item=item.id):
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -6426,7 +6426,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
             partial = list_page.render(root, review_records={}).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once_with(root, members=staff.snapshot(), sources=ANY)
         first = partial.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("2 changes for you", first)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
@@ -7386,7 +7386,7 @@ window.fetch=(url,options)=>{
                                 "attempt": "recorded", "state": "pending", "feedback": "Check it"}}))
                         forms = BrowserForms()
                         forms.feed(change_browser.render(change_page.ReviewBrowser("fixture"), status).decode())
-                        totals = list_page.change_counts()
+                        totals = list_page.change_counts(review_items.ReviewSourceStamps(None))
                         self.assertEqual(totals, forms.counts)
                         self.assertEqual(totals, {"sdlc": 2 if validation else 3, "builds": 2})
                         chips = list_page.counts_strip(members, staff_names.StaffNames(members))
