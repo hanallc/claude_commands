@@ -2558,6 +2558,10 @@ function showQueueError(message) {
   hideTip();
 }
 
+const textFieldTypes = new Set(["textarea", "text", "search", "tel", "url", "email", "password", "number"]);
+function isTextField(element) {
+  return (element?.matches?.("input, textarea") && textFieldTypes.has(element.type)) || element?.isContentEditable;
+}
 function captureReportView() {
   const active = document.activeElement;
   const focus = active?.closest('[data-move-id], [data-tip], [data-owner-key], [id]');
@@ -2580,14 +2584,16 @@ function captureReportView() {
   const focusSelector = day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
     : active?.matches?.('.row-add') ? selector(focus) + ' .row-add' : active !== document.body ? selector(focus) : '';
   return {anchor: selector(anchor), top: anchor?.getBoundingClientRect().top,
-    focus: focusSelector,
+    active, focus: focusSelector,
     details: [...document.querySelectorAll('details')].map(element => [selector(element), element.open])};
 }
 function restoreReportView(view) {
   for (const [selector, open] of view.details) {
     if (selector) document.querySelector(selector)?.toggleAttribute('open', open);
   }
-  if (view.focus) document.querySelector(view.focus)?.focus({preventScroll: true});
+  if (view.focus && !view.active?.isConnected) {
+    document.querySelector(view.focus)?.focus({preventScroll: true});
+  }
   const anchor = view.anchor && document.querySelector(view.anchor);
   if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - view.top);
   const tipKey = tips.key();
@@ -3491,6 +3497,7 @@ let nextKillRead = 0;
 let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
+let pendingKillPosts = 0;
 const killItems = new Map();
 
 function killStatusCell(cell) {
@@ -3677,6 +3684,7 @@ $("kill-form").addEventListener("submit", async event => {
   $("kill-dialog").close();
   showKillResults();
   let reason = "";
+  pendingKillPosts++;
   try {
     const reply = fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
@@ -3685,6 +3693,8 @@ $("kill-form").addEventListener("submit", async event => {
     if (!response.ok) reason = payload.reason || "The request failed.";
   } catch {
     reason = "The request failed.";
+  } finally {
+    pendingKillPosts--;
   }
   if (killItems.get(reference) !== item) return;
   if (reason) {
@@ -4251,10 +4261,13 @@ function setPaused(on) {
   pageRefresh.restart();
   if (!on) { void pageRefresh.refresh(true); void reloadWhenPageChanges(); }
 }
+function acceptsSpace(element) {
+  return isTextField(element) || element?.closest?.("input, textarea, select, button, summary, [contenteditable]");
+}
 addEventListener("keydown", event => {
-  if (event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented || event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   // Space activates a focused control.
-  if (event.target.closest?.("input, textarea, select, button, summary, [contenteditable]")) return;
+  if (acceptsSpace(document.activeElement) || acceptsSpace(event.target)) return;
   event.preventDefault();
   setPaused(!paused);
 });
@@ -4292,11 +4305,28 @@ async function loadReport(version,current) {
 }
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
+const originalEditableText = new WeakMap();
+document.addEventListener("beforeinput", event => {
+  const field = event.target;
+  if (field.isContentEditable && !originalEditableText.has(field)) originalEditableText.set(field, field.innerText);
+});
+function hasUnsentDraft() {
+  if (window.reviewNewItem?.hasUnsentDraft) return true;
+  return [...document.querySelectorAll('input:not([type="search"]), textarea, [contenteditable]')].some(field => {
+    if (field.closest("dialog")) return false;
+    if (field.isContentEditable) return originalEditableText.has(field) && field.innerText !== originalEditableText.get(field);
+    return isTextField(field) && field.value !== field.defaultValue;
+  });
+}
+function canReloadPage() {
+  return !consoleHidden() && !paused && !pageReloading && pendingKillPosts === 0 &&
+    !document.querySelector("dialog[open]") && !hasUnsentDraft();
+}
 async function reloadWhenPageChanges() {
-  if (consoleHidden() || paused || pageReloading) return;
+  if (!canReloadPage()) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading) return;
+    if (!r.ok || !canReloadPage()) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;
@@ -4315,7 +4345,8 @@ addEventListener("message", event => {
   if (event.source === parent && event.origin === location.origin && event.data === "console-shown") {
     reloadWhenPageChanges();
   }
-  if (event.source === parent && event.origin === location.origin && event.data === "console-space") setPaused(!paused);
+  if (event.source === parent && event.origin === location.origin && event.data === "console-space" &&
+      !(document.hasFocus() && acceptsSpace(document.activeElement))) setPaused(!paused);
 });
 </script>
 </body>

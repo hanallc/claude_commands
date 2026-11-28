@@ -6392,6 +6392,22 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_builds_updates_keep_the_new_item_draft(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
+        self.assertEqual(verdict.get("proof"), "New item focus")
+
+    def test_builds_updates_restore_focus_to_a_replaced_swap_button(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--swap-focus")
+        self.assertEqual(verdict.get("proof"), "Swap focus")
+
+    def test_builds_reload_waits_only_for_unsent_drafts(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--draft-reload")
+        self.assertEqual(verdict.get("proof"), "Draft reload")
+
+    def test_builds_ignores_parent_space_after_focus_moves_to_a_control(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--parent-space")
+        self.assertEqual(verdict.get("proof"), "Parent Space")
+
     def test_both_builds_tables_use_the_same_kill_control(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
         self.assertEqual(verdict.get("proof"), "Kill control")
