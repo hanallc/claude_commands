@@ -68,12 +68,12 @@ class PageSaveTokens:
         return token.isascii() and hmac.compare_digest(token, self.issue(target))
 
 
-type NativePageSaveState = Literal["saved", "unknown", "undone"]
+type NativePageSaveState = Literal["saved", "unknown", "undone", "missing"]
 
 
 def register_page_save(store: save_attempts.SaveAttempts, tokens: PageSaveTokens, page: str, action: str,
                        read_receipt: Callable[[str, str], NativePageSaveState]) -> None:
-    """Register the scope and read the page's native receipt."""
+    """Register a form without words and read its native receipt."""
     from scripts.review_links import save_attempts
 
     def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
@@ -89,16 +89,21 @@ def register_page_save(store: save_attempts.SaveAttempts, tokens: PageSaveTokens
                 return save_attempts.SaveState.UNDONE
             case "unknown":
                 return save_attempts.SaveState.UNKNOWN
+            case "missing":
+                if isinstance(attempt.outcome, (save_attempts.Refused, save_attempts.DeliveryFailed)):
+                    return attempt.outcome
+                return save_attempts.SaveState.MISSING
 
-    store.register(save_attempts.PageId(page), save_attempts.ActionKind(action), authorize, read)
+    store.register(save_attempts.PageId(page), save_attempts.ActionKind(action), authorize, read, word_limit=0)
 
 
 def register_hold_saves(store: save_attempts.SaveAttempts, tokens: PageSaveTokens, holds: send_hold.Holds) -> None:
     def read_undo(item: str, key: str) -> NativePageSaveState:
-        return "undone" if item == key and holds.control_receipt(key) is send_hold.HoldControlReceipt.UNDONE else "unknown"
+        receipt = holds.control_receipt(item, attempt="" if item == key else key)
+        return "undone" if receipt is send_hold.HoldControlReceipt.UNDONE else "unknown"
 
     def read_release(item: str, key: str) -> NativePageSaveState:
-        receipt = holds.control_receipt(key) if item == key else send_hold.HoldControlReceipt.NO_CONTROL_RECEIPT
+        receipt = holds.control_receipt(item, attempt="" if item == key else key)
         match receipt:
             case send_hold.HoldControlReceipt.UNDONE:
                 return "undone"
@@ -1693,13 +1698,14 @@ function createPageSaveReports(pending,requestSignal,accept,{scope,send=(...args
   again=false;
   try{
    for(const [attempt,report] of pending){
+    const started=performance.timeOrigin+performance.now();
     const response=await send('/console/review-save-failure',{
      method:'POST',body:report.body,signal:requestSignal()
     });
     if(response.status>=500) break;
     if(!response.ok){if(pending.get(attempt)===report) remove(attempt);continue;}
     const result=await response.json();
-    if(pending.get(attempt)===report && accept(attempt,report,result)) remove(attempt);
+    if(pending.get(attempt)===report && accept(attempt,report,result,started)) remove(attempt);
    }
   }catch{}finally{
    active=false;
@@ -1738,9 +1744,9 @@ window.savePageAction ??= (()=>{
   let owner=window;
   try{if(window.top?.location.origin===location.origin) owner=window.top;}catch{}
   if(!owner.pageSaveReports){
-   const reports=createPageSaveReports(new Map(),()=>owner.AbortSignal.timeout(30000),(_id,report,result)=>{
+   const reports=createPageSaveReports(new Map(),()=>owner.AbortSignal.timeout(30000),(_id,report,result,started)=>{
     if(!complete(result)) return false;
-    report.publish?.(result);
+    report.publish?.(result,started);
     return reportComplete(result);
    },{scope:'page',send:(...args)=>owner.fetch(...args)});
    owner.pageSaveReports=reports;
@@ -1781,12 +1787,12 @@ window.savePageAction ??= (()=>{
   const body=reportBody(request,attempt);
   const reports=queue();
   let previous;
-  function publish(result){
+  function publish(result,started){
    const signature=JSON.stringify(result);
    if(signature===previous) return;
    previous=signature;
-   view.onOutcome(result);
-   if(notice.pageSaveNotice!==noticeKey) return;
+   view.onOutcome(result,started);
+   if(notice.pageSaveNotice!==noticeKey || view.showOutcome?.(result)===false) return;
    const failed=result.outcome==='refused' || result.outcome==='missing',delivery=result.outcome==='delivery_failed';
    const uncertain=result.outcome==='unknown' || result.outcome==='pending';
    notice.replaceChildren();
@@ -1811,6 +1817,7 @@ window.savePageAction ??= (()=>{
    button.type='button';button.textContent='Retry';
    button.addEventListener('click',async()=>{
     button.disabled=true;
+    const started=performance.timeOrigin+performance.now();
     let checked;
     try{checked=await parse(await fetch('/console/review-save-failure',{method:'POST',body,signal:signal()}));}
     catch{checked={outcome:'unknown'};}
@@ -1819,7 +1826,7 @@ window.savePageAction ??= (()=>{
     if(checked.retry==='save' || checked.retry==='delivery'){
      try{await request.retry(checked.retry,attempt);}finally{button.disabled=false;}
     }else{
-     publish(checked);
+     publish(checked,started);
      if(!complete(checked)) reports.add(attempt,{body,publish});
     }
    });

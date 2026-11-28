@@ -3,19 +3,25 @@ from __future__ import annotations
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
 from collections import Counter
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 import html
+import io
 import json
 import os
+import platform
 import re
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from uuid import uuid4
 from typing import cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -24,11 +30,12 @@ from scripts.review_links.browser_test_support import assert_status_states, fire
 from scripts.accounts import accounts, next_moves, role_activity, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_main_publish import PublicationRepository
 from scripts.production import staff
-from scripts.review_links import accounts_page, console_theme, new_item_dialog, page_frame, serve
-from scripts.review_links.test_page_frame import check_native_recovery
+from scripts.review_links import accounts_page, console_theme, new_item_dialog, page_frame, review_page, serve
+from scripts.review_links.test_page_frame import native_page_server
 from scripts.whoami import agent_accounts, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 
@@ -38,6 +45,20 @@ PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
 )
+
+
+@contextmanager
+def failed_queue_directory_sync() -> Generator[None]:
+    directory = next_moves.next_moves_file().parent
+    sync = atomic_file.sync_folder
+
+    def fail_queue_sync(folder: Path) -> None:
+        if folder == directory:
+            raise OSError("Queue sync failed.")
+        sync(folder)
+
+    with patch.object(atomic_file, "sync_folder", side_effect=fail_queue_sync):
+        yield
 
 
 def status_row(label: str) -> accounts.StatusRow:
@@ -396,36 +417,210 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
             self.assertTrue(marker in reply)
 
     def test_account_action_reports_recover_after_restart(self) -> None:
-        for action, item, value in (("save-color", "account.claude1", "#aabbcc"), ("set-next-move", "units", "claude2"),
-                                    ("clear-next-move", "units", "first"), ("clear-quota", "claude1", "urgent")):
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as folder:
-                root = Path(folder)
-                key = "c" * 32
-                target = page_frame.PageSaveTarget("accounts", action, item)
-                register = partial(accounts_page.register_saves, root=root, quota_root=root)
-                settings = accounts_page.quota_alert_settings()
-                reading = {"claude1": accounts.WeeklyQuota(settings.urgent, AT)}
-                with patch.object(accounts, "stored_weekly_quotas", return_value=reading):
-                    if action == "clear-quota":
-                        write = partial(accounts_page.clear_quota, root, item, value, AT.isoformat(), request_key=key)
-                    else:
-                        write = partial(accounts_page.record_account_save, root, target, key, value, accounts_page.Saved)
-                    check_native_recovery(self, root, target, register, key, write)
+        settings = accounts_page.quota_alert_settings()
+        reading = {"claude1": accounts.WeeklyQuota(settings.urgent, AT)}
+        review_config = conf.path("review_links").read_bytes()
+        statusline = conf.path("statusline").read_bytes()
+        repository = self.account_color_repository(statusline)
+        journal = Path(repository.env["XDG_STATE_HOME"]) / "live-settings" / "waiting.json"
+        actions = (
+            ("set-next-move", "units", "a" * 32, {"group": "units", "to": "claude2"}),
+            ("clear-next-move", "units", "b" * 32, {"group": "units", "clear": "first"}),
+            ("clear-quota", "claude1", "c" * 32, {
+                "quota_account": "claude1", "quota_level": "urgent", "quota_reset": AT.isoformat()}),
+            ("save-color", "account.claude1", "d" * 32, {"key": "account.claude1", "value": "#aabbcc"}),
+        )
+
+        def run_tune(arguments: tuple[str, ...], *, capture_output: bool, text: bool,
+                     check: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual((capture_output, text, check), (True, True, False))
+            with (patch.dict(os.environ, repository.env, clear=True), redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+                status = tune.main(list(arguments[len(accounts_page.TUNE):]))
+            return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
+
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (scratch_account_home(home, {}), patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "claude_account_dir", return_value=home / ".claude2"),
+              patch.object(accounts, "stored_weekly_quotas", return_value=reading),
+              patch.object(accounts_page, "subprocess", SimpleNamespace(run=run_tune)),
+              patch.object(waiting_rows, "journal_path", return_value=journal),
+              patch.object(platform, "system", return_value="Linux")):
+            _ = conf.path("review_links").write_bytes(review_config)
+            _ = conf.path("statusline").write_bytes(statusline)
+            with native_page_server(self.review_root) as server, patch.object(server.review_attempts, "finish"):
+                for action, item, key, fields in actions:
+                    with self.subTest(action=action):
+                        target = page_frame.PageSaveTarget("accounts", action, item)
+                        blocked = uuid4().hex
+                        wrong_token = server.page_save_tokens.issue(replace(target, item="other"))
+                        status, _ = server.request(review_page.SAVE_FAILURE_PATH, {
+                            "page": target.page, "action": target.action, "item": target.item,
+                            "token": wrong_token, "failure_attempt": blocked, "words_kind": "no_words",
+                        })
+                        self.assertEqual(status, 403)
+                        status, _ = server.request(accounts_page.PAGE_PATH, fields, headers={
+                            page_frame.SAVE_TOKEN_HEADER: wrong_token, page_frame.SAVE_ATTEMPT_HEADER: blocked,
+                        })
+                        self.assertEqual(status, 403)
+                        self.assertEqual(server.report(target, blocked)["outcome"], "missing")
+                        self.assertEqual(server.submit(target, blocked, accounts_page.PAGE_PATH, fields),
+                                         (200, {"outcome": "missing"}))
+                        self.assertEqual(server.submit(target, key, accounts_page.PAGE_PATH, fields),
+                                         (200, {"state": "saved"}))
+            queue_target = page_frame.PageSaveTarget("accounts", "set-next-move", "producers")
+            queue_attempt = uuid4().hex
+            with self.subTest(failure="page queue sync"), native_page_server(self.review_root) as server:
+                with failed_queue_directory_sync():
+                    status, reply = server.submit(queue_target, queue_attempt, accounts_page.PAGE_PATH,
+                                                  {"group": "producers", "to": "claude2"})
+                    self.assertEqual(status, 503, reply)
+                    self.assertIn("Queue sync failed.", str(reply["reason"]))
+                    self.assertEqual(server.report(queue_target, queue_attempt), {"outcome": "unknown"})
+            with native_page_server(self.review_root) as restarted:
+                for action, item, key, _fields in actions:
+                    target = page_frame.PageSaveTarget("accounts", action, item)
+                    for _ in range(2):
+                        self.assertEqual(restarted.report(target, key), {"outcome": "saved", "words_saved": False})
+                self.assertEqual(restarted.report(queue_target, queue_attempt),
+                                 {"outcome": "saved", "words_saved": False})
+
+    def account_color_repository(self, statusline: bytes) -> PublicationRepository:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repository = PublicationRepository(root)
+        _ = repository.config.with_name("statusline.conf").write_bytes(statusline)
+        _ = repository.git(repository.checkout, "add", "config/statusline.conf")
+        _ = repository.git(repository.checkout, "commit", "-qm", "Accounts color fixture")
+        _ = repository.git(repository.checkout, "push", "-q", "origin", "main")
+        return repository
+
+    def test_quota_clear_report_keeps_each_attempt_after_another_clear(self) -> None:
+        target = page_frame.PageSaveTarget("accounts", "clear-quota", "claude1")
+        settings = accounts_page.quota_alert_settings()
+        reset = AT.isoformat()
+        attempts = ("a" * 32, "b" * 32)
+        reading = {"claude1": accounts.WeeklyQuota(settings.urgent, AT)}
+        with (native_page_server(self.review_root) as server, patch.object(server.review_attempts, "finish"),
+              patch.object(accounts, "stored_weekly_quotas", return_value=reading)):
+            for attempt in attempts:
+                status, _ = server.submit(target, attempt, accounts_page.PAGE_PATH, {
+                    "quota_account": target.item, "quota_level": "urgent", "quota_reset": reset})
+                self.assertEqual(status, 200)
+        with native_page_server(self.review_root) as restarted:
+            for attempt in attempts:
+                self.assertEqual(restarted.report(target, attempt), {"outcome": "saved", "words_saved": False})
+
+    def test_unreadable_color_config_reports_the_refusal_without_running_tune(self) -> None:
+        target = page_frame.PageSaveTarget("accounts", "save-color", "account.claude1")
+        attempt = "a" * 32
+        reason = "The fixture cannot read statusline.conf."
+        with (native_page_server(self.review_root) as server, patch.object(conf, "read", side_effect=OSError(reason)),
+              patch.object(subprocess, "run") as tune):
+            self.assertEqual(server.submit(target, attempt, accounts_page.PAGE_PATH, {
+                "key": target.item, "value": "#aabbcc"}), (503, {"reason": reason}))
+            tune.assert_not_called()
+        with native_page_server(self.review_root) as restarted:
+            reply = restarted.report(target, attempt)
+            self.assertEqual((reply["outcome"], reply["reason"]), ("refused", reason))
+            self.assertEqual([failure.reason for failure in restarted.failures], [reason])
 
     def test_account_receipt_does_not_confirm_a_write_without_its_record(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         key = "c" * 32
-        target = page_frame.PageSaveTarget("accounts", "save-color", "account.claude1")
-        def save() -> accounts_page.Saved:
-            return accounts_page.Saved()
+        target = page_frame.PageSaveTarget("accounts", "set-next-move", "units")
+        write = atomic_file.write_text_atomic
 
-        with patch("scripts.lib.atomic_file.write_text_atomic", side_effect=OSError("fixture receipt failure")):
-            with self.assertRaises(OSError):
-                _ = accounts_page.record_account_save(root, target, key, "#aabbcc", save)
-        self.assertFalse(accounts_page.confirms_account_save(root, target.action, target.item, key))
-        self.assertIsInstance(accounts_page.record_account_save(root, target, key, "#aabbcc", save), accounts_page.Saved)
-        self.assertTrue(accounts_page.confirms_account_save(root, target.action, target.item, key))
-        self.assertFalse(accounts_page.confirms_account_save(root, "clear-next-move", target.item, key))
+        def fail_queue(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path == next_moves.next_moves_file():
+                raise OSError("The queue could not be written.")
+            write(path, text, new_file_mode=new_file_mode)
+
+        with (scratch_account_home(home, {}), patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "claude_account_dir", return_value=home / ".claude2")):
+            with (native_page_server(self.review_root) as server, patch.object(server.review_attempts, "finish"),
+                  patch.object(atomic_file, "write_text_atomic", side_effect=fail_queue)):
+                status, reply = server.submit(target, key, accounts_page.PAGE_PATH, {"group": "units", "to": "claude2"})
+                self.assertEqual(status, 503, reply)
+            self.assertEqual(next_moves.read_next_moves(), ())
+            with native_page_server(self.review_root) as restarted:
+                self.assertEqual(restarted.report(target, key)["outcome"], "missing")
+
+        target = page_frame.PageSaveTarget("accounts", "save-color", "account.claude1")
+        repository = self.account_color_repository(f"{target.item}=#af875f\n".encode())
+        arguments = tune.RequestedValueChange(file="statusline", key=target.item, value="#aabbcc",
+                                             why="Choose a color.", user_words="Save the color.",
+                                             accounts_attempt=key)
+        with (patch.dict(os.environ, repository.env, clear=True),
+              patch.object(platform, "system", return_value="Linux"), redirect_stdout(io.StringIO())):
+            with patch.object(waiting_rows, "write_text_atomic", side_effect=OSError("fixture receipt failure")):
+                with self.assertRaisesRegex(OSError, "fixture receipt failure"):
+                    _ = tune.change(arguments)
+            self.assertFalse(accounts_page.confirms_account_save(self.review_root, target.action, target.item, key))
+            self.assertEqual(tune.change(arguments), 0)
+            self.assertTrue(accounts_page.confirms_account_save(self.review_root, target.action, target.item, key))
+            self.assertFalse(accounts_page.confirms_account_save(self.review_root, target.action, "account.claude2", key))
+            self.assertFalse(accounts_page.confirms_account_save(self.review_root, "clear-next-move", target.item, key))
+
+    def test_remote_queue_reports_resolve_before_and_after_authority_completion(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        delayed: list[list[str]] = []
+        commands: list[str] = []
+
+        def run_on_authority(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                status = next_moves.page_move_command(arguments)
+            return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
+
+        def ssh(command: str, *, ssh_program: str, host: str,
+                time_limit: main_publish.CommandTimeLimit) -> subprocess.CompletedProcess[str] | str:
+            self.assertEqual(host, role_map.ROLE_MAP_HOST)
+            self.assertEqual(ssh_program, "ssh")
+            self.assertGreater(time_limit.seconds, 0)
+            arguments = shlex.split(command)[2:]
+            commands.append(arguments[0])
+            if arguments[0] == "resolve":
+                return run_on_authority(arguments)
+            if arguments[2] in ("a" * 32, "c" * 32):
+                self.assertEqual(run_on_authority(arguments).returncode, 0)
+            else:
+                delayed.append(arguments)
+            return "The transport lost its reply."
+
+        with (scratch_account_home(home, {}), patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(accounts, "claude_account_dir", return_value=home / ".claude2"),
+              patch.object(main_publish, "ssh", side_effect=ssh), native_page_server(self.review_root) as server):
+            for action, complete, late, fields in (
+                ("set-next-move", "a" * 32, "b" * 32, {"group": "units", "to": "claude2"}),
+                ("clear-next-move", "c" * 32, "d" * 32, {"group": "units", "clear": "first"}),
+            ):
+                with self.subTest(action=action):
+                    if action == "clear-next-move":
+                        with patch.object(role_map, "is_role_map_host", return_value=True):
+                            _ = next_moves.set_first_next_move("units", 1, "claude2")
+                    target = page_frame.PageSaveTarget("accounts", action, "units")
+                    for attempt in (late, complete):
+                        status, reply = server.submit(target, attempt, accounts_page.PAGE_PATH, fields)
+                        self.assertEqual((status, reply["reason"]), (503, "The transport lost its reply."))
+                        if attempt == late:
+                            with failed_queue_directory_sync():
+                                self.assertEqual(server.report(target, attempt), {"outcome": "unknown"})
+                            self.assertEqual(server.report(target, attempt)["outcome"], "missing")
+                        with patch.object(role_map, "is_role_map_host", return_value=True):
+                            _ = next_moves.add_next_move("producers", 1, "claude2")
+                        if attempt == late:
+                            [command] = delayed
+                            delayed.clear()
+                            failed = run_on_authority(command)
+                            self.assertEqual(failed.returncode, 2, failed.stderr)
+                            self.assertIn("closed this attempt", failed.stderr)
+                            self.assertEqual(server.report(target, attempt)["outcome"], "missing")
+                        else:
+                            with failed_queue_directory_sync():
+                                self.assertEqual(server.report(target, attempt), {"outcome": "unknown"})
+                            self.assertEqual(server.report(target, attempt), {"outcome": "saved", "words_saved": False})
+            self.assertEqual(commands, ["set", "resolve", "resolve", "set", "resolve", "resolve",
+                                       "clear", "resolve", "resolve", "clear", "resolve", "resolve"])
 
     def test_quota_clear_receipt_matches_the_account_level_reset_and_request(self) -> None:
         settings = accounts_page.quota_alert_settings()

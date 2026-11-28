@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from scripts.production import staff, the_list
 from scripts.review_links import list_page, version_notice
-from scripts.review_links.test_page_frame import check_native_recovery
+from scripts.review_links.test_page_frame import check_native_recovery, native_page_server
 
 
 def commit(checkout: Path, subject: str) -> None:
@@ -20,6 +20,33 @@ def commit(checkout: Path, subject: str) -> None:
 
 
 class VersionNoticeTests(unittest.TestCase):
+    def test_clear_reports_keep_each_attempt_after_the_next_version(self) -> None:
+        for item in ("493", "all"):
+            with self.subTest(item=item), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                revision = "a" * 40
+                notice = version_notice.Notice(revision, (version_notice.Change(493, "fixture/L493", "Change"),))
+                _ = (root / version_notice.FILE).write_text(json.dumps(asdict(notice)), encoding="utf-8")
+                target = version_notice.clear_target(item)
+                attempts = ("a" * 32, "b" * 32)
+                with native_page_server(root) as server, patch.object(server.review_attempts, "finish"):
+                    status, options = server.request(version_notice.PATH)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(options["save_tokens"], {
+                        selection: server.page_save_tokens.issue(version_notice.clear_target(selection))
+                        for selection in ("all", "493")})
+                    for key in attempts:
+                        status, _ = server.submit(target, key, version_notice.PATH, {
+                            "token": server.new_item_token, "revision": revision, "clear": item})
+                        self.assertEqual(status, 200)
+                next_revision = "b" * 40
+                with patch.object(version_notice, "git", side_effect=[next_revision, ""]):
+                    version_notice.start(root, root)
+                self.assertEqual(version_notice.read(root).revision, next_revision)
+                with native_page_server(root) as restarted:
+                    for key in attempts:
+                        self.assertEqual(restarted.report(target, key), {"outcome": "saved", "words_saved": False})
+
     def test_clear_one_and_clear_all_reports_recover_after_restart(self) -> None:
         for item, scope in (("493", version_notice.ClearOne(493)), ("all", version_notice.ClearAll())):
             with self.subTest(item=item), tempfile.TemporaryDirectory() as temporary:

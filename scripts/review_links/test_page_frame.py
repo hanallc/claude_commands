@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import os
 import re
@@ -10,20 +11,23 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, override
 from unittest.mock import patch
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, send_hold, serve, staff_names
-from scripts.review_links.browser_test_support import STATUS_PAGES, firefox_probe_results, status_configuration
+from scripts.review_links import accounts_page, change_page, console, images, list_page, page_frame, record_table, review_items, review_page, review_submissions, send_hold, serve, settings_page, staff_names, version_notice
+from scripts.review_links.browser_test_support import Chrome, STATUS_PAGES, firefox_probe_results, status_configuration
 
 if TYPE_CHECKING:
     from scripts.review_links import save_attempts
@@ -37,7 +41,7 @@ def check_native_recovery(test: unittest.TestCase, root: Path, target: page_fram
                           register: Callable[[save_attempts.SaveAttempts, page_frame.PageSaveTokens], None],
                           request_key: str, write: Callable[[], object], *,
                           expected: Literal["saved", "undone", "unknown"] = "saved") -> None:
-    """Check refusal, lost replies and repeat reports with the real core."""
+    """Check the native receipt adapter and repeat reports."""
     from scripts.review_links import save_attempts
 
     folder = root / ".review-link-save-attempts"
@@ -49,6 +53,8 @@ def check_native_recovery(test: unittest.TestCase, root: Path, target: page_fram
     proof = tokens.issue(target)
     test.assertTrue(store.authorize(*scope, proof))
     test.assertFalse(store.authorize(*scope, tokens.issue(replace(target, item="other"))))
+    test.assertTrue(store.accepts_words(scope[0], scope[1], save_attempts.NoWords()))
+    test.assertFalse(store.accepts_words(scope[0], scope[1], save_attempts.SubmittedWords("Extra words.")))
 
     missing = page_frame.page_save_attempt(target, "a" * 32, request_key, ("request",))
     test.assertIs(store.outcome(*scope, missing.attempt, missing.words), save_attempts.SaveState.MISSING)
@@ -78,7 +84,199 @@ def check_native_recovery(test: unittest.TestCase, root: Path, target: page_fram
         test.assertEqual(admission, result)
 
 
+class NativePageTestServer(ThreadingHTTPServer):
+    """Serve the native handlers from an isolated folder."""
+
+    mode: serve.ServerMode = serve.ServerMode.LIVE
+    bound_address: str = "127.0.0.1"
+    new_item_token: str = "fixture-token"
+
+    def __init__(self, root: Path) -> None:
+        from scripts.review_links import save_attempts
+
+        self.root: Path = root
+        self.store_folder: Path = root
+        self.page_save_tokens: page_frame.PageSaveTokens = page_frame.PageSaveTokens.load(root)
+        self.review_attempts: save_attempts.SaveAttempts = save_attempts.SaveAttempts(root / "attempts")
+        self.replayed: list[tuple[str, bytes]] = []
+        self.send_holds: send_hold.Holds = send_hold.Holds(root / send_hold.HOLD_FOLDER, self.replay)
+        for register in (console.register_saves, settings_page.register_saves, version_notice.register_saves):
+            register(self.review_attempts, self.page_save_tokens, root)
+        accounts_page.register_saves(self.review_attempts, self.page_save_tokens, root, root)
+        page_frame.register_hold_saves(self.review_attempts, self.page_save_tokens, self.send_holds)
+        self.accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+        self.failures: list[review_submissions.PageSaveFailure] = []
+        self.file_bug: bool = False
+        self.pages: dict[str, bytes] = {}
+        self.hold_started: threading.Event = threading.Event()
+        self.hold_answered: threading.Event = threading.Event()
+        self.release_recorded: threading.Event = threading.Event()
+        self.hold_controls: list[tuple[str, str, str]] = []
+        self.page_reports: list[dict[str, str]] = []
+        super().__init__((self.bound_address, 0), NativePageTestHandler)
+
+    def replay(self, path: str, _headers: Mapping[str, str], body: bytes) -> send_hold.HeldResponse:
+        self.replayed.append((path, body))
+        return send_hold.HeldResponse(200, "text/plain", b"sent")
+
+    @property
+    def origin(self) -> str:
+        return f"http://{self.bound_address}:{self.server_port}"
+
+    def request_tailscale_address(self) -> str:
+        return self.bound_address
+
+    def clear_staff_snapshot(self) -> None:
+        pass
+
+    def staff_read_scope(self) -> nullcontext[None]:
+        return nullcontext()
+
+    def request(self, path: str, fields: dict[str, str] | None = None, *,
+                headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+        connection = http.client.HTTPConnection(self.bound_address, self.server_port, timeout=TEST_HANG_GUARD_SECS)
+        try:
+            connection.request("GET" if fields is None else "POST", path, urlencode(fields) if fields else None,
+                               {"Content-Type": "application/x-www-form-urlencoded", "Origin": self.origin} | (headers or {}))
+            response = connection.getresponse()
+            return response.status, cast(dict[str, object], json.loads(response.read()))
+        finally:
+            connection.close()
+
+    def submit(self, target: page_frame.PageSaveTarget, attempt: str, path: str, fields: dict[str, str], *,
+               headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+        return self.request(path, fields, headers=(headers or {}) | {
+            page_frame.SAVE_ATTEMPT_HEADER: attempt, page_frame.SAVE_TOKEN_HEADER: self.page_save_tokens.issue(target)})
+
+    def report(self, target: page_frame.PageSaveTarget, attempt: str) -> dict[str, object]:
+        status, reply = self.request(review_page.SAVE_FAILURE_PATH, {
+            "page": target.page, "action": target.action, "item": target.item,
+            "token": self.page_save_tokens.issue(target), "failure_attempt": attempt, "words_kind": "no_words"})
+        if status != 200:
+            raise AssertionError((status, reply))
+        return reply
+
+
+class NativePageTestHandler(serve.ReviewLinksHandler):
+    @override
+    def do_GET(self) -> None:
+        server = cast(NativePageTestServer, self.server)
+        if self.path in server.pages:
+            self.html_response(200, server.pages[self.path])
+        elif self.path == settings_page.PAGE_PATH:
+            content = settings_page.render(server.root, conf.read("review_links"), server.new_item_token,
+                                           report_token=server.page_save_tokens.issue(settings_page.SAVE_TARGET))
+            self.html_response(200, content)
+        elif self.path == version_notice.PATH:
+            self.version_notice_request("")
+        else:
+            self.send_error(404)
+
+    @override
+    def do_POST(self) -> None:
+        server = cast(NativePageTestServer, self.server)
+        if self.path == images.PAGE_PATH and self.headers.get(send_hold.HOLD_HEADER) == "1":
+            server.hold_started.set()
+            if server.release_recorded.wait(TEST_HANG_GUARD_SECS):
+                try:
+                    super().do_POST()
+                finally:
+                    server.hold_answered.set()
+            return
+        if self.path.endswith(("/release-token", "/send")):
+            server.hold_controls.append((self.path, self.headers.get(page_frame.SAVE_TOKEN_HEADER, ""),
+                                         self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")))
+        super().do_POST()
+        if self.path.endswith("/send"):
+            server.release_recorded.set()
+
+    @override
+    def page_save_report(self, fields: dict[str, str]) -> None:
+        cast(NativePageTestServer, self.server).page_reports.append(fields)
+        super().page_save_report(fields)
+
+    @override
+    def save_failure_bug(self, failure: review_submissions.PageSaveFailure | review_submissions.ReviewSaveFailure
+                         ) -> serve.FiledReviewSaveBug | None:
+        if isinstance(failure, review_submissions.PageSaveFailure):
+            server = cast(NativePageTestServer, self.server)
+            server.failures.append(failure)
+            if server.file_bug:
+                return {"label": "Bug 42", "href": "/console/studio.html#item=fixture/L42"}
+        return None
+
+
+@contextmanager
+def native_page_server(root: Path) -> Generator[NativePageTestServer]:
+    root.mkdir(parents=True, exist_ok=True)
+    with NativePageTestServer(root) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.release_recorded.set()
+            server.shutdown()
+            thread.join(TEST_HANG_GUARD_SECS)
+            _ = server.send_holds.stop_if_idle()
+
+
 class SendControlReceiptTests(unittest.TestCase):
+    def test_expired_hold_controls_recover_both_attempts_after_restart(self) -> None:
+        for action, expected in (("undo", "undone"), ("release", "saved")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                hold = "1" * 24
+                target = page_frame.PageSaveTarget("send-hold", action, hold)
+                path = f"/send-hold/{hold}/{'undo' if action == 'undo' else 'send'}"
+                attempts = ("a" * 32, "b" * 32)
+                interrupted = "c" * 32
+                with native_page_server(root) as server:
+                    if action == "undo":
+                        _ = server.send_holds.hold("/fixture", {}, b"words", 60, request_id=hold)
+                    with patch.object(server.review_attempts, "finish"):
+                        for attempt in attempts:
+                            status, _ = server.submit(target, attempt, path, {}, headers={send_hold.REQUEST_HEADER: hold})
+                            self.assertEqual(status, 200)
+                        method = "undo" if action == "undo" else "send_now"
+                        with patch.object(server.send_holds, method, side_effect=OSError("The control stopped before writing.")):
+                            status, _ = server.submit(target, interrupted, path, {}, headers={send_hold.REQUEST_HEADER: hold})
+                            self.assertEqual(status, 503)
+                    with patch.object(send_hold, "RESULT_KEEP_SECONDS", -1):
+                        server.send_holds.expire()
+                    self.assertFalse((root / send_hold.HOLD_FOLDER / f"{hold}.json").exists())
+                with native_page_server(root) as restarted:
+                    release = page_frame.PageSaveTarget("send-hold", "release", hold)
+                    late = "d" * 32
+                    status, _ = restarted.submit(release, late, f"/send-hold/{hold}/send", {},
+                                                 headers={send_hold.REQUEST_HEADER: hold})
+                    self.assertEqual(status, 409)
+                    hold_file = root / send_hold.HOLD_FOLDER / f"{hold}.json"
+                    self.assertFalse(hold_file.exists())
+                    with patch.object(send_hold, "RESULT_KEEP_SECONDS", -1):
+                        restarted.send_holds.expire()
+                    if action == "undo":
+                        self.assertEqual(restarted.report(release, late), {"outcome": "undone"})
+
+                    # Simulate a stale duplicate from a server that allowed a late release.
+                    extra = "e" * 32
+                    close = send_hold.HoldControlReceipt.CLOSE_REQUESTED.value
+                    conflicting = close if action == "undo" else send_hold.HoldControlReceipt.UNDONE.value
+                    _ = hold_file.write_text(json.dumps({
+                        "state": "closing", "closed_at": 0,
+                        "control_attempts": {attempts[0]: conflicting, extra: close},
+                    }), encoding="utf-8")
+                    restarted.send_holds.expire()
+                    self.assertFalse(hold_file.exists())
+                    self.assertIs(restarted.send_holds.control_receipt(hold, attempt=extra),
+                                  send_hold.HoldControlReceipt.CLOSE_REQUESTED)
+                    for attempt in attempts:
+                        for _ in range(2):
+                            result = restarted.report(target, attempt)
+                            self.assertEqual(result["outcome"], expected)
+                            self.assertNotIn("reason", result)
+                    self.assertEqual(restarted.report(target, interrupted)["outcome"], "unknown")
+
     def test_held_undo_and_release_report_the_native_control_after_restart(self) -> None:
         for action in ("undo", "release"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary:
@@ -101,14 +299,27 @@ class SendControlReceiptTests(unittest.TestCase):
                                       hold, write, expected="undone" if action == "undo" else "saved")
 
     def test_undo_receipt_survives_restart_and_stays_distinct_from_close(self) -> None:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        from scripts.review_links import save_attempts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / send_hold.HOLD_FOLDER
+        attempts = save_attempts.SaveAttempts(root / "attempts")
+        target = page_frame.PageSaveTarget("fixture", "send", "draft")
+        page_frame.register_page_save(attempts, page_frame.PageSaveTokens.load(root), target.page, target.action,
+                                      lambda _item, _key: "unknown")
         replay = self.enterContext(patch.object(send_hold, "replay_to"))
-        holds = send_hold.Holds(folder, replay)
+        holds = send_hold.Holds(folder, replay, record_undo=attempts.undo)
         hold = holds.hold("/fixture", {}, b"words", 60)["hold"]
+        original = replace(page_frame.page_save_attempt(target, "d" * 32, "draft", ("request",)),
+                           hold=save_attempts.HeldSend(hold))
+        with attempts.processing(original) as admission:
+            self.assertIs(admission, save_attempts.SaveAdmission.ACCEPTED)
         self.assertIs(holds.control_receipt(hold), send_hold.HoldControlReceipt.NO_CONTROL_RECEIPT)
         self.assertIs(holds.undo(hold), send_hold.UndoResult.UNDONE)
+        self.assertIs(attempts.outcome(*original.target(), original.attempt, original.words), save_attempts.SaveState.UNDONE)
         restarted = send_hold.Holds(folder, replay)
         self.assertIs(restarted.control_receipt(hold), send_hold.HoldControlReceipt.UNDONE)
+        self.assertIs(restarted.undo(hold), send_hold.UndoResult.UNDONE)
         self.assertIs(restarted.control_receipt(hold), send_hold.HoldControlReceipt.UNDONE)
         replay.assert_not_called()
 
@@ -127,107 +338,137 @@ class SendControlReceiptTests(unittest.TestCase):
         self.assertEqual(restarted.result(hold, wait=TEST_HANG_GUARD_SECS), response)
         self.assertIs(restarted.control_receipt(hold), send_hold.HoldControlReceipt.CLOSE_REQUESTED)
         replay.assert_called_once_with("/fixture", {}, b"words")
+        with self.subTest(release="unmarked"):
+            second = restarted.hold("/fixture", {}, b"second send", 60)["hold"]
+            def fail_pending_write(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                record = cast(dict[str, object], json.loads(content))
+                if record["state"] == "pending":
+                    raise OSError("The pending record cannot be rewritten.")
+                atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
+
+            with patch.object(send_hold, "write_text_atomic", side_effect=fail_pending_write):
+                self.assertTrue(restarted.send_now(second))
+                self.assertEqual(restarted.result(second, wait=TEST_HANG_GUARD_SECS), response)
 
 
 class NativePageSaveBrowserTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the page close test.")
     def test_page_close_reports_an_early_release_with_the_token_issued_before_the_send(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         hold = "1" * 24
-        tokens = page_frame.PageSaveTokens.load(root)
-        token = tokens.issue(page_frame.PageSaveTarget("send-hold", "release", hold))
-        probe = r'''
-(async()=>{
- const failures=[],realFetch=window.fetch.bind(window),host=window.top;
- const check=(value,reason)=>{if(!value) failures.push(reason);};
- try{
-  const id='1'.repeat(24),token=__TOKEN__,calls=[];
-  let receiveHold,receiveReport,releaseAttempt;
-  const reported=new Promise(resolve=>{receiveReport=resolve;});
-  window.fetch=host.fetch=async(url,options)=>{
-   calls.push(url);
-   if(url==='/send-hold/'+id+'/release-token'){
-    check(options.method==='POST','The browser requests a token before sending.');
-    return Response.json({release_token:token});
-   }
-   if(url==='/send'){
-    check(calls.length===2,'The hold POST follows the token reply.');
-    check(options.headers.get('X-Undo-Request')===id,'The POST uses the scoped hold ID.');
-    const reply=new Promise(resolve=>{receiveHold=resolve;});
-    window.dispatchEvent(new PageTransitionEvent('pagehide'));
-    host.dispatchEvent(new host.PageTransitionEvent('pagehide'));
-    return reply;
-   }
-   if(url==='/send-hold/'+id+'/send'){
-    check(options.keepalive,'The early release keeps the connection alive.');
-    releaseAttempt=options.headers.get('X-Review-Save-Attempt');
-    check(/^[0-9a-f]{32}$/.test(releaseAttempt),'The early release carries an attempt ID.');
-    check(options.headers.get('X-Page-Save-Token')===token,'The early release uses the token issued before the send.');
-    check(options.headers.get('X-Undo-Request')===id,'The early release can precede hold admission.');
-    throw new TypeError('The fixture cut the release reply.');
-   }
-   if(url==='/console/review-save-failure'){
-    const fields=options.body;
-    check(fields.get('page')==='send-hold' && fields.get('action')==='release' &&
-     fields.get('item')===id && fields.get('token')===token,'List 495 uses the exact release scope.');
-    check(fields.get('failure_attempt')===releaseAttempt && fields.get('words_kind')==='no_words',
-     'List 495 checks the early release attempt without words.');
-    receiveReport();
-    return Response.json({outcome:'saved',words_saved:false});
-   }
-   return Response.json({sent:true});
-  };
-  const sending=heldFetch('/send',{method:'POST',body:'words',holdRequestId:id});
-  await reported;
-  receiveHold(Response.json({hold:id,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
-  check((await sending).ok,'The original send still reads its result.');
-  check(calls.filter(url=>url==='/send-hold/'+id+'/send').length===1,'The browser releases the hold once.');
-  check(!host.document.querySelector('[data-send-undo]'),'The closed page has no Undo notice.');
- }catch(error){failures.push(String(error));}
- await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-'''.replace("__TOKEN__", json.dumps(token))
-        content = f"<script>{page_frame.HELD_SEND_SCRIPT}</script><script>{probe}</script>".encode()
-        document = page_frame.with_held_release_reports(content)
-        self.assertEqual(window_probe_results({"/fixture.html": document}, "/fixture.html", "chrome"), [[]])
+        path = root / "config/review_links.conf"
+        _ = write_config_fixture(path, "undo_seconds=60\n")
+        config = conf.read(path)
+        with native_page_server(root) as server, patch.object(conf, "read", return_value=config):
+            probe = f"""<script>{page_frame.HELD_SEND_SCRIPT}</script><script>
+const originalFetch=window.fetch.bind(window);
+window.fetch=(url,init)=>{{
+ if(url==='/send-hold/{hold}/send'){{
+  localStorage.setItem('releaseKeepalive',String(init.keepalive));
+  localStorage.setItem('releaseUndoNotice',String(Boolean(document.querySelector('[data-send-undo]'))));
+ }}
+ return originalFetch(url,init);
+}};
+void heldFetch('{images.PAGE_PATH}',{{method:'POST',body:'words',holdRequestId:'{hold}'}}).catch(()=>{{}});
+</script>"""
+            server.pages["/fixture.html"] = page_frame.with_held_release_reports(probe.encode())
+            server.pages["/closed.html"] = b"<!doctype html><title>Closed fixture</title>"
+            browser = Chrome(root)
+            self.addCleanup(browser.close)
+            browser.navigate(server.origin + "/fixture.html")
+            self.assertTrue(server.hold_started.wait(TEST_HANG_GUARD_SECS))
+            token_path = f"/send-hold/{hold}/release-token"
+            self.assertEqual(server.hold_controls, [(token_path, "", "")])
+            browser.navigate("about:blank")
+            document = browser.command("Runtime.evaluate", {"expression": "location.href", "returnByValue": True},
+                                       browser.session)
+            self.assertEqual(cast(dict[str, object], document["result"])["value"], "about:blank")
+            self.assertTrue(server.release_recorded.wait(TEST_HANG_GUARD_SECS))
+            [(path, token, attempt)] = server.hold_controls[1:]
+            target = page_frame.PageSaveTarget("send-hold", "release", hold)
+            self.assertEqual(path, f"/send-hold/{hold}/send")
+            self.assertEqual(token, server.page_save_tokens.issue(target))
+            self.assertRegex(attempt, r"^[0-9a-f]{32}$")
+            self.assertTrue(server.hold_answered.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS),
+                             send_hold.HeldResponse(200, "text/plain", b"sent"))
+            self.assertEqual(server.replayed, [(images.PAGE_PATH, b"words")])
+            self.assertEqual(server.report(target, attempt), {"outcome": "saved", "words_saved": False})
+            self.assertEqual(server.page_reports[-1], {
+                "page": "send-hold", "action": "release", "item": hold, "token": token,
+                "failure_attempt": attempt, "words_kind": "no_words"})
+            browser.navigate(server.origin + "/closed.html")
+            observed = browser.command("Runtime.evaluate", {"expression":
+                "[localStorage.getItem('releaseKeepalive'),localStorage.getItem('releaseUndoNotice')]",
+                "returnByValue": True}, browser.session)
+            self.assertEqual(cast(dict[str, object], observed["result"])["value"], ["true", "false"])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the lost native reply test.")
     def test_lost_native_reply_reports_the_exact_attempt_in_one_line(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "config/review_links.conf"
+        _ = write_config_fixture(path, "undo_seconds=10\nundo_seconds_choices=5,10,20,30\n")
+        config = conf.read(path)
         probe = r'''
 (async()=>{
- const failures=[],report=window.fetch.bind(window),notice=document.querySelector('p');
- const check=(value,reason)=>{if(!value) failures.push(reason);};
- try{
-  let attempt,posts=0,reports=0,release;
-  const recovery=new Promise(resolve=>{release=resolve;});
-  window.fetch=window.top.fetch=async(url,options)=>{
-   if(url==='/native'){
-    posts++;
-    attempt=options.headers.get('X-Review-Save-Attempt');
-    check(/^[0-9a-f]{32}$/.test(attempt),'The native request carries its attempt ID.');
-    check(options.headers.get('X-Page-Save-Token')==='scoped','The native request carries its report token.');
-    throw new TypeError('The fixture cut the reply.');
-   }
-   check(url==='/console/review-save-failure','The report uses the List 495 route.');
-   reports++;
-   check(options.body.get('failure_attempt')===attempt,'The report keeps the original attempt ID.');
-   check(options.body.get('page')==='accounts' && options.body.get('item')==='claude1' &&
-    options.body.get('action')==='clear-quota' && options.body.get('words_kind')==='no_words',
-    'The report keeps the native action scope.');
-   return Response.json({outcome:'missing',reason:'The fixture has no write.',retry:'none',
-     bug:{label:'Bug 42',href:'/console/studio.html#item=fixture/L42'}});
-  };
-  await runNativePageSave({page:'accounts',action:'clear-quota',item:'claude1',token:'scoped',url:'/native',
-   init:{method:'POST'},async readReply(){return {kind:'check_receipt'};},async retry(){}},
-   {notice,onOutcome(result){if(result.outcome==='missing') release();}});
-  await recovery;
-  check(posts===1 && reports===1,'The page reports the loss without repeating the native write.');
-  check(notice.textContent==='Not saved. Bug 42 is filed.' && notice.querySelectorAll('a').length===1,
-   'One line shows the linked Bug.');
- }catch(error){failures.push(String(error));}
- await report('/results',{method:'POST',body:JSON.stringify(failures)});
+ const form=document.querySelector('#undo-time'),notice=document.querySelector('#settings-error');
+ const nativeFetch=window.fetch.bind(window), request={posts:0,reports:0};
+ const expected=__OUTCOME__;
+ const filed=new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{
+   if(notice.querySelector('a')){observer.disconnect();resolve();}
+  });
+  observer.observe(notice,{childList:true});
+  setTimeout(()=>{observer.disconnect();reject(new Error('The report did not show the Bug.'));},5000);
+ });
+ window.fetch=async(url,options)=>{
+  const response=await nativeFetch(url,options);
+  if(url===form.action && options?.method==='POST'){
+   request.posts++;
+   request.attempt=options.headers.get('X-Review-Save-Attempt');
+   request.status=response.status;
+   throw new TypeError('The fixture cut the reply.');
+  }
+  if(url==='/console/review-save-failure'){
+   request.reports++;
+   request.outcome=(await response.clone().json()).outcome;
+  }
+  return response;
+ };
+ const choice=form.querySelector('button[value="20"]');
+ if(expected==='refused') choice.value='999';
+ choice.click();
+ await filed;
+ const message='Not saved. Bug 42 is filed.'+(expected==='missing' ? ' Retry' : '');
+ const bug=notice.querySelector('a');
+ if(request.status!==(expected==='refused' ? 400 : 503) || request.outcome!==expected ||
+    request.posts!==1 || request.reports!==1 ||
+    notice.textContent!==message || notice.querySelectorAll('a').length!==1 || bug?.textContent!=='Bug 42' ||
+    bug.href!==new URL('/console/studio.html#item=fixture/L42',location.href).href)
+  throw new Error('One POST and one report must show the exact outcome in one line.');
+ return request.attempt;
 })();
 '''
-        document = f"<p hidden></p><script>{page_frame.native_page_save_script()}{probe}</script>".encode()
-        self.assertEqual(window_probe_results({"/fixture.html": document}, "/fixture.html", "chrome"), [[]])
+        for outcome, reason in (("refused", "Choose an Undo time shown on the Settings page."),
+                                ("missing", "The server has no record of this save.")):
+            with self.subTest(outcome=outcome), native_page_server(root / outcome) as server:
+                unavailable = patch.object(settings_page, "save", side_effect=OSError("The fixture stopped before writing."))
+                with patch.object(conf, "read", return_value=config), unavailable if outcome == "missing" else nullcontext():
+                    server.file_bug = True
+                    browser = Chrome(root / outcome)
+                    self.addCleanup(browser.close)
+                    browser.navigate(server.origin + settings_page.PAGE_PATH)
+                    reply = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True,
+                        "expression": probe.replace("__OUTCOME__", json.dumps(outcome))}, browser.session)
+                    self.assertNotIn("exceptionDetails", reply, reply)
+                    attempt = cast(dict[str, str], reply["result"])["value"]
+                    self.assertRegex(attempt, r"^[0-9a-f]{32}$")
+                    [failure] = server.failures
+                    self.assertEqual((failure.page, failure.action, failure.item, failure.attempt, failure.reason),
+                                     ("settings", "set-undo-time", "undo-time", attempt, reason))
+                    self.assertEqual(server.page_reports, [{
+                        "page": "settings", "action": "set-undo-time", "item": "undo-time", "failure_attempt": attempt,
+                        "token": server.page_save_tokens.issue(settings_page.SAVE_TARGET), "words_kind": "no_words"}])
 
 
 class PageStatusTests(unittest.TestCase):

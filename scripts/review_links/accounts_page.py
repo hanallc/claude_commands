@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
@@ -17,7 +17,7 @@ import time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from scripts.accounts import accounts, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, waiting_rows
+from scripts.lib import atomic_file, conf, file_lock, tune, waiting_rows
 from scripts.review_links import change_page, console_theme, page_frame, review_link
 from scripts.whoami import mac_fallback_token, quota_alert, run_out, token_expiry
 # The alias keeps the module apart from this page's quota_state() path function.
@@ -51,6 +51,11 @@ class SaveFailed:
     reason: str
 
 
+@dataclass(frozen=True)
+class ColorSaveNotStarted(SaveFailed):
+    """The color command did not run."""
+
+
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
 SAVE_RECEIPTS = ".review-link-accounts-receipts"
 SAVE_PAGE = "accounts"
@@ -60,19 +65,29 @@ def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSav
                    quota_root: Path) -> None:
     def quota_receipt(item: str, key: str) -> page_frame.NativePageSaveState:
         saved = cleared_quotas(quota_state(quota_root)).get(item)
-        request = saved.get("request") if saved is not None else None
-        return "saved" if request is not None and request["key"] == key else "unknown"
+        return "saved" if saved is not None and any(request["key"] == key for request in _quota_requests(saved)) else "missing"
 
     page_frame.register_page_save(store, tokens, SAVE_PAGE, "clear-quota", quota_receipt)
     for action in ("save-color", "set-next-move", "clear-next-move"):
         def read(item: str, key: str, kind: str = action) -> page_frame.NativePageSaveState:
-            return "saved" if confirms_account_save(root, kind, item, key) else "unknown"
+            return "saved" if confirms_account_save(root, kind, item, key, guard_absence=True) else "missing"
         page_frame.register_page_save(store, tokens, SAVE_PAGE, action, read)
 
 
-def confirms_account_save(root: Path, action: str, item: str, request_key: str) -> bool:
+def confirms_account_save(root: Path, action: str, item: str, request_key: str, *, guard_absence: bool = False) -> bool:
     if not re.fullmatch(r"[0-9a-f]{32}", request_key):
         return False
+    if _legacy_account_receipt(root, action, item, request_key):
+        return True
+    if action == "save-color":
+        return tune.confirms_accounts_color(item, request_key, guard_absence=guard_absence)
+    if action in ("set-next-move", "clear-next-move") and item in ("units", "showrunners", "producers"):
+        receipt = next_moves.PageMoveReceipt(action, item, request_key)
+        return next_moves.resolve_page_move(receipt) if guard_absence else next_moves.confirms_page_move(receipt)
+    return False
+
+
+def _legacy_account_receipt(root: Path, action: str, item: str, request_key: str) -> bool:
     try:
         fields = cast(object, json.loads((root / SAVE_RECEIPTS / f"{request_key}.json").read_bytes()))
     except FileNotFoundError:
@@ -82,21 +97,6 @@ def confirms_account_save(root: Path, action: str, item: str, request_key: str) 
             return (key, kind, target) == (request_key, action, item)
         case _:
             return False
-
-
-def record_account_save(root: Path, target: page_frame.PageSaveTarget, request_key: str, value: str,
-                        save: Callable[[], Saved | Refused | SaveFailed]) -> Saved | Refused | SaveFailed:
-    """Record success after the native Accounts write returns."""
-    if not re.fullmatch(r"[0-9a-f]{32}", request_key):
-        raise ValueError("The Accounts request key is invalid.")
-    folder = root / SAVE_RECEIPTS
-    with file_lock.exclusive(root / (SAVE_RECEIPTS + ".lock")):
-        folder.mkdir(mode=0o700, exist_ok=True)
-        result = save()
-        if isinstance(result, Saved):
-            fields = {"request_key": request_key, "action": target.action, "item": target.item, "value": value}
-            atomic_file.write_text_atomic(folder / f"{request_key}.json", json.dumps(fields) + "\n", new_file_mode=0o600)
-    return result
 
 
 def with_save_tokens(content: bytes, tokens: page_frame.PageSaveTokens) -> bytes:
@@ -154,6 +154,20 @@ class ClearedQuota(TypedDict):
     level: QuotaLevel
     reset: str
     request: NotRequired[QuotaClearRequest]
+    requests: NotRequired[list[QuotaClearRequest]]
+
+
+def _quota_requests(saved: ClearedQuota) -> list[QuotaClearRequest]:
+    previous = saved.get("request")
+    return [*saved.get("requests", []), previous] if previous is not None else saved.get("requests", [])
+
+
+def _quota_request(value: object) -> QuotaClearRequest:
+    match value:
+        case {"key": str(key), "level": str(level), "reset": str(reset)}:
+            return {"key": key, "level": level, "reset": reset}
+        case _:
+            raise ValueError("The cleared quota file has an invalid request.")
 
 
 @dataclass(frozen=True)
@@ -222,13 +236,13 @@ def _parse_cleared_quotas(value: object) -> dict[str, ClearedQuota]:
         if reset and datetime.fromisoformat(reset).tzinfo is None:
             raise ValueError("The quota reset needs a time zone.")
         saved: ClearedQuota = {"level": QuotaLevel(level), "reset": reset}
-        match fields.get("request"):
-            case {"key": str(key), "level": str(request_level), "reset": str(request_reset)}:
-                saved["request"] = {"key": key, "level": request_level, "reset": request_reset}
-            case None:
-                pass
-            case _:
-                raise ValueError("The cleared quota file has an invalid request.")
+        if "request" in fields:
+            saved["request"] = _quota_request(fields["request"])
+        requests = fields.get("requests", [])
+        if not isinstance(requests, list):
+            raise ValueError("The cleared quota file has invalid requests.")
+        if requests:
+            saved["requests"] = [_quota_request(request) for request in cast(list[object], requests)]
         cleared[label] = saved
     return cleared
 
@@ -262,7 +276,7 @@ def nav_quota(root: Path) -> NavQuota:
 def confirms_quota_clear(root: Path, label: str, request: QuotaClearRequest) -> bool:
     """Check the saved request for this account, alert level and reset."""
     saved = cleared_quotas(quota_state(root)).get(label)
-    return bool(request["key"]) and saved is not None and saved.get("request") == request
+    return bool(request["key"]) and saved is not None and request in _quota_requests(saved)
 
 
 def clear_quota(root: Path, label: str, level: str, reset: str, *, request_key: str = "") -> Saved | Refused | SaveFailed:
@@ -287,8 +301,13 @@ def clear_quota(root: Path, label: str, level: str, reset: str, *, request_key: 
                 if not request_key:
                     return Saved()
                 saved = {"level": receipt["level"], "reset": receipt["reset"]}
+            requests = _quota_requests(receipt) if receipt is not None else []
             if request_key:
-                saved["request"] = {"key": request_key, "level": level, "reset": reset}
+                request: QuotaClearRequest = {"key": request_key, "level": level, "reset": reset}
+                if request not in requests:
+                    requests = [*requests, request]
+            if requests:
+                saved["requests"] = requests
             cleared[label] = saved
             atomic_file.write_text_atomic(path, json.dumps(cleared, sort_keys=True) + "\n", new_file_mode=0o600)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
@@ -313,24 +332,26 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
             + quota_icon(alert.level) + '</button>')
 
 
-def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
+def save_color(key: str, value: str, *, request_key: str = "") -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
     try:
         if host := waiting_rows.model_color_host(key):
             return Refused(f".{host} is a host override, not a model color.")
         colors = conf.read("statusline").values()
     except (OSError, ValueError) as error:
-        return SaveFailed(" ".join(str(error).split()))
+        return ColorSaveNotStarted(" ".join(str(error).split()))
     configured = key in colors and (key.startswith(("account.", "model.")) or key in accounts.ROLE_COLOR_KEYS.values())
     if not configured and not waiting_rows.model_color_key("statusline", key):
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
     try:
-        done = subprocess.run((*TUNE, "statusline", key, value,
+        arguments = (*TUNE, "statusline", key, value,
             "--why", "The user chose this color with the Accounts page color chooser.",
-            "--user-words", f"{key} set to {value} with Save on the console Accounts page"),
-            capture_output=True, text=True, check=False)
+            "--user-words", f"{key} set to {value} with Save on the console Accounts page")
+        if request_key:
+            arguments += ("--accounts-attempt", request_key)
+        done = subprocess.run(arguments, capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
     if done.returncode:
@@ -339,7 +360,7 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     return Saved()
 
 
-def save_next_move(group: str, target: str) -> Saved | Refused | SaveFailed:
+def save_next_move(group: str, target: str, *, request_key: str = "") -> Saved | Refused | SaveFailed:
     """Make the target the group's first next move at the configured percent."""
     if group not in ("units", "showrunners", "producers"):
         return Refused("Choose units, showrunners, or producers.")
@@ -348,20 +369,29 @@ def save_next_move(group: str, target: str) -> Saved | Refused | SaveFailed:
     except accounts.AccountsError as error:
         return Refused(" ".join(str(error).split()))
     try:
-        _ = next_moves.set_first_next_move(group, next_moves.console_next_move_percent(), target)
+        percent = next_moves.console_next_move_percent()
+        if request_key:
+            _ = next_moves.set_first_next_move(group, percent, target, request_key=request_key)
+        else:
+            _ = next_moves.set_first_next_move(group, percent, target)
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
     return Saved()
 
 
-def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
+def clear_next_move(group: str, *, request_key: str = "") -> Saved | Refused | SaveFailed:
     """Remove the group's first entry and retain later entries."""
     if group not in ("units", "showrunners", "producers"):
         return Refused("Choose units, showrunners, or producers.")
     try:
-        if not any(entry.group == group for entry in next_moves.read_next_moves()):
-            return Refused("The group has no next move.")
-        next_moves.remove_next_move(group, next_moves.FIRST_GROUP_POSITION)
+        if request_key:
+            next_moves.remove_next_move(group, next_moves.FIRST_GROUP_POSITION, request_key=request_key)
+        else:
+            if not any(entry.group == group for entry in next_moves.read_next_moves()):
+                return Refused("The group has no next move.")
+            next_moves.remove_next_move(group, next_moves.FIRST_GROUP_POSITION)
+    except next_moves.GroupPositionOutOfRange:
+        return Refused("The group has no next move.")
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
     return Saved()

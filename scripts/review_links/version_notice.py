@@ -80,6 +80,7 @@ class ClearAll:
 class ClearReceipt:
     selection: str
     request_key: str
+    revision: str
 
 
 def _clear_selection(scope: ClearOne | ClearAll) -> str:
@@ -117,7 +118,8 @@ def read(root: Path) -> Notice:
         return Notice(cast(str, data["revision"]), tuple(Change(
             cast(int, row["number"]), cast(str, row["key"]), cast(str, row["title"]),
             cast(bool, row["cleared"])) for row in rows),
-            tuple(ClearReceipt(receipt["selection"], receipt["request_key"]) for receipt in receipts))
+            tuple(ClearReceipt(receipt["selection"], receipt["request_key"], receipt.get("revision", cast(str, data["revision"])))
+                  for receipt in receipts))
     except (KeyError, TypeError) as error:
         raise ValueError("Invalid console version record.") from error
 
@@ -151,16 +153,12 @@ def start(root: Path, checkout: Path) -> None:
         for change in previous.changes:
             if not change.cleared:
                 _ = changes.setdefault(change.number, change)
-        _write(root, Notice(revision, tuple(changes.values())))
+        _write(root, Notice(revision, tuple(changes.values()), previous.clear_receipts))
 
 
 def confirms_clear(root: Path, revision: str, scope: ClearOne | ClearAll, request_key: str) -> bool:
-    """Check the exact clear request and its effect in the recorded revision."""
-    notice = read(root)
-    return (notice.revision == revision
-            and ClearReceipt(_clear_selection(scope), request_key) in notice.clear_receipts
-            and all(change.cleared for change in notice.changes
-                    if isinstance(scope, ClearAll) or change.number == scope.number))
+    """Check the receipt written with the clear in its revision."""
+    return ClearReceipt(_clear_selection(scope), request_key, revision) in read(root).clear_receipts
 
 
 def clear(root: Path, revision: str, scope: ClearOne | ClearAll, *, request_key: str = "") -> Notice:
@@ -175,9 +173,9 @@ def clear(root: Path, revision: str, scope: ClearOne | ClearAll, *, request_key:
         )
         receipts = current.clear_receipts
         if request_key and (isinstance(scope, ClearAll) or any(change.number == scope.number for change in changes)):
-            selection = _clear_selection(scope)
-            receipts = tuple(receipt for receipt in receipts if receipt.selection != selection)
-            receipts += (ClearReceipt(selection, request_key),)
+            receipt = ClearReceipt(_clear_selection(scope), request_key, revision)
+            if receipt not in receipts:
+                receipts += (receipt,)
         if changes == current.changes and receipts == current.clear_receipts:
             return current
         updated = replace(current, changes=changes, clear_receipts=receipts)

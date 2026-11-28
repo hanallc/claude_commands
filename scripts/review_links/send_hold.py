@@ -43,7 +43,11 @@ RESULT_WAIT_SECONDS = 25.0
 REPLAY_TIMEOUT_SECONDS = 300.0
 MAY_HAVE_LEFT = "The send may have left. Check before you send again."
 
-class PendingFile(TypedDict):
+class ControlAttempts(TypedDict, total=False):
+    control_attempts: dict[str, str]
+
+
+class PendingFile(ControlAttempts):
     state: Literal["pending"]
     path: str
     headers: dict[str, str]
@@ -52,7 +56,7 @@ class PendingFile(TypedDict):
     close_requested: NotRequired[bool]
 
 
-class ReleasedFile(TypedDict):
+class ReleasedFile(ControlAttempts):
     state: Literal["released"]
     status: int
     content_type: str
@@ -61,12 +65,12 @@ class ReleasedFile(TypedDict):
     close_requested: NotRequired[bool]
 
 
-class UndoneFile(TypedDict):
+class UndoneFile(ControlAttempts):
     state: Literal["undone"]
     undone_at: float
 
 
-class ClosingFile(TypedDict):
+class ClosingFile(ControlAttempts):
     state: Literal["closing"]
     closed_at: float
 
@@ -175,6 +179,7 @@ class Holds:
                  record_undo: Callable[[str], None] = lambda _hold_id: None) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
+        self._controls: Path = folder.with_name(f"{folder.name}-controls")
         self._replay: Replay = replay
         self._record_outcome: RecordHoldReplay = record_replay
         self._record_undo: Callable[[str], None] = record_undo
@@ -262,6 +267,8 @@ class Holds:
                     return {"hold": hold_id, "seconds": 0}
                 saved["due"] = time.time()
                 saved["close_requested"] = True
+                if "control_attempts" in existing:
+                    saved["control_attempts"] = existing["control_attempts"]
                 seconds = 0
             self._write(hold_id, saved)
             self._schedule(hold_id, saved["due"])
@@ -273,7 +280,7 @@ class Holds:
         self._timers[hold_id] = timer
         timer.start()
 
-    def undo(self, hold_id: str) -> UndoResult:
+    def undo(self, hold_id: str, *, attempt: str = "") -> UndoResult:
         """Cancel a send that the server has not released.
 
         An undone mark replaces the saved words, so a repeated undo, after a lost answer, still says undone.
@@ -282,7 +289,11 @@ class Holds:
         with self._lock:
             timer = self._timers.get(hold_id)
             if timer is not None:
+                saved = self._existing(hold_id)
                 undone: UndoneFile = {"state": "undone", "undone_at": time.time()}
+                if saved is not BadFile.UNREADABLE and "control_attempts" in saved:
+                    undone["control_attempts"] = saved["control_attempts"]
+                _ = self._mark_control(undone, attempt, HoldControlReceipt.UNDONE)
                 self._write(hold_id, undone)
                 del self._timers[hold_id]
                 timer.cancel()
@@ -294,18 +305,54 @@ class Holds:
                     return UndoResult.MISSING
                 if saved["state"] != "undone":
                     return UndoResult.ALREADY_SENT
+                if self._mark_control(saved, attempt, HoldControlReceipt.UNDONE):
+                    self._write(hold_id, saved)
         try:
             self._record_undo(hold_id)
         except (OSError, ValueError) as error:
             print(f"review-links send hold Undo {hold_id}: {error}", file=sys.stderr)
         return UndoResult.UNDONE
 
-    def control_receipt(self, hold_id: str) -> HoldControlReceipt:
+    def control_receipt(self, hold_id: str, *, attempt: str = "") -> HoldControlReceipt:
         """Read the persisted control for this hold without replaying the send."""
         if not valid_hold_id(hold_id):
             return HoldControlReceipt.NO_CONTROL_RECEIPT
         with self._lock:
+            archived = self._archived_controls(hold_id)
+            if (recorded := archived.get(attempt)) is not None:
+                return HoldControlReceipt(recorded)
             saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE:
+                if not attempt:
+                    return self._control(saved)
+                if recorded := saved.get("control_attempts", {}).get(attempt):
+                    return HoldControlReceipt(recorded)
+            return HoldControlReceipt.NO_CONTROL_RECEIPT
+
+    def _archived_controls(self, hold_id: str) -> dict[str, str]:
+        try:
+            stored = (self._controls / hold_id).read_text(encoding="ascii")
+        except FileNotFoundError:
+            return {}
+        if stored in (HoldControlReceipt.UNDONE.value, HoldControlReceipt.CLOSE_REQUESTED.value):
+            return {"": stored}
+        try:
+            controls = cast(object, json.loads(stored))
+            if isinstance(controls, dict):
+                records = cast(dict[str, object], controls)
+                return {attempt: HoldControlReceipt(receipt).value for attempt, receipt in records.items()}
+        except (ValueError, RecursionError) as error:
+            raise OSError("The retained hold controls cannot be read.") from error
+        raise OSError("The retained hold controls must contain receipt records.")
+
+    @staticmethod
+    def _mark_control(saved: HoldFile, attempt: str, receipt: HoldControlReceipt) -> bool:
+        if not attempt or attempt in saved.get("control_attempts", {}):
+            return False
+        saved["control_attempts"] = {**saved.get("control_attempts", {}), attempt: receipt.value}
+        return True
+
+    def _control(self, saved: HoldFile | BadFile) -> HoldControlReceipt:
         if saved is BadFile.UNREADABLE:
             return HoldControlReceipt.NO_CONTROL_RECEIPT
         if saved["state"] == "undone":
@@ -315,22 +362,49 @@ class Holds:
             return HoldControlReceipt.CLOSE_REQUESTED
         return HoldControlReceipt.NO_CONTROL_RECEIPT
 
-    def send_now(self, hold_id: str, *, expect_post: bool = False) -> bool:
+    def _retain_control(self, hold_id: str, saved: HoldFile) -> None:
+        receipt = self._control(saved)
+        attempts = saved.get("control_attempts", {})
+        if receipt is HoldControlReceipt.NO_CONTROL_RECEIPT and not attempts:
+            return
+        self._write_controls(hold_id, {"": receipt.value, **attempts, **self._archived_controls(hold_id)})
+
+    def _write_controls(self, hold_id: str, controls: dict[str, str]) -> None:
+        self._controls.mkdir(mode=0o700, exist_ok=True)
+        sync_folder(self._controls.parent)
+        write_text_atomic(self._controls / hold_id, json.dumps(controls), new_file_mode=0o600)
+
+    def send_now(self, hold_id: str, *, expect_post: bool = False, attempt: str = "") -> bool:
         """Release a pending send or record that its POST must send at once."""
         with self._lock:
             timer = self._timers.get(hold_id)
             if timer is None:
-                if not expect_post or hold_id in self._releasing or hold_id in self._failed:
+                if hold_id in self._releasing or hold_id in self._failed:
+                    return False
+                if archived := self._archived_controls(hold_id):
+                    if attempt and attempt not in archived and archived.get("") == HoldControlReceipt.UNDONE.value:
+                        self._write_controls(hold_id, {**archived, attempt: HoldControlReceipt.UNDONE.value})
                     return False
                 saved = self._existing(hold_id)
+                if saved is not BadFile.UNREADABLE and saved["state"] == "undone":
+                    if self._mark_control(saved, attempt, HoldControlReceipt.UNDONE):
+                        self._write(hold_id, saved)
+                    return False
+                if not expect_post:
+                    return False
                 if saved is BadFile.UNREADABLE:
-                    self._write(hold_id, {"state": "closing", "closed_at": time.time()})
+                    closing: ClosingFile = {"state": "closing", "closed_at": time.time()}
+                    _ = self._mark_control(closing, attempt, HoldControlReceipt.CLOSE_REQUESTED)
+                    self._write(hold_id, closing)
                     return True
+                if saved["state"] == "closing" and self._mark_control(saved, attempt, HoldControlReceipt.CLOSE_REQUESTED):
+                    self._write(hold_id, saved)
                 return saved["state"] == "closing"
-            if expect_post:
+            if attempt or expect_post:
                 saved = self._existing(hold_id)
                 if saved is BadFile.UNREADABLE or saved["state"] != "pending":
                     raise OSError("The pending send could not be read for release.")
+                _ = self._mark_control(saved, attempt, HoldControlReceipt.CLOSE_REQUESTED)
                 self._write(hold_id, {**saved, "due": time.time(), "close_requested": True})
             timer.cancel()
         threading.Thread(target=self._release, args=(hold_id,), daemon=True).start()
@@ -360,16 +434,20 @@ class Holds:
     def _send(self, hold_id: str) -> None:
         guarded = False
         close_requested = False
+        attempts: dict[str, str] = {}
         outcome: HoldReplayOutcome = HoldReplayRefused("The held send could not start.")
         try:
             try:
                 saved = cast(PendingFile, json.loads(self._file(hold_id).read_text(encoding="utf-8")))
                 close_requested = saved.get("close_requested") is True
+                attempts = saved.get("control_attempts", {})
                 path, headers, body = saved["path"], saved["headers"], base64.b64decode(saved["body"])
                 # The guard prevents a second replay if the server stops during the request.
                 guard = released_file(REPLAY_GUARD_RESPONSE)
                 if close_requested:
                     guard["close_requested"] = True
+                if attempts:
+                    guard["control_attempts"] = attempts
                 self._write(hold_id, guard)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
@@ -385,13 +463,16 @@ class Holds:
                 except (OSError, http.client.HTTPException, ValueError) as error:
                     outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         finally:
-            self._record_replay(hold_id, outcome, guarded=guarded, close_requested=close_requested)
+            self._record_replay(hold_id, outcome, guarded=guarded, close_requested=close_requested, attempts=attempts)
 
-    def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool, close_requested: bool) -> None:
+    def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool, close_requested: bool,
+                       attempts: dict[str, str]) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
         if close_requested:
             released["close_requested"] = True
+        if attempts:
+            released["control_attempts"] = attempts
         try:
             if guarded:
                 self._write(hold_id, released)
@@ -475,7 +556,6 @@ class Holds:
             return
         with self._lock:
             busy = self._timers.keys() | self._releasing
-        # A released or undone file does not change again, so the reads need no lock.
         for path in self._folder.iterdir():
             hold_id = path.stem
             if hold_id in busy:
@@ -484,22 +564,30 @@ class Holds:
                 if path.is_file() and path.stat().st_mtime < oldest:
                     path.unlink(missing_ok=True)
                 continue
-            saved = self._saved(path)
-            if saved is BadFile.UNREADABLE:
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "released" and saved["released_at"] < oldest:
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "undone" and saved["undone_at"] < oldest:
-                try:
-                    self._record_undo(hold_id)
+            try:
+                self._expire_hold(path, oldest)
+            except (OSError, ValueError) as error:
+                print(f"review-links send hold cleanup {hold_id}: {error}", file=sys.stderr)
+
+    def _expire_hold(self, path: Path, oldest: float) -> None:
+        hold_id = path.stem
+        saved = self._saved(path)
+        if saved is not BadFile.UNREADABLE and saved["state"] == "undone" and saved["undone_at"] < oldest:
+            self._record_undo(hold_id)
+        with self._lock:
+            if hold_id in self._timers or hold_id in self._releasing or self._saved(path) != saved:
+                return
+            match saved:
+                case BadFile.UNREADABLE:
                     path.unlink(missing_ok=True)
-                except (OSError, ValueError) as error:
-                    print(f"review-links send hold Undo {hold_id}: {error}", file=sys.stderr)
-            elif saved["state"] == "closing" and saved["closed_at"] < oldest:
-                with self._lock:
-                    current = self._existing(path.stem)
-                    if current == saved:
-                        path.unlink(missing_ok=True)
+                    return
+                case {"state": "released", "released_at": stamp} | {"state": "undone", "undone_at": stamp} | {
+                    "state": "closing", "closed_at": stamp
+                } if stamp < oldest:
+                    self._retain_control(hold_id, saved)
+                    path.unlink(missing_ok=True)
+                case _:
+                    pass
 
     def _expire_refusals(self, oldest: float) -> None:
         for path in self._refusals.glob("*.json"):
@@ -513,6 +601,7 @@ class Holds:
                 if saved is BadFile.UNREADABLE or saved["state"] != "released" or saved["released_at"] >= oldest:
                     continue
                 try:
+                    self._retain_control(hold_id, saved)
                     self._file(hold_id).unlink(missing_ok=True)
                     if self._folder.is_dir():
                         sync_folder(self._folder)

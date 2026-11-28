@@ -72,8 +72,11 @@ SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
 GZIP_FILE_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".json", ".svg", ".txt"})
-type NativeSaveResult = Literal["saved", "refused", "refused-no-retry", "unknown", "undone"]
-type FinishNativeSave = Callable[[NativeSaveResult, str], None]
+type FinishNativeSave = Callable[[save_attempts.SaveOutcome], None]
+
+
+class NativeSaveReply(Enum):
+    SENT = "sent"
 
 
 class ListedKillRows(NamedTuple):
@@ -1739,30 +1742,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
 
     @contextmanager
-    def native_page_save(self, target: page_frame.PageSaveTarget, payload: tuple[str, ...], *,
-                         receipt_key: str = "", revision: str = ""
-                         ) -> Generator[FinishNativeSave | None]:
+    def native_page_save(self, target: page_frame.PageSaveTarget, payload: tuple[str, ...], *, revision: str = ""
+                         ) -> Generator[FinishNativeSave | Literal[NativeSaveReply.SENT]]:
         """Admit the marked native POST or return its recorded result."""
         server = cast(ReviewLinksServer, self.server)
         ids = self.headers.get_all(page_frame.SAVE_ATTEMPT_HEADER, [])
         if not ids:
-            yield lambda _outcome, _reason: None
+            yield lambda _outcome: None
             return
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Save from the console page."})
-            yield None
+            yield NativeSaveReply.SENT
             return
         if len(ids) != 1 or re.fullmatch(r"[0-9a-f]{32}", ids[0]) is None:
             self.json_response(400, {"reason": "The save attempt ID is invalid."})
-            yield None
+            yield NativeSaveReply.SENT
             return
         supplied = self.headers.get_all(page_frame.SAVE_TOKEN_HEADER, [])
         tokens = server.page_save_tokens
         if len(supplied) != 1 or not tokens.allows(target, supplied[0]):
             self.json_response(403, {"reason": "The page save token does not match this action."})
-            yield None
+            yield NativeSaveReply.SENT
             return
-        key = receipt_key or (f"{revision}:{ids[0]}" if revision else ids[0])
+        key = f"{revision}:{ids[0]}" if revision else ids[0]
         attempt = page_frame.page_save_attempt(target, ids[0], key, payload)
         store: save_attempts.SaveAttempts = server.review_attempts
         with ExitStack() as context:
@@ -1770,11 +1772,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 admission = context.enter_context(store.processing(attempt))
             except save_attempts.AttemptMismatch as error:
                 self.json_response(409, {"reason": str(error)})
-                yield None
+                yield NativeSaveReply.SENT
                 return
             except OSError as error:
                 self.browser_failure(503, "The server could not record the save attempt.", error)
-                yield None
+                yield NativeSaveReply.SENT
                 return
             if admission is not save_attempts.SaveAdmission.ACCEPTED:
                 reply: dict[str, object]
@@ -1789,20 +1791,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     case save_attempts.SaveState():
                         reply = {"outcome": admission.value}
                 self.json_response(202 if admission is save_attempts.SaveState.PENDING else 200, reply)
-                yield None
+                yield NativeSaveReply.SENT
                 return
 
-            def finish(outcome: NativeSaveResult, reason: str) -> None:
-                result: save_attempts.SaveOutcome
-                if outcome == "saved":
-                    result = save_attempts.Saved(words_saved=False)
-                elif outcome in ("refused", "refused-no-retry"):
-                    result = save_attempts.Refused(reason, "save" if outcome == "refused" else "none")
-                else:
-                    result = save_attempts.SaveState(outcome)
-                store.finish(attempt, result)
-
-            yield finish
+            yield partial(store.finish, attempt)
 
     def version_notice_request(self, query: str) -> None:
         """Read the current version notice or clear lines from it."""
@@ -1836,14 +1828,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 attempt_id = self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")
                 key = f"{revision}:{attempt_id}" if attempt_id else ""
                 with self.native_page_save(version_notice.clear_target(selected), (revision, selected), revision=revision) as finish:
-                    if finish is None:
+                    if finish is NativeSaveReply.SENT:
                         return
                     try:
                         notice = version_notice.clear(server.root, revision, scope, request_key=key)
                     except version_notice.VersionChanged as error:
-                        finish("refused-no-retry", str(error))
+                        finish(save_attempts.Refused(str(error), "none"))
                         raise
-                    finish("saved", "")
+                    finish(save_attempts.Saved(words_saved=False))
             else:
                 notice = version_notice.read(server.root)
         except version_notice.VersionChanged as error:
@@ -2607,6 +2599,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {"outcome": outcome})
 
     def page_save_report(self, fields: dict[str, str]) -> None:
+        started = time.monotonic()
         required = {'page', 'action', 'item', 'token', 'failure_attempt', 'words_kind'}
         if fields.keys() == required and fields['words_kind'] == 'no_words':
             words: save_attempts.SaveWords = save_attempts.NoWords()
@@ -2637,7 +2630,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {'reason': 'The save outcome is unavailable.'})
             return
         if isinstance(outcome, save_attempts.Saved):
-            self.json_response(200, {'outcome': 'saved', 'words_saved': outcome.words_saved})
+            reply: dict[str, object] = {'outcome': 'saved', 'words_saved': outcome.words_saved}
+            if (page, action, item) == (settings_page.SAVE_TARGET.page, settings_page.SAVE_TARGET.action,
+                                        settings_page.SAVE_TARGET.item):
+                server = cast(ReviewLinksServer, self.server)
+                try:
+                    reading_at = time.monotonic()
+                    current = settings_page.recover_undo_time(server.store_folder, conf.read("review_links"), attempt)
+                except (OSError, ValueError) as error:
+                    print(f"review-links settings Undo recovery: {error}", file=sys.stderr)
+                else:
+                    if isinstance(current, dict):
+                        reply["settings"] = {**current, **self.settings_undo_token(current["hold"]),
+                                             "processing_seconds": reading_at - started}
+            self.json_response(200, reply)
             return
         if isinstance(outcome, save_attempts.DeliveryFailed):
             result: dict[str, object] = {'outcome': 'delivery_failed', 'words_saved': outcome.words_saved,
@@ -3105,18 +3111,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server = cast(ReviewLinksServer, self.server)
             seconds = fields["seconds"][0]
             with self.native_page_save(settings_page.SAVE_TARGET, (seconds,)) as finish:
-                if finish is None:
+                if finish is NativeSaveReply.SENT:
                     return
                 try:
                     saved = settings_page.save(server.store_folder, conf.read("review_links"), seconds,
                                                request_key=self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, ""))
                 except settings_page.SaveSyncUnconfirmed:
-                    finish("unknown", "")
+                    finish(save_attempts.SaveState.UNKNOWN)
                     raise
                 except ValueError as error:
-                    finish("refused-no-retry", str(error))
+                    finish(save_attempts.Refused(str(error), "none"))
                     raise
-                finish("saved", "")
+                finish(save_attempts.Saved(words_saved=False))
         except settings_page.SaveSyncUnconfirmed as error:
             print(f"review-links settings sync: {error.__cause__}", file=sys.stderr)
             self.json_response(503, {**error.visible, **self.settings_undo_token(error.visible["hold"]), "reason": str(error),
@@ -3159,26 +3165,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         elif "key" in fields:
             action, item, value = "save-color", fields["key"][0], fields["value"][0]
             payload = (value,)
-            save = partial(accounts_page.save_color, item, value)
+            save = partial(accounts_page.save_color, item, value, request_key=key)
         elif "clear" in fields:
             action, item, value = "clear-next-move", fields["group"][0], "first"
             payload = (value,)
-            save = partial(accounts_page.clear_next_move, item)
+            save = partial(accounts_page.clear_next_move, item, request_key=key)
         else:
             action, item, value = "set-next-move", fields["group"][0], fields["to"][0]
             payload = (value,)
-            save = partial(accounts_page.save_next_move, item, value)
+            save = partial(accounts_page.save_next_move, item, value, request_key=key)
         target = page_frame.PageSaveTarget(accounts_page.SAVE_PAGE, action, item)
         with self.native_page_save(target, payload) as finish:
-            if finish is None:
+            if finish is NativeSaveReply.SENT:
                 return
             try:
-                result = (accounts_page.record_account_save(server.store_folder, target, key, value, save)
-                          if key and action != "clear-quota" else save())
-                if isinstance(result, accounts_page.Refused):
-                    finish("refused-no-retry", result.reason)
+                result = save()
+                if isinstance(result, (accounts_page.Refused, accounts_page.ColorSaveNotStarted)):
+                    finish(save_attempts.Refused(result.reason, "none"))
                 elif isinstance(result, accounts_page.Saved):
-                    finish("saved", "")
+                    finish(save_attempts.Saved(words_saved=False))
             except OSError as error:
                 self.browser_failure(503, "The Accounts save could not be confirmed.", error)
                 return
@@ -3564,15 +3569,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.json_response(403, {"reason": "Open the page in this console."})
                     return
                 with self.native_page_save(console.seen_target(identity), (identity,)) as finish:
-                    if finish is None:
+                    if finish is NativeSaveReply.SENT:
                         return
                     try:
                         fresh = console.news(server.root, tuple(pages), identity, request_key=key)
                     except console.PageSeenRefused as error:
-                        finish("refused", str(error))
+                        finish(save_attempts.Refused(str(error), "save"))
                         self.json_response(503, {"reason": str(error)})
                         return
-                    finish("saved", "")
+                    finish(save_attempts.Saved(words_saved=False))
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
@@ -3655,21 +3660,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             settings_target = page_frame.PageSaveTarget("settings", "undo", hold_id)
             if tokens.allows(settings_target, self.headers.get(page_frame.SAVE_TOKEN_HEADER, "")):
                 target = settings_target
-        with self.native_page_save(target, (action, hold_id), receipt_key=hold_id) as finish:
-            if finish is not None:
+        with self.native_page_save(target, (action, hold_id)) as finish:
+            if finish is not NativeSaveReply.SENT:
                 self.undo_native_post(server, hold_id, action, finish)
 
     def undo_native_post(self, server: ReviewLinksServer, hold_id: str, action: str,
                          finish: FinishNativeSave) -> None:
+        attempt = self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")
         if action == "send":
             try:
-                sent = server.send_holds.send_now(hold_id, expect_post=self.headers.get(send_hold.REQUEST_HEADER) == hold_id)
+                sent = server.send_holds.send_now(hold_id, expect_post=self.headers.get(send_hold.REQUEST_HEADER) == hold_id,
+                                                 attempt=attempt)
                 if sent:
-                    finish("saved", "")
+                    finish(save_attempts.Saved(words_saved=False))
                 elif server.send_holds.control_receipt(hold_id) is send_hold.HoldControlReceipt.UNDONE:
-                    finish("undone", "")
+                    finish(save_attempts.SaveState.UNDONE)
                 else:
-                    finish("refused-no-retry", "The send is no longer held.")
+                    finish(save_attempts.Refused("The send is no longer held.", "none"))
             except OSError as error:
                 print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
                 self.json_response(503, {"reason": "The send could not release early."})
@@ -3677,13 +3684,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200 if sent else 409, {})
             return
         try:
-            outcome = server.send_holds.undo(hold_id)
+            outcome = server.send_holds.undo(hold_id, attempt=attempt)
             if outcome is send_hold.UndoResult.MISSING and server.mode is not ServerMode.LIST_FIXTURE:
-                outcome = settings_page.undo(server.store_folder, hold_id,
-                                             record_sync=bool(self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")))
+                outcome = settings_page.undo(server.store_folder, hold_id, request_key=attempt)
         except settings_page.SettingsSyncUnconfirmed as error:
             print(f"review-links settings sync: {error}", file=sys.stderr)
-            finish("unknown", "")
+            finish(save_attempts.SaveState.UNKNOWN)
             self.json_response(503, {"outcome": "undone",
                                      "reason": "The previous time is active. The server could not confirm the save. "
                                      + "Select this time again to retry."})
@@ -3694,11 +3700,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         status = {send_hold.UndoResult.UNDONE: 200, send_hold.UndoResult.ALREADY_SENT: 409}.get(outcome, 404)
         if outcome is send_hold.UndoResult.UNDONE:
-            finish("undone", "")
+            finish(save_attempts.SaveState.UNDONE)
         elif outcome is send_hold.UndoResult.ALREADY_SENT:
-            finish("refused-no-retry", "The send has already left.")
+            finish(save_attempts.Refused("The send has already left.", "none"))
         else:
-            finish("unknown", "")
+            finish(save_attempts.SaveState.UNKNOWN)
         self.json_response(status, {"outcome": outcome.value})
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
@@ -3744,10 +3750,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
-                    tokens = server.page_save_tokens
-                    controls = {action + "_token": tokens.issue(page_frame.PageSaveTarget("send-hold", action, held["hold"]))
-                                for action in ("undo", "release")}
-                    self.json_response(202, {**held, **controls}, hold=send_hold.HoldHeader.HELD)
+                    self.held_send_reply(held)
         except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
             if isinstance(error, send_hold.HoldsStopped):
                 reason = "The console is restarting. Send again."
@@ -3800,7 +3803,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     held = server.send_holds.hold(path, replay_headers, body, seconds, request_id=hold_id)
                 else:
                     held = send_hold.HeldFields(hold=hold_id, seconds=0)
-                self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+                self.held_send_reply(held)
         except save_attempts.AttemptMismatch as error:
             self.json_response(409, {'reason': str(error)}, hold=send_hold.HoldHeader.REFUSED)
         except ValueError as error:
@@ -3811,6 +3814,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f'review-links page hold: {error}', file=sys.stderr)
             self.json_response(503, {'reason': 'The server could not record the hold.'}, hold=send_hold.HoldHeader.REFUSED)
         return True
+
+    def held_send_reply(self, held: send_hold.HeldFields) -> None:
+        tokens = cast(ReviewLinksServer, self.server).page_save_tokens
+        controls = {action + "_token": tokens.issue(page_frame.PageSaveTarget("send-hold", action, held["hold"]))
+                    for action in ("undo", "release")}
+        self.json_response(202, {**held, **controls}, hold=send_hold.HoldHeader.HELD)
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""

@@ -1,16 +1,20 @@
 """The ordered, one-shot Claude group and Codex workers moves kept on the role-map host."""
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import fcntl
 import json
 import math
-import os
 import re
+import shlex
 import subprocess
 import sys
-import tempfile
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib import import_module
@@ -19,12 +23,40 @@ from typing import Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.accounts import role_map
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.conf import UseConfiguredValue
 
 
 class NextMoveError(ValueError):
     """The next-move log or requested change is invalid or unavailable."""
+
+
+PAGE_RECEIPTS_GROUP = "accounts-page-receipts"
+
+
+@dataclass(frozen=True)
+class PageMoveReceipt:
+    action: Literal["set-next-move", "clear-next-move"]
+    group: NextMoveGroup
+    attempt: str
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"[0-9a-f]{32}", self.attempt) is None:
+            raise NextMoveError("The Accounts attempt ID is invalid.")
+
+    def fields(self) -> dict[str, object]:
+        return {"group": PAGE_RECEIPTS_GROUP, "action": self.action, "target": self.group, "attempt": self.attempt}
+
+    def absence_guard(self) -> dict[str, object]:
+        return {**self.fields(), "state": "absent"}
+
+
+@dataclass(frozen=True)
+class MoveWithoutPageReceipt:
+    """A queue edit outside a marked Accounts page action."""
+
+
+_page_receipt = ContextVar[PageMoveReceipt | MoveWithoutPageReceipt]("page_move_receipt", default=MoveWithoutPageReceipt())
 
 
 class NextMoveCommit(Protocol):
@@ -349,8 +381,9 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
 
 def decode_next_moves(text: str) -> tuple[NextMove, ...]:
     decoded = _decode_next_moves(text)
-    if decoded.unknown_groups:
-        names = ", ".join(repr(group) for group in sorted(decoded.unknown_groups))
+    unknown = decoded.unknown_groups.keys() - {PAGE_RECEIPTS_GROUP} if decoded.unknown_groups else ()
+    if unknown:
+        names = ", ".join(repr(group) for group in sorted(unknown))
         print(f"next: anomaly: skipped entries for unknown groups {names}", file=sys.stderr)
     return decoded.entries
 
@@ -367,12 +400,43 @@ def read_next_move_log_text() -> str:
 
 
 def read_next_moves() -> tuple[NextMove, ...]:
+    return decode_next_moves(_queue_text())
+
+
+def _queue_text() -> str:
     if role_map.is_role_map_host():
-        return decode_next_moves(read_next_move_log_text())
+        return read_next_move_log_text()
     try:
-        return decode_next_moves(role_map.ssh_role_map(("next-read",)))
+        return role_map.ssh_role_map(("next-read",))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NextMoveError(f"next: cannot read log: {error}") from error
+
+
+def confirms_page_move(receipt: PageMoveReceipt) -> bool:
+    """Check the receipt written with this queue edit."""
+    return receipt.fields() in _decode_next_moves(_queue_text()).unknown_groups.get(PAGE_RECEIPTS_GROUP, ())
+
+
+def resolve_page_move(receipt: PageMoveReceipt) -> bool:
+    """Confirm the edit or prevent its execution on the role-map host."""
+    if not role_map.is_role_map_host():
+        reply = _remote_page_move("resolve", receipt.group, receipt.attempt, receipt.action).strip()
+        if reply not in ("saved", "missing"):
+            raise NextMoveError("The role-map host gave no Accounts receipt result.")
+        return reply == "saved"
+    with next_moves_lock():
+        decoded = _decode_next_moves(read_next_move_log_text())
+        records = decoded.unknown_groups.setdefault(PAGE_RECEIPTS_GROUP, [])
+        if receipt.fields() in records:
+            atomic_file.sync_folder(next_moves_file().parent)
+            return True
+        guard = receipt.absence_guard()
+        if guard not in records:
+            records.append(guard)
+            _write_queue_log(encode_next_moves(decoded.entries), decoded.unknown_groups)
+        else:
+            atomic_file.sync_folder(next_moves_file().parent)
+        return False
 
 
 def _check_log_host() -> None:
@@ -394,24 +458,39 @@ def next_moves_lock() -> Generator[None]:
 def write_next_moves(entries: tuple[NextMove, ...]) -> None:
     """Replace the local log; the caller holds next_moves_lock."""
     _check_log_host()
-    path = next_moves_file()
-    encoded = encode_next_moves(entries)
+    unknown = _decode_next_moves(read_next_move_log_text()).unknown_groups
+    receipt = _page_receipt.get()
+    if isinstance(receipt, PageMoveReceipt):
+        receipts = unknown.setdefault(PAGE_RECEIPTS_GROUP, [])
+        if (fields := receipt.fields()) not in receipts:
+            receipts.append(fields)
     try:
-        previous = path.read_text()
-    except FileNotFoundError:
-        pass
-    else:
-        unknown = _decode_next_moves(previous).unknown_groups
-        if unknown:
-            known_fields = cast(list[dict[str, object]], json.loads(encoded))
-            encoded = json.dumps([*known_fields, *(item for group in unknown.values() for item in group)])
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".next-")
-    try:
-        with os.fdopen(descriptor, "w") as output:
-            _ = output.write(encoded + "\n")
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+        _write_queue_log(encode_next_moves(entries), unknown)
+    except atomic_file.AtomicDurabilityUnconfirmed as error:
+        if not isinstance(receipt, MoveWithoutPageReceipt):
+            raise
+        try:
+            print(f"next: warning: the queue changed and its directory sync failed: {error}", file=sys.stderr, flush=True)
+        except Exception:
+            # The edit already changed the queue. Keep the result even if the warning fails.
+            pass
+
+
+def _with_unknown_groups(encoded: str, unknown: dict[str, list[dict[str, object]]]) -> str:
+    known = cast(list[dict[str, object]], json.loads(encoded))
+    return json.dumps([*known, *(item for records in unknown.values() for item in records)])
+
+
+def _write_queue_log(encoded: str, unknown: dict[str, list[dict[str, object]]]) -> None:
+    content = _with_unknown_groups(encoded, unknown) if unknown else encoded
+    atomic_file.write_text_atomic(next_moves_file(), content + "\n", new_file_mode=0o600)
+
+
+def _check_page_move(receipt: PageMoveReceipt | MoveWithoutPageReceipt) -> None:
+    if isinstance(receipt, PageMoveReceipt):
+        records = _decode_next_moves(read_next_move_log_text()).unknown_groups.get(PAGE_RECEIPTS_GROUP, ())
+        if receipt.absence_guard() in records:
+            raise NextMoveError("The Accounts report closed this attempt before the queue edit.")
 
 
 def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP) -> None:
@@ -470,9 +549,34 @@ def console_next_move_percent() -> float:
     return conf.read("accounts").number("next_move_percent")
 
 
-def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str) -> NextMove:
+def _commit_page_move(edit: NextMoveCommit, entries: tuple[NextMove, ...],
+                      receipt: PageMoveReceipt | MoveWithoutPageReceipt) -> None:
+    token = _page_receipt.set(receipt)
+    try:
+        edit.commit(entries)
+    finally:
+        _page_receipt.reset(token)
+
+
+def _remote_page_move(*arguments: str) -> str:
+    command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/accounts/next_moves.py" '
+    command += shlex.join(arguments)
+    limit = main_publish.CommandTimeLimit(conf.read("accounts").whole("role_map_timeout_seconds"))
+    done = main_publish.ssh(command, ssh_program="ssh", host=role_map.ROLE_MAP_HOST, time_limit=limit)
+    if isinstance(done, str):
+        raise NextMoveError(done)
+    if done.returncode == 3:
+        raise GroupPositionOutOfRange(cast(NextMoveGroup, arguments[1]), FIRST_GROUP_POSITION, 0)
+    if done.returncode:
+        raise NextMoveError(done.stderr.strip() or "The role-map host could not save the next move.")
+    return done.stdout
+
+
+def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str, *, request_key: str = "") -> NextMove:
     """Make `to` the group's first next move; the new entry replaces the group's current first entry."""
     if not role_map.is_role_map_host():
+        if request_key:
+            return decode_next_moves(_remote_page_move("set", group, request_key, str(at_percent), to))[0]
         if any(entry.group == group for entry in read_next_moves()):
             remove_next_move(group, FIRST_GROUP_POSITION)
         return add_next_move(group, at_percent, to, insertion=InsertAt(FIRST_GROUP_POSITION))
@@ -480,20 +584,27 @@ def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str)
     watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
     try:
         with watcher.editing_next_moves() as edit:
+            receipt = PageMoveReceipt("set-next-move", group, request_key) if request_key else MoveWithoutPageReceipt()
+            _check_page_move(receipt)
             entries = list(read_next_moves())
             first = next((index for index, saved in enumerate(entries) if saved.group == group), None)
             if first is None:
                 entries.append(entry)
             else:
                 entries[first] = entry
-            edit.commit(tuple(entries))
+            _commit_page_move(edit, tuple(entries), receipt)
     except OSError as error:
         raise NextMoveError(f"next: cannot set entry: {error}") from error
     return entry
 
 
-def remove_next_move(group: NextMoveGroup, position: GroupPosition) -> None:
+def remove_next_move(group: NextMoveGroup, position: GroupPosition, *, request_key: str = "") -> None:
+    if request_key and position != FIRST_GROUP_POSITION:
+        raise NextMoveError("The Accounts page can clear only the first move.")
     if not role_map.is_role_map_host():
+        if request_key:
+            _ = _remote_page_move("clear", group, request_key)
+            return
         try:
             _ = role_map.ssh_role_map(("next", "remove", group, str(position.value)))
         except role_map.RemoteCommandRefused as error:
@@ -504,11 +615,13 @@ def remove_next_move(group: NextMoveGroup, position: GroupPosition) -> None:
     try:
         watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
         with watcher.editing_next_moves() as edit:
+            receipt = PageMoveReceipt("clear-next-move", group, request_key) if request_key else MoveWithoutPageReceipt()
+            _check_page_move(receipt)
             entries = read_next_moves()
             group_entries = [entry for entry in entries if entry.group == group]
             _check_group_position(group, position, len(group_entries))
             removed = group_entries[position.value - 1]
-            edit.commit(tuple(entry for entry in entries if entry.id != removed.id))
+            _commit_page_move(edit, tuple(entry for entry in entries if entry.id != removed.id), receipt)
     except OSError as error:
         raise NextMoveError(f"next: cannot remove entry: {error}") from error
 
@@ -659,3 +772,36 @@ def update_next_move_hold(group: NextMoveGroup, position: GroupPosition, mode: H
             return _with_watch_state_notice(reply, holds)
     except OSError as error:
         raise NextMoveError(f"next: cannot update hold: {error}") from error
+
+
+def page_move_command(arguments: list[str]) -> int:
+    """Run one marked edit on the role-map host."""
+    try:
+        _check_log_host()
+        match arguments:
+            case ["resolve", ("units" | "showrunners" | "producers") as group, attempt,
+                  ("set-next-move" | "clear-next-move") as action]:
+                print("saved" if resolve_page_move(PageMoveReceipt(action, group, attempt)) else "missing")
+            case ["set", ("units" | "showrunners" | "producers") as group, attempt, percent, target]:
+                from scripts.accounts import accounts
+
+                _ = accounts.claude_account_dir(target)
+                move = set_first_next_move(group, float(percent), target, request_key=attempt)
+                print(encode_next_moves((move,)))
+            case ["clear", ("units" | "showrunners" | "producers") as group, attempt]:
+                remove_next_move(group, FIRST_GROUP_POSITION, request_key=attempt)
+            case _:
+                raise NextMoveError("Use a marked Accounts queue edit.")
+    except GroupPositionOutOfRange as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    except (OSError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    from scripts.accounts import next_moves as next_moves_module
+
+    raise SystemExit(next_moves_module.page_move_command(sys.argv[1:]))

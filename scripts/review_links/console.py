@@ -181,17 +181,23 @@ def _read_seen(folder: Path) -> dict[str, object]:
     return cast(dict[str, object], stored)
 
 
-def _seen_requests(stored: dict[str, object]) -> dict[str, str]:
+def _seen_requests(stored: dict[str, object]) -> dict[str, set[str]]:
     receipts = stored.get(SEEN_REQUESTS, {})
     if not isinstance(receipts, dict):
         raise ValueError(f"{SEEN_NAME}: expected page request keys")
-    return {page: key for page, key in cast(dict[str, object], receipts).items() if isinstance(key, str)}
+    requests: dict[str, set[str]] = {}
+    for page, value in cast(dict[str, object], receipts).items():
+        if isinstance(value, str):
+            requests[page] = {value}
+        elif isinstance(value, list):
+            requests[page] = {key for key in cast(list[object], value) if isinstance(key, str)}
+    return requests
 
 
 def confirms_seen(root: Path, page: str, request_key: str) -> bool:
     """Check the request that recorded this page as seen."""
     stored = _read_seen(change_page.console_folder(root))
-    return bool(request_key) and isinstance(stored.get(page), list) and _seen_requests(stored).get(page) == request_key
+    return bool(request_key) and request_key in _seen_requests(stored).get(page, set())
 
 
 class PageSeenRefused(ValueError):
@@ -206,7 +212,6 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str, *, request_key
         seen = {page: frozenset(str(key) for key in cast(list[object], keys))
                 for page, keys in stored.items() if isinstance(keys, list)}
         receipts = _seen_requests(stored)
-        original_receipts = dict(receipts)
         fresh: list[str] = []
         updated = dict(seen)
         identities = {page.identity for page in pages}
@@ -226,16 +231,16 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str, *, request_key
             if page.identity == opened or page.identity not in updated:
                 updated[page.identity] = items
                 if page.identity == opened and request_key:
-                    receipts[opened] = request_key
+                    receipts[opened] = receipts.get(opened, set()) | {request_key}
                     opened_recorded = True
             elif items - updated[page.identity]:
                 fresh.append(page.identity)
         if request_key and not opened_recorded:
             raise PageSeenRefused(f"The console could not record {opened} as seen.")
-        if updated != seen or receipts != original_receipts:
+        if updated != seen or opened_recorded:
             fields: dict[str, object] = {page: sorted(keys) for page, keys in updated.items()}
             if receipts:
-                fields[SEEN_REQUESTS] = receipts
+                fields[SEEN_REQUESTS] = {page: sorted(keys) for page, keys in receipts.items()}
             atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(fields, indent=1) + "\n")
     return tuple(fresh)
 

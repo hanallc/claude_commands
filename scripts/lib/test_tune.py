@@ -14,7 +14,7 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, models_registry, tune, waiting_rows
+from scripts.lib import atomic_file, conf, live_settings, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
 from scripts.production import staff
@@ -173,6 +173,49 @@ class TuneTests(PublicationTestCase):
                 self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"),
                                  f"tune(statusline): account.claude1 {previous_value} -> {value}")
                 previous_value = value
+
+    def test_accounts_color_receipt_survives_a_stop_after_journal_acceptance(self) -> None:
+        repo = self.repository
+        key = "account.claude1"
+        color_file = repo.config.with_name("statusline.conf")
+        _ = color_file.write_text(f"{key}=brown # account color\n")
+        _ = repo.git(repo.checkout, "add", "config/statusline.conf")
+        _ = repo.git(repo.checkout, "commit", "-qm", "Accounts color fixture")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        accepted, later, unchanged, missing = (letter * 32 for letter in "abcd")
+        args = tune.RequestedValueChange(file="statusline", key=key, value="#123456",
+                                        why="Save an account color.", user_words="Save the color.",
+                                        accounts_attempt=accepted)
+        with (mock.patch.dict(os.environ, repo.env, clear=True), mock.patch("platform.system", return_value="Linux"),
+              mock.patch.object(live_settings, "write_live", side_effect=OSError("The process stopped after acceptance."))):
+            with self.assertRaisesRegex(OSError, "stopped after acceptance"):
+                _ = tune.change(args)
+            self.assertEqual(conf.read("statusline").values()[key], "brown")
+            self.assertTrue(tune.confirms_accounts_color(key, accepted))
+            self.assertFalse(tune.confirms_accounts_color(key, missing))
+            self.assertFalse(tune.confirms_accounts_color("account.claude2", accepted))
+        for value, attempt in (("#abcdef", later), ("#abcdef", unchanged)):
+            result = self.run_tune("statusline", key, value, "--why", "Save an account color.",
+                                   "--user-words", "Save the color.", "--accounts-attempt", attempt)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(color_file.read_text(), f"{key}=#abcdef # account color\n")
+        with mock.patch.dict(os.environ, repo.env, clear=True), mock.patch("platform.system", return_value="Linux"):
+            for attempt in (accepted, later, unchanged):
+                self.assertTrue(tune.confirms_accounts_color(key, attempt))
+            self.assertFalse(tune.confirms_accounts_color(key, missing, guard_absence=True))
+            for attempt in (accepted, later, unchanged):
+                with self.subTest(attempt=attempt):
+                    directory = waiting_rows.journal_path().parent
+                    with mock.patch.object(atomic_file, "sync_folder", side_effect=OSError("Journal sync failed.")) as sync:
+                        with self.assertRaisesRegex(OSError, "Journal sync failed"):
+                            _ = tune.confirms_accounts_color(key, attempt, guard_absence=True)
+                        sync.assert_called_once_with(directory)
+                    self.assertTrue(tune.confirms_accounts_color(key, attempt, guard_absence=True))
+            with self.assertRaisesRegex(main_publish.Refusal, "closed this attempt"):
+                _ = tune.change(tune.RequestedValueChange(file="statusline", key=key, value="#234567",
+                    why="Save an account color.", user_words="Save the color.", accounts_attempt=missing))
+            self.assertFalse(tune.confirms_accounts_color(key, missing))
+            self.assertEqual(color_file.read_text(), f"{key}=#abcdef # account color\n")
 
     def test_only_a_missing_model_color_can_be_added_and_published(self) -> None:
         repo = self.repository

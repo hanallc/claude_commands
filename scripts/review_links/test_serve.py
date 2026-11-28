@@ -433,7 +433,11 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
         # The startup tests exercise code scans and recovery separately.
-        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+        native_only = self._testMethodName in ("test_browser_settings_retries_sync_and_reports_uncertainty",
+                                               "test_browser_settings_shows_saved_after_undo_expires",
+                                               "test_version_notice_clears_one_all_and_concurrent_requests")
+        with (patch.object(review_page.ReviewSnapshotCache, "start") if native_only else nullcontext(),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(change_page, "recover_pending"),
               patch.object(list_page, "recover_pending")):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
@@ -1613,58 +1617,110 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        sync_folder = atomic_file.sync_folder
-        failures = 2
+        write = atomic_file.write_text_atomic
+        settings_syncs = 0
+        fail_report_sync = True
 
-        def sync(folder: Path) -> None:
-            nonlocal failures
-            if failures:
-                failures -= 1
-                raise OSError("Directory sync failed.")
-            sync_folder(folder)
+        def settings_write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            nonlocal settings_syncs
+            if path == self.root / settings_page.SETTINGS_FILE:
+                settings_syncs += 1
+                if settings_syncs in (1, 2, 4):
+                    with atomic_file.prepared_replacement(path, text, mode=0o600) as temporary:
+                        os.replace(temporary, path)
+                    raise atomic_file.AtomicDurabilityUnconfirmed("Directory sync failed.")
+            write(path, text, new_file_mode=new_file_mode)
+
+        def report_sync(folder: Path) -> None:
+            self.assertEqual(folder, self.root)
+            if fail_report_sync:
+                raise settings_page.SettingsSyncUnconfirmed("Report directory sync failed.")
+            atomic_file.sync_folder(folder)
 
         browser = Chrome(self.root.parent)
         self.addCleanup(browser.close)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
+              patch.object(serve.ReviewLinksHandler, "save_failure_bug", return_value=None),
+              patch.object(atomic_file, "write_text_atomic", side_effect=settings_write),
+              patch.object(settings_page, "_sync_folder", side_effect=report_sync)):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const pick=form.querySelector('button[value="20"]'), attempts=[];
  const nativeFetch=window.fetch;
- window.fetch=(...args)=>{
-  const response=nativeFetch(...args);
-  if(args[0]===form.action) attempts.push(response.then(reply=>reply.clone().json()));
+ let recordReport;
+ const failedReport=new Promise(resolve=>{recordReport=resolve;});
+ window.fetch=async(url,init)=>{
+  const response=await nativeFetch(url,init);
+  if(url===form.action){
+   attempts.push({id:init.headers.get('X-Review-Save-Attempt'),status:response.status,
+    reply:await response.clone().json()});
+  }
+  if(url==='/console/review-save-failure' && attempts[3]?.id===init.body.get('failure_attempt'))
+   recordReport(await response.clone().json());
   return response;
  };
- const choose=()=>new Promise(resolve=>{
+ const choose=button=>new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
    if(!form.dataset.saving){observer.disconnect();resolve();}
   });
   observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
-  pick.click();
+  button.click();
  });
  for(let attempt=0;attempt<2;attempt++){
-  await choose();
+  await choose(pick);
   const toast=document.querySelector('[data-send-undo]');
   if(pick.getAttribute('aria-pressed')!=='true' || !error.hidden ||
      !toast?.textContent.includes('The server could not confirm the save.') ||
      toast.querySelector('button')?.textContent!=='Undo')
    throw new Error('Settings shows the active choice and the sync error.');
  }
- await choose();
- const replies=await Promise.all(attempts);
- if(!replies[0].hold || !replies.every(reply=>reply.hold===replies[0].hold))
+ await choose(pick);
+ const hold=attempts[0].reply.hold;
+ if(!hold || !attempts.every(({reply})=>reply.hold===hold) ||
+    attempts.map(({status})=>status).join(',')!=='503,503,200')
   throw new Error('The retries return the original Undo receipt.');
  const toast=document.querySelector('[data-send-undo]');
  if(!error.hidden || toast?.querySelector('span').textContent!=='Saved.' ||
     toast.querySelector('button')?.textContent!=='Undo')
   throw new Error('The confirmed sync clears the error and shows Saved with Undo.');
+
+ const pickThirty=form.querySelector('button[value="30"]');
+ await choose(pickThirty);
+ const report=await Promise.race([failedReport,new Promise((_,reject)=>
+  setTimeout(()=>reject(new Error('The fourth save did not receive a report.')),5000))]);
+ const unconfirmed=document.querySelector('[data-send-undo]');
+ if(attempts[3].status!==503 || report.outcome!=='unknown' ||
+    pickThirty.getAttribute('aria-pressed')!=='true' ||
+    !unconfirmed?.textContent.includes('The server could not confirm the save.') ||
+    unconfirmed.querySelector('button')?.textContent!=='Undo')
+  throw new Error('A failed report sync preserves the Settings error and Undo.');
 })();
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(sync_mock.call_count, 3)
+            self.assertEqual(settings_syncs, 4)
+            fail_report_sync = False
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const toast=()=>document.querySelector('[data-send-undo]');
+ const recovered=new Promise((resolve,reject)=>{
+  const check=()=>{
+   if(toast()?.querySelector('span')?.textContent==='Saved.'){observer.disconnect();resolve();}
+  };
+  const observer=new MutationObserver(check);
+  observer.observe(document.body,{childList:true,subtree:true});
+  check();
+  setTimeout(()=>{observer.disconnect();reject(new Error('The confirmed report did not clear the error.'));},5000);
+ });
+ window.dispatchEvent(new Event('online'));
+ await recovered;
+ if(document.querySelector('#undo-time button[value="30"]').getAttribute('aria-pressed')!=='true' ||
+    toast()?.querySelector('button')?.textContent!=='Undo')
+  throw new Error('The confirmed report preserves the active choice and Undo.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
@@ -1885,6 +1941,44 @@ addEventListener('DOMContentLoaded', async () => {
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
+
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const form=document.getElementById('undo-time');
+ const nativeFetch=window.fetch,now=performance.now.bind(performance);
+ let delay=0;
+ Object.defineProperty(performance,'now',{value:()=>now()+delay});
+ const recoveredPick=form.querySelector('button[value="20"]');
+ const recovered=new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{
+   if(recoveredPick.getAttribute('aria-pressed')==='true'){
+    observer.disconnect();
+    resolve(document.querySelector('[data-send-undo]'));
+   }
+  });
+  observer.observe(document.body,{attributes:true,childList:true,subtree:true});
+  setTimeout(()=>{observer.disconnect();reject(new Error('The report did not restore the saved choice.'));},5000);
+ });
+ let report;
+ window.fetch=async(...args)=>{
+  const response=await nativeFetch(...args);
+  if(args[0]===form.action) throw new TypeError('The fixture cut the save reply.');
+  if(args[0]==='/console/review-save-failure'){
+   report=await response.clone().json();
+   delay=22000;
+  }
+  return response;
+ };
+ recoveredPick.click();
+ const recoveredToast=await recovered;
+ if(report?.outcome!=='saved' || !(report.settings?.remaining_seconds>0) ||
+    recoveredToast?.textContent!=='Saved.' || recoveredToast.querySelector('button,[data-send-undo-bar]'))
+  throw new Error('A delayed report shows Saved without Undo after the original deadline.');
+})();
+"""}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_undo_uses_the_time_left_after_save(self) -> None:
@@ -6497,8 +6591,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(list(workers.map(clear, (499, 504))), [200, 200])
         self.assertEqual([line.cleared for line in version_notice.read(self.root).changes], [True, True, True, False])
         self.assertEqual(clear("all"), 200)
-        self.assertEqual(self.request(version_notice.PATH).body,
-                         json.dumps({"revision": revision, "token": self.server.new_item_token, "changes": []}).encode())
+        self.assertEqual(json.loads(self.request(version_notice.PATH).body), {
+            "revision": revision, "token": self.server.new_item_token, "changes": [],
+            "save_tokens": {"all": self.server.page_save_tokens.issue(version_notice.clear_target("all"))},
+        })
         self.assertTrue(all(line.cleared for line in version_notice.read(self.root).changes))
         self.assertEqual(self.request("/" + state.name).status, 404)
 

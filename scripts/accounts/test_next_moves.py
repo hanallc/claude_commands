@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.whoami import run_out, usage_store
 from scripts.whoami import quota_alert
 
@@ -262,6 +263,50 @@ class NextMovesTests(unittest.TestCase):
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))
         self.assertEqual(next_moves.read_next_moves(), ())
 
+        path = next_moves.next_moves_file()
+        sync = atomic_file.sync_folder
+
+        def fail_queue_sync(folder: Path) -> None:
+            if folder == path.parent:
+                raise OSError("Queue directory sync failed.")
+            sync(folder)
+
+        for warning_available in (True, False):
+            with self.subTest(failure="after replacement", warning_available=warning_available):
+                _ = next_moves.add_next_move("units", 1, "claude4")
+                second = next_moves.add_next_move("units", 1, "claude2")
+                with (redirect_stderr(io.StringIO()) as warnings,
+                      patch.object(atomic_file, "sync_folder", side_effect=fail_queue_sync)):
+                    if not warning_available:
+                        warnings.close()
+                    next_moves.remove_next_move("units", next_moves.FIRST_GROUP_POSITION)
+                self.assertEqual(next_moves.read_next_moves(), (second,))
+                if warning_available:
+                    lines = warnings.getvalue().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    self.assertIn("next: warning: the queue changed", lines[0])
+                    self.assertIn("Queue directory sync failed.", lines[0])
+                next_moves.remove_next_move("units", next_moves.FIRST_GROUP_POSITION)
+
+        with self.subTest(failure="before replacement"):
+            first = next_moves.add_next_move("units", 1, "claude4")
+            second = next_moves.add_next_move("units", 1, "claude2")
+            before = path.read_bytes()
+            replace_file = os.replace
+
+            def fail_queue_replace(source: Path, destination: Path) -> None:
+                if destination == path:
+                    raise OSError("Queue replacement failed.")
+                replace_file(source, destination)
+
+            with patch.object(os, "replace", side_effect=fail_queue_replace):
+                with self.assertRaisesRegex(next_moves.NextMoveError,
+                                            "cannot remove entry:.*Queue replacement failed") as failure:
+                    next_moves.remove_next_move("units", next_moves.FIRST_GROUP_POSITION)
+            self.assertIsInstance(failure.exception.__cause__, atomic_file.AtomicPublicationFailed)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(next_moves.read_next_moves(), (first, second))
+
     def test_set_first_replaces_only_the_groups_first_entry_or_appends_one(self) -> None:
         runner = next_moves.add_next_move("showrunners", 2, "claude2")
         added = next_moves.set_first_next_move("units", 1, "claude3")
@@ -275,6 +320,46 @@ class NextMovesTests(unittest.TestCase):
         with self.assertRaises(next_moves.NextMoveError):
             _ = next_moves.set_first_next_move("units", 1, "codex2")
         self.assertEqual(next_moves.read_next_moves(), (runner, replaced, later))
+
+    def test_page_move_receipts_survive_a_lost_reply_and_later_queue_edits(self) -> None:
+        set_receipt = next_moves.PageMoveReceipt("set-next-move", "units", "a" * 32)
+        clear_receipt = next_moves.PageMoveReceipt("clear-next-move", "units", "b" * 32)
+        write = atomic_file.write_text_atomic
+
+        def lose_reply(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode)
+            if path == next_moves.next_moves_file():
+                raise OSError("The worker stopped after replacing the queue.")
+
+        self.assertFalse(next_moves.confirms_page_move(set_receipt))
+        with patch.object(atomic_file, "write_text_atomic", side_effect=lose_reply):
+            with self.assertRaisesRegex(next_moves.NextMoveError, "stopped after replacing"):
+                _ = next_moves.set_first_next_move("units", 1, "claude2", request_key=set_receipt.attempt)
+            self.assertTrue(next_moves.confirms_page_move(set_receipt))
+            with self.assertRaisesRegex(next_moves.NextMoveError, "stopped after replacing"):
+                next_moves.remove_next_move("units", next_moves.FIRST_GROUP_POSITION, request_key=clear_receipt.attempt)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        with self.subTest(editor="CLI"):
+            with (patch.object(accounts, "claude_account_dir", return_value=self.home / ".claude3"),
+                  patch.object(atomic_file, "write_text_atomic", wraps=write) as publish,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(accounts.main(["next", "add", "units", "2", "claude3"]), 0)
+            self.assertEqual([call.args[0] for call in publish.call_args_list
+                              if call.args[0] == next_moves.next_moves_file()], [next_moves.next_moves_file()])
+            self.assertTrue(next_moves.confirms_page_move(set_receipt))
+            self.assertTrue(next_moves.confirms_page_move(clear_receipt))
+            wrong_action = next_moves.PageMoveReceipt("clear-next-move", "units", set_receipt.attempt)
+            self.assertFalse(next_moves.confirms_page_move(wrong_action))
+
+        with self.subTest(editor="watcher"), self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            _ = fixture.owner("unit", host="unit")
+            fixture.reading(watch_tests.TARGET_LOGIN, 80)
+            entry = next_moves.set_first_next_move("units", 1, "claude2", request_key=set_receipt.attempt)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertTrue(any("to claude2" in line for line in refusal_watch.run_auto_moves(watch_tests.NOW)))
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertTrue(next_moves.confirms_page_move(set_receipt))
 
     def test_remote_set_first_removes_the_hosts_first_entry_then_inserts_at_one(self) -> None:
         for queued, expected in (("[]", [("next-read",), ("next-write", "--at", "1")]),

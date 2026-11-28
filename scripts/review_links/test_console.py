@@ -32,7 +32,7 @@ from scripts.review_links import (
     review_submissions,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_page_frame import check_native_recovery, window_probe_results
+from scripts.review_links.test_page_frame import check_native_recovery, native_page_server, window_probe_results
 
 
 class ConsoleMarkup(HTMLParser):
@@ -457,6 +457,20 @@ addEventListener('load', async () => {
         check_native_recovery(self, root, console.seen_target("changes"), partial(console.register_saves, root=root),
                               "open", partial(console.news, root, self.news_pages({"a/C1"}, {"q1"}), "changes",
                                               request_key="open"))
+
+    def test_page_seen_report_keeps_each_attempt_after_a_later_open(self) -> None:
+        root = self.root / "snapshots"
+        root.mkdir()
+        target = console.seen_target("changes")
+        attempts = ("a" * 32, "b" * 32)
+        with native_page_server(root) as server, patch.object(server.review_attempts, "finish"):
+            for key in attempts:
+                with patch.object(console, "read_pages", return_value=self.news_pages({key}, {"q1"})):
+                    status, _ = server.submit(target, key, f"/console/{console.NEWS_NAME}", {"open": target.item})
+                    self.assertEqual(status, 200)
+        with native_page_server(root) as restarted:
+            for key in attempts:
+                self.assertEqual(restarted.report(target, key), {"outcome": "saved", "words_saved": False})
 
     def test_page_seen_receipt_identifies_the_open_page_after_a_lost_reply(self) -> None:
         root = self.root / "snapshots"

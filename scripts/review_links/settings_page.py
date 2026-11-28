@@ -23,10 +23,10 @@ SAVE_TARGET = page_frame.PageSaveTarget("settings", "set-undo-time", "undo-time"
 
 def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSaveTokens, root: Path) -> None:
     def read_save(item: str, key: str) -> page_frame.NativePageSaveState:
-        return "saved" if item == SAVE_TARGET.item and confirms_sync(root, "save", key) else "unknown"
+        return "saved" if item == SAVE_TARGET.item and _resolve_sync(root, "save", key) else "missing"
 
-    def read_undo(item: str, key: str) -> page_frame.NativePageSaveState:
-        return "undone" if item == key and confirms_sync(root, "undo", key) else "unknown"
+    def read_undo(_item: str, key: str) -> page_frame.NativePageSaveState:
+        return "undone" if _resolve_sync(root, "undo", key) else "missing"
 
     page_frame.register_page_save(store, tokens, SAVE_TARGET.page, SAVE_TARGET.action, read_save)
     page_frame.register_page_save(store, tokens, SAVE_TARGET.page, "undo", read_undo)
@@ -38,6 +38,7 @@ def _sync_receipt(root: Path, action: str, key: str) -> Path:
 
 
 def confirms_sync(root: Path, action: str, key: str) -> bool:
+    """Check a legacy receipt for a completed directory sync."""
     if not key or action not in ("save", "undo"):
         return False
     try:
@@ -46,17 +47,18 @@ def confirms_sync(root: Path, action: str, key: str) -> bool:
         return False
 
 
-def _record_sync(root: Path, action: str, key: str) -> None:
-    if not key:
-        return
-    receipt = _sync_receipt(root, action, key)
-    try:
-        if not receipt.parent.exists():
-            receipt.parent.mkdir(mode=0o700)
-            atomic_file.sync_folder(root)
-        atomic_file.write_text_atomic(receipt, "confirmed\n", new_file_mode=0o600)
-    except OSError as error:
-        raise SettingsSyncUnconfirmed(str(error)) from error
+def _resolve_sync(root: Path, action: str, key: str) -> bool:
+    if confirms_sync(root, action, key):
+        return True
+    with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
+        try:
+            has_key = key in _request_keys(_read_fields(root), action)
+        except RecursionError as error:
+            raise ValueError("Invalid Settings record.") from error
+        if not key or not has_key:
+            return False
+        _sync_folder(root)
+        return True
 
 
 @dataclass(frozen=True)
@@ -137,14 +139,31 @@ def _choice(value: object) -> UndoChoice:
     return SavedPick(value) if type(value) is int and 0 < value <= 60 else ConfigDefault()
 
 
-def _read(root: Path) -> UndoPreference:
+def _read_fields(root: Path) -> dict[str, object]:
     try:
         value = cast(object, json.loads((root / SETTINGS_FILE).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Invalid Settings record.")
+    return cast(dict[str, object], value)
+
+
+def _request_keys(fields: dict[str, object], action: str) -> set[str]:
+    keys = fields.get(f"{action}_requests", [])
+    if not isinstance(keys, list) or any(not isinstance(key, str) for key in cast(list[object], keys)):
+        raise ValueError("Invalid Settings request keys.")
+    return set(cast(list[str], keys))
+
+
+def _read(root: Path) -> UndoPreference:
+    try:
+        return _preference(_read_fields(root))
     except (OSError, ValueError, RecursionError):
         return ConfigDefault()
-    if not isinstance(value, dict):
-        return ConfigDefault()
-    fields = cast(dict[str, object], value)
+
+
+def _preference(fields: dict[str, object]) -> UndoPreference:
     current = _choice(fields.get("seconds"))
     undo_id, expires_ns = fields.get("undo_id"), fields.get("expires_ns")
     save_request_key = fields.get("save_request_key")
@@ -186,24 +205,41 @@ def undo_seconds(root: Path, config: conf.ConfigRead) -> int:
     return _effective_seconds(choice, config)
 
 
-def _write(root: Path, preference: UndoReceipt | UndoneReceipt) -> None:
+def _write(root: Path, preference: UndoPreference, stored: dict[str, object], *,
+           action: str, key: str) -> None:
     current = _current(preference)
     fields: dict[str, object] = {
         "seconds": current.seconds if isinstance(current, SavedPick) else None,
-        "undo_id": preference.undo_id,
     }
     if isinstance(preference, UndoReceipt):
         previous = preference.previous
         fields.update(previous=previous.seconds if isinstance(previous, SavedPick) else None,
-                      expires_ns=preference.expires_ns)
+                      expires_ns=preference.expires_ns, undo_id=preference.undo_id)
         if preference.save_request_key:
             fields["save_request_key"] = preference.save_request_key
-    else:
+        active: set[str] = set()
+        if stored.get("undo_id") == preference.undo_id:
+            active = _request_keys(stored, "active_save")
+            previous_key = stored.get("save_request_key")
+            if isinstance(previous_key, str) and previous_key:
+                active.add(previous_key)
+        if preference.save_request_key:
+            active.add(preference.save_request_key)
+        if active:
+            fields["active_save_requests"] = sorted(active)
+    elif isinstance(preference, UndoneReceipt):
+        fields["undo_id"] = preference.undo_id
         fields["undone"] = True
+    for kind in ("save", "undo"):
+        keys = _request_keys(stored, kind)
+        if kind == action and key:
+            keys.add(key)
+        if keys:
+            fields[f"{kind}_requests"] = sorted(keys)
     try:
         atomic_file.write_text_atomic(root / SETTINGS_FILE, json.dumps(fields) + "\n", new_file_mode=0o600)
     except atomic_file.AtomicDurabilityUnconfirmed as error:
-        if _read(root) != preference:
+        if _read_fields(root) != fields:
             raise
         raise SettingsSyncUnconfirmed(str(error)) from error
 
@@ -230,6 +266,17 @@ def visible_save_receipt(root: Path, request_key: str) -> UndoReceipt | NoMatchi
     return NoMatchingSaveReceipt()
 
 
+def recover_undo_time(root: Path, config: conf.ConfigRead, request_key: str) -> SavedUndoTime | NoMatchingSaveReceipt:
+    fields = _read_fields(root)
+    receipt = _preference(fields)
+    if (isinstance(receipt, UndoReceipt) and request_key
+            and (request_key == receipt.save_request_key or request_key in _request_keys(fields, "active_save"))):
+        saved = _saved_time(receipt, undo_choices(config), config)
+        if saved["remaining_seconds"] > 0:
+            return saved
+    return NoMatchingSaveReceipt()
+
+
 def visible_undo(root: Path, undo_id: str) -> bool:
     """Check the visible restore for this Undo ID."""
     saved = _read(root)
@@ -244,7 +291,13 @@ def save(root: Path, config: conf.ConfigRead, value: str, *, request_key: str = 
         raise ValueError("Choose an Undo time shown on the Settings page.")
     seconds = numbers[value]
     with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
-        saved = _read(root)
+        try:
+            stored = _read_fields(root)
+            for action in ("save", "active_save", "undo"):
+                _ = _request_keys(stored, action)
+        except (OSError, ValueError, RecursionError):
+            stored = {}
+        saved = _preference(stored)
         if isinstance(saved, UndoReceipt) and saved.current.seconds == seconds:
             receipt = (replace(saved, save_request_key=request_key)
                        if request_key and request_key != saved.save_request_key else saved)
@@ -254,43 +307,43 @@ def save(root: Path, config: conf.ConfigRead, value: str, *, request_key: str = 
             if seconds == current:
                 visible: SavedUndoTime = {"seconds": seconds, "hold": "", "previous": current, "remaining_seconds": 0.0}
                 try:
-                    if isinstance(saved, UndoneReceipt):
+                    if request_key and request_key not in _request_keys(stored, "save"):
+                        _write(root, saved, stored, action="save", key=request_key)
+                    elif isinstance(saved, UndoneReceipt):
                         _sync_folder(root)
-                    _record_sync(root, "save", request_key)
                 except SettingsSyncUnconfirmed as error:
                     raise SaveSyncUnconfirmed(visible) from error
                 return visible
             expires_ns = time.time_ns() + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
             receipt = UndoReceipt(SavedPick(seconds), previous, send_hold.new_hold_id(), expires_ns, request_key)
         try:
-            if receipt is saved:
+            if receipt is saved and (not request_key or request_key in _request_keys(stored, "save")):
                 _sync_folder(root)
             else:
-                _write(root, receipt)
-            _record_sync(root, "save", request_key)
+                _write(root, receipt, stored, action="save", key=request_key)
         except SettingsSyncUnconfirmed as error:
             raise SaveSyncUnconfirmed(_saved_time(receipt, choices, config)) from error
         return _saved_time(receipt, choices, config)
 
-def undo(root: Path, undo_id: str, *, record_sync: bool = False) -> send_hold.UndoResult:
+def undo(root: Path, undo_id: str, *, request_key: str = "") -> send_hold.UndoResult:
     """Restore the previous choice if this change is still current."""
     saved = _read(root)
     if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
         return send_hold.UndoResult.MISSING
     with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
-        saved = _read(root)
+        stored = _read_fields(root)
+        saved = _preference(stored)
         if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
             return send_hold.UndoResult.MISSING
         if isinstance(saved, UndoneReceipt):
-            _sync_folder(root)
-            if record_sync:
-                _record_sync(root, "undo", undo_id)
+            if request_key and request_key not in _request_keys(stored, "undo"):
+                _write(root, saved, stored, action="undo", key=request_key)
+            else:
+                _sync_folder(root)
             return send_hold.UndoResult.UNDONE
         if time.time_ns() >= saved.expires_ns:
             return send_hold.UndoResult.ALREADY_SENT
-        _write(root, UndoneReceipt(saved.previous, undo_id))
-        if record_sync:
-            _record_sync(root, "undo", undo_id)
+        _write(root, UndoneReceipt(saved.previous, undo_id), stored, action="undo", key=request_key)
     return send_hold.UndoResult.UNDONE
 
 
@@ -367,15 +420,15 @@ SCRIPT = r'''
   form.dataset.saving='true';
   showActionFailure(error);
   try{
-   const started=performance.now();
+   const started=performance.timeOrigin+performance.now();
    const init={method:'POST',body};
-   function apply(result,reason=''){
+   function apply(result,reason='',replyStarted=started){
     if(!Number.isInteger(result?.seconds)) return false;
     select(result.seconds);
     if(!result.hold){if(reason) showActionFailure(error,reason);return true;}
     toast?.close();
     toast=undefined;
-    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
+    const transit=Math.max(0,(performance.timeOrigin+performance.now()-replyStarted)/1000-(result.processing_seconds || 0));
     const remaining=result.remaining_seconds-transit;
     if(reason && remaining<=0){showActionFailure(error,reason);return true;}
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
@@ -393,11 +446,13 @@ SCRIPT = r'''
     return true;
    }
    if(token){
-    let visible;
+    let visible=false, visibleUnconfirmed=false;
     await runNativePageSave({page:'settings',action:'set-undo-time',item:'undo-time',token,url:form.action,init,
      async readReply(response){
       const result=await response.json();
-      visible=apply(result);
+      const reason=response.ok ? '' : result.reason || 'The Undo time could not be saved.';
+      visible=apply(result,reason);
+      visibleUnconfirmed=visible && !response.ok;
       return nativePageOutcome(response,result,value=>Number.isInteger(value?.seconds));
      },
      async retry(kind){
@@ -405,8 +460,15 @@ SCRIPT = r'''
       await freshChoice(0);
       if(edit===currentEdit) await saveTime(seconds);
      }
-    },{notice:error,onOutcome(result){
-     if(result.outcome==='saved' && !visible && edit===currentEdit) void freshChoice(currentEdit).catch(()=>{});
+    },{notice:error,showOutcome:()=>!visibleUnconfirmed,onOutcome(result,reportStarted){
+     if(result.outcome!=='saved' || (visible && !visibleUnconfirmed) || edit!==currentEdit) return;
+     visibleUnconfirmed=false;
+     if(result.settings) visible=apply(result.settings,'',reportStarted);
+     else{
+      toast?.close();
+      toast=undefined;
+      void freshChoice(currentEdit).catch(()=>{});
+     }
     }});
    }else{
     const response=await fetch(form.action,init),result=await response.json();
