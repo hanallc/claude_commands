@@ -1735,9 +1735,11 @@ window.fetch=()=>new Promise(resolve=>{
             studio = list_page.render(root, include_counts=False, status=status).decode()
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
-        self.assertIn('<form method="post" data-feedback-form data-recipient-name="morty">', waiting_row())
+        waiting = waiting_row()
+        self.assertIn('<form method="post" data-feedback-form>', waiting)
+        self.assertIn('data-send-receiver="morty" name="action" value="tell" disabled>Tell morty</button>', waiting)
         self.assertIn('<button name="action" value="top">Make top priority</button>'
-                      + '<div class="list-parking-actions">', waiting_row())
+                      + '<div class="list-parking-actions">', waiting)
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         top = waiting_row()
         self.assertIn('class="list-top-mark"', top)
@@ -1841,7 +1843,7 @@ window.fetch=()=>new Promise(resolve=>{
         back = "new Promise(resolve=>{addEventListener('popstate',resolve,{once:true});history.back();})"
         _ = evaluate(back)
         self.assertIs(evaluate(opened), False)
-        _ = evaluate("document.getElementById('list-unread').focus()")
+        _ = evaluate("[...document.querySelectorAll('.studio-tabs button')].at(-1).focus()")
         for key, code in (("Tab", 9), ("Enter", 13)):
             if key == "Enter":
                 self.assertIs(evaluate(f"document.activeElement==={link}"), True)
