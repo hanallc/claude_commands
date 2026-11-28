@@ -136,15 +136,16 @@ class NewItemTests(ServerFixture):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, feedback, enhancement, scheduled",
+            "Types: bug, question, investigation, proposal, efficiency, feedback, enhancement, feature, job, scheduled",
             "Assignee: a producer, a showrunner or a unit",
             "/new_item scheduled natedev Set the time zone back to Eastern time. Start Fri Nov 27 13:00.",
         ])
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
-    def test_seven_review_types_file_as_server_kinds(self) -> None:
+    def test_review_types_file_as_server_kinds(self) -> None:
         self.assertEqual([*new_item.ItemType, new_item_dialog.SCHEDULED_KIND],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback", "enhancement", "scheduled"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback",
+                          "enhancement", "feature", "job", "scheduled"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.FEEDBACK], investigation)
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
@@ -156,6 +157,11 @@ class NewItemTests(ServerFixture):
                 self.assertEqual(code, 0)
                 self.assertEqual(output, f"{item_type.value.capitalize()} \u2192 bob. List item 3.\n")
                 self.assertEqual(self.server.posts[-1]["kind"], new_item.FILED_KINDS[item_type])
+                if item_type in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE, new_item.ItemType.JOB):
+                    request = new_item_dialog.read_request(self.server.posts[-1])
+                    self.assertEqual(request.kind, item_type.value)
+                    self.assertEqual(request.words, "Check the chart.")
+                    self.assertEqual(self.server.posts[-1]["notice"], {"kind": item_type, "from_command": True})
                 self.assertEqual(self.server.posts[-1]["notice"], {"kind": item_type.value, "from_command": True})
                 words = "Efficiency: Check the chart." if item_type == new_item.ItemType.EFFICIENCY else "Check the chart."
                 self.assertEqual(self.server.posts[-1]["words"], words)
@@ -513,13 +519,15 @@ class NewItemTests(ServerFixture):
         self.assertEqual((code, errors), (new_item.Outcome.FILED, ""))
         self.assertEqual(output, "Bug → bob. Filed as I7. The console server returned no List number.\n")
 
-    def test_enhancement_with_no_producer_saves_nothing(self) -> None:
-        code, output, errors = self.run_main("enhancement", "tile", "Show the next check in the row.")
-        self.assertEqual((code, errors), (new_item.Outcome.NO_PRODUCER, ""))
-        self.assertIn("Which producer?", output)
-        self.assertEqual((self.server.reads, self.server.posts), (0, []))
-        drafts = (self.folder / "state/new-item").glob("*")
-        self.assertEqual([draft for draft in drafts if draft.suffix != ".lock"], [])
+    def test_prefixed_items_with_no_producer_save_nothing(self) -> None:
+        for kind in ("enhancement", "feature", "job"):
+            with self.subTest(kind=kind):
+                code, output, errors = self.run_main(kind, "tile", "Show the next check in the row.")
+                self.assertEqual((code, errors), (new_item.Outcome.NO_PRODUCER, ""))
+                self.assertIn("Which producer?", output)
+                self.assertEqual((self.server.reads, self.server.posts), (0, []))
+                drafts = (self.folder / "state/new-item").glob("*")
+                self.assertEqual([draft for draft in drafts if draft.suffix != ".lock"], [])
 
     def test_a_reply_without_a_review_key_reports_the_list_number(self) -> None:
         self.server.review_key = None

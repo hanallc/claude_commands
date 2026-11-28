@@ -8,7 +8,7 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Literal, cast
+from typing import Literal, TypeGuard, cast
 
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
@@ -54,6 +54,19 @@ class SubmissionKind(StrEnum):
     PROPOSAL = "proposal"
     INVESTIGATION = "investigation"
     BUG = "bug"
+
+type PrefixedItemKind = Literal["enhancement", "feature", "job"]
+type ReviewNewItemKind = SubmissionKind | PrefixedItemKind
+
+PREFIXED_ITEM_ICONS: dict[PrefixedItemKind, str] = {
+    "enhancement": "sparkles",
+    "feature": "zap",
+    "job": "list-checks",
+}
+
+
+def is_prefixed_item_kind(value: object) -> TypeGuard[PrefixedItemKind]:
+    return isinstance(value, str) and value in PREFIXED_ITEM_ICONS
 
 
 @dataclass(frozen=True)
@@ -297,7 +310,7 @@ class DefaultSubmissionNotice(StrEnum):
 
 @dataclass(frozen=True)
 class SubmissionNotice:
-    kind: SubmissionKind | Literal["feedback", "efficiency", "enhancement"]
+    kind: ReviewNewItemKind | Literal["feedback", "efficiency"]
     from_command: bool = False
 
 
@@ -325,7 +338,7 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
-    kind: SubmissionKind | Literal["enhancement"]
+    kind: ReviewNewItemKind
     recipient_id: staff.StaffId
     words: str
     evidence: Evidence
@@ -669,7 +682,7 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
-    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or kind == "enhancement"):
+    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or is_prefixed_item_kind(kind)):
         return SubmissionNotice(kind, from_command)
     return SubmissionNotice(read_kind(kind), from_command)
 
@@ -679,7 +692,7 @@ def read_request(value: object, *, has_capture: bool = False) -> NewItemRequest:
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
     kind_value = data.get("kind")
-    kind = "enhancement" if kind_value == "enhancement" else read_kind(kind_value)
+    kind = kind_value if is_prefixed_item_kind(kind_value) else read_kind(kind_value)
     notice = _read_notice(data.get("notice"))
     if isinstance(notice, SubmissionNotice):
         notice_kind = SubmissionKind.INVESTIGATION if notice.kind in ("feedback", "efficiency") else notice.kind
@@ -851,10 +864,15 @@ def read_request_id(value: object) -> str:
     return identity
 
 
-def read_words(value: object, label: str, *, kind: SubmissionKind | Literal["enhancement"] | None = None) -> str:
-    """Check the user's words before adding the Enhancement prefix."""
+class NoTitlePrefix(Enum):
+    AS_WRITTEN = "use the words as written"
+
+
+def read_words(value: object, label: str, *,
+               kind: ReviewNewItemKind | NoTitlePrefix = NoTitlePrefix.AS_WRITTEN) -> str:
+    """Check the user's words before adding the type prefix."""
     words = _text(value, label, MAX_WORDS_LENGTH)
-    return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+    return f"{kind.capitalize()}: {words.lstrip()}" if is_prefixed_item_kind(kind) else words
 
 
 SCHEDULED_KIND = "scheduled"
@@ -924,13 +942,15 @@ _SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
   <path d="M5 18H3" />
 </svg>"""
 
-KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         ("feedback", "Feedback", "message-circle-question"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
-         ("enhancement", "Enhancement", "sparkles"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"))
+KINDS: tuple[tuple[ReviewNewItemKind | Literal["feedback", "scheduled"], str, str], ...] = (
+    (SubmissionKind.BUG, "Bug", "bug"),
+    (SubmissionKind.QUESTION, "Question", "circle-help"),
+    ("feedback", "Feedback", "message-circle-question"),
+    (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
+    (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+    *((kind, kind.capitalize(), icon) for kind, icon in PREFIXED_ITEM_ICONS.items()),
+    (SCHEDULED_KIND, "Scheduled", "clock-alert"),
+)
 
 
 def render() -> str:
@@ -1081,6 +1101,8 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="feature"] { --item-icon: #78b8fa; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="job"] { --item-icon: #9bcc74; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }

@@ -652,6 +652,12 @@ class ReviewLinksServerTests(unittest.TestCase):
                                       request_id="r6-" + uuid4().hex, page=page, page_recipient=choice)
                     response = self.new_item_http(self.new_item_body(request), finished=True)
                     self.assertEqual((response.status, json.loads(response.body)), (400, {"error": "Pick a producer."}))
+            job = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id),
+                          kind="job", request_id="r6-" + uuid4().hex)
+            response = self.new_item_http(self.new_item_body(job), finished=True)
+            self.assertEqual((response.status, json.loads(response.body)), (400, {"error": "Pick a producer."}))
+            with self.assertRaisesRegex(record_store.SubmissionError, r"^Pick a producer\.$"):
+                _ = review_submissions.submit(job)
             send.assert_not_called()
             self.assertEqual(investigation.records(owner.id), [])
 
@@ -1535,21 +1541,50 @@ class ReviewLinksServerTests(unittest.TestCase):
                 self.assertEqual(first["list_number"], item.number)
                 self.assertEqual(first["key"], item.reviews[0])
 
-    def test_enhancement_command_files_and_prefixes_the_list_title_at_the_word_limit(self) -> None:
+    def test_prefixed_commands_file_the_list_title_at_the_word_limit(self) -> None:
         first_line = "Show the next check in the row."
         words = first_line + "\n" + "x" * (new_item_dialog.MAX_WORDS_LENGTH - len(first_line) - 1)
-        _ = self.check_new_item_command(
-            kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-            words=words, filed_words=f"Enhancement: {words}")
+        for kind in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE, new_item.ItemType.JOB):
+            with self.subTest(kind=kind):
+                _ = self.check_new_item_command(kind=kind, review_type=review_items.ReviewType.INVESTIGATION,
+                                                words=words, filed_words=f"{kind.capitalize()}: {words}")
 
-    def test_enhancement_command_reuses_the_draft_after_a_lost_reply(self) -> None:
+    def test_job_command_refuses_a_saved_recipient_who_is_a_showrunner(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", self.port)
+        words = "Check the chart."
+        session = "another-session"
+        path = new_item.draft_path(address, session, owner.id, new_item.ItemType.JOB, words)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(f"r6-{uuid4().hex}\n{owner.id}\n")
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(for_you, "console_address", return_value=address),
+              patch("platform.system", return_value="Linux"),
+              capture_sender("send_message") as send, redirect_stdout(StringIO()) as output,
+              redirect_stderr(StringIO()) as errors):
+            code = new_item.main(["job", owner.name, words, "--session", session])
+            self.finish_new_item_posts()
+        self.assertEqual((code, output.getvalue()), (new_item.Outcome.FAILED, ""))
+        self.assertIn("new_item: Pick a producer.", errors.getvalue().splitlines())
+        self.assertFalse(path.exists())
+        self.assertEqual(investigation.records(owner.id), [])
+        self.assertEqual(the_list.records(morty.id), [])
+        send.assert_not_called()
+
+    def test_prefixed_commands_reuse_the_draft_after_a_lost_reply(self) -> None:
         words = "Show the next check in the row."
-        with self.lose_list_send_response() as responses:
-            item = self.check_new_item_command(
-                fail_retry=True, kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-                words=words, filed_words=f"Enhancement: {words}")
-        first, = responses
-        self.assertEqual((first["list_number"], first["key"]), (item.number, item.reviews[0]))
+        for kind in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE, new_item.ItemType.JOB):
+            with self.subTest(kind=kind), self.lose_list_send_response() as responses:
+                item = self.check_new_item_command(
+                    fail_retry=True, kind=kind, review_type=review_items.ReviewType.INVESTIGATION,
+                    words=words, filed_words=f"{kind.capitalize()}: {words}")
+                first, = responses
+                self.assertEqual((first["list_number"], first["key"]), (item.number, item.reviews[0]))
 
     def test_new_item_command_reuses_a_draft_filed_without_a_notice(self) -> None:
         with self.lose_list_send_response() as responses:
@@ -1681,7 +1716,9 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
-        label = kind.capitalize() if kind in (new_item.ItemType.FEEDBACK, new_item.ItemType.ENHANCEMENT) else kind.value
+        label = kind.value
+        if kind == new_item.ItemType.FEEDBACK or new_item_dialog.is_prefixed_item_kind(label):
+            label = label.capitalize()
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         self.assertEqual(in_lock_reads, [(True, False)])
@@ -4675,8 +4712,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                                 self.assertEqual(notices, expected)
                                 continue
                             request = new_item_dialog.NewItemRequest(
-                                "r6-" + uuid4().hex,
-                                "enhancement" if kind == "enhancement" else new_item_dialog.SubmissionKind(kind), owner,
+                                "r6-" + uuid4().hex, kind, owner,
                                 f"Check the {kind} record.", new_item_dialog.NoEvidence(), page=page,
                                 page_recipient=new_item_dialog.PageRecipient.PRODUCER)
                             response = self.new_item_http(self.new_item_body(request), finished=True)
