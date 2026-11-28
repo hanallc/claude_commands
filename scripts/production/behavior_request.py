@@ -28,6 +28,13 @@ SENTENCE_END = re.compile(
     r"(?:(?<=[!?])|(?<=\.)(?<!\.\.)(?<!\b[a-z]\.)(?<!\b(?:mr|ms|dr|st|vs)\.)(?<!\b(?:mrs|etc)\.))\s+",
     re.IGNORECASE,
 )
+PASTE_BLOCK = re.compile(
+    r'<pasted_content(?:\s+id="(?P<id>[^"<>]+)")?\s*>'
+    + r'(?:(?!</?pasted_content\b).)*'
+    + r'</pasted_content(?:\s+id="(?P=id)")?\s*>',
+    re.IGNORECASE | re.DOTALL,
+)
+UNTRUSTED_TAG = re.compile(rf"</?pasted_content\b|<(?:{catch_up.GENERATED_TAGS})(?:\s|>)", re.IGNORECASE)
 
 
 def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[str]:
@@ -103,15 +110,23 @@ def typed_turn(row: object) -> Iterator[NateWords]:
                 case _:
                     return
         words = "\n".join(parts)
-    if (re.search(rf"<(?:pasted_content|{catch_up.GENERATED_TAGS})(?:\s|>)", words, flags=re.I)
-            or words.lstrip().startswith(catch_up.GENERATED_PREFIXES)):
+    outside: list[str] = []
+    start = 0
+    for paste in PASTE_BLOCK.finditer(words):
+        outside.append(words[start:paste.start()])
+        start = paste.end()
+    outside.append(words[start:])
+    if any(UNTRUSTED_TAG.search(part) or part.lstrip().startswith(catch_up.GENERATED_PREFIXES) for part in outside):
         return
+
     try:
         moment = datetime.fromisoformat(stamp)
     except ValueError:
         return
     if moment.utcoffset() is not None:
-        yield NateWords(words, moment)
+        for part in outside:
+            if part.strip():
+                yield NateWords(part, moment)
 
 
 def transcript_words(path: Path) -> Iterator[NateWords]:

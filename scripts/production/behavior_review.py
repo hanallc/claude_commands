@@ -204,7 +204,7 @@ If you cannot complete the review, report the blocker instead of a finding.
 Return one JSON array. Give one object for each test ID in tests.json.
 Use {{"test":"ID","finding":"none"}} when you find no such words.
 Use "requested" only when Nate's newest words on the behavior ask for this change.
-For "requested", cite Nate's typed Claude turn, sent List Tell, or saved question answer or feedback.
+For "requested", cite Nate's typed Claude turn, sent List Tell, or saved question answer.
 Quote one or more complete sentences or lines in order from one source message only.
 If several messages contain relevant words, quote the newest message that sets the behavior.
 Use the source date.
@@ -506,10 +506,11 @@ def read_question(path: Path, evidence: list[NateSpecified]) -> update_registrat
         any(re.match(re.escape(start) + r"\b", choice) for choice in choices) for start in (yes_start, no_start)
     ):
         raise behavior_check.BehaviorCheckError(f'{path}: start one choice with "{yes_start}" and one with "{no_start}".')
-    title_and_point = tuple(" ".join(parts[key].split()) for key in ("ask", "context"))
+    texts = (parts["ask"], parts["context"], *parts["items"])
     for finding in evidence:
-        if not any(re.search(rf"\b{finding.day.isoformat()}\b", text) for text in title_and_point):
-            raise behavior_check.BehaviorCheckError(f"{path}: the title and point omit {finding.day} for {finding.test}.")
+        if not any(re.search(rf"\b{finding.day.isoformat()}\b", text) for text in texts):
+            raise behavior_check.BehaviorCheckError(
+                f"{path}: the title, point and facts omit {finding.day} for {finding.test}.")
     return parts
 
 

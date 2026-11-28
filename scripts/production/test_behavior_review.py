@@ -200,7 +200,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
         self.assertIn("Parse only those files for matching user turns.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
-        self.assertIn("saved question answer or feedback.", prompt)
+        self.assertIn("saved question answer.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
         self.assertIn('Use "against" only when the change removes or changes behavior Nate explicitly asked for.', prompt)
         self.assertIn('A refinement of a term Nate did not define, such as "history", does not warrant "against".', prompt)
@@ -456,9 +456,15 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         queued = {**self.typed_turn(queued_words), "promptSource": "queued"}
         sentences = "read the roles on the mac.  show the unassigned count. check the next item."
         lines = "move @ 1% default - plus the % can be changed\nmove based on all models (default)"
+        with_paste = ('Show the row.\n<pasted_content id="808e">\nexample\n</pasted_content id="808e">\n'
+                      'Keep the item open.')
         for case, turn, quote, expected in (
             ("queued human", queued, queued_words, behavior_review.NateRequest),
             ("queued peer", {**queued, "origin": {"kind": "peer"}}, queued_words, behavior_review.NateSpecified),
+            ("human queue attachment", self.queued_turn("Text not Word"), "Text not Word", behavior_review.NateRequest),
+            ("before paste", self.typed_turn(with_paste), "Show the row.", behavior_review.NateRequest),
+            ("after paste", self.typed_turn(with_paste), "Keep the item open.", behavior_review.NateRequest),
+            ("queued after paste", self.queued_turn(with_paste), "Keep the item open.", behavior_review.NateRequest),
             ("lowercase after a period", self.typed_turn(sentences), "show the unassigned count.", behavior_review.NateRequest),
             ("lowercase after a question", self.typed_turn("is this clear? keep the row. next item."),
              "keep the row.", behavior_review.NateRequest),
@@ -598,8 +604,17 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("cross-session", {**typed, "origin": {"kind": "peer"}}),
             ("hook", {**typed, "promptSource": "system"}),
             ("forwarded", {**typed, "turnOrigin": "forwarded"}),
+            ("peer queue attachment", self.queued_turn(quote, origin={"kind": "peer"})),
+            ("nonhuman queue attachment", self.queued_turn(quote, humanTurn=False)),
+            ("queued reminder", self.queued_turn(f"<system-reminder>{quote}</system-reminder>")),
+            ("queued generated prefix", self.queued_turn(f"Another Claude session sent a message\n{quote}")),
             ("paste", self.typed_turn(f"<pasted_content>{quote}</pasted_content>")),
             ("paste metadata", {**typed, "pastedContents": {"1": quote}}),
+            ("words inside paste", self.typed_turn(f"Show the row.\n<pasted_content>{quote}</pasted_content>")),
+            ("words across paste", self.typed_turn("Wait for the <pasted_content>example</pasted_content> running step.")),
+            ("unclosed paste", self.typed_turn(f"{quote}\n<pasted_content>example")),
+            ("reminder after paste",
+             self.typed_turn(f"{quote}\n<pasted_content>example</pasted_content>\n<system-reminder>notice</system-reminder>")),
             ("missing provenance", {"type": "user", "timestamp": typed["timestamp"], "message": typed["message"]}),
             ("missing date", {**typed, "timestamp": ""}),
             ("missing quote", self.typed_turn("The move starts at once.")),
@@ -983,6 +998,20 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             for number in range(4)
         ]
         self.assertEqual(behavior_review.read_question(draft, evidence), parts)
+
+    def test_a_date_in_a_fact_line_meets_the_date_rule(self) -> None:
+        parts: update_registration.QuestionParts = {
+            **MOVE_QUESTION, "ask": "Allow a wait before an account move?",
+            "items": [*MOVE_QUESTION["items"], "Your words on immediate moves are from 2026-11-23."],
+        }
+        evidence = [behavior_review.NateSpecified("test_fixture.py::test_move", MOVE_QUOTE, self.root / "decision.md",
+                                                  date(2026, 11, 23), "The move waits.",
+                                                  behavior_review.BehaviorVerdict.AGAINST,
+                                                  "The flow in scripts/direct/assign.py waits for the build.")]
+        self.assertEqual(behavior_review.read_question(self.question_file(parts), evidence), parts)
+        later = [replace(evidence[0], day=date(2026, 11, 24))]
+        with self.assertRaisesRegex(behavior_check.BehaviorCheckError, "title, point and facts omit 2026-11-24"):
+            _ = behavior_review.read_question(self.question_file(parts), later)
 
     def test_a_question_requires_both_choice_starts_and_the_date(self) -> None:
         args, key = self.changed_range()
