@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,79 @@ class SyncTests(unittest.TestCase):
                 for command in self.commands[1:]:
                     self.assertIn("--stats", command)
                     self.assertIn("--compress", command)
+
+    def test_failed_push_still_pulls_mac_rows(self) -> None:
+        (self.root / "natedev").mkdir(parents=True)
+        row_path = Path("Mac/2026-11.jsonl")
+        source = self.root.parent / "peer" / row_path
+        source.parent.mkdir(parents=True)
+        rows = b'{"kind":"sample","host":"Mac"}\n'
+        _ = source.write_bytes(rows)
+        self.responses = [
+            subprocess.CompletedProcess(["ssh"], 0, stdout="rc=0\n", stderr=""),
+            subprocess.CompletedProcess(["rsync"], 12, stdout="", stderr="protocol error"),
+            subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr=""),
+        ]
+
+        def transfer(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            result = self.fake_run(args, **kwargs)
+            if args[0] == "rsync" and result.returncode == 0:
+                self.assertEqual(args[-2:], ["test-mac:.local/state/buildlog/", f"{self.root}/"])
+                self.assertIn("--include=/Mac/***", args)
+                destination = Path(args[-1]) / row_path
+                destination.parent.mkdir(parents=True)
+                _ = shutil.copyfile(source, destination)
+            return result
+
+        output = StringIO()
+        with (
+            mock.patch.object(store, "host_name", return_value="natedev"),
+            mock.patch.object(subprocess, "run", new=transfer),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(sync.sync(), 1)
+
+        self.assertEqual([command[0] for command in self.commands], ["ssh", "rsync", "rsync"])
+        self.assertEqual((self.root / row_path).read_bytes(), rows)
+        self.assertIs(self.status()["ok"], False)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "buildlog sync: push to test-mac failed: protocol error",
+        ])
+
+    def test_failed_push_and_pull_report_both_failures(self) -> None:
+        (self.root / "natedev").mkdir(parents=True)
+        self.responses = [
+            subprocess.CompletedProcess(["ssh"], 0, stdout="rc=0\n", stderr=""),
+            subprocess.CompletedProcess(["rsync"], 12, stdout="", stderr="protocol error"),
+            subprocess.CompletedProcess(["rsync"], 23, stdout="", stderr="partial transfer"),
+        ]
+
+        output = StringIO()
+        with mock.patch.object(store, "host_name", return_value="natedev"), redirect_stdout(output):
+            self.assertEqual(sync.sync(), 1)
+
+        self.assertEqual([command[0] for command in self.commands], ["ssh", "rsync", "rsync"])
+        self.assertIs(self.status()["ok"], False)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "buildlog sync: push to test-mac failed: protocol error",
+            "buildlog sync: pull from test-mac failed: partial transfer",
+        ])
+
+    def test_successful_push_and_pull_report_success(self) -> None:
+        (self.root / "natedev").mkdir(parents=True)
+        self.responses = [
+            subprocess.CompletedProcess(["ssh"], 0, stdout="rc=0\n", stderr=""),
+            subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr=""),
+        ]
+
+        output = StringIO()
+        with mock.patch.object(store, "host_name", return_value="natedev"), redirect_stdout(output):
+            self.assertEqual(sync.sync(), 0)
+
+        self.assertEqual([command[0] for command in self.commands], ["ssh", "rsync", "rsync"])
+        self.assertIs(self.status()["ok"], True)
+        self.assertEqual(output.getvalue().splitlines(), ["buildlog sync: exchanged with test-mac"])
 
     def test_non_255_ssh_exit_uses_printed_success(self) -> None:
         self.responses = [
