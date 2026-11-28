@@ -617,6 +617,26 @@ def capture_key_matches_draft(key: str, draft: str) -> bool:
     return len(key) == 67 and key[:35] == draft and PAGE_CAPTURE_KEY.fullmatch(key) is not None
 
 
+@dataclass(frozen=True)
+class StartPreviewKey:
+    capture_key: str
+    request_digest: str
+
+
+@dataclass(frozen=True)
+class DiscardPreviewKey:
+    capture_key: str
+
+
+def bind_start_preview(key: str, capture: LivePageCapture) -> StartPreviewKey:
+    """Bind the preview key to its document and viewport before capture starts."""
+    key = read_capture_key(key)
+    digest = hashlib.sha256(json.dumps(asdict(capture.request), sort_keys=True).encode())
+    digest.update(b"\n")
+    digest.update(capture.document.encode())
+    return StartPreviewKey(key, digest.hexdigest())
+
+
 def read_capture_viewport(value: object) -> PageViewport:
     """Check the viewport dimensions for a screenshot."""
     data = _mapping(value, "Capture viewport")

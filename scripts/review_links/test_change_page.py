@@ -1631,6 +1631,14 @@ class ChangePageTests(unittest.TestCase):
                       change_page.FailedDelivery(old, self.page.review_list, 'C1', 'old error'))
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
 
+    def test_a_later_refusal_keeps_an_unconfirmed_send_unconfirmed(self) -> None:
+        target = staff.StaffId("fixture-recipient")
+        with patch.object(change_page, "send_to_staff", side_effect=["pending", RuntimeError("refused")]) as send:
+            failures = change_page.send_with_retries("fixture", (target,), "Words", 2, 0, key="review:fixture",
+                                                     confirm=True)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(failures, [change_page.UnconfirmedDelivery(target, "refused")])
+
     def test_queued_and_unconfirmed_sends_finish_without_an_alert(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None

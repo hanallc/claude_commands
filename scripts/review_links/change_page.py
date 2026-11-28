@@ -245,6 +245,13 @@ class StoredReviewDispatch(TypedDict):
     keyed: NotRequired[Literal[True]]
 
 
+class ReviewDispatchStart(Enum):
+    STOP = "stop"
+    SEND = "send"
+    RESUME_UNCONFIRMED = "resume unconfirmed"
+    CONFIRMED = "confirmed"
+
+
 class StoredQuestionDispatch(TypedDict):
     attempt: str
     state: Literal["started", "finished", "failed", "unknown"]
@@ -288,6 +295,32 @@ class DeliveryUnconfirmed:
 
 
 type DeliveryOutcome = DeliveryConfirmed | FailedDelivery | DeliveryUnconfirmed
+
+
+@dataclass(frozen=True)
+class DeliveryBlocked:
+    """The guard did not authorize the sender to run."""
+
+
+type NoticeSendOutcome = DeliveryOutcome | DeliveryBlocked
+type GuardNoticeSend = Callable[[Callable[[], DeliveryOutcome], bool], NoticeSendOutcome]
+
+
+def guard_notice_send(begin: Callable[[], ReviewDispatchStart],
+                      send: Callable[[], DeliveryOutcome]) -> NoticeSendOutcome:
+    """Require a saved receipt before sending and preserve an earlier unknown result."""
+    start = begin()
+    if start is ReviewDispatchStart.STOP:
+        return DeliveryBlocked()
+    if start is ReviewDispatchStart.CONFIRMED:
+        return DeliveryConfirmed()
+    try:
+        outcome = send()
+    except UnicodeDecodeError:
+        return DeliveryUnconfirmed()
+    if start is ReviewDispatchStart.RESUME_UNCONFIRMED and isinstance(outcome, FailedDelivery):
+        return DeliveryUnconfirmed()
+    return outcome
 
 
 QuestionOutcome = Literal["answer", "followup", "skip", "question", "feedback"]
@@ -1448,12 +1481,36 @@ class DeliveryStatus:
         except FileNotFoundError:
             return {"review_list": str(page.review_list.resolve()), "row": row, "messages": []}
 
+    def write_submission_closeout(self, page: ReviewPage, row: str, fields: StoredDeliveryCloseout) -> None:
+        """Accept the new closeout if disk shows it after a write error."""
+        try:
+            self.write_closeout(self.closeout_path(page, row), fields)
+        except OSError:
+            if self.closeout_fields(page, row) != fields:
+                raise
+
+    def start_submission_dispatch_locked(self, delivery: MessageDelivery) -> ReviewDispatchStart:
+        page, row, attempt = delivery.page, delivery.row, delivery.attempt
+        fields = self.closeout_fields(page, row)
+        dispatch = fields.get("review_dispatch")
+        if dispatch is not None and dispatch["attempt"] == attempt:
+            if dispatch["state"] == "started":
+                return ReviewDispatchStart.RESUME_UNCONFIRMED if dispatch.get("keyed") else ReviewDispatchStart.STOP
+            if dispatch["state"] != "finished":
+                return ReviewDispatchStart.STOP
+            if "failed_delivery" not in fields:
+                return ReviewDispatchStart.CONFIRMED
+        fields["review_dispatch"] = {"attempt": attempt, "state": "started", "keyed": True}
+        self.write_submission_closeout(page, row, fields)
+        saved = self.closeout_fields(page, row).get("review_dispatch")
+        return ReviewDispatchStart.SEND if saved == fields["review_dispatch"] else ReviewDispatchStart.STOP
+
     @staticmethod
     def write_closeout(path: Path, fields: StoredDeliveryCloseout) -> None:
         atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 
     def start_review_dispatch_locked(self, delivery: MessageDelivery, slots: DeliverySlots,
-                                     intent: DeliveryIntent, *, question: bool = False) -> bool:
+                                     intent: DeliveryIntent, *, question: bool = False) -> ReviewDispatchStart:
         """Save the attempt before sending. Finish an attempt that already has a result."""
         page, row = delivery.page, delivery.row
         fields = self.closeout_fields(page, row)
@@ -1464,31 +1521,31 @@ class DeliveryStatus:
                                and (dispatch["state"] == "finished"
                                     or (intent.kind == "verdict" and dispatch["state"] == "failed"))):
                 self.finish_intent_locked(delivery, slots, intent)
-                return False
+                return ReviewDispatchStart.STOP
             if dispatch is not None and dispatch["attempt"] == intent.attempt and dispatch["state"] in ("started", "unknown"):
                 # Retry with the saved message ID.
-                return True
+                return ReviewDispatchStart.RESUME_UNCONFIRMED
             started: StoredDeliveryCloseout = {**fields, "question_dispatch": {
                 "attempt": intent.attempt, "state": "started"}}
             self.save_dispatch_start(page, row, fields, started)
-            return True
+            return ReviewDispatchStart.SEND
         dispatch = fields.get("review_dispatch")
         if dispatch is not None and dispatch["attempt"] == intent.attempt:
             if dispatch["state"] == "started" and dispatch.get("keyed"):
-                return True
+                return ReviewDispatchStart.RESUME_UNCONFIRMED
             if dispatch["state"] != "finished":
                 print(f"review-links delivery {row}: send result unknown for attempt {intent.attempt}; message kept",
                       file=sys.stderr)
-                return False
+                return ReviewDispatchStart.STOP
             failed = fields.get("failed_delivery")
             if not (isinstance(page, ReviewMessagePage) and page.needs_confirmation()
                     and failed is not None and failed["attempt"] == intent.attempt):
                 self.finish_intent_locked(delivery, slots, intent)
-                return False
+                return ReviewDispatchStart.STOP
         review_started: StoredDeliveryCloseout = {**fields, "review_dispatch": {
             "attempt": intent.attempt, "state": "started", "keyed": True}}
         self.save_dispatch_start(page, row, fields, review_started)
-        return True
+        return ReviewDispatchStart.SEND
 
     def save_dispatch_start(self, page: ReviewPage, row: str, previous: StoredDeliveryCloseout,
                             started: StoredDeliveryCloseout) -> None:
@@ -1502,12 +1559,16 @@ class DeliveryStatus:
 
     def record_result_locked(self, delivery: MessageDelivery, result: FailedDelivery | NoFailedDelivery,
                              alerts: tuple[PendingDeliveryAlert, ...] = (), *, question_relayed: bool = False,
-                             question_id: str = "") -> None:
+                             question_id: str = "", preparation_failed: bool = False) -> None:
         """Keep alert history and the delivery result while the caller holds the delivery lock."""
-        path = self.closeout_path(delivery.page, delivery.row)
-        fields = self.closeout_fields(delivery.page, delivery.row)
+        page, row = delivery.page, delivery.row
+        path = self.closeout_path(page, row)
+        fields = self.closeout_fields(page, row)
+        submission_notice = isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request"))
         dispatch = fields.get("review_dispatch")
-        if dispatch is not None and dispatch["attempt"] == delivery.attempt:
+        if submission_notice and preparation_failed and (dispatch is None or dispatch["attempt"] != delivery.attempt):
+            fields["review_dispatch"] = {"attempt": delivery.attempt, "state": "finished"}
+        elif dispatch is not None and dispatch["attempt"] == delivery.attempt and not preparation_failed:
             dispatch["state"] = "finished"
         question = fields.get("question_dispatch")
         if question_id or (question is not None and question["attempt"] == delivery.attempt):
@@ -1528,7 +1589,10 @@ class DeliveryStatus:
             if not fields["messages"] and dispatch is None and question is None and not fields.get("pending_alerts"):
                 path.unlink(missing_ok=True)
                 return
-        self.write_closeout(path, fields)
+        if submission_notice:
+            self.write_submission_closeout(page, row, fields)
+        else:
+            self.write_closeout(path, fields)
 
     def send_pending_alerts(self, path: Path) -> None:
         """Keep each alert until the sender confirms its result."""
@@ -1604,8 +1668,9 @@ class DeliveryStatus:
         if 'user_answer' in fields:
             saved = fields['user_answer']
             return UserQuestionPage(page.review_list, Path(saved['production']), page.rows, page.token, saved)
-        if 'review_message' in fields:
-            return ReviewMessagePage(page.review_list, page.production, page.rows, page.token, fields['review_message'])
+        message = fields.get('review_message')
+        if isinstance(cast(object, message), dict) and message is not None:
+            return ReviewMessagePage(page.review_list, page.production, page.rows, page.token, message)
         return page
 
     def write_slots(self, page: ReviewPage, row: str, slots: DeliverySlots, *,
@@ -1692,7 +1757,8 @@ class DeliveryStatus:
         return attempt
 
     def record(self, delivery: MessageDelivery, result: FailedDelivery | NoFailedDelivery = NO_FAILED_DELIVERY,
-               *, alerts: tuple[PendingDeliveryAlert, ...] = (), question_relayed: bool = False) -> None:
+               *, alerts: tuple[PendingDeliveryAlert, ...] = (), question_relayed: bool = False,
+               preparation_failed: bool = False) -> None:
         with self.locked():
             _ = self.request_attempts.pop(delivery.attempt, None)
             page, row = delivery.page, delivery.row
@@ -1710,7 +1776,8 @@ class DeliveryStatus:
             for current in slots.intents():
                 if current.attempt == delivery.attempt:
                     tracked_question = is_change_question(delivery, slots, current)
-                    self.record_result_locked(delivery, result, alerts, question_relayed=question_relayed)
+                    self.record_result_locked(delivery, result, alerts, question_relayed=question_relayed,
+                                              preparation_failed=preparation_failed)
                     if isinstance(result, FailedDelivery) and ((tracked_question and not question_relayed) or (
                             isinstance(page, ReviewMessagePage) and page.needs_confirmation())):
                         return
@@ -2781,6 +2848,8 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
     remaining = recipients
     failures: list[DeliveryFailure] = []
+    # A send with no final result can have arrived, so a later refusal keeps it unconfirmed.
+    unconfirmed: set[staff.StaffId] = set()
     for attempt in range(tries):
         if not remaining:
             break
@@ -2798,8 +2867,11 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
             except Exception as error:
                 if not isinstance(error, errors):
                     raise
-                failure = UnconfirmedDelivery if confirm and isinstance(error, UnconfirmedSend) else DeliveryFailure
+                failure = (UnconfirmedDelivery if confirm and (isinstance(error, UnconfirmedSend) or target in unconfirmed)
+                           else DeliveryFailure)
                 failures.append(failure(target, str(error)))
+        unconfirmed.update(failure.recipient for failure in failures
+                           if isinstance(failure, UnconfirmedDelivery) and isinstance(failure.recipient, str))
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         if remaining and attempt + 1 < tries:
             time.sleep(pause)
@@ -3001,7 +3073,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                 if not metadata.saved["saved"] and not status.has_review_save_receipt(page, row, intent):
                     raise ValueError("The Review question save is unconfirmed.")
             if not started:
-                if not status.start_review_dispatch_locked(delivery, slots, intent, question=True):
+                if status.start_review_dispatch_locked(delivery, slots, intent, question=True) is ReviewDispatchStart.STOP:
                     finished = True
                     raise StaleQuestionAttempt("The Review question has a delivery result.")
                 started = True
@@ -3101,6 +3173,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     tracked_review = False
     page = delivery.page
     confirm = isinstance(page, ReviewMessagePage) and page.needs_confirmation()
+    submission_notice = isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request"))
+    unknown_submission_send = False
     tries, pause = 0, 0.0
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
@@ -3113,6 +3187,21 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
             return DeliveryUnconfirmed()
         question = review_open_question(page, slots, intent)
         if isinstance(question, NoQuestion):
+            tracked_review = isinstance(page, (ReviewMessagePage, UserQuestionPage)) and intent.kind == "verdict"
+            if tracked_review and submission_notice:
+                try:
+                    closeout = status.closeout_fields(page, delivery.row)
+                    dispatch = closeout.get("review_dispatch")
+                    if dispatch is not None and dispatch["attempt"] == intent.attempt:
+                        unknown_submission_send = dispatch["state"] != "finished"
+                        if not unknown_submission_send and "failed_delivery" not in closeout:
+                            _ = status.request_attempts.pop(delivery.attempt, None)
+                            status.finish_intent_locked(delivery, slots, intent)
+                            return DeliveryConfirmed()
+                except OSError as error:
+                    _ = status.request_attempts.pop(delivery.attempt, None)
+                    print(f"review-links delivery {delivery.row}: {error}", file=sys.stderr)
+                    return DeliveryUnconfirmed()
             settings = conf.read("review_links")
             tries = settings.whole("delivery_tries")
             pause = settings.number("delivery_pause_seconds")
@@ -3124,33 +3213,76 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
                     "attempt": delivery.attempt, "state": "started_after_unconfirmed" if unconfirmed else "started"}})
                 status.write_slots(started, delivery.row, slots.updated("verdict", NoDelivery()))
             else:
-                tracked_review = isinstance(page, (ReviewMessagePage, UserQuestionPage)) and intent.kind == "verdict"
-                if tracked_review:
+                if tracked_review and not submission_notice:
                     _ = status.request_attempts.pop(delivery.attempt, None)
-                    if not status.start_review_dispatch_locked(delivery, slots, intent):
+                    if status.start_review_dispatch_locked(delivery, slots, intent) is ReviewDispatchStart.STOP:
                         return DeliveryUnconfirmed()
         status.request_attempts[delivery.attempt] = AttemptOwnership(status.path(page, delivery.row), "sending")
     if isinstance(question, OpenQuestion):
         return deliver_review_question(delivery, status, intent, question)
+    prepared: OutboundReviewMessage | OSError | ValueError
     try:
-        outbound = outbound_review_message(delivery)
+        prepared = outbound_review_message(delivery)
     except ReportAwaitingList as error:
         status.release_owned_claims((delivery.attempt,))
         print(f"review-links delivery {delivery.row}: {error}", file=sys.stderr)
         return DeliveryUnconfirmed()
     except (OSError, ValueError) as error:
-        reason = " ".join(str(error).splitlines())
-        failures = [DeliveryFailure(recipient, reason) for recipient in delivery.recipients]
+        if unknown_submission_send:
+            status.release_owned_claims((delivery.attempt,))
+            print(f"review-links delivery {delivery.row}: {error}", file=sys.stderr)
+            return DeliveryUnconfirmed()
+        prepared = error
+    failures: list[DeliveryFailure] = []
+
+    def send() -> DeliveryOutcome:
+        nonlocal failures
+        if isinstance(prepared, (OSError, ValueError)):
+            reason = " ".join(str(prepared).splitlines())
+            failures = [DeliveryFailure(recipient, reason) for recipient in delivery.recipients]
+            if not failures:
+                failures = [DeliveryFailure(MissingRecipient(), reason)]
+        else:
+            key = review_delivery_key(page.review_list, delivery.row, delivery.attempt)
+            failures = (send_with_retries(SENDER, delivery.recipients, prepared.text, tries, pause,
+                                          key=key, confirm=confirm) if delivery.recipients
+                        else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
+            failures = [replace(failure, error=prepared.redact(failure.error)) for failure in failures]
         if not failures:
-            failures = [DeliveryFailure(MissingRecipient(), reason)]
+            return DeliveryConfirmed()
+        if all(isinstance(failure, UnconfirmedDelivery) for failure in failures):
+            return DeliveryUnconfirmed()
+        return FailedDelivery(delivery.attempt, page.review_list, delivery.row, failures[-1].error)
+
+    def begin_submission_notice() -> ReviewDispatchStart:
+        with status.locked():
+            current = status.slots(page, delivery.row)
+            if intent not in current.intents():
+                return ReviewDispatchStart.STOP
+            return status.start_submission_dispatch_locked(delivery)
+
+    preparation_failed = isinstance(prepared, (OSError, ValueError))
+    if tracked_review and submission_notice and not preparation_failed:
+        if not delivery.recipients or tries <= 0:
+            status.release_owned_claims((delivery.attempt,))
+            return DeliveryUnconfirmed()
+        try:
+            outcome = guard_notice_send(begin_submission_notice, send)
+        except OSError as error:
+            status.release_owned_claims((delivery.attempt,))
+            print(f"review-links delivery {delivery.row}: {error}", file=sys.stderr)
+            return DeliveryUnconfirmed()
+        except BaseException:
+            status.release_owned_claims((delivery.attempt,))
+            raise
     else:
-        key = review_delivery_key(page.review_list, delivery.row, delivery.attempt)
-        failures = (send_with_retries(SENDER, delivery.recipients, outbound.text, tries, pause,
-                                       key=key, confirm=confirm) if delivery.recipients
-                    else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
-        failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
-    result = (FailedDelivery(delivery.attempt, delivery.page.review_list, delivery.row, failures[-1].error)
-              if failures else NoFailedDelivery())
+        outcome = send()
+    if isinstance(outcome, (DeliveryUnconfirmed, DeliveryBlocked)):
+        status.release_owned_claims((delivery.attempt,))
+        if failures:
+            print(f"review-links delivery {delivery.row}: {failures[-1].error}", file=sys.stderr)
+        return DeliveryUnconfirmed()
+    result = outcome if isinstance(outcome, FailedDelivery) else NoFailedDelivery()
     showrunners_for_alert = delivery.alert_recipients
     if failures and isinstance(page, (ReviewMessagePage, UserQuestionPage)):
         try:
@@ -3162,8 +3294,11 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
               for failure in failures]
     alerts = pending_delivery_alerts(delivery, failures, tries, showrunners_for_alert) if tracked_review else ()
     try:
-        status.record(delivery, result, alerts=alerts)
+        status.record(delivery, result, alerts=alerts, preparation_failed=submission_notice and preparation_failed)
     except (OSError, ValueError) as error:
+        if submission_notice:
+            print(f"review-links delivery result {delivery.row}: {error}", file=sys.stderr)
+            return DeliveryUnconfirmed()
         if not confirm or not isinstance(result, FailedDelivery):
             raise
         print(f"review-links delivery result {delivery.row}: {error}", file=sys.stderr)

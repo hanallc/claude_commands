@@ -948,6 +948,32 @@ The server sends the notice even if it cannot read the receipt.
 A failed send reopens the draft and shows the error.
 A retry after a lost response sends the original request again.
 If that retry confirms the original save, the dialog reopens with any edits made after the lost response.
+The New item receipt reader checks the browser draft ID against the native filing and its delivery records.
+It checks the source page and the exact filing digest before it confirms the words.
+The Studio filing receipt also checks the ready preview key.
+The receipt checks the first notice even after the item closes.
+If the item closed before the server prepared its first notice, the receipt confirms the save.
+If the delivery record has an invalid format, the receipt gives `unknown` until it can prove the outcome.
+A delivery retry uses the saved notice and sends only the outstanding work.
+An admitted refusal records the exact draft request, the reason, and the retry policy.
+If a requested screenshot fails after the item saves, the receipt gives `delivery_failed` with `part=screenshot`.
+It confirms the words and reports the failure against the draft key.
+It stores the published Review key in `saved_item`.
+It gives `retry=none` because the page cannot take the screenshot again for that saved item.
+The status line is **Saved. Screenshot failed.**
+With a Bug number, the line is **Saved. Screenshot failed. Bug N is filed.**
+The shared report uses the source page and the exact server reason as the Bug cause.
+The capture receipt keeps the server reason across a restart.
+The Scheduled reader checks the draft ID, the saved List claim, and the notices for that draft.
+The Scheduled receipt gives `unknown` when the transport cannot confirm delivery.
+If routing failed, the receipt keeps the same routing reason after a delivery retry.
+Preview start binds the capture key to the document and viewport.
+If a staged capture cannot start its worker, preview start records the refusal.
+The reader gives `unknown` for a legacy ready preview without a request digest.
+Preview discard uses the same capture key with its own receipt.
+Discard blocks a late start for the same key.
+The preview readers can confirm these actions after the screenshot expires or the server restarts.
+These receipt reads do not file items or send notices.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
@@ -2930,6 +2956,23 @@ New item saves a first-message marker before it writes the native record.
 A separately selected assignee receives a copy of the saved words.
 The server saves the copy before it claims the first message.
 For a Scheduled draft, the List saves the copy with the item before the server sends the assignment notices.
+Send, Retry, and startup recovery use the same receipt guard for each New item notice and Scheduled copy.
+The guard writes only the receipt for the notice it will send.
+All attempts for that notice use the same delivery key.
+
+| Receipt state or event | Rule |
+| --- | --- |
+| Unknown | Save this state before transport. A lost reply keeps it unknown. A later refusal cannot resolve an earlier unknown send. |
+| Confirmed | Save this state after the sender confirms acceptance. Recovery requires explicit confirmation. New item applies confirmation before preparation or the retry count check. |
+| Refused | Save this state after a proven refusal when no earlier send has an unknown result. |
+| Receipt write error | Re-read the receipt. Accept the write when the saved state matches. For Scheduled refusals, include the reason. Block the send unless the initial write takes effect. |
+| Scheduled confirmation write error | Use the sender confirmation to record progress and suppress the delivery alert. If no saved confirmation exists, recovery reads the result as unknown. |
+| Receipt read | Read the saved state without changing it or syncing its directory. |
+| Guard block | Leave the notice pending. Send no delivery alert when the guard blocks the sender. |
+| Scheduled delivery alert | Alert after the final attempt only if the guard reports a proven failure. An unknown result stays pending and sends no alert. |
+| Terminal preparation failure | Record the failure and alert the showrunner. After a lost reply, keep the result unknown and send no alert. |
+| Scheduled startup | Find pending assignments and assignee copies. Use the List records to restore missing filing receipts. |
+
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.
 The copy omits the main recipient's reply command.
 Retry sends only copies whose delivery is unconfirmed.

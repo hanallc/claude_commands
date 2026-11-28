@@ -18,17 +18,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
+from functools import partial
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, NewType, cast
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.lib import atomic_file, conf, main_publish
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list, unrouted_alert
+from scripts.production import delivery_state, investigation, producer_map, record_store, repeat_rule, staff, the_list, unrouted_alert
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -36,6 +37,417 @@ OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
 MAY_BE_FILED = "The item may be filed. Check the List before a retry."
+
+
+NewItemDraftId = NewType("NewItemDraftId", str)
+SavedNewItemKey = NewType("SavedNewItemKey", str)
+
+
+@dataclass(frozen=True)
+class NewItemFilingKey:
+    draft_id: NewItemDraftId
+    page: str
+    payload_digest: str
+    capture_intent: new_item_dialog.SubmissionCaptureIntent
+    preview: review_submissions.ListPreviewRequest
+    request_digest: str
+
+
+@dataclass(frozen=True)
+class ScheduledFilingKey:
+    draft_id: new_item_dialog.ScheduledDraftId
+    payload_digest: str
+
+
+class NewItemActionUnresolved(StrEnum):
+    PENDING = "pending"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class NewItemFilingSaved:
+    identity: str
+    words_saved: Literal[True] = True
+    outcome: Literal["saved"] = "saved"
+
+
+@dataclass(frozen=True)
+class NewItemActionRefused:
+    reason: str
+    retry: Literal["save", "none"] = "save"
+    outcome: Literal["refused"] = "refused"
+
+
+class SavedPart(StrEnum):
+    DELIVERY = "delivery"
+    SCREENSHOT = "screenshot"
+
+
+@dataclass(frozen=True)
+class NewItemDeliveryFailed:
+    attempt_item: NewItemDraftId | new_item_dialog.ScheduledDraftId
+    saved_item: SavedNewItemKey
+    reason: str
+    part: SavedPart
+    retry: Literal["delivery", "none"]
+    words_saved: Literal[True] = True
+    outcome: Literal["delivery_failed"] = "delivery_failed"
+
+    def status_line(self, bug_number: int | None = None) -> str:
+        line = "Saved. Screenshot failed." if self.part is SavedPart.SCREENSHOT else "Saved. Delivery failed."
+        return line if bug_number is None else f"{line} Bug {bug_number} is filed."
+
+
+type NewItemReceipt = NewItemFilingSaved | NewItemActionRefused | NewItemDeliveryFailed | NewItemActionUnresolved
+
+
+class DeferredScreenshotFailure(StrEnum):
+    UNAVAILABLE = "The page screenshot is unavailable."
+    START_FAILED = "The server could not start the screenshot worker."
+    SLOT_UNAVAILABLE = "The screenshot worker did not get a slot."
+    CAPTURE_FAILED = "The screenshot worker could not capture the page."
+    ATTACH_FAILED = "The server could not attach the screenshot to the saved item."
+    ITEM_MISSING = "The server could not find the saved item for the screenshot."
+
+
+class DeferredScreenshotUnresolved(StrEnum):
+    PENDING = "pending"
+    UNKNOWN = "unknown"
+
+
+type DeferredScreenshotReceipt = DeferredScreenshotFailure | DeferredScreenshotUnresolved
+type ReadDeferredScreenshot = Callable[[str, new_item_dialog.ScopedSubmissionKey], DeferredScreenshotReceipt]
+
+
+def _unread_screenshot(_key: str, _target: new_item_dialog.ScopedSubmissionKey) -> DeferredScreenshotReceipt:
+    return DeferredScreenshotUnresolved.UNKNOWN
+
+
+def bind_new_item_filing(request: new_item_dialog.NewItemRequest, *,
+                         screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT,
+                         capture_intent: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT,
+                         preview: review_submissions.ListPreviewRequest = review_submissions.NoRequestedListPreview.ABSENT,
+                         delivery: review_submissions.InitialDelivery | review_submissions.NoInitialDelivery
+                         = review_submissions.NO_INITIAL_DELIVERY) -> NewItemFilingKey:
+    """Use the validated Send fields and the screenshot selected for filing."""
+    if not review_submissions.is_draft_id(request.request_id):
+        raise record_store.SubmissionError("Use the browser draft ID.")
+    if (request.page and request.kind is new_item_dialog.SubmissionKind.PROPOSAL
+            and request.page_recipient is not new_item_dialog.PageRecipient.PRODUCER):
+        request = replace(request, page_recipient=new_item_dialog.PageRecipient.SELECTED)
+    words = new_item_dialog.read_words(request.words, "Your words", kind=request.kind)
+    evidence = new_item_dialog.read_evidence(new_item_dialog.evidence_fields(request.evidence))
+    uploads = review_submissions._decode_images(request.images)  # pyright: ignore[reportPrivateUsage]
+    digest = review_submissions._browser_payload_hash(  # pyright: ignore[reportPrivateUsage]
+        request, words, evidence, uploads, screenshot, delivery)
+    body_digest = digest
+    if not isinstance(screenshot, new_item_dialog.NoPageScreenshot):
+        body_digest = review_submissions._browser_payload_hash(  # pyright: ignore[reportPrivateUsage]
+            request, words, evidence, uploads, new_item_dialog.NO_PAGE_SCREENSHOT, delivery)
+    preview_key = preview.key if isinstance(preview, review_submissions.RequestedListPreview) else ""
+    deferred_key = capture_intent.capture_key if isinstance(capture_intent, new_item_dialog.DeferredCaptureIntent) else ""
+    request_digest = hashlib.sha256(json.dumps([body_digest, preview_key, deferred_key]).encode()).hexdigest()
+    return NewItemFilingKey(NewItemDraftId(request.request_id), request.page, digest,
+                            capture_intent, preview, request_digest)
+
+
+def bind_scheduled_filing(request: new_item_dialog.ScheduledSubmission) -> ScheduledFilingKey:
+    fields: list[object] = [request.page, request.recipient_id, request.words]
+    if request.producer_route:
+        fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
+    return ScheduledFilingKey(request.request_id, hashlib.sha256(json.dumps(fields).encode()).hexdigest())
+
+
+def _draft_evidence(draft_id: str) -> tuple[Path, review_submissions.DraftFiling]:
+    folder = review_submissions._request_folder(draft_id)  # pyright: ignore[reportPrivateUsage]
+    filing = review_submissions._draft_filing(folder, repair_index=False)  # pyright: ignore[reportPrivateUsage]
+    return folder, filing
+
+
+def _draft_unresolved(folder: Path) -> NewItemActionUnresolved:
+    index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
+    if probe_existing_exclusive(index / ".lock") is LockAvailability.HELD:
+        return NewItemActionUnresolved.PENDING
+    return NewItemActionUnresolved.UNKNOWN
+
+
+def _different_filing(identity: str) -> NewItemActionRefused:
+    return NewItemActionRefused(str(review_submissions.DraftAlreadyFiled(identity)))
+
+
+type FilingKey = NewItemFilingKey | ScheduledFilingKey
+
+
+def _refusal_path(key: FilingKey) -> Path:
+    draft, digest = ((key.draft_id, key.request_digest) if isinstance(key, NewItemFilingKey)
+                     else (key.draft_id.value, key.payload_digest))
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("The New item request digest is invalid.")
+    folder = review_submissions._request_folder(draft)  # pyright: ignore[reportPrivateUsage]
+    return folder / "refusals" / f"{digest}.json"
+
+
+def record_filing_refusal(key: FilingKey, result: NewItemActionRefused) -> None:
+    """Save the refusal before returning the native response."""
+    path = _refusal_path(key)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_file.write_text_atomic(
+        path, json.dumps({"reason": result.reason, "retry": result.retry}) + "\n", new_file_mode=0o600)
+
+
+def _read_filing_refusal(key: FilingKey) -> NewItemActionRefused | NewItemActionUnresolved:
+    try:
+        fields = cast(dict[str, object], json.loads(_refusal_path(key).read_text(encoding="utf-8")))
+        reason, retry = fields.get("reason"), fields.get("retry")
+        if isinstance(reason, str) and retry in ("save", "none"):
+            return NewItemActionRefused(reason, "save" if retry == "save" else "none")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return NewItemActionUnresolved.UNKNOWN
+
+
+def _unresolved_filing(key: FilingKey, folder: Path) -> NewItemActionRefused | NewItemActionUnresolved:
+    unresolved = _draft_unresolved(folder)
+    return unresolved if unresolved is NewItemActionUnresolved.PENDING else _read_filing_refusal(key)
+
+
+def _message_receipt(status: change_page.DeliveryStatus, source: Path, row: str
+                     ) -> change_page.DeliveryOutcome | NewItemActionUnresolved:
+    target = change_page.ReviewPage(source, source.parent, (row,), "")
+    page = status.metadata_page(target)
+    if not isinstance(page, change_page.ReviewMessagePage) or page.saved.get("submission_request") != row:
+        return NewItemActionUnresolved.UNKNOWN
+    if page.delivery_confirmed():
+        return change_page.DeliveryConfirmed()
+    intent = status.slots(target, row).verdict
+    if not isinstance(intent, change_page.DeliveryIntent):
+        return NewItemActionUnresolved.UNKNOWN
+    if status.owns_live_claim(target, row, intent.attempt):
+        return NewItemActionUnresolved.PENDING
+    closeout: object = status.closeout_fields(target, row)
+    match closeout:
+        case {"review_dispatch": {"attempt": str(attempt), "state": "finished"}} if attempt == intent.attempt:
+            match closeout:
+                case {"failed_delivery": {"attempt": str(failed), "last_error": str(reason)}} if failed == attempt:
+                    return change_page.FailedDelivery(attempt, source, row, reason)
+                case _:
+                    if "failed_delivery" not in closeout:
+                        return change_page.DeliveryConfirmed()
+        case _:
+            pass
+    return NewItemActionUnresolved.UNKNOWN
+
+
+def _native_filing(key: NewItemFilingKey
+                   ) -> review_submissions.LocatedSubmission | NewItemActionRefused | NewItemActionUnresolved:
+    if not review_submissions.is_draft_id(key.draft_id):
+        return NewItemActionUnresolved.UNKNOWN
+    folder, filing = _draft_evidence(key.draft_id)
+    if not isinstance(filing, (review_submissions.FiledDraft, review_submissions.ClaimedDraft,
+                               review_submissions.NativeDraftAwaitingReceipt)):
+        return _unresolved_filing(key, folder)
+    hint = filing.destination
+    if not isinstance(hint, review_submissions.NativeSubmissionDestination):
+        return _different_filing(hint.id) if isinstance(filing, review_submissions.FiledDraft) else _unresolved_filing(key, folder)
+    updated = review_submissions._request_hint(hint.address)  # pyright: ignore[reportPrivateUsage]
+    if isinstance(updated, review_submissions.NativeSubmissionDestination) and updated.address == hint.address:
+        hint = updated
+    native = review_submissions.locate_native_submission(hint.address, hint, search_stores=False)
+    if not isinstance(native, review_submissions.LocatedSubmission):
+        return _unresolved_filing(key, folder)
+    on_list = new_item_dialog.is_list_submission_page(key.page)
+    if ((native.details.page != key.page and not (on_list and new_item_dialog.is_list_submission_page(native.details.page)))
+            or native.details.request_digest != key.payload_digest or native.details.capture_intent != key.capture_intent):
+        return _different_filing(native.destination.id)
+    if on_list:
+        committed = review_submissions._committed_list_preview(folder)  # pyright: ignore[reportPrivateUsage]
+        preview = (review_submissions.RequestedListPreview(committed.key)
+                   if isinstance(committed, review_submissions.CommittedListPreview)
+                   else review_submissions.NoRequestedListPreview.ABSENT)
+        if preview != key.preview:
+            return _different_filing(native.destination.id)
+    return native
+
+
+def _submission_notices(saved: review_submissions.SavedSubmission, status: change_page.DeliveryStatus
+                        ) -> list[tuple[Path, str]]:
+    source, row = saved.original_path, saved.request_id
+    origin = status.previous_submission_source(row, source) if source == saved.path and saved.owner != saved.recipient_id else source
+    primary = change_page.ReviewPage(origin, origin.parent, (row,), "")
+    notices = [(origin, row)] if saved.awaiting_reply or _has_saved_message(status, primary, row) else []
+    assignment = saved.details.assignment
+    if isinstance(assignment, new_item_dialog.ChosenAssignee):
+        copy = row + ":assignee"
+        path = status.previous_submission_source(copy, source)
+        if assignment.id != saved.recipient_id or _has_saved_message(
+                status, change_page.ReviewPage(path, path.parent, (copy,), ""), copy):
+            notices.append((path, copy))
+    return notices
+
+
+def _has_saved_message(status: change_page.DeliveryStatus, page: change_page.ReviewPage, row: str) -> bool:
+    """Distinguish an absent message from a message with invalid data."""
+    try:
+        return "review_message" in delivery_state.read_fields(status.path(page, row))
+    except FileNotFoundError:
+        return False
+
+
+def read_new_item_receipt(key: NewItemFilingKey, status: change_page.DeliveryStatus, *,
+                          read_screenshot: ReadDeferredScreenshot = _unread_screenshot) -> NewItemReceipt:
+    """Read the exact filing and its notices without completing or sending them."""
+    try:
+        native = _native_filing(key)
+        if not isinstance(native, review_submissions.LocatedSubmission):
+            return native
+        folder = review_submissions._request_folder(key.draft_id)  # pyright: ignore[reportPrivateUsage]
+        saved = native.saved()
+        if isinstance(saved.record, investigation.Investigation) and saved.record.belongs_on_list:
+            if not isinstance(saved.record.list_destination, investigation.ListDestination):
+                return _draft_unresolved(folder)
+        elif isinstance(route := review_submissions.list_filing_route(saved), dict):
+            number = the_list.reserved_review_number(review_submissions.list_filing_reservation(saved))
+            if not isinstance(number, int):
+                return _draft_unresolved(folder)
+            row = the_list.load(route["keeper"], f"L{number}")
+            if review_items.submission_review_key(saved) not in row.reviews:
+                return NewItemActionUnresolved.UNKNOWN
+        elif isinstance(route, review_submissions.ListFilingUnavailable):
+            return _draft_unresolved(folder)
+        saved_key = SavedNewItemKey(review_items.submission_review_key(saved))
+        if review_submissions.PAGE_SCREENSHOT in saved.details.images and not native.screenshot_is_available():
+            return NewItemDeliveryFailed(key.draft_id, saved_key, "The saved screenshot is missing or damaged.",
+                                         SavedPart.SCREENSHOT, retry="none")
+        capture = saved.details.capture_intent
+        if isinstance(capture, new_item_dialog.DeferredCaptureIntent) and review_submissions.PAGE_SCREENSHOT not in saved.details.images:
+            screenshot = (DeferredScreenshotFailure.UNAVAILABLE
+                          if capture.request is new_item_dialog.UnavailableCapture.UNAVAILABLE
+                          else read_screenshot(capture.capture_key, new_item_dialog.read_submission_key(saved.key)))
+            match screenshot:
+                case DeferredScreenshotFailure() as failure:
+                    return NewItemDeliveryFailed(key.draft_id, saved_key, failure.value, SavedPart.SCREENSHOT, retry="none")
+                case DeferredScreenshotUnresolved.PENDING:
+                    return NewItemActionUnresolved.PENDING
+                case DeferredScreenshotUnresolved.UNKNOWN:
+                    return NewItemActionUnresolved.UNKNOWN
+        notices = [_message_receipt(status, source, row) for source, row in _submission_notices(saved, status)]
+        return _filing_delivery_receipt(key.draft_id, saved_key, saved.id, notices)
+    except (OSError, ValueError, TypeError, KeyError):
+        return NewItemActionUnresolved.UNKNOWN
+
+
+def retry_new_item_delivery(key: NewItemFilingKey, status: change_page.DeliveryStatus, *,
+                            read_screenshot: ReadDeferredScreenshot = _unread_screenshot) -> NewItemReceipt:
+    """Retry failed notices from the original filing."""
+    receipt = read_new_item_receipt(key, status, read_screenshot=read_screenshot)
+    if not isinstance(receipt, NewItemDeliveryFailed) or receipt.retry != "delivery":
+        return receipt
+    native = _native_filing(key)
+    if not isinstance(native, review_submissions.LocatedSubmission):
+        return native
+    for source, row in _submission_notices(native.saved(), status):
+        with status.locked():
+            failure = _message_receipt(status, source, row)
+            if not isinstance(failure, change_page.FailedDelivery):
+                continue
+            target = change_page.ReviewPage(source, source.parent, (row,), "")
+            page = status.metadata_page(target)
+            intent = status.slots(target, row).verdict
+            if (not isinstance(page, change_page.ReviewMessagePage)
+                    or not isinstance(intent, change_page.DeliveryIntent) or intent.attempt != failure.attempt):
+                continue
+            delivery = change_page.MessageDelivery(page, row, intent.recipients, page.saved["message"], intent.attempt)
+        _ = change_page.deliver_with_outcome(delivery, status)
+    return read_new_item_receipt(key, status, read_screenshot=read_screenshot)
+
+
+def _filing_delivery_receipt(attempt_item: NewItemDraftId | new_item_dialog.ScheduledDraftId,
+                             saved_item: SavedNewItemKey, identity: str,
+                             notices: list[change_page.DeliveryOutcome | NewItemActionUnresolved]
+                             ) -> NewItemReceipt:
+    if NewItemActionUnresolved.PENDING in notices:
+        return NewItemActionUnresolved.PENDING
+    for notice in notices:
+        if isinstance(notice, change_page.FailedDelivery):
+            return NewItemDeliveryFailed(attempt_item, saved_item, notice.last_error, SavedPart.DELIVERY, retry="delivery")
+    if any(not isinstance(notice, change_page.DeliveryConfirmed) for notice in notices):
+        return NewItemActionUnresolved.UNKNOWN
+    return NewItemFilingSaved(identity)
+
+
+def read_scheduled_receipt(key: ScheduledFilingKey) -> NewItemReceipt:
+    """Read the Scheduled row, its filing claim and the notices for this draft."""
+    try:
+        folder, filing = _draft_evidence(key.draft_id.value)
+        if not isinstance(filing, (review_submissions.ClaimedDraft, review_submissions.FiledDraft)):
+            return _unresolved_filing(key, folder)
+        destination = filing.destination
+        if not isinstance(destination, review_submissions.ListItemDestination):
+            return _different_filing(destination.id) if isinstance(filing, review_submissions.FiledDraft) else _draft_unresolved(folder)
+        if not (the_list.folder(destination.claim.keeper) / f"{destination.id}.md").is_file():
+            return _draft_unresolved(folder)
+        row = the_list.load(destination.claim.keeper, destination.id)
+        if row.new_item_draft_id != list_draft.NewItemDraft(key.draft_id, destination.claim):
+            return NewItemActionUnresolved.UNKNOWN
+        if destination.payload_hash != key.payload_digest:
+            return _different_filing(destination.id)
+        local = review_submissions._read_location_hint(folder, receipt_only=True)  # pyright: ignore[reportPrivateUsage]
+        if probe_existing_exclusive(folder / ".scheduled-delivery.lock") is LockAvailability.HELD:
+            return NewItemActionUnresolved.PENDING
+        notices_by_role = _scheduled_delivery_receipts(folder, destination)
+        notices: list[change_page.DeliveryOutcome | NewItemActionUnresolved] = []
+        current = (local if isinstance(local, review_submissions.ListItemDestination)
+                   and local.id == destination.id and local.claim == destination.claim else destination)
+        for notice in current.pending_notices:
+            notices.append(notices_by_role.get(notice.role, change_page.DeliveryUnconfirmed()))
+        copy = the_list.feedback_requests(row).get(key.draft_id.value)
+        if copy is not None and copy.action == "scheduled-assignee" and (
+                copy.state != "sent" or copy.action_words_unconfirmed):
+            notices.append(notices_by_role.get("assignee", change_page.DeliveryUnconfirmed()))
+        saved_key = SavedNewItemKey(f"{destination.claim.keeper}/{row.id}")
+        result = _filing_delivery_receipt(key.draft_id, saved_key, row.id, notices)
+        if destination.claim.notice_warning:
+            routing = ("The item has no assigned showrunner." if destination.claim.notices
+                       else "The producer for the assignment notice is unavailable.")
+            retry = result.retry if isinstance(result, NewItemDeliveryFailed) else "none"
+            return NewItemDeliveryFailed(key.draft_id, saved_key, routing, SavedPart.DELIVERY, retry=retry)
+        return result
+    except (OSError, ValueError, TypeError, KeyError):
+        return NewItemActionUnresolved.UNKNOWN
+
+
+def _scheduled_delivery_path(folder: Path) -> Path:
+    path = folder / "scheduled-delivery.json"
+    fallback = folder / "scheduled-notice-receipt.json"
+    if fallback.exists() or (path.is_dir() and not path.is_symlink()):
+        return fallback
+    return path
+
+
+def _scheduled_delivery_receipts(folder: Path, saved: review_submissions.ListItemDestination
+                                  ) -> dict[str, change_page.DeliveryOutcome]:
+    return _read_scheduled_delivery_receipts(_scheduled_delivery_path(folder), saved)
+
+
+def _read_scheduled_delivery_receipts(path: Path, saved: review_submissions.ListItemDestination
+                                       ) -> dict[str, change_page.DeliveryOutcome]:
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        failures = fields.get("failures")
+        confirmed = fields.get("confirmed", [])
+        if fields.get("id") == saved.id and fields.get("digest") == saved.payload_hash and isinstance(failures, dict):
+            if isinstance(confirmed, list) and all(isinstance(role, str) for role in cast(list[object], confirmed)):
+                notices: dict[str, change_page.DeliveryOutcome] = {
+                    role: change_page.FailedDelivery(path.parent.name, path.parent, saved.id, reason)
+                    if isinstance(reason, str) else change_page.DeliveryUnconfirmed()
+                    for role, reason in cast(dict[str, object], failures).items()}
+                notices.update(dict.fromkeys(cast(list[str], confirmed), change_page.DeliveryConfirmed()))
+                return notices
+    raise ValueError("The Scheduled delivery receipt does not match the saved draft.")
 
 
 def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
@@ -713,20 +1125,26 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
     return f"Item {number}: {notice.text}"
 
 
-def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str) -> bool:
+def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str, folder: Path
+                              ) -> change_page.DeliveryOutcome:
     message = _assignment_message(notice, identity)
+    outcome: send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome
     try:
         outcome, error = unrouted_alert.message_outcome(
             notice.recipient, "morty", message, "--recipient-kind", notice.role,
             *change_page.review_send_options(key, notice.recipient))
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+        outcome = send_result.UnconfirmedSendOutcome()
         error = str(failure)
-    else:
-        if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
-                "sent", "kept", "queued", "skipped"}:
-            return True
-    print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
-    return False
+    if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
+            "sent", "kept", "queued", "skipped"}:
+        return change_page.DeliveryConfirmed()
+    reason = error.replace(key, "[delivery key]") or "The assignment notice was not confirmed."
+    print(f"new_item: {identity} notice to {notice.recipient}: {reason}", file=sys.stderr)
+    if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
+            "failed", "refused", "closed", "absent"}:
+        return change_page.FailedDelivery(folder.name, folder, identity, reason)
+    return change_page.DeliveryUnconfirmed()
 
 
 def _load_list_draft(keeper: staff.StaffId, identity: str) -> list_draft.ListDraftOrigin:
@@ -739,10 +1157,7 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
 
 def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
-    fields: list[object] = [request.page, request.recipient_id, request.words]
-    if request.producer_route:
-        fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
-    digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    key = bind_scheduled_filing(request)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
@@ -757,7 +1172,8 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
-            claim = review_submissions.ListDraftClaim(digest, filing.keeper, filing.assignment, filing.readback, notices, warning)
+            claim = review_submissions.ListDraftClaim(
+                key.payload_digest, filing.keeper, filing.assignment, filing.readback, notices, warning)
             draft = review_submissions.NewItemDraft(request.request_id, claim)
             copy = (the_list.ScheduledAssigneeCopy(request.request_id, owner.id, request.words)
                     if isinstance(request.assignment, new_item_dialog.ChosenAssignee) and owner.id != recipient.id
@@ -768,16 +1184,131 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
 
             yield claim, save
 
-    return review_submissions.file_list_draft(request.request_id, digest, prepare=prepare,
+    return review_submissions.file_list_draft(key.draft_id, key.payload_digest, prepare=prepare,
                                               load_list_draft=_load_list_draft)
 
 
 def deliver_scheduled_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId) -> None:
-    review_submissions.deliver_list_notices(root, draft_id, _deliver_scheduled_notice)
+    """Deliver notices from the published draft and save the result."""
+    from scripts.review_links import list_page
+
+    folder = review_submissions._attachment_root(root) / draft_id.value  # pyright: ignore[reportPrivateUsage]
+    if not (folder / "receipt.json").is_file():
+        return
+    with exclusive(folder / ".scheduled-delivery.lock", wait=False) as lock:
+        if lock is not LockResult.ACQUIRED:
+            return
+        saved = review_submissions._read_location_hint(folder, receipt_only=True)  # pyright: ignore[reportPrivateUsage]
+        if not isinstance(saved, review_submissions.ListItemDestination):
+            return
+
+        def receipt_fields(results: dict[str, change_page.DeliveryOutcome]) -> dict[str, object]:
+            return {"id": saved.id, "digest": saved.payload_hash,
+                    "confirmed": sorted(name for name, result in results.items()
+                                        if isinstance(result, change_page.DeliveryConfirmed)),
+                    "failures": {name: result.last_error if isinstance(result, change_page.FailedDelivery) else None
+                                 for name, result in results.items()
+                                 if not isinstance(result, change_page.DeliveryConfirmed)}}
+
+        def persist(receipts: dict[str, change_page.DeliveryOutcome], role: str,
+                    outcome: change_page.DeliveryOutcome) -> None:
+            if receipts.get(role) == outcome:
+                return
+            fields = receipt_fields({**receipts, role: outcome})
+            path = _scheduled_delivery_path(folder)
+            try:
+                atomic_file.write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+            except OSError:
+                if receipt_fields(_read_scheduled_delivery_receipts(path, saved)) != fields:
+                    raise
+
+        def guard(role: str, send: Callable[[], change_page.DeliveryOutcome],
+                  can_send: bool) -> change_page.NoticeSendOutcome:
+            receipts: dict[str, change_page.DeliveryOutcome] = {}
+
+            def begin() -> change_page.ReviewDispatchStart:
+                nonlocal receipts
+                try:
+                    receipts = _scheduled_delivery_receipts(folder, saved)
+                    previous = receipts.get(role)
+                    if isinstance(previous, change_page.DeliveryConfirmed):
+                        return change_page.ReviewDispatchStart.CONFIRMED
+                    if not can_send:
+                        return change_page.ReviewDispatchStart.STOP
+                    if isinstance(previous, change_page.DeliveryUnconfirmed):
+                        return change_page.ReviewDispatchStart.RESUME_UNCONFIRMED
+                    persist(receipts, role, change_page.DeliveryUnconfirmed())
+                    receipts = _scheduled_delivery_receipts(folder, saved)
+                    if isinstance(receipts.get(role), change_page.DeliveryUnconfirmed):
+                        return change_page.ReviewDispatchStart.SEND
+                except (OSError, ValueError) as error:
+                    print(f"new_item: {saved.id} delivery receipt: {error}", file=sys.stderr)
+                return change_page.ReviewDispatchStart.STOP
+
+            outcome = change_page.guard_notice_send(begin, send)
+            if isinstance(outcome, change_page.DeliveryBlocked):
+                return outcome
+            try:
+                persist(receipts, role, outcome)
+            except (OSError, ValueError) as error:
+                print(f"new_item: {saved.id} delivery receipt: {error}", file=sys.stderr)
+                if not isinstance(outcome, change_page.DeliveryConfirmed):
+                    return change_page.DeliveryUnconfirmed()
+            return outcome
+
+        def send(notice: review_submissions.ListAssignmentNotice, identity: str, key: str, can_send: bool
+                 ) -> review_submissions.AssignmentNoticeResult:
+            result = guard(notice.role, lambda: _deliver_scheduled_notice(notice, identity, key, folder), can_send)
+            match result:
+                case change_page.DeliveryConfirmed():
+                    return review_submissions.AssignmentNoticeResult.CONFIRMED
+                case change_page.FailedDelivery():
+                    return review_submissions.AssignmentNoticeResult.REFUSED
+                case change_page.DeliveryUnconfirmed():
+                    return review_submissions.AssignmentNoticeResult.UNCONFIRMED
+                case change_page.DeliveryBlocked():
+                    return review_submissions.AssignmentNoticeResult.BLOCKED
+
+        try:
+            review_submissions.deliver_list_notices(root, draft_id, send)
+        finally:
+            _ = list_page.deliver_scheduled_assignee_copy(saved.claim.keeper, saved.id, draft_id,
+                                                         partial(guard, "assignee"))
+
+
+def retry_scheduled_delivery(root: Path, key: ScheduledFilingKey) -> NewItemReceipt:
+    """Retry the outstanding notices for an exact Scheduled filing."""
+    receipt = read_scheduled_receipt(key)
+    if isinstance(receipt, NewItemDeliveryFailed) and receipt.retry == "delivery":
+        deliver_scheduled_notices(root, key.draft_id)
+        return read_scheduled_receipt(key)
+    return receipt
 
 
 def recover_scheduled_notices(root: Path) -> None:
-    for draft_id in review_submissions.pending_scheduled_notices(root):
+    from scripts.review_links import list_page
+
+    pending = set(review_submissions.pending_scheduled_notices(root))
+    try:
+        records = list_page.records(include_closed=True)
+    except (OSError, ValueError) as error:
+        print(f"Review Scheduled List records: {error}", file=sys.stderr)
+        records = []
+    for entry in records:
+        draft = entry.item.new_item_draft_id
+        if not isinstance(draft, list_draft.NewItemDraft) or draft.claim.keeper != entry.keeper:
+            continue
+        copy = the_list.feedback_requests(entry.item).get(draft.id.value)
+        copy_pending = copy is not None and copy.action == "scheduled-assignee" and copy.state != "sent"
+        if not copy_pending and not draft.claim.notices:
+            continue
+        try:
+            restored = review_submissions.restore_scheduled_notice_receipt(root, draft, entry.item.id)
+            if restored or copy_pending:
+                pending.add(draft.id)
+        except (OSError, ValueError) as error:
+            print(f"Review Scheduled filing {entry.item.id}: {error}", file=sys.stderr)
+    for draft_id in sorted(pending, key=lambda draft: draft.value):
         try:
             deliver_scheduled_notices(root, draft_id)
         except (OSError, ValueError) as error:

@@ -63,7 +63,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
-    change_review, change_routing, delivery_state, investigation, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, next_item, producer_map, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -71,7 +71,7 @@ from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
-    console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
+    console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_path, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions,
 )
 from scripts.review_links import (
@@ -1198,13 +1198,13 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(row.report.evidence_key, saved["key"])
 
     @contextmanager
-    def lose_list_send_response(self) -> Generator[list[Mapping[str, object]]]:
+    def lose_list_send_response(self, *, expected_status: int = 200) -> Generator[list[Mapping[str, object]]]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         saved: list[Mapping[str, object]] = []
 
         def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
-            if active.path == review_page.NEW_ITEM_PATH and status == 200 and not saved:
+            if active.path == review_page.NEW_ITEM_PATH and status == expected_status and not saved:
                 saved.append(fields)
                 active.close_connection = True
             else:
@@ -1212,6 +1212,381 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(handler, "json_response", lose_first):
             yield saved
+
+    def test_new_item_receipts_check_the_exact_draft_after_a_lost_reply(self) -> None:
+        case = self.review_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        document = self.root.parent / "producer.md"
+        _ = document.write_text(f"# Producer\n- **Proposals:** {self.root.parent / 'proposals'}\n")
+        owner = fixture_member("producer", name="receipt-producer", doc=staff.LiveDoc(local_machine(), document))
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        kinds: tuple[tuple[new_item_dialog.SubmissionKind | Literal["enhancement"], str, new_item_dialog.Notice], ...] = (
+            (new_item_dialog.SubmissionKind.BUG, "review", new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW),
+            (new_item_dialog.SubmissionKind.QUESTION, "review", new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW),
+            (new_item_dialog.SubmissionKind.PROPOSAL, "review", new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW),
+            (new_item_dialog.SubmissionKind.INVESTIGATION, "review", new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW),
+            ("enhancement", "review", new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW),
+            (new_item_dialog.SubmissionKind.INVESTIGATION, "builds", new_item_dialog.SubmissionNotice("feedback")),
+        )
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_message") as send):
+            for kind, page, notice in kinds:
+                with self.subTest(kind=kind, page=page):
+                    request = new_item_dialog.NewItemRequest("r6-" + uuid4().hex, kind, owner.id, "Keep these words.",
+                                                             new_item_dialog.NoEvidence(), page=page,
+                                                             page_recipient=new_item_dialog.PageRecipient.SELECTED,
+                                                             notice=notice)
+                    key = new_item.bind_new_item_filing(request)
+                    self.assertIs(new_item.read_new_item_receipt(key, case.status), new_item.NewItemActionUnresolved.UNKNOWN)
+                    with self.lose_list_send_response() as replies, self.assertRaises(RemoteDisconnected):
+                        _ = self.new_item_http(self.new_item_body(request), finished=True)
+                    saved, = replies
+                    identity = cast(str, saved["id"])
+                    calls = send.call_count
+                    with patch.object(review_submissions, "submit", side_effect=AssertionError("Receipt tried to file.")):
+                        self.assertEqual(new_item.read_new_item_receipt(key, case.status),
+                                         new_item.NewItemFilingSaved(identity, words_saved=True))
+                        edited = new_item.bind_new_item_filing(replace(request, words="Keep the new words."))
+                        self.assertEqual(new_item.read_new_item_receipt(edited, case.status),
+                                         new_item.NewItemActionRefused(str(review_submissions.DraftAlreadyFiled(identity))))
+                    self.assertEqual(send.call_count, calls)
+                    if kind is new_item_dialog.SubmissionKind.BUG:
+                        refusal = self.new_item_http(self.new_item_body(replace(request, words="Keep the new words.")), finished=True)
+                        self.assertEqual(refusal.status, 409)
+                        self.assertEqual(send.call_count, calls)
+
+    def test_scheduled_receipt_checks_the_exact_draft_after_a_lost_reply(self) -> None:
+        case = self.review_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        morty = self.configure_list_keeper()
+        producer = fixture_member("producer", name="receipt-producer")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        fields: dict[str, object] = {
+            "token": self.server.new_item_token, "kind": "scheduled", "page": "list", "page_recipient": "producer",
+            "request_id": "s1-" + uuid4().hex, "recipient_id": producer.id, "assignee_id": case.fixture.unit.id,
+            "words": "Check the Scheduled receipt. Start 2099-11-30T09:00Z.",
+        }
+        request = new_item_dialog.read_scheduled_request(fields)
+        key = new_item.bind_scheduled_filing(request)
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(
+                send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), "")) as send,
+              capture_sender("send_message") as send_copy, self.lose_list_send_response() as replies,
+              self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        saved, = replies
+        identity = cast(str, saved["id"])
+        calls = send.call_count
+        self.assertGreater(calls, 0)
+        send_copy.assert_called_once()
+        edited_fields = {**fields, "words": "Keep new words. Start 2099-11-30T09:00Z."}
+        edited = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(edited_fields))
+        with patch.object(new_item, "submit_scheduled", side_effect=AssertionError("Receipt tried to file.")):
+            self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved(identity, words_saved=True))
+            self.assertEqual(new_item.read_scheduled_receipt(edited),
+                             new_item.NewItemActionRefused(str(review_submissions.DraftAlreadyFiled(identity))))
+        refusal = self.new_item_http(json.dumps(edited_fields).encode(), finished=True)
+        self.assertEqual(refusal.status, 409)
+        self.assertEqual(send.call_count, calls)
+        self.assertEqual(len(the_list.records(morty.id)), 1)
+
+    def test_lost_unavailable_new_item_recipient_reply_has_an_exact_refusal_receipt(self) -> None:
+        case = self.review_fixture()
+        owner = fixture_member("producer", name="unavailable-producer")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id),
+                          page="review", request_id="r6-" + uuid4().hex,
+                          page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+        key = new_item.bind_new_item_filing(request)
+        members = staff.local_snapshot()
+        _ = staff.record_path().write_text(replace(members, pending_retire=(owner.id,)).encode())
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(change_page, "send_to_staff") as send,
+              self.lose_list_send_response(expected_status=409) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(self.new_item_body(request), finished=True)
+        reply, = replies
+        self.assertEqual(reply["error"], f"{owner.name} is unavailable. Choose another recipient.")
+        self.assertEqual(self.server.read_new_item_receipt(key), new_item.NewItemActionRefused(str(reply["error"])))
+        edited = new_item.bind_new_item_filing(replace(request, words="The edited draft words."))
+        self.assertIs(self.server.read_new_item_receipt(edited), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertEqual(investigation.records(owner.id), [])
+        send.assert_not_called()
+
+    def test_lost_new_item_reply_for_a_recipient_who_left_the_roster_has_a_refusal_receipt(self) -> None:
+        case = self.review_fixture()
+        owner = fixture_member("producer", name="departed-producer")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id),
+                          page="review", request_id="r6-" + uuid4().hex,
+                          page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+        key = new_item.bind_new_item_filing(request)
+        members = staff.local_snapshot()
+        _ = staff.record_path().write_text(
+            replace(members, rows=tuple(row for row in members.rows if row.id != owner.id)).encode())
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(change_page, "send_to_staff") as send,
+              self.lose_list_send_response(expected_status=409) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(self.new_item_body(request), finished=True)
+        reply, = replies
+        self.assertEqual(reply["error"], "The recipient is unavailable. Choose another recipient.")
+        self.assertEqual(self.server.read_new_item_receipt(key), new_item.NewItemActionRefused(str(reply["error"])))
+        self.assertEqual(investigation.records(owner.id), [])
+        send.assert_not_called()
+
+    def test_preview_receipts_survive_lost_start_and_discard_replies(self) -> None:
+        server = self.server
+        server.verified_tailscale_address = "127.0.0.1"
+        capture_key = "r6-" + uuid4().hex + uuid4().hex
+        start = new_item_dialog.bind_start_preview(capture_key, live_capture())
+        discard = new_item_dialog.DiscardPreviewKey(capture_key)
+        read = server.page_captures.read_preview_receipt
+        self.assertIs(read(start), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertIs(read(discard), new_item.NewItemActionUnresolved.UNKNOWN)
+        fields = {"token": server.new_item_token, "capture_key": capture_key, "page_capture": capture_fields()}
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(self.new_item_http(json.dumps(fields).encode()).status, 503)
+        self.assertEqual(read(start), new_item.NewItemActionRefused("The page screenshot is unavailable."))
+        self.assertIs(read(discard), new_item.NewItemActionUnresolved.UNKNOWN)
+        with (patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve, "page_screenshot", side_effect=OSError("Fixture capture failure.")),
+              self.lose_list_send_response(expected_status=202), self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        self.assertEqual(read(start), serve.PreviewActionSaved())
+        other = new_item_dialog.bind_start_preview(capture_key, live_capture(document="<p>Another preview.</p>"))
+        self.assertIsInstance(read(other), new_item.NewItemActionRefused)
+        self.assertEqual(self.new_item_http(json.dumps({"token": fields["token"], "discard_capture": "invalid"}).encode()).status, 400)
+        self.assertIs(read(discard), new_item.NewItemActionUnresolved.UNKNOWN)
+        with self.lose_list_send_response(), self.assertRaises(RemoteDisconnected):
+            _ = self.new_item_http(json.dumps({"token": fields["token"], "discard_capture": capture_key}).encode(), finished=True)
+        restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        self.assertEqual(restored.read_preview_receipt(start), serve.PreviewActionSaved())
+        self.assertEqual(restored.read_preview_receipt(discard), serve.PreviewActionSaved())
+        self.assertIs(restored.preview(capture_key), new_item_dialog.NO_PAGE_SCREENSHOT)
+
+    def test_preview_refuses_a_different_document_after_expiry(self) -> None:
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        key = "r6-" + uuid4().hex + uuid4().hex
+        fields = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields()}
+        with (patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture", return_value=True) as launch):
+            self.assertEqual(self.new_item_http(json.dumps(fields).encode()).status, 202)
+        with patch.object(time, "time", return_value=time.time() + serve.PAGE_CAPTURE_TTL_SECONDS + 1):
+            server.page_captures.expire()
+        other = "<p>Another preview after expiry.</p>"
+        with patch.object(server, "ensure_page_capture") as start:
+            reply = self.new_item_http(json.dumps({**fields, "page_capture": capture_fields(document=other)}).encode())
+        self.assertEqual(reply.status, 409)
+        start.assert_not_called()
+        launch.assert_called_once()
+        read = server.page_captures.read_preview_receipt
+        self.assertEqual(read(new_item_dialog.bind_start_preview(key, live_capture())), serve.PreviewActionSaved())
+        self.assertEqual(read(new_item_dialog.bind_start_preview(key, live_capture(document=other))),
+                         new_item.NewItemActionRefused("This key already started a different preview.", retry="none"))
+
+    def test_preview_checks_the_document_reserved_by_send(self) -> None:
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        key = "r6-" + uuid4().hex + uuid4().hex
+        document = "<p>Reserved by Send.</p>"
+        capture = live_capture(document=document)
+        self.assertIs(server.page_captures.reserve(key, serve.PageCaptureToResume(capture)),
+                      serve.CaptureReservation.STARTED)
+        restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        fields = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields()}
+        with (patch.object(server, "page_captures", restored),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture", return_value=True) as launch):
+            reply = self.new_item_http(json.dumps(fields).encode())
+            self.assertEqual(reply.status, 409)
+            launch.assert_not_called()
+            receipt = restored.read_preview_receipt(new_item_dialog.bind_start_preview(key, live_capture()))
+            self.assertEqual(receipt, new_item.NewItemActionRefused(
+                "This key already started a different preview.", retry="none"))
+            reply = self.new_item_http(json.dumps({**fields, "page_capture": capture_fields(document=document)}).encode())
+            self.assertEqual(reply.status, 202)
+        launch.assert_called_once()
+        self.assertEqual(restored.read_preview_receipt(new_item_dialog.bind_start_preview(key, capture)),
+                         serve.PreviewActionSaved())
+
+    def test_resumed_preview_refuses_a_failed_worker_launch(self) -> None:
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        key = "r6-" + uuid4().hex + uuid4().hex
+        capture = live_capture()
+        self.assertIs(server.page_captures.reserve(key, serve.PageCaptureToResume(capture)),
+                      serve.CaptureReservation.STARTED)
+        restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        fields = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields()}
+        with (patch.object(server, "page_captures", restored),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture", return_value=False) as launch,
+              self.lose_list_send_response(expected_status=503) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        launch.assert_called_once_with(key, "/test/firefox", capture, queued=True)
+        reply, = replies
+        restarted = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        self.assertEqual(restarted.read_preview_receipt(new_item_dialog.bind_start_preview(key, capture)),
+                         new_item.NewItemActionRefused(str(reply["error"])))
+
+    def test_legacy_ready_preview_without_a_digest_has_an_unknown_receipt(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        key = "r6-" + uuid4().hex + uuid4().hex
+        folder = self.root / serve.PAGE_CAPTURE_FOLDER
+        folder.mkdir(exist_ok=True)
+        header = {"expires": time.time() + serve.PAGE_CAPTURE_TTL_SECONDS, "kind": "ready",
+                  "viewport": asdict(new_item_dialog.PageViewport(876, 640, True))}
+        _ = (folder / key).write_bytes(json.dumps(header).encode() + b"\n" + base64.b64decode(PNG))
+        restored = serve.PageCaptures(folder)
+        self.assertIsInstance(restored.preview(key), new_item_dialog.PageScreenshot)
+        document = "<p>A different document for the legacy preview.</p>"
+        start = new_item_dialog.bind_start_preview(key, live_capture(document=document))
+        self.assertIs(restored.read_preview_receipt(start), new_item.NewItemActionUnresolved.UNKNOWN)
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        fields = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields(document=document)}
+        with (patch.object(server, "page_captures", restored),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture") as launch):
+            reply = self.new_item_http(json.dumps(fields).encode())
+        self.assertEqual(reply.status, 202)
+        launch.assert_not_called()
+        restarted = serve.PageCaptures(folder)
+        self.assertIsInstance(restarted.preview(key), new_item_dialog.PageScreenshot)
+        self.assertIs(restarted.read_preview_receipt(start), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_start_waits_for_a_concurrent_resume_launch_result(self) -> None:
+        server = self.server
+        key = "r6-" + uuid4().hex + uuid4().hex
+        capture = live_capture()
+        self.assertIs(server.page_captures.reserve(key, serve.PageCaptureToResume(capture)),
+                      serve.CaptureReservation.STARTED)
+        launching, release = threading.Event(), threading.Event()
+
+        def failed_launch(launched_key: str, *_args: object, **_options: object) -> bool:
+            launching.set()
+            _ = release.wait(10)
+            _ = server.page_captures.complete(launched_key, new_item_dialog.NO_PAGE_SCREENSHOT,
+                                              failure=new_item.DeferredScreenshotFailure.START_FAILED)
+            return False
+
+        results: dict[str, bool] = {}
+        with (patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture", side_effect=failed_launch)):
+            preview = threading.Thread(target=lambda: results.update(preview=server.resume_page_capture(key)))
+            preview.start()
+            self.assertTrue(launching.wait(10))
+            start = threading.Thread(target=lambda: results.update(start=server.resume_page_capture(key)))
+            start.start()
+            start.join(0.2)
+            self.assertTrue(start.is_alive())
+            release.set()
+            preview.join(10)
+            start.join(10)
+        self.assertEqual(results, {"preview": False, "start": False})
+
+    def test_start_refuses_a_failed_legacy_preview(self) -> None:
+        draft = "r6-" + uuid4().hex
+        key = draft + uuid4().hex
+        target = new_item_dialog.ScopedSubmissionKey(
+            new_item_dialog.SubmissionKind.BUG, staff.StaffId("fixture-owner"), "I1", draft + "-bug-fixture-owner")
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        failure = new_item.DeferredScreenshotFailure.CAPTURE_FAILED
+        server.page_captures.unavailable(key, target, failure)
+        folder = self.root / serve.PAGE_CAPTURE_FOLDER
+        restored = serve.PageCaptures(folder)
+        self.assertIs(restored.read_attachment_receipt(key, target), failure)
+        fields = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields()}
+        with (patch.object(server, "page_captures", restored),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture") as launch):
+            reply = self.new_item_http(json.dumps(fields).encode())
+        self.assertEqual(reply.status, 503)
+        launch.assert_not_called()
+        restarted = serve.PageCaptures(folder)
+        self.assertIs(restarted.read_attachment_receipt(key, target), failure)
+        start = new_item_dialog.bind_start_preview(key, live_capture())
+        self.assertEqual(restarted.read_preview_receipt(start),
+                         new_item.NewItemActionRefused("The page screenshot is unavailable."))
+
+    def test_discard_before_start_blocks_capture_after_restart(self) -> None:
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        key = "r6-" + uuid4().hex + uuid4().hex
+        fields = {"token": server.new_item_token, "discard_capture": key}
+        with self.lose_list_send_response(), self.assertRaises(RemoteDisconnected):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        with (patch.object(server, "page_captures", restored), patch.object(server, "ensure_page_capture") as start):
+            body = {"token": server.new_item_token, "capture_key": key, "page_capture": capture_fields()}
+            reply = self.new_item_http(json.dumps(body).encode())
+        self.assertEqual(reply.status, 409)
+        start.assert_not_called()
+        self.assertEqual(restored.read_preview_receipt(new_item_dialog.DiscardPreviewKey(key)), serve.PreviewActionSaved())
+        self.assertEqual(restored.read_preview_receipt(new_item_dialog.bind_start_preview(key, live_capture())),
+                         new_item.NewItemActionRefused("This preview was discarded.", retry="none"))
+
+    def test_list_filing_receipt_checks_the_ready_preview_key(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        case = self.review_fixture()
+        owner = fixture_member("producer", name="receipt-producer")
+        keeper = self.map_list_recipient(owner.id)
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        draft = "r6-" + uuid4().hex
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id),
+                          request_id=draft, page="list",
+                          page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        image = new_item_dialog.PageScreenshot(base64.b64decode(PNG), new_item_dialog.PageViewport(876, 640, True))
+        first, second = (draft + uuid4().hex for _ in range(2))
+        for key in (first, second):
+            self.assertIs(server.page_captures.reserve(key, serve.PageCapturePending(live_capture())),
+                          serve.CaptureReservation.STARTED)
+            _ = server.page_captures.complete(key, image)
+        fields = cast(dict[str, object], json.loads(self.new_item_body(request)))
+        with (patch.object(server, "review_cache", cache), patch.object(server, "delivery_status", case.status),
+              capture_sender("send_message") as send):
+            saved = self.new_item_http(json.dumps({**fields, "capture_key": first}).encode(), finished=True)
+            self.assertEqual(saved.status, 200)
+            identity = cast(dict[str, str], json.loads(saved.body))["id"]
+            exact = new_item.bind_new_item_filing(request, screenshot=image, preview=review_submissions.RequestedListPreview(first))
+            wrong = new_item.bind_new_item_filing(request, screenshot=image, preview=review_submissions.RequestedListPreview(second))
+            self.assertEqual(server.read_new_item_receipt(exact), new_item.NewItemFilingSaved(identity))
+            self.assertEqual(self.new_item_http(json.dumps({**fields, "capture_key": second}).encode(), finished=True).status, 409)
+            self.assertEqual(server.read_new_item_receipt(wrong),
+                             new_item.NewItemActionRefused(str(review_submissions.DraftAlreadyFiled(identity))))
+        send.assert_called_once()
+
+    def test_lost_expired_preview_reply_has_an_exact_refusal_receipt(self) -> None:
+        _, cache, request = self.page_bug_fixture(screenshot=True)
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        key = request.request_id + uuid4().hex
+        fields = {**asdict(request), "token": self.server.new_item_token, "capture_key": key}
+        filing = new_item.bind_new_item_filing(request, preview=review_submissions.RequestedListPreview(key))
+        before = cache.get().records.copy()
+        with (capture_sender("send_message") as send, self.lose_list_send_response(expected_status=409),
+              self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        self.assertEqual(self.server.read_new_item_receipt(filing),
+                         new_item.NewItemActionRefused("The screenshot expired.", retry="save"))
+        edited = new_item.bind_new_item_filing(replace(request, words="Other words."),
+                                              preview=review_submissions.RequestedListPreview(key))
+        self.assertIs(self.server.read_new_item_receipt(edited), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertEqual(cache.get().records, before)
+        send.assert_not_called()
 
     def test_list_draft_with_edited_words_returns_the_item_from_the_lost_reply(self) -> None:
         case = self.review_fixture()
@@ -4169,6 +4544,48 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual({row.report.evidence_key for row in rows
                               if isinstance(row.report, the_list.ListReport)}, keys)
 
+    def test_deferred_capture_failure_receipt_reports_the_saved_item(self) -> None:
+        _, cache, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        capture_key = request.request_id + uuid4().hex
+        intent = new_item_dialog.DeferredCaptureIntent(capture_key, request.request_id, FIXTURE_CAPTURE)
+        filing = new_item.bind_new_item_filing(request, capture_intent=intent)
+        fields = {**asdict(request), "token": server.new_item_token, "capture_key": capture_key,
+                  "defer_capture": capture_fields()}
+        with (patch.object(change_page, "send_to_staff") as deliver,
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture") as launch):
+            with self.lose_list_send_response() as replies, self.assertRaises(RemoteDisconnected):
+                _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        saved, = replies
+        item_key = cast(str, saved["key"])
+        deliver.assert_called_once()
+        launch.assert_called_once_with(capture_key, "/test/firefox", live_capture(), queued=True)
+        self.assertEqual(server.read_new_item_receipt(filing), new_item.NewItemActionUnresolved.PENDING)
+        with patch.object(serve, "page_screenshot", side_effect=OSError("Fixture renderer failed.")):
+            server.capture_queued_page(capture_key, "/test/firefox", f"http://127.0.0.1:{self.port}{FIXTURE_CAPTURE.place}",
+                                       live_capture())
+
+        expected = new_item.NewItemDeliveryFailed(filing.draft_id, new_item.SavedNewItemKey(item_key),
+                                                 "The screenshot worker could not capture the page.",
+                                                 new_item.SavedPart.SCREENSHOT, retry="none")
+        result = server.read_new_item_receipt(filing)
+        self.assertEqual(result, expected)
+        assert isinstance(result, new_item.NewItemDeliveryFailed)
+        self.assertEqual((result.outcome, result.part, result.words_saved, result.retry),
+                         ("delivery_failed", "screenshot", True, "none"))
+        self.assertEqual(result.attempt_item, request.request_id)
+        self.assertEqual(result.saved_item, item_key)
+        self.assertEqual(result.status_line(), "Saved. Screenshot failed.")
+        self.assertEqual(result.status_line(587), "Saved. Screenshot failed. Bug 587 is filed.")
+        restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+        with patch.object(server, "page_captures", restored):
+            self.assertEqual(server.read_new_item_receipt(filing), expected)
+        self.assertEqual(list(cache.get().records), [item_key])
+
     def test_restart_recovers_a_staged_snapshot_before_the_receipt_exists(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -4701,20 +5118,425 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(send.call_count, 2)
 
     def test_native_new_item_retries_the_saved_notice_after_delivery_failure(self) -> None:
-        _folder, _cache, request = self.page_bug_fixture()
+        case = self.review_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        producer = fixture_member("producer", name="receipt-producer")
+        _ = self.configure_list_keeper()
+        assignee = case.fixture.unit.id
         _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
-        request = replace(request, request_id="r6-" + uuid4().hex)
-        with patch.object(change_page, "send_to_staff", side_effect=OSError("Delivery interrupted.")) as send:
+        request = new_item_dialog.NewItemRequest(
+            "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.INVESTIGATION, producer.id,
+            "Check the saved delivery.", new_item_dialog.NoEvidence(), page="review",
+            page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(assignee))
+        key = new_item.bind_new_item_filing(request)
+
+        def deliver(recipient: staff.StaffId, _sender: str, _words: str, **_options: str) -> None:
+            if recipient == producer.id:
+                raise OSError("Delivery interrupted.")
+
+        with patch.object(change_page, "send_to_staff", side_effect=deliver) as send:
             failed = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(failed.status, 200, failed.body)
-        first, = investigation.records(request.recipient_id)
-        self.assertEqual(json.loads(failed.body)["id"], first.id)
+        saved = cast(dict[str, str], json.loads(failed.body))
+        identity = saved["id"]
+        self.assertEqual([call.args[0] for call in send.call_args_list].count(assignee), 1)
+        original = next(call for call in send.call_args_list if call.args[0] == producer.id)
+        self.assertEqual(self.server.read_new_item_receipt(key),
+                         new_item.NewItemDeliveryFailed(key.draft_id, new_item.SavedNewItemKey(saved["key"]),
+                                                       "Delivery interrupted.", new_item.SavedPart.DELIVERY, retry="delivery"))
+        with (patch.object(change_page, "send_to_staff") as retry,
+              patch.object(self.server.review_cache, "create_submission", side_effect=AssertionError("Retry filed an item."))):
+            edited = new_item.bind_new_item_filing(replace(request, words="Other words."))
+            self.assertIsInstance(self.server.retry_new_item_delivery(edited), new_item.NewItemActionRefused)
+            retry.assert_not_called()
+            self.assertEqual(self.server.retry_new_item_delivery(key), new_item.NewItemFilingSaved(identity))
+            self.assertEqual(self.server.retry_new_item_delivery(key), new_item.NewItemFilingSaved(identity))
+        retry.assert_called_once_with(*original.args, **original.kwargs)
+
+    def test_lost_new_item_notice_reply_keeps_the_receipt_unconfirmed(self) -> None:
+        case = self.review_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        producer = fixture_member("producer", name="unconfirmed-producer")
+        _ = self.configure_list_keeper()
+        assignee = case.fixture.unit.id
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        request = new_item_dialog.NewItemRequest(
+            "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.INVESTIGATION, producer.id,
+            "Check the lost notice reply.", new_item_dialog.NoEvidence(), page="review",
+            page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(assignee))
+        key = new_item.bind_new_item_filing(request)
+
+        def deliver(recipient: staff.StaffId, _sender: str, _words: str, **_options: str) -> str | None:
+            return "pending" if recipient == producer.id else None
+
+        with patch.object(change_page, "send_to_staff", side_effect=deliver) as initial:
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(self.server.read_new_item_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
         with patch.object(change_page, "send_to_staff") as retry:
-            confirmed = self.new_item_http(self.new_item_body(request), finished=True)
-        self.assertEqual(confirmed.status, 200)
-        self.assertEqual(json.loads(confirmed.body)["id"], first.id)
-        self.assertEqual(investigation.records(request.recipient_id), [first])
-        retry.assert_called_once_with(*send.call_args.args, **send.call_args.kwargs)
+            self.assertEqual(self.server.retry_new_item_delivery(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        retry.assert_not_called()
+
+        original = next(call for call in initial.call_args_list if call.args[0] == producer.id)
+        recovered = change_page.DeliveryStatus(self.server.delivery_status.root)
+        with patch.object(change_page, "send_to_staff", side_effect=RuntimeError("Delivery refused.")) as refused:
+            change_page.recover_review_messages(recovered)
+        self.assertTrue(refused.called)
+        self.assertTrue(all(call == original for call in refused.call_args_list),
+                        "Recovery must reuse the original notice and send key.")
+        self.assertEqual(new_item.read_new_item_receipt(key, recovered), new_item.NewItemActionUnresolved.UNKNOWN)
+
+        with patch.object(change_page, "send_to_staff", return_value=None) as confirmed:
+            change_page.recover_review_messages(change_page.DeliveryStatus(recovered.root))
+        self.assertEqual(confirmed.call_count, 1)
+        self.assertTrue(confirmed.call_args == original, "Confirmation must use the original send key.")
+        self.assertIsInstance(new_item.read_new_item_receipt(key, recovered), new_item.NewItemFilingSaved)
+
+    def test_deferred_new_item_notice_records_the_first_send_refusal(self) -> None:
+        _ = self.review_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        producer = fixture_member("producer", name="deferred-producer")
+        _ = self.configure_list_keeper()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        request = new_item_dialog.NewItemRequest(
+            "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.INVESTIGATION, producer.id,
+            "Check the deferred notice.", new_item_dialog.NoEvidence(), page="review",
+            page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+        key = new_item.bind_new_item_filing(request)
+        prepare = change_page.list_report_delivery_prefix
+
+        def defer_send(record: investigation.Investigation, prefix: str) -> str:
+            if preparation.call_count == 1:
+                return prepare(record, prefix)
+            raise change_page.ReportAwaitingList("The List item is unavailable.")
+
+        with (patch.object(change_page, "list_report_delivery_prefix", side_effect=defer_send) as preparation,
+              patch.object(change_page, "send_to_staff") as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(preparation.call_count, 2)
+        send.assert_not_called()
+        self.assertIs(self.server.read_new_item_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+
+        recovered = change_page.DeliveryStatus(self.server.delivery_status.root)
+        reason = "The first send was refused."
+        with patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)) as refused:
+            change_page.recover_review_messages(recovered)
+        self.assertTrue(any(call.args[0] == producer.id for call in refused.call_args_list))
+        saved = cast(dict[str, str], json.loads(reply.body))
+        self.assertEqual(new_item.read_new_item_receipt(key, recovered), new_item.NewItemDeliveryFailed(
+            key.draft_id, new_item.SavedNewItemKey(saved["key"]), reason, new_item.SavedPart.DELIVERY, retry="delivery"))
+
+    def test_new_item_retry_releases_the_claim_after_a_bad_sender_reply(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        with patch.object(change_page, "send_to_staff", side_effect=RuntimeError("The notice was refused.")):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertIsInstance(self.server.read_new_item_receipt(filing), new_item.NewItemDeliveryFailed)
+        invalid = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
+        with (patch.object(change_page, "send_message", new=test_change_page.SEND_MESSAGE),
+              patch.object(subprocess, "run", side_effect=invalid) as transport):
+            self.assertIs(self.server.retry_new_item_delivery(filing), new_item.NewItemActionUnresolved.UNKNOWN)
+        transport.assert_called_once()
+        with patch.object(change_page, "send_to_staff", return_value=None) as send:
+            change_page.recover_review_messages(self.server.delivery_status)
+        send.assert_called_once()
+        self.assertIsInstance(self.server.read_new_item_receipt(filing), new_item.NewItemFilingSaved)
+
+    def test_new_item_recovery_with_zero_tries_keeps_an_unknown_receipt(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        with patch.object(change_page, "send_to_staff", return_value="pending"):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        status = change_page.DeliveryStatus(self.server.delivery_status.root)
+        settings = conf.read("review_links")
+        with (patch.object(type(settings), "whole", return_value=0),
+              patch.object(conf, "read", return_value=settings),
+              patch.object(change_page, "send_to_staff") as send):
+            change_page.recover_review_messages(status)
+        send.assert_not_called()
+        self.assertIs(new_item.read_new_item_receipt(filing, status), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_new_item_claim_records_a_terminal_preparation_failure(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        alerter = staff.StaffId("page-owner")
+        reason = "The reply proof changed."
+        original = change_page.outbound_review_message
+
+        def fail_after_claim(delivery: change_page.MessageDelivery) -> change_page.OutboundReviewMessage:
+            if prepare.call_count > 1:
+                raise reply_tokens.UnavailableReplyToken(reason)
+            return original(delivery)
+
+        with (patch.object(change_page, "outbound_review_message", side_effect=fail_after_claim) as prepare,
+              patch.object(change_page, "review_alert_showrunners", return_value=(alerter,)),
+              patch.object(change_page, "send_to_staff", return_value=None) as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        saved = cast(dict[str, str], json.loads(reply.body))
+        self.assertEqual(self.server.read_new_item_receipt(filing), new_item.NewItemDeliveryFailed(
+            filing.draft_id, new_item.SavedNewItemKey(saved["key"]), reason, new_item.SavedPart.DELIVERY,
+            retry="delivery"))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], alerter)
+        self.assertIn(reason, cast(str, send.call_args.args[2]))
+
+    def test_new_item_recovery_applies_confirmation_without_preparation_or_tries(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        status = self.server.delivery_status
+        write = status.write_slots
+        failed: list[tuple[change_page.ReviewPage, str]] = []
+
+        def fail_progress(page: change_page.ReviewPage, row: str, slots: change_page.DeliverySlots,
+                          *, new_handoff: bool = False,
+                          answered_at: question_path.AnswerTime = question_path.NO_ANSWER_TIME) -> None:
+            if isinstance(page, change_page.ReviewMessagePage) and page.saved.get("submission_delivered"):
+                failed.append((page, row))
+                raise OSError("Cannot save the finished notice.")
+            write(page, row, slots, new_handoff=new_handoff, answered_at=answered_at)
+
+        with (patch.object(status, "write_slots", side_effect=fail_progress),
+              patch.object(change_page, "send_to_staff", return_value=None) as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        send.assert_called_once()
+        (target, row), = failed
+        recovered = change_page.DeliveryStatus(status.root)
+        self.assertIsInstance(recovered.slots(target, row).verdict, change_page.DeliveryIntent)
+        settings = conf.read("review_links")
+        with (patch.object(type(settings), "whole", return_value=0) as retry_count,
+              patch.object(conf, "read", return_value=settings),
+              patch.object(change_page, "outbound_review_message", side_effect=ValueError("The proof changed.")) as prepare,
+              patch.object(change_page, "send_to_staff") as resend):
+            change_page.recover_review_messages(recovered)
+        resend.assert_not_called()
+        self.assertIsInstance(recovered.slots(target, row).verdict, change_page.NoDelivery)
+        prepare.assert_not_called()
+        retry_count.assert_not_called()
+
+    def test_new_item_sends_after_its_dispatch_write_becomes_visible(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        sync = atomic_file.sync_folder
+
+        def fail_start_sync(folder: Path) -> None:
+            if folder == self.server.delivery_status.root and any(folder.glob(change_page.CLOSEOUT_PREFIX + "*.json")):
+                raise OSError("Cannot sync the notice directory.")
+            sync(folder)
+
+        reason = "The first send was refused."
+        with (patch.object(atomic_file, "sync_folder", side_effect=fail_start_sync),
+              patch.object(change_page, "review_alert_showrunners", return_value=()),
+              patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)) as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        send.assert_called_once()
+        saved = cast(dict[str, str], json.loads(reply.body))
+        self.assertEqual(self.server.read_new_item_receipt(filing), new_item.NewItemDeliveryFailed(
+            filing.draft_id, new_item.SavedNewItemKey(saved["key"]), reason, new_item.SavedPart.DELIVERY,
+            retry="delivery"))
+
+    def pending_new_item_notice(self) -> tuple[new_item.NewItemFilingKey, change_page.MessageDelivery]:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        with (patch.object(change_page, "outbound_review_message", wraps=change_page.outbound_review_message) as prepare,
+              patch.object(change_page, "send_to_staff", return_value="pending")):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        return filing, cast(change_page.MessageDelivery, prepare.call_args.args[0])
+
+    def test_new_item_recovery_does_not_confirm_an_invalid_dispatch(self) -> None:
+        filing, delivery = self.pending_new_item_notice()
+        status = self.server.delivery_status
+        path = status.closeout_path(delivery.page, delivery.row)
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        fields["review_dispatch"] = {"attempt": delivery.attempt, "state": "invalid"}
+        _ = path.write_text(json.dumps(fields), encoding="utf-8")
+        with patch.object(change_page, "send_to_staff") as send:
+            change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+        send.assert_not_called()
+        self.assertIs(self.server.read_new_item_receipt(filing), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_new_item_preparation_failure_after_a_lost_reply_keeps_the_notice_unknown(self) -> None:
+        filing, delivery = self.pending_new_item_notice()
+        alerter = staff.StaffId("page-owner")
+        reason = "The reply proof changed."
+        with (patch.object(change_page, "outbound_review_message", side_effect=reply_tokens.UnavailableReplyToken(reason)),
+              patch.object(change_page, "review_alert_showrunners", return_value=(alerter,)),
+              patch.object(change_page, "send_to_staff") as send):
+            outcome = change_page.deliver_with_outcome(delivery, self.server.delivery_status)
+        send.assert_not_called()
+        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+        self.assertIs(self.server.read_new_item_receipt(filing), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_new_item_alert_uses_a_refusal_visible_after_failed_sync(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        status = self.server.delivery_status
+        sync = atomic_file.sync_folder
+
+        def fail_finished_sync(folder: Path) -> None:
+            if folder == status.root:
+                for path in folder.glob(change_page.CLOSEOUT_PREFIX + "*.json"):
+                    match cast(object, json.loads(path.read_text())):
+                        case {"review_dispatch": {"state": "finished"}}:
+                            raise OSError("Cannot sync the finished dispatch.")
+                        case _:
+                            pass
+            sync(folder)
+
+        alerter = staff.StaffId("page-owner")
+        reason = "The notice was refused."
+
+        def deliver(recipient: staff.StaffId, *_args: str, **_kwargs: str) -> None:
+            if recipient != alerter:
+                raise RuntimeError(reason)
+
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        with (patch.object(atomic_file, "sync_folder", side_effect=fail_finished_sync),
+              patch.object(change_page, "review_alert_showrunners", return_value=(alerter,)),
+              patch.object(change_page, "send_to_staff", side_effect=deliver) as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(reply.status, 200)
+            alerts_before_restart = [call for call in send.call_args_list if call.args[0] == alerter]
+            receipt = self.server.read_new_item_receipt(filing)
+            settings = conf.read("review_links")
+            with patch.object(type(settings), "whole", return_value=0):
+                change_page.recover_pending(change_page.DeliveryStatus(status.root))
+        self.assertIsInstance(receipt, new_item.NewItemDeliveryFailed)
+        self.assertEqual(len(alerts_before_restart), 1)
+        self.assertEqual([call for call in send.call_args_list if call.args[0] == alerter], alerts_before_restart)
+
+    def test_new_item_notice_receipt_reads_do_not_sync(self) -> None:
+        filing, _ = self.pending_new_item_notice()
+        with patch.object(atomic_file, "sync_folder") as sync:
+            self.assertIs(self.server.read_new_item_receipt(filing), new_item.NewItemActionUnresolved.UNKNOWN)
+        sync.assert_not_called()
+
+    def test_new_item_receipt_checks_the_saved_screenshot_file(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, cache, request = self.page_bug_fixture()
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        key = request.request_id + uuid4().hex
+        server = self.server
+        server.verified_tailscale_address = server.bound_address
+        intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, FIXTURE_CAPTURE)
+        filing = new_item.bind_new_item_filing(request, capture_intent=intent)
+        fields = {**asdict(request), "token": server.new_item_token, "capture_key": key, "defer_capture": capture_fields()}
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(server, "launch_page_capture", return_value=True),
+              self.lose_list_send_response() as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        saved, = replies
+        saved_key = cast(str, saved["key"])
+        with patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)):
+            server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}{FIXTURE_CAPTURE.place}",
+                                       live_capture())
+        origin = review_items.submission_origin(cache.get().records[saved_key])
+        assert isinstance(origin, new_item_dialog.ReviewSubmission)
+        reference = review_submissions.PAGE_SCREENSHOT
+        path = review_submissions.image_folder(origin) / reference.id / reference.file
+        self.assertIsInstance(server.read_new_item_receipt(filing), new_item.NewItemFilingSaved)
+        _ = path.write_bytes(b"damaged")
+        expected = new_item.NewItemDeliveryFailed(
+            filing.draft_id, new_item.SavedNewItemKey(saved_key), "The saved screenshot is missing or damaged.",
+            new_item.SavedPart.SCREENSHOT, retry="none")
+        self.assertEqual(server.read_new_item_receipt(filing), expected)
+        path.unlink()
+        self.assertEqual(server.read_new_item_receipt(filing), expected)
+
+    def test_native_delivery_receipt_checks_the_first_notice_after_an_answer(self) -> None:
+        _, cache, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        filing = new_item.bind_new_item_filing(request)
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("The first notice failed.")):
+            response = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(response.status, 200)
+        saved = cast(dict[str, str], json.loads(response.body))
+        identity = saved["id"]
+        failed = self.server.read_new_item_receipt(filing)
+        self.assertEqual(failed, new_item.NewItemDeliveryFailed(
+            filing.draft_id, new_item.SavedNewItemKey(saved["key"]), "The first notice failed.",
+            new_item.SavedPart.DELIVERY, retry="delivery"))
+        origin = review_items.submission_origin(cache.get().records[saved["key"]])
+        assert isinstance(origin, new_item_dialog.ReviewSubmission)
+        scoped = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.BUG, request.recipient_id,
+                                               identity, origin.request_id)
+        self.assertTrue(review_submissions.answer(scoped, "The display is correct.", origin.reply_token))
+        cache.synchronize()
+        with patch.object(change_page, "send_to_staff") as send:
+            self.assertEqual(self.server.read_new_item_receipt(filing), failed)
+        send.assert_not_called()
+
+    def test_native_receipt_confirms_a_closed_item_with_no_first_notice(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        key = new_item.bind_new_item_filing(request)
+        prepare = review_actions.prepare_submission_deliveries
+        delivery_files: list[Path] = []
+
+        def close_then_prepare(saved: review_submissions.SavedSubmission, words: str,
+                               status: change_page.DeliveryStatus, *, evidence_page: str,
+                               members: staff.StaffSnapshot | staff.ReadStaffAuthority, claims: ExitStack
+                               ) -> review_actions.SubmissionDeliveries:
+            self.assertTrue(review_submissions.answer(saved.key, "The display is correct.", saved.reply_token))
+            row, source = saved.request_id, saved.original_path
+            page = change_page.ReviewPage(source, source.parent, (row,), "")
+            delivery_files.append(status.path(page, row))
+            return prepare(saved, words, status, evidence_page=evidence_page, members=members, claims=claims)
+
+        with (patch.object(review_actions, "prepare_submission_deliveries", side_effect=close_then_prepare),
+              patch.object(change_page, "send_to_staff") as send):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        identity = cast(dict[str, str], json.loads(reply.body))["id"]
+        self.assertEqual(self.server.read_new_item_receipt(key), new_item.NewItemFilingSaved(identity))
+        send.assert_not_called()
+        delivery_file, = delivery_files
+        delivery_file.parent.mkdir(parents=True, exist_ok=True)
+        _ = delivery_file.write_text('{"review_message": null}\n')
+        self.assertIs(self.server.read_new_item_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_native_receipt_with_an_invalid_delivery_closeout_is_unknown(self) -> None:
+        _, _, request = self.page_bug_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+        request = replace(request, request_id="r6-" + uuid4().hex)
+        key = new_item.bind_new_item_filing(request)
+        status = self.server.delivery_status
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("The first notice failed.")),
+              patch.object(status, "closeout_path", wraps=status.closeout_path) as closeout_path):
+            reply = self.new_item_http(self.new_item_body(request), finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertIsInstance(self.server.read_new_item_receipt(key), new_item.NewItemDeliveryFailed)
+        page, row = cast(tuple[change_page.ReviewPage, str], closeout_path.call_args.args)
+        _ = status.closeout_path(page, row).write_text("[]\n")
+        self.assertIs(self.server.read_new_item_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
 
     def test_new_item_releases_the_claim_when_screenshot_save_fails(self) -> None:
         _, _, request = self.page_bug_fixture(screenshot=True)
@@ -5528,14 +6350,16 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_scheduled_notice_retries_and_alerts_after_the_receipt(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", "The notice failed.", ""))
         attempts: list[tuple[str, str]] = []
 
         def deliver(recipient: str, _sender: str, _message: str, *options: str
-                    ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+                    ) -> tuple[send_result.ConfirmedSendOutcome, str]:
             attempts.append((recipient, options[options.index("--key") + 1]))
             if recipient == producer:
-                return send_result.UnconfirmedSendOutcome(), "The notice failed."
+                return failed, "The notice failed."
             return sent, ""
 
         with (patch.object(unrouted_alert, "message_outcome", side_effect=deliver),
@@ -5548,9 +6372,584 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved["confirmed"], [showrunner])
         alert.assert_called_once()
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
+        key = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(
+            cast(dict[str, object], json.loads(body))))
+        saved = cast(dict[str, str], json.loads(reply.body))
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed(
+            key.draft_id, new_item.SavedNewItemKey(saved["list_key"]),
+            "The notice failed.", new_item.SavedPart.DELIVERY, retry="delivery"))
+
+    def test_scheduled_notices_send_when_delivery_receipt_is_a_directory(self) -> None:
+        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        journal = receipt.with_name("scheduled-delivery.json")
+        journal.mkdir(parents=True)
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        assert isinstance(request.assignment, new_item_dialog.ChosenAssignee)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as notify,
+              patch.object(change_page, "send_to_staff") as send):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertTrue(journal.is_dir())
+        self.assertEqual([call.args[0] for call in notify.call_args_list], [producer, showrunner])
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], request.assignment.id)
+        self.assertEqual(json.loads(receipt.read_text())["confirmed"], [producer, showrunner])
+
+    def test_scheduled_receipt_stays_unknown_after_a_lost_delivery_reply(self) -> None:
+        body, _, showrunner, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        key = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(
+            cast(dict[str, object], json.loads(body))))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", "The notice failed.", ""))
+        lost = (send_result.UnconfirmedSendOutcome(), "The transport reply was lost.")
+        refused = failed, failed.header.detail
+        with (patch.object(unrouted_alert, "message_outcome",
+                           side_effect=[lost, (sent, ""), refused, refused]) as send,
+              patch.object(unrouted_alert, "send_message")):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"], [showrunner])
+        with patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as recover:
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        recover.assert_called_once_with(*send.call_args_list[0].args)
+        identity = cast(dict[str, str], json.loads(reply.body))["id"]
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved(identity))
+
+    def test_scheduled_retry_requires_a_write_before_replacing_a_refusal(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        key = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(
+            cast(dict[str, object], json.loads(body))))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", "The notice failed.", ""))
+
+        def deliver(recipient: str, *_args: str) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            return (failed, failed.header.detail) if recipient == producer else (sent, "")
+
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=deliver),
+              patch.object(unrouted_alert, "send_message"),
+              patch.object(change_page, "send_to_staff", return_value=None)):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        previous = new_item.read_scheduled_receipt(key)
+        assert isinstance(previous, new_item.NewItemDeliveryFailed)
+        self.assertEqual(previous.retry, "delivery")
+
+        journal = receipt.with_name("scheduled-delivery.json")
+        write = atomic_file.write_text_atomic
+
+        def fail_receipt(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path == journal:
+                raise OSError("Cannot write the retry receipt.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        lost = (send_result.UnconfirmedSendOutcome(), "The transport reply was lost.")
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_receipt),
+              patch.object(unrouted_alert, "message_outcome", return_value=lost) as resend,
+              patch.object(unrouted_alert, "send_message")):
+            self.assertEqual(new_item.retry_scheduled_delivery(review_link.review_root(), key), previous)
+        resend.assert_not_called()
+        with (patch.object(unrouted_alert, "message_outcome", return_value=lost) as resend,
+              patch.object(unrouted_alert, "send_message")):
+            result = new_item.retry_scheduled_delivery(review_link.review_root(), key)
+        self.assertTrue(resend.called)
+        self.assertIs(result, new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_scheduled_startup_guards_an_assignee_copy_with_a_refusal(self) -> None:
+        body, _, _, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              patch.object(unrouted_alert, "send_message"),
+              patch.object(change_page, "send_to_staff", side_effect=RuntimeError("The copy was refused."))):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        self.assertIsInstance(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed)
+        self.assertTrue(receipt.is_file())
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as notices,
+              patch.object(change_page, "send_to_staff", return_value="pending") as copy,
+              started_review_server(("127.0.0.1", 0), review_link.review_root())):
+            copy.assert_called_once()
+            notices.assert_not_called()
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_scheduled_first_notice_requires_a_receipt_write(self) -> None:
+        body, _, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        write = atomic_file.write_text_atomic
+        journal = receipt.with_name("scheduled-delivery.json")
+
+        def fail_receipt(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path == journal:
+                raise OSError("Cannot write the first notice receipt.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_receipt),
+              patch.object(unrouted_alert, "send_message"),
+              patch.object(unrouted_alert, "message_outcome",
+                           return_value=(send_result.UnconfirmedSendOutcome(), "No reply.")) as send):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        send.assert_not_called()
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_scheduled_startup_finds_a_copy_without_the_published_receipt(self) -> None:
+        body, _, _, receipt = self.scheduled_notice_fixture()
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        real_replace = os.replace
+
+        def fail_publication(source: str | Path, destination: str | Path) -> None:
+            if destination == receipt:
+                raise OSError("Cannot publish the filing receipt.")
+            real_replace(source, destination)
+
+        with (patch.object(os, "replace", side_effect=fail_publication),
+              self.assertRaisesRegex(OSError, "Cannot publish the filing receipt")):
+            _ = new_item.submit_scheduled(request)
+        self.assertFalse(receipt.exists())
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              patch.object(change_page, "send_to_staff", return_value=None) as send):
+            new_item.recover_scheduled_notices(review_link.review_root())
+            new_item.recover_scheduled_notices(review_link.review_root())
+        send.assert_called_once()
+        self.assertIsInstance(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved)
+
+    def test_scheduled_startup_finds_an_assignment_without_the_published_receipt(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        real_replace = os.replace
+
+        def fail_publication(source: str | Path, destination: str | Path) -> None:
+            if destination == receipt:
+                raise OSError("Cannot publish the filing receipt.")
+            real_replace(source, destination)
+
+        with (patch.object(os, "replace", side_effect=fail_publication),
+              self.assertRaisesRegex(OSError, "Cannot publish the filing receipt")):
+            _ = new_item.submit_scheduled(request)
+        self.assertFalse(receipt.exists())
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as send,
+              patch.object(change_page, "send_to_staff") as copy):
+            new_item.recover_scheduled_notices(review_link.review_root())
+            new_item.recover_scheduled_notices(review_link.review_root())
+        self.assertEqual([call.args[0] for call in send.call_args_list], [producer])
+        copy.assert_not_called()
+        self.assertIsInstance(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved)
+
+    def test_scheduled_sends_after_its_initial_receipt_write_becomes_visible(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        journal = receipt.with_name("scheduled-delivery.json")
+        sync = atomic_file.sync_folder
+        failed = False
+
+        def fail_notice_sync(folder: Path) -> None:
+            nonlocal failed
+            if folder == journal.parent and journal.exists() and not failed:
+                failed = True
+                raise OSError("Cannot sync the visible notice receipt.")
+            sync(folder)
+
+        reason = "The first send was refused."
+        refusal = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", reason, ""))
+        with (patch.object(atomic_file, "sync_folder", side_effect=fail_notice_sync),
+              patch.object(unrouted_alert, "message_outcome", return_value=(refusal, reason)) as send,
+              patch.object(unrouted_alert, "notify")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        self.assertTrue(failed)
+        self.assertEqual([call.args[0] for call in send.call_args_list], [producer])
+        self.assertIsInstance(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed)
+
+    def test_scheduled_notice_receipt_reads_do_not_sync(self) -> None:
+        body, _, _, _ = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        with (patch.object(unrouted_alert, "message_outcome",
+                           return_value=(send_result.UnconfirmedSendOutcome(), "No reply.")),
+              patch.object(unrouted_alert, "notify")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        with patch.object(atomic_file, "sync_folder") as sync:
+            self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        sync.assert_not_called()
+
+    def test_scheduled_retry_replaces_a_refusal_visible_after_failed_sync(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        journal = receipt.with_name("scheduled-delivery.json")
+        sync = atomic_file.sync_folder
+        reason = "The notice was refused."
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        refused = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", reason, ""))
+        failed_sync = False
+        producer_sends = 0
+
+        def fail_refusal_sync(folder: Path) -> None:
+            nonlocal failed_sync
+            if folder == journal.parent and journal.exists() and reason in journal.read_text() and not failed_sync:
+                failed_sync = True
+                raise OSError("Cannot sync the refusal.")
+            sync(folder)
+
+        def deliver(recipient: str, *_args: str
+                    ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+            nonlocal producer_sends
+            if recipient != producer:
+                return sent, ""
+            producer_sends += 1
+            if producer_sends == 1:
+                return refused, reason
+            return send_result.UnconfirmedSendOutcome(), "The transport reply was lost."
+
+        with (patch.object(atomic_file, "sync_folder", side_effect=fail_refusal_sync),
+              patch.object(unrouted_alert, "message_outcome", side_effect=deliver),
+              patch.object(unrouted_alert, "notify")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        self.assertTrue(failed_sync)
+        self.assertGreater(producer_sends, 1)
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+
+    def test_scheduled_receipt_block_sends_no_delivery_alert(self) -> None:
+        body, _, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        write = atomic_file.write_text_atomic
+
+        def fail_initial_write(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path == receipt.with_name("scheduled-delivery.json"):
+                raise OSError("Cannot write the notice receipt.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_initial_write),
+              patch.object(unrouted_alert, "notify") as alert,
+              patch.object(unrouted_alert, "message_outcome") as send):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        send.assert_not_called()
+        alert.assert_not_called()
+
+    def test_scheduled_assignee_alert_uses_a_refusal_visible_after_failed_sync(self) -> None:
+        body, _, showrunner, receipt = self.scheduled_notice_fixture()
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        assert isinstance(request.assignment, new_item_dialog.ChosenAssignee)
+        assignee = request.assignment.id
+        key = new_item.bind_scheduled_filing(request)
+        saved = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        sync = atomic_file.sync_folder
+        journal = receipt.with_name("scheduled-delivery.json")
+        reason = "The assignee refused the copy."
+        failed_sync = False
+
+        def fail_refusal_sync(folder: Path) -> None:
+            nonlocal failed_sync
+            if folder == journal.parent and not failed_sync and journal.is_file() and reason in journal.read_text():
+                failed_sync = True
+                raise OSError("Cannot sync the visible assignee refusal.")
+            sync(folder)
+
+        def deliver(recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
+            if recipient == assignee:
+                raise RuntimeError(reason)
+
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(atomic_file, "sync_folder", side_effect=fail_refusal_sync),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              patch.object(change_page, "send_to_staff", side_effect=deliver) as send):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        self.assertTrue(failed_sync)
+        self.assertEqual([call.args[0] for call in send.call_args_list], [assignee, showrunner])
+        self.assertIn(reason, cast(str, send.call_args.args[2]))
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed(
+            key.draft_id, new_item.SavedNewItemKey(f"{saved.claim.keeper}/{saved.id}"),
+            reason, new_item.SavedPart.DELIVERY, retry="delivery"))
+
+    def test_scheduled_confirmed_assignment_sends_no_alert_after_a_failed_receipt_write(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        saved = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        write = atomic_file.write_text_atomic
+        journal = receipt.with_name("scheduled-delivery.json")
+
+        def fail_confirmation(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path == journal and json.loads(words)["confirmed"] == ["producer"]:
+                raise OSError("Cannot write the confirmation receipt.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_confirmation),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as send,
+              patch.object(unrouted_alert, "notify") as alert):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        self.assertEqual([call.args[0] for call in send.call_args_list], [producer])
+        self.assertEqual(json.loads(journal.read_text())["failures"], {"producer": None})
+        alert.assert_not_called()
+        self.assertEqual(json.loads(receipt.read_text())["confirmed"], [producer])
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved(saved.id))
+        with patch.object(unrouted_alert, "message_outcome") as resend:
+            new_item.recover_scheduled_notices(review_link.review_root())
+        resend.assert_not_called()
+
+    def test_scheduled_assignment_confirmation_survives_a_failed_progress_write(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        saved = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        write = atomic_file.write_text_atomic
+
+        def fail_progress(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path == receipt:
+                raise OSError("Cannot record progress.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_progress),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as send,
+              self.assertRaisesRegex(OSError, "Cannot record progress")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], producer)
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved(saved.id))
+        with patch.object(unrouted_alert, "message_outcome") as resend:
+            new_item.recover_scheduled_notices(review_link.review_root())
+        resend.assert_not_called()
+        self.assertEqual(json.loads(receipt.read_text())["confirmed"], [producer])
+
+    def test_scheduled_restart_sends_no_alert_after_both_confirmation_writes_fail(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        journal = receipt.with_name("scheduled-delivery.json")
+        write = atomic_file.write_text_atomic
+        failed_writes: list[Path] = []
+
+        def fail_confirmation(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if path in (journal, receipt) and json.loads(words)["confirmed"]:
+                failed_writes.append(path)
+                raise OSError("Cannot write the confirmation.")
+            write(path, words, new_file_mode=new_file_mode)
+
+        root = review_link.review_root()
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        refused = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "The notice was refused.", ""))
+        with patch.object(unrouted_alert, "notify") as alert:
+            with (patch.object(atomic_file, "write_text_atomic", side_effect=fail_confirmation),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as send,
+                  self.assertRaisesRegex(OSError, "Cannot write the confirmation")):
+                new_item.deliver_scheduled_notices(root, key.draft_id)
+            self.assertEqual(failed_writes, [journal, receipt])
+            self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+            with (patch.object(unrouted_alert, "message_outcome", return_value=(refused, refused.header.detail)) as retry,
+                  started_review_server(("127.0.0.1", 0), root)):
+                retry.assert_called_once_with(*send.call_args.args)
+                self.assertEqual(retry.call_args.args[0], producer)
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertEqual(tuple(review_submissions.pending_scheduled_notices(root)), (key.draft_id,))
+        alert.assert_not_called()
+
+    def test_scheduled_lost_assignment_reply_leaves_the_notice_pending_without_an_alert(self) -> None:
+        body, producer, _, _ = self.scheduled_notice_fixture()
+        request = replace(new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body))),
+                          assignment=new_item_dialog.ProducerAssigns())
+        key = new_item.bind_scheduled_filing(request)
+        _ = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        root = review_link.review_root()
+        lost = send_result.UnconfirmedSendOutcome(), "The transport reply was lost."
+        with (patch.object(unrouted_alert, "message_outcome", return_value=lost) as send,
+              patch.object(unrouted_alert, "notify") as alert):
+            new_item.deliver_scheduled_notices(root, key.draft_id)
+        self.assertEqual([call.args[0] for call in send.call_args_list], [producer])
+        self.assertIs(new_item.read_scheduled_receipt(key), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertEqual(tuple(review_submissions.pending_scheduled_notices(root)), (key.draft_id,))
+        alert.assert_not_called()
+
+    def test_scheduled_copy_confirmation_survives_a_failed_list_write(self) -> None:
+        body, _, _, _ = self.scheduled_notice_fixture()
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        saved = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              patch.object(change_page, "send_to_staff", side_effect=RuntimeError("The copy was refused.")),
+              patch.object(unrouted_alert, "send_message")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        self.assertIsInstance(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed)
+        with (patch.object(the_list, "_save", side_effect=OSError("Cannot save List feedback.")),
+              patch.object(change_page, "send_to_staff", return_value=None) as send,
+              self.assertRaisesRegex(OSError, "Cannot save List feedback")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        send.assert_called_once()
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemFilingSaved(saved.id))
+        with patch.object(change_page, "send_to_staff") as resend:
+            new_item.recover_scheduled_notices(review_link.review_root())
+        resend.assert_not_called()
+        row = the_list.load(saved.claim.keeper, saved.id)
+        self.assertEqual(the_list.feedback_requests(row)[key.draft_id.value].state, "sent")
+
+    def test_scheduled_restart_distinguishes_an_unsent_notice_from_a_lost_reply(self) -> None:
+        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        saved = new_item.submit_scheduled(request)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        journal = receipt.with_name("scheduled-delivery.json")
+        interrupted: list[bytes] = []
+
+        def stop_after_send(recipient: str, *_args: str) -> None:
+            self.assertEqual(recipient, producer)
+            interrupted.append(journal.read_bytes())
+            raise RuntimeError("The process stopped after the send.")
+
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=stop_after_send),
+              patch.object(change_page, "send_to_staff", return_value=None),
+              self.assertRaisesRegex(RuntimeError, "The process stopped after the send")):
+            new_item.deliver_scheduled_notices(review_link.review_root(), key.draft_id)
+        snapshot, = interrupted
+        _ = journal.write_bytes(snapshot)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        refused = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "The notice was refused.", ""))
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=[(sent, ""), (refused, refused.header.detail)])
+              as recover, patch.object(unrouted_alert, "send_message"),
+              patch.object(change_page, "send_to_staff", return_value=None)):
+            new_item.recover_scheduled_notices(review_link.review_root())
+        self.assertEqual([call.args[0] for call in recover.call_args_list], [producer, showrunner])
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed(
+            key.draft_id, new_item.SavedNewItemKey(f"{saved.claim.keeper}/{saved.id}"), refused.header.detail,
+            new_item.SavedPart.DELIVERY, retry="delivery"))
+
+    def test_scheduled_receipt_keeps_the_routing_failure(self) -> None:
+        body, _, _, _ = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        self.assertIsInstance(request.assignment, new_item_dialog.ChosenAssignee)
+        assert isinstance(request.assignment, new_item_dialog.ChosenAssignee)
+        assignee = staff.snapshot().by_id(request.assignment.id)
+        assert assignee is not None
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(producer_map, "showrunner_of", return_value=assignee),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              capture_sender("send_message")):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        saved = cast(dict[str, str], json.loads(reply.body))
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemDeliveryFailed(
+            key.draft_id, new_item.SavedNewItemKey(saved["list_key"]),
+            "The item has no assigned showrunner.", new_item.SavedPart.DELIVERY, retry="none"))
+
+    def test_scheduled_routing_cause_stays_the_same_after_delivery_retry(self) -> None:
+        body, _, _, _ = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        assert isinstance(request.assignment, new_item_dialog.ChosenAssignee)
+        assignee = staff.snapshot().by_id(request.assignment.id)
+        assert assignee is not None
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", "The notice failed.", ""))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(producer_map, "showrunner_of", return_value=assignee),
+              patch.object(unrouted_alert, "message_outcome", return_value=(failed, failed.header.detail)) as send,
+              patch.object(unrouted_alert, "send_message"), capture_sender("send_message")):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200)
+        saved = cast(dict[str, str], json.loads(reply.body))
+        expected = new_item.NewItemDeliveryFailed(key.draft_id, new_item.SavedNewItemKey(saved["list_key"]),
+                                                 "The item has no assigned showrunner.",
+                                                 new_item.SavedPart.DELIVERY, retry="delivery")
+        self.assertEqual(new_item.read_scheduled_receipt(key), expected)
+        with patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as retry:
+            result = new_item.retry_scheduled_delivery(review_link.review_root(), key)
+        retry.assert_called_once_with(*send.call_args.args)
+        self.assertEqual(result, replace(expected, retry="none"))
+
+    def test_lost_unavailable_scheduled_recipient_reply_has_an_exact_refusal_receipt(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        members = staff.local_snapshot()
+        _ = staff.record_path().write_text(replace(members, pending_retire=(producer,)).encode())
+        with (patch.object(unrouted_alert, "message_outcome") as send,
+              self.lose_list_send_response(expected_status=409) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(body, finished=True)
+        reply, = replies
+        self.assertEqual(reply["error"], "dwight is unavailable. Choose another recipient.")
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemActionRefused(str(reply["error"])))
+        edited = new_item.bind_scheduled_filing(replace(request, words="Other words. Start 2099-11-30T09:00Z."))
+        self.assertIs(new_item.read_scheduled_receipt(edited), new_item.NewItemActionUnresolved.UNKNOWN)
+        self.assertFalse(receipt.exists())
+        send.assert_not_called()
+
+    def test_lost_scheduled_reply_for_a_recipient_who_left_the_roster_has_a_refusal_receipt(self) -> None:
+        body, producer, _, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        key = new_item.bind_scheduled_filing(request)
+        members = staff.local_snapshot()
+        _ = staff.record_path().write_text(
+            replace(members, rows=tuple(row for row in members.rows if row.id != producer)).encode())
+        with (patch.object(unrouted_alert, "message_outcome") as send,
+              self.lose_list_send_response(expected_status=409) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(body, finished=True)
+        reply, = replies
+        self.assertEqual(reply["error"], "The recipient is unavailable. Choose another recipient.")
+        self.assertEqual(new_item.read_scheduled_receipt(key), new_item.NewItemActionRefused(str(reply["error"])))
+        self.assertFalse(receipt.exists())
+        send.assert_not_called()
+
+    def test_lost_invalid_schedule_reply_has_an_exact_refusal_receipt(self) -> None:
+        body, _, _, _ = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
+        fields = {**cast(dict[str, object], json.loads(body)), "words": "Check the Scheduled item without a start time."}
+        key = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(fields))
+        with (patch.object(unrouted_alert, "message_outcome") as send,
+              self.lose_list_send_response(expected_status=400) as replies, self.assertRaises(RemoteDisconnected)):
+            _ = self.new_item_http(json.dumps(fields).encode(), finished=True)
+        reply, = replies
+        self.assertEqual(new_item.read_scheduled_receipt(key),
+                         new_item.NewItemActionRefused(str(reply["error"]), retry="save"))
+        edited = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(
+            {**fields, "words": "Other words without a start time."}))
+        self.assertIs(new_item.read_scheduled_receipt(edited), new_item.NewItemActionUnresolved.UNKNOWN)
+        send.assert_not_called()
 
     def test_scheduled_retry_and_restart_send_only_unconfirmed_notices(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        self.server.verified_tailscale_address = self.server.bound_address
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         for recover in ("Retry", "restart"):
             with self.subTest(recover=recover):
@@ -5559,7 +6958,8 @@ addEventListener('DOMContentLoaded', async () => {
                     fields = cast(dict[str, object], json.loads(body))
                     body = json.dumps({**fields, "request_id": draft}).encode()
                     receipt = self.submission_draft_folder(draft) / "receipt.json"
-                rejected = (send_result.UnconfirmedSendOutcome(), "The notice failed.")
+                refused = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "The notice failed.", ""))
+                rejected = refused, refused.header.detail
                 with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, ""), rejected, rejected])
                       as first, patch.object(unrouted_alert, "send_message")):
                     saved = self.new_item_http(body, finished=True)
@@ -5567,8 +6967,12 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"], [showrunner])
                 with patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as retry:
                     if recover == "Retry":
-                        repeated = self.new_item_http(body, finished=True)
-                        self.assertEqual(repeated.body, saved.body)
+                        key = new_item.bind_scheduled_filing(new_item_dialog.read_scheduled_request(
+                            cast(dict[str, object], json.loads(body))))
+                        with patch.object(new_item, "submit_scheduled", side_effect=AssertionError("Retry filed an item.")):
+                            result = new_item.retry_scheduled_delivery(review_link.review_root(), key)
+                        identity = cast(dict[str, str], json.loads(saved.body))["id"]
+                        self.assertEqual(result, new_item.NewItemFilingSaved(identity))
                     else:
                         with (patch.object(list_page, "recover_pending",
                                            side_effect=OSError("The List feedback store failed.")) as recover_list,
@@ -5634,13 +7038,14 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             self.assertEqual(copy_saved_before_send, [True])
             send.assert_not_called()
-            list_page.recover_pending(self.root)
+            with patch.object(unrouted_alert, "message_outcome", side_effect=fail_producer):
+                new_item.recover_scheduled_notices(review_link.review_root())
             send.assert_called_once_with(f"session:{case.fixture.unit.current_session}", change_page.SENDER, ANY)
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("\n\nNate's words:\n" + words))
             with patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")):
                 retry = self.new_item_http(body, finished=True)
                 self.assertEqual(retry.status, 200, retry.body)
-            list_page.recover_pending(self.root)
+            new_item.recover_scheduled_notices(review_link.review_root())
             send.assert_called_once()
 
     def test_scheduled_new_item_sends_the_assignee_copy_when_the_producer_is_unavailable(self) -> None:

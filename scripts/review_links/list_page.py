@@ -2062,15 +2062,17 @@ def deliver(submission: ListActionSubmission) -> None:
 
 
 def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
-                                    draft: new_item_dialog.ScheduledDraftId) -> change_page.DeliveryOutcome:
+                                    draft: new_item_dialog.ScheduledDraftId,
+                                    guard: change_page.GuardNoticeSend) -> change_page.DeliveryOutcome:
     """Send the copy saved with the Scheduled item."""
     notice = the_list.feedback_requests(the_list.load(keeper, identity)).get(draft.value)
     if notice is None or notice.action != "scheduled-assignee" or notice.state == "sent":
         return change_page.DeliveryConfirmed()
-    return deliver_with_outcome(ListFeedbackDelivery(keeper, identity, draft.value))
+    return deliver_with_outcome(ListFeedbackDelivery(keeper, identity, draft.value), guard_notice=guard)
 
 
-def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False,
+                         guard_notice: change_page.GuardNoticeSend | None = None) -> change_page.DeliveryOutcome:
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
     if isinstance(submission, PriorityWordsDelivery):
@@ -2112,18 +2114,29 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         repair = feedback.action is the_list.ReportVerdict.NOT_FIXED
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
-                                                 tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words,
-                                                 pending_recipients=pending_recipients if feedback.carries_action_words else None)
-        if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
+        failures: list[change_page.DeliveryFailure] = []
+
+        def send_words() -> change_page.DeliveryOutcome:
+            nonlocal failures
+            failures = change_page.send_with_retries(
+                change_page.SENDER, recipients, message, tries, settings.number("delivery_pause_seconds"), key=key,
+                confirm=repair or separate_words,
+                pending_recipients=pending_recipients if feedback.carries_action_words else None)
+            if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
+                return change_page.DeliveryUnconfirmed()
+            if failures:
+                return change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
+            if pending_recipients:
+                return change_page.DeliveryUnconfirmed()
+            return change_page.DeliveryConfirmed()
+
+        result = send_words() if guard_notice is None else guard_notice(send_words, tries > 0 and bool(recipients))
+        if isinstance(result, change_page.DeliveryBlocked):
             return feedback
-        if not failures:
-            if not pending_recipients:
-                outcome = change_page.DeliveryConfirmed()
+        outcome = result
+        if isinstance(outcome, change_page.DeliveryConfirmed) or (pending_recipients and not failures):
             return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=bool(pending_recipients))
-        outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
-        if feedback.state == "sent":
+        if isinstance(outcome, change_page.DeliveryUnconfirmed) or feedback.state == "sent":
             return feedback
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
         reached = change_page.alert_delivery_failures(failures, tries, source=source, row=item.id, message=message,
@@ -2361,6 +2374,8 @@ def recover_pending(ledger: Path) -> None:
     """Retry pending notices and unconfirmed words at server start."""
     for entry in records(include_closed=True):
         for feedback in the_list.feedback_requests(entry.item).values():
+            if feedback.action == "scheduled-assignee":
+                continue
             try:
                 if isinstance(feedback.priority, the_list.PriorityWordsRequest) and feedback.priority.save is the_list.PriorityWordsSave.PREPARED:
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,

@@ -461,10 +461,10 @@ def _attachment_root(snapshot_root: Path | None = None) -> Path:
     return root
 
 
-def _request_folder(request_id: str) -> Path:
+def _request_folder(request_id: str, snapshot_root: Path | None = None) -> Path:
     identity = read_request_id(request_id)
     draft = LEGACY_DRAFT_BINDING.fullmatch(identity) or BROWSER_DRAFT_BINDING.fullmatch(identity)
-    return _attachment_root() / (draft[1] if draft else identity)
+    return _attachment_root(snapshot_root) / (draft[1] if draft else identity)
 
 
 def image_folder(item: SavedSubmission | ReviewSubmission) -> Path:
@@ -516,7 +516,8 @@ def _restore_saved_image(images: Path, saved: NativeSubmissionDestination, uploa
 
 
 def _verify_saved_images(saved: NativeSubmissionDestination, record: NativeSubmittedRecord,
-                         retry_uploads: tuple[_ImageUpload, ...], *, payload_matches: bool
+                         retry_uploads: tuple[_ImageUpload, ...], *, payload_matches: bool,
+                         only_screenshot: bool = False
                          ) -> VerifiedAttachments | UnavailableAttachments:
     details = native_origin(record)
     if not isinstance(details, ReviewSubmission):
@@ -526,6 +527,8 @@ def _verify_saved_images(saved: NativeSubmissionDestination, record: NativeSubmi
     candidates = {upload.reference: upload for upload in retry_uploads}
     missing: list[ImageReference] = []
     for reference in details.images:
+        if only_screenshot and reference != PAGE_SCREENSHOT:
+            continue
         folder = images / reference.id
         path = folder / reference.file
         metadata = folder / image_store.RECORD
@@ -798,6 +801,11 @@ class LocatedSubmission:
     def saved(self) -> SavedSubmission:
         """Return the native record with its stable request location."""
         return _saved_submission(self.destination, self.record, attachments=UncheckedAttachments())
+
+    def screenshot_is_available(self) -> bool:
+        """Check the saved screenshot without restoring it."""
+        return isinstance(_verify_saved_images(self.destination, self.record, (), payload_matches=False,
+                                              only_screenshot=True), VerifiedAttachments)
 
 
 @dataclass(frozen=True)
@@ -1487,7 +1495,10 @@ def pending_submission_moves(root: Path) -> Iterator[Path]:
 
 def _recipient(identity: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffRow:
     row = members.by_id(identity)
-    if row is None or row.kind not in ("showrunner", "producer"):
+    if row is None:
+        # The recipient left the roster after the dialog opened, so Send records the refusal.
+        raise SubmissionConflict("The recipient is unavailable. Choose another recipient.")
+    if row.kind not in ("showrunner", "producer"):
         raise SubmissionError("Select a showrunner or producer.")
     return row
 
@@ -1871,8 +1882,8 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
                                       before_write=before_write)
 
 
-def _prepare_request_folder(request_id: str) -> tuple[Path, bool]:
-    folder = _request_folder(request_id)
+def _prepare_request_folder(request_id: str, snapshot_root: Path | None = None) -> tuple[Path, bool]:
+    folder = _request_folder(request_id, snapshot_root)
     try:
         folder.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -1881,9 +1892,9 @@ def _prepare_request_folder(request_id: str) -> tuple[Path, bool]:
 
 
 @contextmanager
-def _locked_filing_draft(request_id: str) -> Generator[Path]:
+def _locked_filing_draft(request_id: str, snapshot_root: Path | None = None) -> Generator[Path]:
     """Hold the same lock for either destination of a browser draft."""
-    folder, _ = _prepare_request_folder(request_id)
+    folder, _ = _prepare_request_folder(request_id, snapshot_root)
     index = _draft_index(folder)
     index.mkdir(mode=0o700, parents=True, exist_ok=True)
     with exclusive(index / ".lock"), exclusive(folder / ".lock"):
@@ -2083,11 +2094,36 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
         return saved
 
 
+class AssignmentNoticeResult(Enum):
+    CONFIRMED = "confirmed"
+    REFUSED = "sender confirmed failure"
+    UNCONFIRMED = "delivery result is unknown"
+    BLOCKED = "sender did not run"
+
+
+def _write_scheduled_notice_progress(folder: Path, saved: ListItemDestination) -> None:
+    try:
+        _write_location(folder / "receipt.json", saved)
+    except OSError:
+        if _read_location_hint(folder, receipt_only=True) != saved:
+            raise
+
+
+def restore_scheduled_notice_receipt(root: Path, draft: NewItemDraft, identity: str) -> bool:
+    """Publish a missing Scheduled receipt from its saved List record."""
+    if (_attachment_root(root) / draft.id.value / "receipt.json").is_file():
+        return False
+    with _locked_filing_draft(draft.id.value, root) as folder:
+        if (folder / "receipt.json").is_file():
+            return False
+        _write_scheduled_notice_progress(folder, ListItemDestination(identity, draft.claim))
+        return True
+
+
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
-                         deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
+                         deliver: Callable[[ListAssignmentNotice, str, str, bool], AssignmentNoticeResult]) -> None:
     """Retry the unconfirmed notices from the published receipt."""
     folder = _attachment_root(root) / draft_id.value
-    receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
         if lock is LockResult.BUSY:
             return
@@ -2097,16 +2133,21 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         settings = conf.read("review_links")
         tries = settings.whole("delivery_tries")
         pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
+        results: dict[str, AssignmentNoticeResult] = {}
+        for attempt in range(max(1, tries)):
             if not saved.pending_notices:
                 return
             if attempt and pause:
                 time.sleep(pause)
             for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                result = deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}", tries > 0)
+                results[notice.role] = result
+                if result is AssignmentNoticeResult.CONFIRMED:
                     saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
+                    _write_scheduled_notice_progress(folder, saved)
         for notice in saved.pending_notices:
+            if results.get(notice.role) is not AssignmentNoticeResult.REFUSED:
+                continue
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
                 f"The assignment notice to {notice.recipient} could not be delivered.", (notice.recipient,),
@@ -2114,7 +2155,7 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
 
 
 def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
-    """Find published Scheduled receipts after a restart."""
+    """Find pending assignments in published Scheduled receipts after a restart."""
     for receipt in _attachment_root(root).glob("s1-*/receipt.json"):
         draft = receipt.parent.name
         if new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
