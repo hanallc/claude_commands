@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shlex
 import shutil
 import stat
@@ -12,12 +11,14 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import UTC, datetime
 import io
 from pathlib import Path
 from typing import Literal, cast, override
 from unittest import mock
+from scripts.buildlog import record, store
+from scripts.lint import sweep
 from scripts.mac_test import eligibility, floor_claims, offload, mac_test, nextest_log
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.mac_test.offload_test_commands import (
@@ -32,6 +33,8 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 
 MAC_TARGET_CONFIG = "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE
 DOC_INDEX_MIB = "250"
+TRIM_REPOSITORY = eligibility.KnownRepository("hana's project")
+MAC_TRIM_CONFIG = "# range: 1..\nprobe_timeout_s=2\n# whole: 48..\ncull_idle_hours=48\n"
 LINT_TRIM_CONFIG = f"""\
 # range: 0..
 recent_minutes=60
@@ -56,6 +59,7 @@ from pathlib import Path
 from unittest import mock
 from scripts.lib import conf_reads, removal_guard
 from scripts.lint import sweep, tmp_sweep
+from scripts.mac_test import floor_claims
 
 fixture = Path(os.environ["CLEANUP_TEST_DIR"])
 keys = ("GIT_DIR", "GIT_WORK_TREE", "LINT_SWEEP_STATE_DIR", "LINT_SWEEP_DOC_INDEX_MIB")
@@ -71,6 +75,8 @@ def guarded_remove(checked, *, account):
 
 with (conf_reads.record_reads(fixture / "trim-config-reads"),
       mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+      mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(
+          frozenset({"*"}) if (fixture / "claims-unavailable").exists() else frozenset())),
       mock.patch.object(sweep, "mac_build_process_use", return_value=sweep.NoBuildProcessUse()),
       mock.patch.object(removal_guard, "remove", side_effect=guarded_remove)):
     try:
@@ -136,6 +142,55 @@ class MacCleanupProtocolTests(unittest.TestCase):
         self.assertIsInstance(answer, offload.MissingMacStatus)
         self.assertIsInstance(controller.pending, offload.PendingStartOperation)
         self.assertEqual(output.getvalue(), text.splitlines(keepends=True)[0])
+
+    def test_start_trim_records_one_row_even_when_the_run_sends_no_verdict(self) -> None:
+        controller = offload.ProcessController()
+        relative_target = ".local/state/mac-test/mirror/hana/target"
+        folder = f"/Users/fixture home/{relative_target}"
+        controller.mac_trim_folder = relative_target
+        marker = ("mac_trim=status=0 elapsed_seconds=2 over_budget=no size_kib=96 "
+                  f"budget_gib=0.001 removed_kib=64.5 target_hex={os.fsencode(folder).hex()} detail=\n")
+        buildlog = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(store, "root", return_value=buildlog),
+              mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(time, "time", return_value=123.0),
+              redirect_stdout(io.StringIO()) as output):
+            answer = self.stream_protocol(controller, [
+                "/bin/sh", "-c", 'printf "%s" "$1"; exit 255', "protocol", marker * 2,
+            ])
+        self.assertIsInstance(answer, offload.MissingMacStatus)
+        self.assertEqual(output.getvalue(), marker * 2)
+        log, = (buildlog / "natedev").glob("*.jsonl")
+        line, = log.read_text().splitlines()
+        row = cast(dict[str, object], json.loads(line))
+        self.assertEqual((row["bytes_freed"], row["extent"]), (64 * 1024 + 512, "partial"))
+        self.assertEqual(sweep.read_rebuild_evidence(buildlog).trims, [sweep.SweepRemoval(123.0, folder, "budget take")])
+
+    def test_start_trim_skips_rows_for_failures_and_no_removal(self) -> None:
+        relative = "mirror/hana/target"
+        target_hex = f"/Users/fixture/{relative}".encode().hex()
+        with mock.patch.object(record, "sweep_trim") as write:
+            for status, removed in ((0, 0), (1, 0), (1, 8)):
+                with self.subTest(status=status, removed=removed):
+                    marker = (f"mac_trim=status={status} elapsed_seconds=0 over_budget=no size_kib=1 "
+                              f"budget_gib=24 removed_kib={removed} target_hex={target_hex} detail=busy")
+                    self.assertTrue(offload.record_mac_start_trim(marker, relative))
+            write.assert_not_called()
+
+    def test_non_utf8_trim_target_keeps_the_build_verdict(self) -> None:
+        controller = offload.ProcessController()
+        controller.mac_trim_folder = "mirror/hana/target"
+        target_hex = b"/Users/fixture-\xff/mirror/hana/target".hex()
+        marker = ("mac_trim=status=0 elapsed_seconds=1 over_budget=no size_kib=96 "
+                  f"budget_gib=24 removed_kib=8 target_hex={target_hex} detail=\n")
+        buildlog = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(store, "root", return_value=buildlog),
+              redirect_stdout(io.StringIO())):
+            answer = self.stream_protocol(controller, [
+                "/bin/sh", "-c", 'printf "%s" "$1"', "protocol", marker + "mac_exit=42\nmac_cleanup=kept\n",
+            ])
+        self.assertEqual(answer, offload.ReportedMacStatus(42, offload.CleanupKept()))
+        self.assertEqual(list(buildlog.glob("*/*.jsonl")), [])
 
     def test_stream_returns_cleanup_outcome_beside_the_reported_test_status(self) -> None:
         cases = (
@@ -230,12 +285,12 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         configuration.mkdir()
         _ = (configuration / "build_targets.conf").write_text(MAC_TARGET_CONFIG)
         mac_settings = configuration / "mac_test.conf"
-        _ = mac_settings.write_text("mirror_root=~/.local/state/mac-test/mirror\n" + nextest_settings())
+        _ = mac_settings.write_text("mirror_root=~/.local/state/mac-test/mirror\n" + MAC_TRIM_CONFIG + nextest_settings())
         _ = (configuration / "lint.conf").write_text(LINT_TRIM_CONFIG)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         _ = cast(object, self.enterContext(mock.patch.object(nextest_log, "DEFAULT_SETTINGS", mac_settings)))
         self.home_directory = self.root / "home with spaces"
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        self.mirror = self.home_directory / offload.remote_mirror(TRIM_REPOSITORY)
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
         self.temporary_directory = self.root / "tmp"
@@ -248,25 +303,26 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         launcher = r'''
 case ${2##*/} in
     nextest_log.py)
-        [ "$1" = -B ] && [ "$3" = run ] || exit 99
-        shift 5
-        "$@"
-        printf 'mac_exit=%s\n' "$?"
-        exit 0
+        if [ "$3" = run ]; then
+            shift 5
+            "$@"
+            printf 'mac_exit=%s\n' "$?"
+            exit 0
+        fi
+        shift 2
+        set -- -B ''' + shlex.quote(str(Path(nextest_log.__file__).resolve())) + r''' "$@"
         ;;
     -c)
         [ "$1" = -B ] || exit 99
-        case "$CLEANUP_TEST_TRIM" in
-            run|refuse) ;;
-            report)
-                printf '%s\n' 'discard this line' 'mac_cleanup=kept'
-                printf 'refusal\t%s\033%s%0300d: output lock is busy\r\n\r\n \t\r\n' 'literal $() %s' 'x' 0 >&2
-                exit 7
-                ;;
-            *) exit "$CLEANUP_TEST_TRIM" ;;
-        esac
-        shift 2
-        set -- -B -c ''' + shlex.quote(TRIM_FIXTURE) + r''' "$@"
+        if [ "${6:-}" != run-trim ] && [ "${6:-}" != setup ]; then
+            case "$CLEANUP_TEST_TRIM" in
+                run|refuse) ;;
+                0) printf '%s\n' 'mac_trim=status=0 fixture'; exit 0 ;;
+                *) exit "$CLEANUP_TEST_TRIM" ;;
+            esac
+            shift 2
+            set -- -B -c ''' + shlex.quote(TRIM_FIXTURE) + r''' "$@"
+        fi
         ;;
     *) exit 99 ;;
 esac
@@ -307,10 +363,14 @@ exit "$CLEANUP_TEST_STATUS"
         abandoned_session_minutes: int = 7,
         budget_gib: str = "24",
         budget_values: tuple[tuple[str, str], ...] = (),
-        trim: int | Literal["run", "refuse", "report"] = 0,
+        trim: int | Literal["run", "refuse"] = 0,
         inherit_lease: bool = True,
+        fetch: offload.FetchFolder | offload.NoFetch = offload.NO_FETCH,
+        repository: eligibility.KnownRepository = TRIM_REPOSITORY,
+        native_verdict: offload.NativeMacVerdictChannel | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        request = offload.OffloadRequest(self.root, "hana", "cleanup-call", offload.NO_RESULT_FILE, words, owner="verify", holder_session="fixture-session")
+        request = offload.OffloadRequest(self.root, "hana", "cleanup-call", offload.NO_RESULT_FILE, words,
+                                         owner="verify", holder_session="fixture-session", fetch=fetch)
         settings = self.root / "command-mac.conf"
         overrides = dict(budget_values)
         _ = settings.write_text(nextest_settings(overrides.get(nextest_log.TAIL_BYTES, "65536"),
@@ -325,7 +385,7 @@ exit "$CLEANUP_TEST_STATUS"
 
         text = (
             '[ "$(command -v df)" = ' + shlex.quote(str(self.bin_directory / "df")) + ' ] || exit 99\n'
-            + offload.remote_test_command(config, request, eligibility.KnownRepository("hana's project"))
+            + offload.remote_test_command(config, request, repository, native_verdict=native_verdict)
         )
         with build_folders.mac_mirror_hold(self.mirror, build_folders.MacMirrorHold.SHARED,
                                            root=self.mirror.parent) as lease:
@@ -346,9 +406,10 @@ exit "$CLEANUP_TEST_STATUS"
                  if not line.startswith("mac_test: full nextest log: ")]
         if lines[-1] == "mac_cleanup=skipped":
             return lines
-        self.assertRegex(lines[2], rf"^mac_trim=status={trim_status} elapsed_seconds=[0-9]+ "
-                         + r"over_budget=(yes|no|unknown) size_kib=([0-9]+|unknown) budget_gib=\S+ detail=[ -~]{0,240}$")
-        return lines[:2] + lines[3:]
+        self.assertRegex(lines[0], rf"^mac_trim=status={trim_status} ")
+        if "elapsed_seconds=" in lines[0]:
+            self.assertRegex(lines[0], r" target_hex=[0-9a-f]+ own_status=[0-9]+ cull_status=[0-9]+ detail=[ -~]{0,240}$")
+        return lines[1:]
 
     def assert_guarded_paths(self, *paths: Path) -> None:
         self.assertEqual(json.loads((self.root / "guarded-paths.json").read_text()), list(map(str, paths)))
@@ -357,6 +418,7 @@ exit "$CLEANUP_TEST_STATUS"
     def incremental_output(self, name: str, used: float) -> Path:
         profile = self.mirror / "target/debug"
         (profile / ".fingerprint").mkdir(parents=True, exist_ok=True)
+        _ = (profile.parent / ".rustc_info.json").write_text("{}\n")
         output = profile / "incremental" / name / "output.o"
         output.parent.mkdir(parents=True, exist_ok=True)
         _ = output.write_bytes(os.urandom(64 * 1024))
@@ -374,6 +436,56 @@ exit "$CLEANUP_TEST_STATUS"
                 self.assertEqual(answer.stdout.splitlines(), ["mac_nextest_setup=failed", "mac_cleanup=skipped"])
                 self.assertIn("cannot start nextest with a log", answer.stderr)
                 self.assertFalse((self.root / "lint-arguments.json").exists())
+
+    def test_capture_setup_failure_runs_no_start_trim(self) -> None:
+        old = self.incremental_output("old-session", time.time() - 7200)
+        log_directory = self.home_directory / nextest_log.DIRECTORY
+        log_directory.parent.mkdir(parents=True, exist_ok=True)
+        _ = log_directory.write_text("a regular file blocks log setup")
+        channel = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-key")
+        for shell in (["/bin/sh"], ["zsh", "-f"]):
+            for verdict in (None, channel):
+                with self.subTest(shell=shell, verdict=verdict):
+                    answer = self.run_remote(shell, 42, trim="run", budget_gib="0", native_verdict=verdict)
+                    expected = ["mac_nextest_setup=failed", "mac_cleanup=kept"]
+                    if verdict is not None:
+                        expected.insert(0, verdict.prefix + expected[0])
+                    self.assertEqual(answer.stdout.splitlines(), expected, (answer.stdout, answer.stderr))
+                    self.assertIn("cannot start nextest with a log", answer.stderr)
+                    self.assertFalse((self.root / "trim-environment.json").exists())
+                    self.assertFalse((self.root / "lint-arguments.json").exists())
+                    self.assertTrue(old.is_file())
+
+    def test_missing_or_directory_lint_starts_no_trim(self) -> None:
+        old = self.incremental_output("old-session", time.time() - 7200)
+        lint = self.home_directory / ".claude/scripts/lint/lint"
+        lint.unlink()
+        for state in ("missing", "directory"):
+            with self.subTest(state=state):
+                if state == "directory":
+                    lint.mkdir()
+                answer = self.run_remote(["/bin/sh"], 42, trim="run", budget_gib="0")
+                self.assertEqual(answer.stdout.splitlines(), ["mac_nextest_setup=failed", "mac_cleanup=kept"])
+                self.assertTrue(old.is_file())
+                self.assertFalse((self.root / "trim-environment.json").exists())
+                self.assertFalse((self.root / "lint-arguments.json").exists())
+
+    def test_capture_keeps_the_start_marker_outside_the_bounded_log(self) -> None:
+        _ = self.incremental_output("old-session", time.time() - 7200)
+        lint = self.home_directory / ".claude/scripts/lint/lint"
+        first_line = "early build output"
+        last_line = "final build output"
+        write_shell(lint, f"printf '%s\\n' {shlex.quote(first_line)} {shlex.quote(last_line)}; exit 42\n")
+        channel = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-key")
+        answer = self.run_remote(["/bin/sh"], 42, trim="run", native_verdict=channel,
+                                 budget_values=((nextest_log.TAIL_BYTES, str(len(last_line) + 1)),))
+        self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
+        self.assertTrue(answer.stdout.startswith("mac_trim=status=0 "), answer.stdout)
+        self.assertNotIn(first_line, answer.stdout)
+        self.assertIn(last_line, answer.stdout)
+        self.assertIn(channel.prefix + "mac_exit=42", answer.stdout)
+        log, = (self.home_directory / nextest_log.DIRECTORY).iterdir()
+        self.assertEqual(log.read_text().splitlines(), [first_line, last_line])
 
     def test_python_shim_start_failure_declines_but_child_status_is_preserved(self) -> None:
         python = install_nextest_log_writer(self.home_directory)
@@ -468,7 +580,32 @@ exit "$CLEANUP_TEST_STATUS"
                                 self.assertEqual((session / "compiler-output").read_text(), "session data")
                                 self.assertEqual(lock.read_text(), "session lock")
 
-    def test_remote_text_below_space_floor_trims_only_old_output_after_pass_and_failure(self) -> None:
+    def test_failed_mirror_cd_and_fetch_removal_start_no_step(self) -> None:
+        remove = self.bin_directory / "rm"
+        write_shell(remove, r'''
+json_args "$@" > "$CLEANUP_TEST_DIR/remove-arguments.json"
+exit 7
+''')
+        fetch = offload.FetchFolder("target/shots")
+        for shell in (["/bin/sh"], ["zsh", "-f"]):
+            with self.subTest(shell=shell, setup="mirror cd"):
+                answer = self.run_remote(shell, 0, trim="run", fetch=fetch,
+                                         repository=eligibility.KnownRepository("missing checkout"))
+                self.assertEqual(answer.stdout.splitlines(), ["mac_nextest_setup=failed", "mac_cleanup=kept"])
+                self.assertIn("missing checkout", answer.stderr)
+                self.assertFalse((self.root / "remove-arguments.json").exists())
+                self.assertFalse((self.root / "trim-environment.json").exists())
+                self.assertFalse((self.root / "lint-arguments.json").exists())
+            with self.subTest(shell=shell, setup="fetch removal"):
+                answer = self.run_remote(shell, 0, trim="run", fetch=fetch)
+                self.assertEqual(answer.stdout.splitlines(), ["mac_nextest_setup=failed", "mac_cleanup=kept"])
+                args = self.root / "remove-arguments.json"
+                self.assertEqual(json.loads(args.read_text()), ["-rf", "--", fetch.value])
+                args.unlink()
+                self.assertFalse((self.root / "trim-environment.json").exists())
+                self.assertFalse((self.root / "lint-arguments.json").exists())
+
+    def test_remote_start_trims_its_target_before_pass_and_failure(self) -> None:
         target = self.mirror / "target"
         sibling = self.mirror / "keep-source"
         temporary_file = self.temporary_directory / "keep-temporary"
@@ -496,6 +633,7 @@ exit "$CLEANUP_TEST_STATUS"
                     self.assertEqual((target / "nextest-output").read_text(), "built\n")
                     self.assert_guarded_paths(old.parent)
                     self.assertRegex(answer.stdout, r"mac_trim=status=0 elapsed_seconds=[0-9]+ over_budget=no")
+                    self.assertRegex(answer.stdout, r" removed_kib=[1-9][0-9]* ")
                     self.assertEqual((self.root / "sweep-switch").read_text(), "1")
                     self.assertFalse((self.root / "df-arguments.json").exists())
                     for path in (sibling, temporary_file, other_target):
@@ -523,96 +661,49 @@ json_args "$@" > "$CLEANUP_TEST_DIR/du-arguments.json"
 printf '12\t%s\n' "$2"
 exit 1
 ''')
+        _ = self.incremental_output("old-session", time.time() - 7200)
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             with self.subTest(shell=shell):
-                answer = self.run_remote(shell, 0, trim="run")
+                answer = self.run_remote(shell, 0, trim="run", inherit_lease=False)
                 self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-                self.assertEqual(self.cleanup_lines(answer),
+                self.assertEqual(self.cleanup_lines(answer, trim_status=1),
                                  ["nextest finished", "mac_exit=0", "mac_cleanup=kept"])
                 self.assertEqual(answer.stderr, "")
-                self.assertRegex(answer.stdout, r"mac_trim=status=0 elapsed_seconds=[0-9]+ over_budget=unknown")
+                self.assertRegex(answer.stdout, r"mac_trim=status=1 elapsed_seconds=[0-9]+ over_budget=unknown")
                 self.assertEqual((self.mirror / "target" / "nextest-output").read_text(), "built\n")
-                self.assert_guarded_paths()
                 self.assertEqual(json.loads((self.root / "du-arguments.json").read_text()),
                                  ["-sk", str(self.mirror / "target")])
 
-    def test_remote_trim_uses_repository_budget_and_keeps_the_target(self) -> None:
+    def test_measured_trim_uses_repository_budget_without_du(self) -> None:
+        write_shell(self.bin_directory / "du", 'touch "$CLEANUP_TEST_DIR/du-called"; exit 99\n')
         target = self.mirror / "target"
-        target.mkdir()
-        existing = target / "previous-build"
-        _ = existing.write_text("keep\n")
-        for shell in (["/bin/sh"], ["zsh", "-f"]):
-            for status in (0, 42):
-                for free_space, floor in ((100, 100), (101, 100), (50, 50)):
-                    with self.subTest(shell=shell, status=status, free_space=free_space, floor=floor):
-                        answer = self.run_remote(
-                            shell, status, free_floor_gib=floor,
-                            disk_output=f"Filesystem GiB Used Available Capacity Mounted\nfixture 500 400 {free_space} 80% /\n",
-                        )
-                        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-                        self.assertEqual(self.cleanup_lines(answer), ["nextest finished", f"mac_exit={status}", "mac_cleanup=kept"])
-                        self.assertEqual(existing.read_text(), "keep\n")
-                        self.assertEqual((target / "nextest-output").read_text(), "built\n")
-                        self.assertFalse((self.root / "df-arguments.json").exists())
+        for default_kib, repository_kib, trimmed in ((96, 0, True), (256, 96, True), (96, 256, False)):
+            with self.subTest(default_kib=default_kib, repository_kib=repository_kib):
+                shutil.rmtree(target, ignore_errors=True)
+                now = time.time()
+                old = self.incremental_output("old-session", now - 7200)
+                new = self.incremental_output("new-session", now - 600)
+                identity = target.stat()
+                overrides = (("mac_budget_gib.hana's project", str(repository_kib / 1024 ** 2)),) if repository_kib else ()
+                answer = self.run_remote(["/bin/sh"], 42, budget_gib=str(default_kib / 1024 ** 2),
+                                         budget_values=overrides, trim="run")
+                self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
+                self.assertEqual(self.cleanup_lines(answer),
+                                 ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+                self.assertEqual(old.exists(), not trimmed)
+                self.assert_guarded_paths(*((old.parent,) if trimmed else ()))
+                self.assertEqual(len(new.read_bytes()), 64 * 1024)
+                self.assertRegex(answer.stdout, r"mac_trim=status=0 elapsed_seconds=[0-9]+ over_budget=no")
+                self.assertFalse((self.root / "df-arguments.json").exists())
 
-        for shell in (["/bin/sh"], ["zsh", "-f"]):
-            for status in (0, 42):
-                for default_kib, repository_kib, trimmed in ((96, 0, True), (256, 96, True), (96, 256, False)):
-                    with self.subTest(shell=shell, status=status, default_kib=default_kib,
-                                      repository_kib=repository_kib):
-                        shutil.rmtree(target)
-                        now = time.time()
-                        old = self.incremental_output("old-session", now - 7200)
-                        new = self.incremental_output("new-session", now - 600)
-                        identity = target.stat()
-                        overrides = (("mac_budget_gib.hana's project", str(repository_kib / 1024 ** 2)),) if repository_kib else ()
-                        answer = self.run_remote(
-                            shell, status, free_floor_gib=100,
-                            disk_output="Filesystem GiB Used Available Capacity Mounted\nfixture 500 300 200 60% /\n",
-                            budget_gib=str(default_kib / 1024 ** 2), budget_values=overrides, trim="run",
-                        )
-                        self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
-                        self.assertEqual(self.cleanup_lines(answer),
-                                         ["nextest finished", f"mac_exit={status}", "mac_cleanup=kept"])
-                        self.assertTrue(target.is_dir(), target)
-                        self.assertTrue(os.path.samestat(identity, target.stat()))
-                        self.assertEqual(old.exists(), not trimmed)
-                        self.assert_guarded_paths(*((old.parent,) if trimmed else ()))
-                        if not trimmed:
-                            self.assertEqual(old.stat().st_size, 64 * 1024)
-                        self.assertEqual(len(new.read_bytes()), 64 * 1024)
-                        self.assertRegex(answer.stdout, r"mac_trim=status=0 elapsed_seconds=[0-9]+ over_budget=no")
-
-        for shell in (["/bin/sh"], ["zsh", "-f"]):
-            for trim_fails in (False, True):
-                with self.subTest(shell=shell, trim_fails=trim_fails):
-                    shutil.rmtree(target, ignore_errors=True)
-                    target.mkdir()
-                    retained = target / "unmatched-output"
-                    _ = retained.write_bytes(os.urandom(128 * 1024))
-                    answer = self.run_remote(
-                        shell, 42, budget_gib=str(96 / 1024 ** 2),
-                        trim=9 if trim_fails else "run",
-                        disk_output=("Filesystem GiB Used Available Capacity Mounted\n"
-                                     + f"fixture 500 300 {99 if trim_fails else 200} 60% /\n"),
-                    )
-                    self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-                    self.assertEqual(retained.stat().st_size, 128 * 1024)
-                    trim_status = 9 if trim_fails else 1
-                    self.assertEqual(self.cleanup_lines(answer, trim_status=trim_status),
-                                     ["nextest finished", "mac_exit=42", f"mac_cleanup={trim_status}"])
-                    size = subprocess.check_output(["du", "-sk", str(target)], text=True).split()[0]
-                    budget = re.escape(str(96 / 1024 ** 2))
-                    self.assertRegex(answer.stdout,
-                                     rf"mac_trim=status={trim_status} elapsed_seconds=[0-9]+ "
-                                     + rf"over_budget=yes size_kib={size} budget_gib={budget}")
-                    marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
-                    detail = marker.split(" detail=", 1)[1]
-                    if trim_fails:
-                        self.assertEqual(detail, "")
-                    else:
-                        self.assertTrue(detail.startswith("lint sweep: over budget: "), detail)
-                        self.assert_guarded_paths()
+        retained = target / "unmatched-output"
+        _ = retained.write_bytes(os.urandom(128 * 1024))
+        answer = self.run_remote(["/bin/sh"], 42, budget_gib=str(96 / 1024 ** 2), trim="run")
+        self.assertEqual(self.cleanup_lines(answer, trim_status=1),
+                         ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
+        self.assertEqual(retained.stat().st_size, 128 * 1024)
+        self.assertIn("detail=lint sweep: over budget: ", answer.stdout)
 
         with self.subTest(user_zone="caller has no zone"):
             shutil.rmtree(target, ignore_errors=True)
@@ -627,6 +718,7 @@ exit 1
             self.assertEqual((target / "nextest-output").read_text(), "built\n")
             self.assert_guarded_paths(old.parent)
             self.assertNotIn("user_zone", (self.root / "trim-config-reads").read_text().splitlines())
+        self.assertFalse((self.root / "du-called").exists())
 
     def test_remote_text_with_unreadable_space_keeps_build_output(self) -> None:
         target = self.mirror / "target"
@@ -661,42 +753,83 @@ exit 1
                         self.assertEqual((other_target / "nextest-output").read_text(), "built\n")
                         self.assertEqual(cast(list[str], json.loads((self.root / "lint-arguments.json").read_text())), ["nextest", *words])
 
-    def test_remote_text_reports_guard_refusal_after_the_test_status(self) -> None:
-        remove = self.bin_directory / "rm"
-        write_shell(remove, r'''
-json_args "$@" > "$CLEANUP_TEST_DIR/remove-arguments.json"
-exit 7
-''')
+    def test_remote_start_reports_guard_refusal_and_still_runs_lint(self) -> None:
+        write_shell(self.bin_directory / "rm", 'touch "$CLEANUP_TEST_DIR/remove-called"; exit 7\n')
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for status in (0, 42):
                 with self.subTest(shell=shell, status=status):
-                    old = self.incremental_output("old-session-" + "x" * 230, time.time() - 7200)
+                    old = self.incremental_output("old-session-\n\x1b" + "x" * 230, time.time() - 7200)
                     self.assertGreater(len(str(old.parent)), 240)
                     answer = self.run_remote(shell, status, budget_gib=str(32 / 1024 ** 2), trim="refuse")
                     self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
                     self.assertEqual(self.cleanup_lines(answer, trim_status=1),
-                                     ["nextest finished", f"mac_exit={status}", "mac_cleanup=1"])
+                                     ["nextest finished", f"mac_exit={status}", "mac_cleanup=kept"])
                     marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
                     detail = marker.split(" detail=", 1)[1]
                     self.assertTrue(detail.startswith(removal_guard.RefusalReason.MOUNT.value), detail)
                     self.assert_guarded_paths(old.parent)
                     self.assertEqual(old.stat().st_size, 64 * 1024)
                     self.assertEqual((self.mirror / "target" / "nextest-output").read_text(), "built\n")
-                    self.assertFalse((self.root / "remove-arguments.json").exists())
+                    self.assertFalse((self.root / "remove-called").exists())
 
-    def test_remote_trim_reports_only_the_last_line_with_a_bounded_detail(self) -> None:
-        for shell in (["/bin/sh"], ["zsh", "-f"]):
-            with self.subTest(shell=shell):
-                answer = self.run_remote(shell, 42, trim="report")
-                self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
-                self.assertEqual(self.cleanup_lines(answer, trim_status=7),
-                                 ["nextest finished", "mac_exit=42", "mac_cleanup=7"])
-                marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
-                detail = marker.split(" detail=", 1)[1]
-                prefix = "refusal literal $() %s x"
-                suffix = ": output lock is busy"
-                self.assertEqual(detail, prefix + "0" * (119 - len(prefix))
-                                 + "..." + "0" * (118 - len(suffix)) + suffix)
+    def test_remote_trim_reports_idle_age_read_failure(self) -> None:
+        _ = self.incremental_output("own-session", time.time())
+        other = self.mirror.parent / "unreadable-age"
+        target = other / "target"
+        target.mkdir(parents=True)
+        (other / floor_claims.MIRROR_MARK).touch()
+        _ = (other / floor_claims.MIRROR_RECORD).write_text("invalid JSON")
+        (target / ".rustc_info.json").touch()
+        answer = self.run_remote(["/bin/sh"], 42, trim="run")
+        self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
+        self.assertEqual(self.cleanup_lines(answer, trim_status=1),
+                         ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
+        self.assertIn("detail=kept unreadable-age: Expecting value", answer.stdout)
+        self.assertTrue(target.is_dir())
+        self.assert_guarded_paths()
+
+    def test_idle_cull_failure_reports_both_results(self) -> None:
+        old = self.incremental_output("old-session", time.time() - 7200)
+        (self.root / "claims-unavailable").touch()
+        other = self.mirror.parent / "idle"
+        (other / "target").mkdir(parents=True)
+        (other / floor_claims.MIRROR_MARK).touch()
+        _ = (other / floor_claims.MIRROR_RECORD).write_text(json.dumps({"last_use": 1}))
+        for busy in (True, False):
+            with self.subTest(busy=busy), ExitStack() as lease:
+                if busy:
+                    _ = lease.enter_context(build_folders.mac_mirror_hold(
+                        self.mirror, build_folders.MacMirrorHold.SHARED, root=self.mirror.parent))
+                answer = self.run_remote(["/bin/sh"], 42, budget_gib=str(40 / 1024 ** 2), trim="run")
+                self.assertEqual(self.cleanup_lines(answer, trim_status=1),
+                                 ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
+                marker = answer.stdout.splitlines()[0]
+                self.assertIn(f"own_status={int(busy)} cull_status=1 ", marker)
+                self.assertIn("Mac claim reader unavailable", marker)
+                self.assertEqual("repository lease is busy" in marker, busy)
+                relative = str((self.mirror / "target").relative_to(self.home_directory))
+                with mock.patch.object(record, "sweep_trim") as write:
+                    self.assertTrue(offload.record_mac_start_trim(marker, relative))
+                self.assertEqual(write.call_count, int(not busy))
+                self.assertEqual(old.is_file(), busy)
+                self.assertTrue((other / "target").is_dir())
+
+    def test_backward_clock_keeps_the_start_trim_row(self) -> None:
+        target = self.mirror / "target"
+        with (mock.patch.object(sweep, "trim_mac_run", return_value=sweep.MacRunTrimResult(0, 8192, 0)),
+              mock.patch.object(sweep, "cull_idle_mac_repositories", return_value=0),
+              mock.patch.object(time, "monotonic", side_effect=[100, 96])):
+            marker = sweep.mac_start_trim_marker(target, "24", TRIM_REPOSITORY.name)
+        self.assertIn("elapsed_seconds=0 ", marker)
+        with mock.patch.object(record, "sweep_trim") as write:
+            self.assertTrue(offload.record_mac_start_trim(marker, str(target.relative_to(self.home_directory))))
+        write.assert_called_once_with(str(target), 8192, "partial", "budget take", mock.ANY)
+
+    def test_trim_detail_uses_the_last_nonblank_line_and_bounds_it(self) -> None:
+        text = "discard this line\nrefusal x\t\033" + "0" * 300 + ": output lock is busy\r\n \t\r\n"
+        detail = sweep.mac_trim_detail(text, 240)
+        self.assertEqual(len(detail), 240)
+        self.assertRegex(detail, r"^refusal x 0+\.\.\.0+: output lock is busy$")
 
     def test_remote_trim_names_the_invalid_recent_minutes_before_a_long_config_path(self) -> None:
         config = self.root / ("c" * 125) / ("d" * 125)
@@ -712,7 +845,7 @@ exit 7
                     answer = self.run_remote(shell, 42, budget_gib=str(32 / 1024 ** 2), trim="run")
                     self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
                     self.assertEqual(self.cleanup_lines(answer, trim_status=1),
-                                     ["nextest finished", "mac_exit=42", "mac_cleanup=1"])
+                                     ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
                     marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
                     detail = marker.split(" detail=", 1)[1]
                     self.assertTrue(detail.startswith("cannot read Mac trim settings: recent_minutes='invalid': "
@@ -722,50 +855,33 @@ exit 7
                     self.assert_guarded_paths()
                     self.assertTrue(old.is_file())
 
-    def test_remote_trim_keeps_the_refusal_for_a_path_with_control_characters(self) -> None:
-        for shell in (["/bin/sh"], ["zsh", "-f"]):
-            with self.subTest(shell=shell):
-                old = self.incremental_output("newline\nfixture\x1bname", time.time() - 7200)
-                answer = self.run_remote(shell, 42, budget_gib=str(32 / 1024 ** 2), trim="refuse")
-                self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
-                self.assertEqual(self.cleanup_lines(answer, trim_status=1),
-                                 ["nextest finished", "mac_exit=42", "mac_cleanup=1"])
-                marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
-                detail = marker.split(" detail=", 1)[1]
-                self.assertTrue(detail.startswith(removal_guard.RefusalReason.MOUNT.value), detail)
-                self.assert_guarded_paths(old.parent)
-                self.assertTrue(old.is_file())
-
     def test_remote_trim_names_the_missing_lease_under_a_long_mirror_root(self) -> None:
         relative_root = "/".join(("m" * 125, "n" * 125))
         mac_settings = self.root / "config/mac_test.conf"
-        _ = mac_settings.write_text(f"mirror_root=~/{relative_root}\n" + nextest_settings())
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        _ = mac_settings.write_text(f"mirror_root=~/{relative_root}\n" + MAC_TRIM_CONFIG + nextest_settings())
+        self.mirror = self.home_directory / offload.remote_mirror(TRIM_REPOSITORY)
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
+        _ = self.incremental_output("old-session", time.time() - 7200)
 
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             with self.subTest(shell=shell):
                 answer = self.run_remote(shell, 42, trim="run", inherit_lease=False)
                 self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
                 self.assertEqual(self.cleanup_lines(answer, trim_status=1),
-                                 ["nextest finished", "mac_exit=42", "mac_cleanup=1"])
+                                 ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
                 marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
                 detail = marker.split(" detail=", 1)[1]
                 self.assertTrue(detail.startswith("no inherited Mac floor lease: "), detail)
                 self.assertEqual(len(detail), 240)
                 self.assertEqual((self.mirror / "target" / "nextest-output").read_text(), "built\n")
 
-    def test_remote_trim_names_an_over_budget_size_after_a_silent_success(self) -> None:
+    def test_trim_interpreter_failure_reports_fallback_and_runs_lint(self) -> None:
         for shell in (["/bin/sh"], ["zsh", "-f"]):
-            with self.subTest(shell=shell):
-                answer = self.run_remote(shell, 42, budget_gib="0", trim=0)
-                self.assertEqual((answer.returncode, answer.stderr), (0, ""), answer.stdout)
-                self.assertEqual(self.cleanup_lines(answer, trim_status=1),
-                                 ["nextest finished", "mac_exit=42", "mac_cleanup=1"])
-                marker = next(line for line in answer.stdout.splitlines() if line.startswith("mac_trim="))
-                self.assertIn(" over_budget=yes ", marker)
-                self.assertTrue(marker.endswith(" detail=output above budget after trim"), marker)
+            answer = self.run_remote(shell, 42, trim=9)
+            self.assertEqual(self.cleanup_lines(answer, trim_status=1),
+                             ["nextest finished", "mac_exit=42", "mac_cleanup=kept"])
+            self.assertEqual(answer.stdout.splitlines()[0], "mac_trim=status=1 detail=trim interpreter failed")
 
 
 class MacActivityShellTests(unittest.TestCase):
