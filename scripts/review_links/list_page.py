@@ -1160,7 +1160,8 @@ def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedu
             event = entry.what
             if isinstance(event, the_list.PageFeedback) and event.action is the_list.ReportVerdict.NOT_FIXED:
                 if use_repair_status:
-                    latest_status, status_time = "Not fixed: " + event.words, entry.time
+                    latest_status = "Not fixed: " + event.words if event.words else "Not fixed"
+                    status_time = entry.time
                 if use_repair_step:
                     producer = owner_name(names.members, item.producer)
                     next_step = producer + " repairs it again"
@@ -2374,8 +2375,9 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         tries = settings.whole("delivery_tries")
         heading = {the_list.ReportVerdict.NOT_FIXED: "Not fixed",
                    "tell": "nate's words"}.get(feedback.action)
-        message = (f"{feedback.origin}: {heading} for item {item.number}\n{feedback.words}"
-                   if heading is not None else feedback.words)
+        message = feedback.words
+        if heading is not None:
+            message = f"{feedback.origin}: {heading} for item {item.number}" + (f"\n{message}" if message else "")
         source = the_list.folder(delivery.keeper) / f"{item.id}.md"
         key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, the_list.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
@@ -3046,7 +3048,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_tabs)
-               + top_bands(top_items, today, names)
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
@@ -3055,6 +3056,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<label class="list-unread-switch"><input type="checkbox" role="switch" id="list-unread" value="{UNREAD_VALUE}"{check_unread}>'
                + 'Unread only</label></div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
+               + top_bands(top_items, today, names)
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + '<div data-list-count role="status" aria-live="polite"></div>'
@@ -4782,8 +4784,7 @@ function bindFeedbackForm(form,view=tableView){
     const name=retryRepair?.payload.receiver ?? repairReceiver;
     if(name) notFixed.dataset.sendReceiver=name;
     updateSendLabel(notFixed);
-    notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key) ||
-     (!retryRepair && !normalizeRepairWords(words.value));
+    notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key);
    }
    if(!tell){
     if(ask) ask.disabled=Boolean(form.dataset.sending) || !words.value.trim();
@@ -4916,10 +4917,9 @@ function bindFeedbackForm(form,view=tableView){
    const receiver=readReceiver ?? sendReceiver(submitter ?? tell);
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
-   const retryRepair=rejectsRepair && Boolean(repairRequests.get(key));
    if(rejectsRepair && repairRequests.sending(key)) return;
    const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
-   if(usesWords && !retryRepair && !submittedWords) return;
+   if((action==='tell' || asksQuestion) && !submittedWords) return;
    if(parkForDelivery && scheduleEditor?.words()){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
    }

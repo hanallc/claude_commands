@@ -1024,9 +1024,9 @@ if(example.filterOn){
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
-        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="list-top-bands">',
-                    '<div data-record-filters>', 'data-filter-row="owner"', '<div class="record-filter-words">',
-                    'data-filter-row="show"', 'id="list-unread"')
+        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div data-record-filters>',
+                    'data-filter-row="owner"', '<div class="record-filter-words">', 'data-filter-row="show"',
+                    'id="list-unread"', '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('<h1 class="page-title">The Studio</h1>', studio)
@@ -1059,9 +1059,9 @@ if(example.filterOn){
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
   const scrolling=['#filter-owner-all','#list-search','#filter-show-all','#list-unread'].map(find);
-  check(tabs.length>0 && band.matches('.page-top ~ .list-top-bands') && band.nextElementSibling===filters &&
+  check(tabs.length>0 && filters.matches('.page-top ~ [data-record-filters]') && filters.nextElementSibling===band &&
    scrolling.every(control=>filters.contains(control)),
-   'The picture tabs freeze. The Top priority card and the other filters follow.');
+   'The picture tabs freeze. The scrolling filters precede the Top priority card.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
@@ -1843,7 +1843,7 @@ window.fetch=()=>new Promise(resolve=>{
         back = "new Promise(resolve=>{addEventListener('popstate',resolve,{once:true});history.back();})"
         _ = evaluate(back)
         self.assertIs(evaluate(opened), False)
-        _ = evaluate("[...document.querySelectorAll('.studio-tabs button')].at(-1).focus()")
+        _ = evaluate("document.getElementById('list-unread').focus()")
         for key, code in (("Tab", 9), ("Enter", 13)):
             if key == "Enter":
                 self.assertIs(evaluate(f"document.activeElement==={link}"), True)
@@ -12419,19 +12419,13 @@ window.fetch=async(_url,options)=>{
   }
  };
  const words=form.elements.words;
- const text='The last choice is missing.';
+ const text=REPAIR_WORDS;
  const reject=form.querySelector('[value="not works"]');
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
  show('needs-me');
  check(row.getClientRects().length && recordIsOpen(row),'Needs me contains the open Repaired item.');
  check(recordDetails(row).textContent.includes('Open the menu and count all six choices.'),'The panel shows how to try it.');
- check(reject.disabled,'Not fixed needs words.');
- for(const blank of ['\u0085','\u001c\t\u2028','\u00a0\n\u3000']){
-  words.value=blank;words.dispatchEvent(new Event('input'));
-  check(reject.disabled,'Not fixed rejects words with only server whitespace.');
-  form.requestSubmit(reject);
-  check(!requests.length,'A blank draft sends no request.');
- }
+ check(!reject.disabled,'Not fixed is available without words.');
  words.value=text;words.dispatchEvent(new Event('input'));
  const store=Storage.prototype.setItem;
  Storage.prototype.setItem=function(){throw new Error('Storage unavailable');};
@@ -12441,6 +12435,7 @@ window.fetch=async(_url,options)=>{
   'A storage failure shows before any request leaves.');
  submit('not works');
  await until(toast,'The Undo toast did not show.');
+ check(requests[0].get('words')===EXPECTED_WORDS,'Not fixed sends the verdict with or without words.');
  check(toast().textContent.includes('Sent to sdlc and dwight.'),'The toast names the owner and producer.');
  check(!row.getClientRects().length,'The held repair report is hidden.');
  toast().querySelector('button').click();
@@ -12473,9 +12468,11 @@ window.fetch=async(_url,options)=>{
   check(row.querySelector('[data-list-state-time]').textContent==='13:00','The row shows the Delivered time.');
  }
 """
-        for outcome in ("undone", "missing", None):
-            with self.subTest(outcome=outcome):
-                self.browser_action_sequence(steps.replace("UNDO_OUTCOME", json.dumps(outcome)),
+        for outcome, words in (("undone", "The last choice is missing."), ("missing", "The last choice is missing."),
+                               (None, "The last choice is missing."), ("undone", ""), ("undone", "\x1c\t\u2028\u3000")):
+            with self.subTest(outcome=outcome, words=words):
+                probe = steps.replace("UNDO_OUTCOME", json.dumps(outcome)).replace("REPAIR_WORDS", json.dumps(words))
+                self.browser_action_sequence(probe.replace("EXPECTED_WORDS", json.dumps(words.strip())),
                                              add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -15922,8 +15919,8 @@ const matchesAllStaff=()=>[...document.querySelectorAll('[data-list-item]:not([h
 staffChips.forEach(chip=>chip.click());
 const band=document.querySelector('[data-top-band="none"]').getBoundingClientRect();
 const search=wordsBounds();
-check(band.height>0 && band.top>=producerBounds().bottom && band.bottom<=rows[0].getBoundingClientRect().top,
- 'The Top priority band sits below the picture tabs and above Owner.');
+check(band.height>0 && band.top>=search.bottom && band.top>=rows[2].getBoundingClientRect().bottom,
+ 'The Top priority band sits below Search and Show.');
 check(Math.abs(search.right-band.right)<=1,'The words box and the Top priority band align at the right edge.');
 const selectedPlace=new URLSearchParams(location.hash.slice(1));
 check(matchesAllStaff() && selectedPlace.get('owner')==='all' && selectedPlace.get('producer')==='all',

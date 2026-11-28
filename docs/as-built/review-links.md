@@ -143,7 +143,8 @@ The state shows when the item entered New, Working, Repaired, or Delivered.
 The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
 Needs me shows the repair instructions and the Works and Not fixed buttons.
 Works records Delivered after the Undo timer expires.
-Not fixed sends the user's words to the owner and producer through the same Undo control.
+Not fixed uses the same Undo control and sends a notice to the owner and producer.
+The notice includes the user's words if there are any.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict returns the item to Working.
 The browser stores the signed Not fixed request and its hold ID before sending.
@@ -272,7 +273,8 @@ The shared frame freezes the title, the action area, and the status line at the 
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
 On a desktop, only the Producer picture tabs freeze among the Studio filters.
-Search, the Owner and Show chips, the Unread only switch, and the Top priority card scroll with the table.
+The Tag, Owner and Show chips, Search, and the Unread only switch scroll with the table.
+The Top priority card scrolls below these filters.
 The frozen top has an opaque page background.
 The content scrolls under it.
 At widths of 640 px or less, only the title stays in view.
@@ -2379,9 +2381,9 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Top priority band follows the Producer picture tabs and scrolls with the page.
-The Tag and Owner chips follow the band.
+The Tag and Owner chips follow the Producer picture tabs.
 Search sits on the right after the Owner chips and before the Show chips and the Unread only switch.
+The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
