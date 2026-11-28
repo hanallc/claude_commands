@@ -267,6 +267,29 @@ def for_you_payload() -> ForYouPayload:
     return {**count, "entries": entries}
 
 
+@dataclass(frozen=True)
+class PageOwnerControl:
+    shown: staff.StaffRow | page_frame.NoShownOwner
+    recipient: str | page_frame.OwnerNewItem
+
+
+def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> PageOwnerControl:
+    """Use the dialog's preselected assignee for the New item label."""
+    owners = review_submissions.page_owners(page, settings, members)
+    routing = review_submissions.new_item_routing(page, settings, members)
+    name = next((choice["name"] for choice in routing["assignees"] if choice["id"] == routing["page_assignee"]), "")
+    recipient: str | page_frame.OwnerNewItem
+    if name:
+        recipient = name
+    elif (routing["recipients"] or isinstance(owners.route, review_submissions.PageOwnerRoute)
+          or review_submissions.has_recipient_choice(members)):
+        recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
+    else:
+        recipient = page_frame.OwnerNewItem.UNAVAILABLE
+    shown = owners.shown if isinstance(owners.shown, staff.StaffRow) else page_frame.NoShownOwner()
+    return PageOwnerControl(shown, recipient)
+
+
 def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     """Use the configured owners in the console's unavailable view."""
     if not pages:
@@ -281,19 +304,12 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     for page in pages:
         if page not in page_frame.OWNER_PAGES:
             continue
-        owners = review_submissions.page_owners(page, settings, members)
-        if isinstance(owners.route, review_submissions.PageOwnerRoute):
-            recipient = owners.route.row.name
-        elif review_submissions.has_recipient_choice(members):
-            recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
-        elif isinstance(owners.shown, staff.StaffRow):
-            recipient = page_frame.OwnerNewItem.UNAVAILABLE
-        else:
+        owner = page_owner_control(page, settings, members)
+        if isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE:
             continue
-        shown = owners.shown if isinstance(owners.shown, staff.StaffRow) else page_frame.NoShownOwner()
-        control = page_frame.owner_control(page, shown, members, recipient=recipient)
+        control = page_frame.owner_control(page, owner.shown, members, recipient=owner.recipient)
         controls.append(f'<div data-unavailable-owner="{page}" hidden>{control}</div>')
-        show_dialog |= recipient is not page_frame.OwnerNewItem.UNAVAILABLE
+        show_dialog |= owner.recipient is not page_frame.OwnerNewItem.UNAVAILABLE
     if not controls:
         return ""
     dialog = new_item_dialog.render() if show_dialog else ""

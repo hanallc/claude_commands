@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote
 
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
 from scripts.review_links import page_frame
 
@@ -431,8 +432,10 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 '''
 
 SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
-          + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS) + r''';
+          + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
+          + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
+const staffIdPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURIComponent(character));
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
@@ -554,6 +557,7 @@ function activeChipLabels(content,selector){
 }
 const filterControl={
  wordValues:new WeakMap(),
+ ownerReplacement:new WeakMap(),
  getWords(control){return this.wordValues.get(control) ?? '';},
  setWords(control,value){
   this.wordValues.set(control,value);
@@ -587,8 +591,17 @@ const filterControl={
  updateOwners(row,owners){
   const [all,...choices]=this.buttons(row);
   const current=new Map(choices.map(button=>[this.ownerId(button),button]));
-  for(const [id,button] of current)
-   if(!owners.has(id) && button.getAttribute('aria-pressed')!=='true') button.remove();
+  this.ownerReplacement.delete(row);
+  for(const [id,button] of current){
+   if(owners.has(id)) continue;
+   if(button.getAttribute('aria-pressed')==='true'){
+    const name=button.dataset.ownerName;
+    const legacyName=id===name && !staffIdPattern.test(id) && !serviceRequesterKeys.has(id);
+    const matches=legacyName ? [...owners].filter(([,choice])=>choice.name===name) : [];
+    this.ownerReplacement.set(row,{from:id,to:matches.length===1 ? matches[0][0] : ''});
+   }
+   button.remove();
+  }
   for(const [id,{name,label}] of owners){
    let button=current.get(id);
    if(!button){
@@ -1310,7 +1323,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }
  if(revealedLinkedItem!==linkedItem) revealedLinkedItem='';
  const previousOwner=owner,previousShow=show,previousFilters={...filters};
- owner=options.resolveOwner?.(owner) ?? owner;
+ const replacement=filterControl.ownerReplacement.get(chipRow('owner'));
+ owner=(replacement?.from===owner ? replacement.to : options.resolveOwner?.(owner)) ?? owner;
  // Use one clock read for the rows, the owner selection, and the counts.
  const now=Date.now();
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;

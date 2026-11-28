@@ -1091,7 +1091,8 @@ class ReviewLinksServerTests(unittest.TestCase):
                     # The Studio document keeps the List New item flow.
                     owner_page = serve.CONSOLE_DOCUMENTS.get(path, page)
                     self.assertIn(f'data-page-owner="{owner_page}"'.encode(), response.body)
-                    self.assertIn(f'aria-label="New item for {owner.name}"'.encode(), response.body)
+                    label = "New item" if owner_page == "list" else f"New item for {owner.name}"
+                    self.assertIn(f'aria-label="{label}"'.encode(), response.body)
                     documents[index] = response.body.replace(b"</body>", probe + b"</body>")
                     fixtures[index] = DialogFixture(self.root)
         self.assertEqual(len(documents), len(pages))
@@ -1506,7 +1507,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(listing.body.count(b'data-owner-new aria-label='), 1)
         owner_control = listing.body.partition(b'data-page-owner="list">')[2].partition(b"</div>")[0]
         self.assertRegex(owner_control, rb'data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertIn(b'aria-label="New item for morty"', listing.body)
+        self.assertIn(b'aria-label="New item"', owner_control)
         self.assertEqual(listing.body.count(b'<dialog id="review-new-item"'), 1)
         options = self.new_item_http(query="?page=list")
         self.assertEqual(options.status, 200)
@@ -2897,7 +2898,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.assertNotIn(child.id, [row["id"] for row in cast(
                 list[dict[str, object]], recipients["recipients"])])
             page = self.request(review_page.PAGE_PATH)
-            self.assertIn(b'aria-label="New item for parent"', page.body)
+            self.assertIn(b'aria-label="New item" title="New item"', page.body)
             _ = write_config_fixture(conf.path("console"), f"page.review.owner={producer.id}\n")
             response = self.new_item_http(body)
             self.assertEqual(response.status, 200, response.body)

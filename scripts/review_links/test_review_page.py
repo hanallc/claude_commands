@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Self, TextIO, cast
+from typing import Callable, Literal, Self, TextIO, cast
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
 from scripts.lib import user_zone as user_zone_config
@@ -39,7 +39,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
 from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
@@ -3556,6 +3556,169 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         group = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
                          [('all', 'All'), ('open', 'Open'), ('Done', 'Done')])
+
+    def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
+        owner = replace(self.fixture.unit, current_session=str(uuid4()))
+        first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
+        second = replace(first, id=staff.StaffId(str(uuid4())), parent=staff.ReportsTo(staff.StaffId(str(uuid4()))),
+                         current_session=str(uuid4()))
+        retained = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                                  current_session=staff.StaffId(str(uuid4())), retirement=staff.RetiredProducer('fixture'))
+        retained_collision = replace(retained, id=staff.StaffId(str(uuid4())), name=owner.name)
+        service_collision = replace(first, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
+        shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
+        action = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
+            '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
+
+        for roster, reference, label, expected in (
+            (members, owner.id, owner.name, owner.id),
+            (members, owner.current_session, owner.name, owner.id),
+            (members, owner.name, owner.name, owner.id),
+            (members, retained.id, retained.name, retained.id),
+            (members, retained.name, retained.name, retained.id),
+            (members, 'Builder-unit', 'Builder-unit', 'Builder-unit'),
+            (members, 'unknown-requester', 'unknown-requester', 'unknown-requester'),
+            (members, first.name, first.name, first.name),
+            (shared_name, owner.name, owner.name, owner.name),
+            (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+        ):
+            with self.subTest(reference=reference, retained_collision=roster is shared_name):
+                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                                                roster)
+                self.assertEqual((item.owner, item.source_unit), (expected, expected))
+
+    def test_for_you_actions_share_a_retained_producer_owner_chip(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                               current_session=staff.StaffId(str(uuid4())),
+                               retirement=staff.RetiredProducer('fixture'))
+        store = ActionStore()
+        for reference in (owner.id, owner.name):
+            _ = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                          requested_by=reference, reason='Confirm the folder.', waits='The release check',
+                          concerns='Review', dedupe_key='check-path')
+        with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
+                          if entry['type'] == 'for-you'],
+                         [(owner.id, owner.name)] * 2)
+        self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        for kind, label in cases:
+            with self.subTest(kind=kind):
+                member = replace(self.fixture.unit, name=label)
+                requester = label if kind == 'action' else ''
+                row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
+                    'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
+                    '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
+                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                self.assertEqual((item.owner, item.source_unit), (label, label))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        legacy = replace(question, owner=staff.StaffId(owner.name), source_unit=staff.StaffId(owner.name))
+        next_question = replace(question, key=question.key + '-next', id=question.id + '-next')
+        page, initial = self.browser_snapshot([legacy])
+        _, fresh = self.browser_snapshot([question, next_question])
+        self.check_owner_refresh(page, initial, fresh, owner.name, owner.id, (question.key, next_question.key))
+
+    def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],
+                            selected: str, expected: str, keys: tuple[str, ...]) -> None:
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {selected,expected,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const chip=key=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(key ? staffChipValue(key) : 'all')+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  chip(selected).click();
+  chip(selected).focus();
+  check(chip(selected).getAttribute('aria-pressed')==='true','The original chip starts selected.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  check(!chip(selected),'Refresh removes the original chip.');
+  check(chip(expected)?.getAttribute('aria-pressed')==='true','Refresh selects the expected chip.');
+  check(document.activeElement===chip(expected),'Focus moves to the expected chip.');
+  check(new URLSearchParams(location.hash.slice(1)).get('owner')===expected,'The link records the expected owner.');
+  check(visibleKeys()===keys.join(),'The filter shows the expected rows after refresh.');
+"""
+        fixture = json.dumps({'selected': selected, 'expected': expected, 'keys': sorted(keys)})
+        self.assertEqual(firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_groups_a_withdrawn_action_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        store = ActionStore(self.fixture.temporary / 'for-you-actions')
+        action = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                           requested_by=owner.name, reason='Confirm the folder.', waits='The release check',
+                           concerns='Review', dedupe_key='check-path')
+        _ = store.withdraw(action.key, requested_by=owner.name, reason='The check is complete.')
+
+        page, initial = self.browser_snapshot([question])
+        _, fresh = self.browser_snapshot([replace(question, title='Check the revised layout')])
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {id,name,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const ownerChip=()=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(staffChipValue(id))+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  const checkChip=stage=>{
+   const chips=[...ownerRow.querySelectorAll('[data-owner-name]')].filter(chip=>chip.dataset.ownerName===name);
+   check(chips.length===1 && chips[0]===ownerChip(),stage+': one chip uses the staff ID.');
+   check(ownerChip()?.querySelector('b')?.textContent==='2',stage+': the chip counts both rows.');
+  };
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  checkChip('Initial page');
+  ownerChip().click();
+  check(visibleKeys()===keys.join(),'The selected Owner chip shows both rows.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  checkChip('After refresh');
+  check(ownerChip()?.getAttribute('aria-pressed')==='true','Refresh keeps the Owner selection.');
+  check(visibleKeys()===keys.join(),'Refresh keeps both rows in the filter.');
+"""
+        fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': sorted((question.key, action.key))})
+        self.assertEqual(firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+        members = staff.snapshot()
+        same_name = replace(owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
+        service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                               current_session=staff.StaffId(str(uuid4())))
+        action_item = review_items.for_you_item(for_you.action_row(store.get(action.key), owner.name), members)
+        other_id = self.fixture.unit.id
+        keys = (question.key, action.key)
+        for selected, first, second, expected, case in (
+            (owner.name, owner.id, owner.id, owner.id, 'one match'),
+            (owner.name, owner.id, same_name.id, '', 'two matches'),
+            (owner.name, other_id, other_id, '', 'no match'),
+            (owner.id, same_name.id, other_id, '', 'staff ID'),
+            (PRICE_READ_REQUESTER, service_name.id, other_id, '', 'service key'),
+        ):
+            with (self.subTest(case=case),
+                  staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                page, initial = self.browser_snapshot([
+                    replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
+                _, fresh = self.browser_snapshot([
+                    replace(question, owner=first, source_unit=first),
+                    replace(action_item, owner=second, source_unit=second)])
+                self.check_owner_refresh(page, initial, fresh, selected, expected, keys)
 
     def test_for_you_shows_completion_labels_and_keeps_done_for_automatic_actions(self) -> None:
         store = ActionStore()

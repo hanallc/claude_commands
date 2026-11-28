@@ -156,17 +156,11 @@ def owned_document(content: bytes, page: str) -> bytes:
     """Read the current owner when serving a console document."""
     try:
         members = staff.local_snapshot()
-        owners = review_submissions.page_owners(page, conf.read_or_repository("console"), members)
-        if isinstance(owners.route, review_submissions.PageOwnerRoute):
-            recipient = owners.route.row.name
-        elif review_submissions.has_recipient_choice(members):
-            recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
-        elif isinstance(owners.shown, staff.StaffRow):
-            recipient = page_frame.OwnerNewItem.UNAVAILABLE
-        else:
+        owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
+        if isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE:
             return content
-        shown = owners.shown if isinstance(owners.shown, staff.StaffRow) else page_frame.NoShownOwner()
-        return page_frame.with_owner(content, page, shown, members, new_item_dialog.render, recipient=recipient)
+        return page_frame.with_owner(content, page, owner.shown, members, new_item_dialog.render,
+                                     recipient=owner.recipient)
     except (OSError, ValueError):
         pass
     return content

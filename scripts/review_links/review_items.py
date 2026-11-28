@@ -33,7 +33,7 @@ from scripts.production.issues import Issue, PROPOSAL_TAG, source_paths
 from scripts.production.proposal_issue import DeclinedDecision, InProgress, decision_answer, proposal_progress
 from scripts.production.proposal_issue import REVIEW_MARK_FIELD, review_log, review_mark
 from scripts.production.production_doc import production_field, Refusal
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, SERVICE_REQUESTER_KEYS
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, for_you, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
@@ -502,8 +502,17 @@ def name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
 def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> ReviewItem:
     """Place one action in the shared Review table."""
     requester = row.requester_reference or row.requested_by
-    member = members.by_member_reference(requester) if requester else None
-    owner = member.id if member is not None else staff.StaffId(row.requested_by or 'Not recorded')
+    owner = staff.StaffId(row.requested_by or 'Not recorded')
+    if requester in SERVICE_REQUESTER_KEYS:
+        owner = staff.StaffId(requester)
+    elif row.kind == 'action':
+        member = members.resolve_member_reference(requester)
+        if isinstance(member, staff.StaffRow):
+            owner = member.id
+    elif row.requester_reference:
+        member = members.by_member_reference(row.requester_reference)
+        if member is not None:
+            owner = member.id
     state = {'open': ReviewState.OPEN, 'done': ReviewState.DONE,
              'withdrawn': ReviewState.DONE, 'unknown': ReviewState.WAITING}[row.status]
     zone = zone or user_zone()
