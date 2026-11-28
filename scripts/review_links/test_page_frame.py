@@ -130,6 +130,66 @@ class SendControlReceiptTests(unittest.TestCase):
 
 
 class NativePageSaveBrowserTests(unittest.TestCase):
+    def test_page_close_reports_an_early_release_with_the_token_issued_before_the_send(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        hold = "1" * 24
+        tokens = page_frame.PageSaveTokens.load(root)
+        token = tokens.issue(page_frame.PageSaveTarget("send-hold", "release", hold))
+        probe = r'''
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window),host=window.top;
+ const check=(value,reason)=>{if(!value) failures.push(reason);};
+ try{
+  const id='1'.repeat(24),token=__TOKEN__,calls=[];
+  let receiveHold,receiveReport,releaseAttempt;
+  const reported=new Promise(resolve=>{receiveReport=resolve;});
+  window.fetch=host.fetch=async(url,options)=>{
+   calls.push(url);
+   if(url==='/send-hold/'+id+'/release-token'){
+    check(options.method==='POST','The browser requests a token before sending.');
+    return Response.json({release_token:token});
+   }
+   if(url==='/send'){
+    check(calls.length===2,'The hold POST follows the token reply.');
+    check(options.headers.get('X-Undo-Request')===id,'The POST uses the scoped hold ID.');
+    const reply=new Promise(resolve=>{receiveHold=resolve;});
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    host.dispatchEvent(new host.PageTransitionEvent('pagehide'));
+    return reply;
+   }
+   if(url==='/send-hold/'+id+'/send'){
+    check(options.keepalive,'The early release keeps the connection alive.');
+    releaseAttempt=options.headers.get('X-Review-Save-Attempt');
+    check(/^[0-9a-f]{32}$/.test(releaseAttempt),'The early release carries an attempt ID.');
+    check(options.headers.get('X-Page-Save-Token')===token,'The early release uses the token issued before the send.');
+    check(options.headers.get('X-Undo-Request')===id,'The early release can precede hold admission.');
+    throw new TypeError('The fixture cut the release reply.');
+   }
+   if(url==='/console/review-save-failure'){
+    const fields=options.body;
+    check(fields.get('page')==='send-hold' && fields.get('action')==='release' &&
+     fields.get('item')===id && fields.get('token')===token,'List 495 uses the exact release scope.');
+    check(fields.get('failure_attempt')===releaseAttempt && fields.get('words_kind')==='no_words',
+     'List 495 checks the early release attempt without words.');
+    receiveReport();
+    return Response.json({outcome:'saved',words_saved:false});
+   }
+   return Response.json({sent:true});
+  };
+  const sending=heldFetch('/send',{method:'POST',body:'words',holdRequestId:id});
+  await reported;
+  receiveHold(Response.json({hold:id,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
+  check((await sending).ok,'The original send still reads its result.');
+  check(calls.filter(url=>url==='/send-hold/'+id+'/send').length===1,'The browser releases the hold once.');
+  check(!host.document.querySelector('[data-send-undo]'),'The closed page has no Undo notice.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+'''.replace("__TOKEN__", json.dumps(token))
+        content = f"<script>{page_frame.HELD_SEND_SCRIPT}</script><script>{probe}</script>".encode()
+        document = page_frame.with_held_release_reports(content)
+        self.assertEqual(window_probe_results({"/fixture.html": document}, "/fixture.html", "chrome"), [[]])
+
     def test_lost_native_reply_reports_the_exact_attempt_in_one_line(self) -> None:
         probe = r'''
 (async()=>{

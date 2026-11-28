@@ -145,9 +145,7 @@ window.nativePageOutcome ??= (response,result,saved)=>{
 
 
 def native_page_save_script() -> str:
-    """Include the core script when this checkout contains it."""
-    script: object = globals().get("PAGE_SAVE_ACTION_SCRIPT")
-    return (script if isinstance(script, str) else "") + NATIVE_PAGE_SAVE_SCRIPT
+    return PAGE_SAVE_ACTION_SCRIPT + NATIVE_PAGE_SAVE_SCRIPT
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
@@ -1382,7 +1380,7 @@ function trackHeldRequest(key,id){
  const view=sendUndoHost().defaultView || window;
  const started=Date.now(),elapsed=performance.now();
  const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
- const request={id,hold:id,expired,closed:false,closeToast:null,finish};
+ const request={id,hold:id,expired,closed:false,closeToast:null,postStarted:false,finish,release};
  function finish(){
   view.removeEventListener('pagehide',close);
   if(view!==window) removeEventListener('pagehide',close);
@@ -1392,10 +1390,14 @@ function trackHeldRequest(key,id){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
+  if(request.postStarted) release();
+ }
+ function release(){
   const url=SEND_HOLD_PATH+'/'+request.hold+'/send';
   const init={method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true};
   const run=holdSaveRunner();
   if(run && request.releaseToken){
+   init.headers[SEND_REQUEST_HEADER]=request.hold;
    const release=()=>run({page:'send-hold',action:'release',item:request.hold,token:request.releaseToken,url,init,
     async readReply(response){
      const data=await response.json();
@@ -1410,6 +1412,13 @@ function trackHeldRequest(key,id){
  if(view!==window) addEventListener('pagehide',close);
  heldRequests.set(key,request);
  return request;
+}
+async function heldReleaseToken(id){
+ const response=await fetch(SEND_HOLD_PATH+'/'+id+'/release-token',{method:'POST',signal:holdRequestSignal()});
+ const result=await response.json();
+ if(!response.ok || !/^[0-9a-f]{64}$/.test(result?.release_token))
+  throw new Error(result?.reason || 'The server could not authorize the send release.');
+ return result.release_token;
 }
 function createSendToast(){
  const host=sendUndoHost(),view=host.defaultView;
@@ -1569,10 +1578,20 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ if(window.heldReleaseReports){
+  try{
+   request.releaseProof ??= heldReleaseToken(request.id);
+   request.releaseToken=await request.releaseProof;
+  }catch(error){request.finish();throw error;}
+ }
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
   if(request.expired()) throw new Error('The retry time ended. The send may have left.');
+  if(!request.postStarted){
+   request.postStarted=true;
+   if(request.closed) request.release();
+  }
   return fetch(url,{...init,headers,keepalive});
  };
  const first=await post(keepalive).catch(error=>{
@@ -1589,7 +1608,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
  if(holdId && hold!==holdId) throw new Error('The send hold does not match this request.');
  request.hold=hold;
  request.undoToken=undo_token;
- request.releaseToken=release_token;
+ request.releaseToken=release_token || request.releaseToken;
  let undo=false;
  if(!request.closed && seconds>0){
   const shown=showSendUndo(request,seconds,receiver,{resumable:Boolean(holdId),filedReceipt});
@@ -1785,6 +1804,17 @@ window.savePageAction ??= (()=>{
  };
 })();
 '''
+
+
+def with_held_release_reports(content: bytes) -> bytes:
+    """Enable release reports in documents served by the console."""
+    held_send = b"window.heldFetch ||"
+    if held_send not in content:
+        return content
+    enable = b"window.heldReleaseReports = true;\n"
+    if b"window.savePageAction ??=" not in content:
+        enable += PAGE_SAVE_ACTION_SCRIPT.encode()
+    return content.replace(held_send, enable + held_send, 1)
 
 
 CARD_SUBMIT_SCRIPT = r'''function cardSubmitBlocked(form,fading=false){

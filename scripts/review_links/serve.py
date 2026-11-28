@@ -31,7 +31,7 @@ from enum import Enum
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, TypedDict, cast, override
+from typing import BinaryIO, Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 # Detect file changes before the first stamp, including changes during imports.
@@ -56,9 +56,6 @@ from scripts.review_links.save_attempts import (
     SavedReviewAttempt, held_delivery_result,
 )
 from scripts.whoami import usage_store
-
-if TYPE_CHECKING:
-    from scripts.review_links import save_attempts
 
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
@@ -1120,7 +1117,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 tokens = server.page_save_tokens
                 content = settings_page.render(root, conf.read("review_links"), server.new_item_token,
-                                               report_token=tokens.issue(settings_page.SAVE_TARGET) if tokens else "")
+                                               report_token=tokens.issue(settings_page.SAVE_TARGET))
             except (OSError, ValueError) as error:
                 print(f"review-links settings: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>Settings is not available.</p>", "Settings"))
@@ -1157,8 +1154,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
-            if (tokens := server.page_save_tokens) is not None:
-                content = accounts_page.with_save_tokens(content, tokens)
+            content = accounts_page.with_save_tokens(content, server.page_save_tokens)
             self.html_response(200, owned_document(content, "accounts"), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
@@ -1413,6 +1409,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def encoded_response(self, status: int, content: bytes, content_type: str,
                          headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False) -> None:
+        server = cast(ReviewLinksServer, self.server)
+        if content_type.startswith("text/html") and server.mode is ServerMode.LIVE:
+            enabled = page_frame.with_held_release_reports(content)
+            if enabled is not content:
+                content, prepared = enabled, b""
         headers.update(self.gzip_headers())
         if "Content-Encoding" in headers:
             compress = _cached_gzip_content if cache_gzip else gzip_content
@@ -1757,16 +1758,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         supplied = self.headers.get_all(page_frame.SAVE_TOKEN_HEADER, [])
         tokens = server.page_save_tokens
-        if tokens is None:
-            self.json_response(503, {"reason": "The page save service is unavailable."})
-            yield None
-            return
         if len(supplied) != 1 or not tokens.allows(target, supplied[0]):
             self.json_response(403, {"reason": "The page save token does not match this action."})
             yield None
             return
-        from scripts.review_links import save_attempts
-
         key = receipt_key or (f"{revision}:{ids[0]}" if revision else ids[0])
         attempt = page_frame.page_save_attempt(target, ids[0], key, payload)
         store: save_attempts.SaveAttempts = server.review_attempts
@@ -1788,8 +1783,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         reply = {"outcome": "saved", "words_saved": words_saved}
                     case save_attempts.Refused(reason, retry):
                         reply = {"outcome": "refused", "reason": reason, "retry": retry}
-                    case save_attempts.DeliveryFailed(words_saved, reason, retry):
-                        reply = {"outcome": "delivery_failed", "words_saved": words_saved, "reason": reason, "retry": retry}
+                    case save_attempts.DeliveryFailed(words_saved, reason, retry, part):
+                        reply = {"outcome": "delivery_failed", "words_saved": words_saved, "reason": reason,
+                                 "retry": retry, "part": part.value}
                     case save_attempts.SaveState():
                         reply = {"outcome": admission.value}
                 self.json_response(202 if admission is save_attempts.SaveState.PENDING else 200, reply)
@@ -3129,7 +3125,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def settings_undo_token(self, hold_id: str) -> dict[str, str]:
         tokens = cast(ReviewLinksServer, self.server).page_save_tokens
-        if tokens is None or not hold_id:
+        if not hold_id:
             return {}
         return {"undo_token": tokens.issue(page_frame.PageSaveTarget("settings", "undo", hold_id))}
 
@@ -3640,12 +3636,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": "Send from the console page."})
             return
         hold_id, _, action = route.path.removeprefix(send_hold.HOLD_PATH + "/").partition("/")
-        if action not in ("undo", "send") or not send_hold.valid_hold_id(hold_id):
+        if action not in ("undo", "send", "release-token") or not send_hold.valid_hold_id(hold_id):
             self.json_response(404, {"reason": "No such send."})
+            return
+        if action == "release-token":
+            target = page_frame.PageSaveTarget("send-hold", "release", hold_id)
+            self.json_response(200, {"release_token": server.page_save_tokens.issue(target)})
             return
         target = page_frame.PageSaveTarget("send-hold", "release" if action == "send" else "undo", hold_id)
         tokens = server.page_save_tokens
-        if action == "undo" and tokens is not None:
+        if action == "undo":
             settings_target = page_frame.PageSaveTarget("settings", "undo", hold_id)
             if tokens.allows(settings_target, self.headers.get(page_frame.SAVE_TOKEN_HEADER, "")):
                 target = settings_target
@@ -3738,8 +3738,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
                     tokens = server.page_save_tokens
-                    controls = ({action + "_token": tokens.issue(page_frame.PageSaveTarget("send-hold", action, held["hold"]))
-                                 for action in ("undo", "release")} if tokens is not None else {})
+                    controls = {action + "_token": tokens.issue(page_frame.PageSaveTarget("send-hold", action, held["hold"]))
+                                for action in ("undo", "release")}
                     self.json_response(202, {**held, **controls}, hold=send_hold.HoldHeader.HELD)
         except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
             if isinstance(error, send_hold.HoldsStopped):
@@ -3899,16 +3899,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay)
-        self.page_save_tokens: page_frame.PageSaveTokens | None = None
-        if hasattr(self.review_attempts, "register"):
-            store: save_attempts.SaveAttempts = self.review_attempts
-            tokens = page_frame.PageSaveTokens.load(self.store_folder)
-            self.page_save_tokens = tokens
-            settings_page.register_saves(store, tokens, self.store_folder)
-            accounts_page.register_saves(store, tokens, self.store_folder, self.root)
-            version_notice.register_saves(store, tokens, self.root)
-            console.register_saves(store, tokens, self.root)
-            page_frame.register_hold_saves(store, tokens, self.send_holds)
+        tokens = page_frame.PageSaveTokens.load(self.store_folder)
+        self.page_save_tokens: page_frame.PageSaveTokens = tokens
+        settings_page.register_saves(self.review_attempts, tokens, self.store_folder)
+        accounts_page.register_saves(self.review_attempts, tokens, self.store_folder, self.root)
+        version_notice.register_saves(self.review_attempts, tokens, self.root)
+        console.register_saves(self.review_attempts, tokens, self.root)
+        page_frame.register_hold_saves(self.review_attempts, tokens, self.send_holds)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return
