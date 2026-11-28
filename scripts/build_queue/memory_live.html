@@ -163,7 +163,7 @@ __PAGE_FRAME_STYLE__
   padding: 10px 12px; border-radius: 8px;
   background: var(--ink); color: var(--bg); font-size: 0.85rem; line-height: 1.45; }
 .tip :is(dt, dd) { overflow-wrap: anywhere; }
-.tip dt { text-align: left; overflow-wrap: normal; }
+.tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
@@ -2344,7 +2344,8 @@ function placeTipAt(tip, x, y, fit, anchor) {
     const widthLimit = parseFloat(getComputedStyle(wideTip).maxWidth);
     const scale = Math.min(1, Math.max(1, widthLimit) / wideTip.getBoundingClientRect().width);
     if (scale < 1) wideTip.style.zoom = scale;
-    wideTip.style.maxHeight = `${Math.floor(maxHeight / scale)}px`;
+    // A tooltip that scrolls as a whole keeps its card at full height.
+    wideTip.style.maxHeight = getComputedStyle(tip).overflowY === "auto" ? "" : `${Math.floor(maxHeight / scale)}px`;
   }
   const {width: w, height: h} = (wideTip || tip).getBoundingClientRect();
   const rightEdge = clientWidth - w - inset;

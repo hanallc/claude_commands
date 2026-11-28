@@ -2342,6 +2342,18 @@ try {
               await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
             }
           }
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:720,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const short = await evaluate(`(() => {
+            const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+            showTip('${key}', row.left + 200, row.bottom + 8);
+            const tooltip = document.querySelector('#tip'), card = tooltip.firstElementChild;
+            return {cardClipped:card.scrollHeight > card.clientHeight + 1,
+              tipScrolls:tooltip.scrollHeight > tooltip.clientHeight + 1,
+              fits:tooltip.getBoundingClientRect().bottom <= document.documentElement.clientHeight};
+          })()`);
+          assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
+            'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
         } finally {
           servedReading = base;
           await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
