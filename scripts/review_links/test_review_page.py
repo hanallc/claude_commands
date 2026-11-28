@@ -1183,6 +1183,83 @@ window.fetch=(url,options)=>{
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_bug_reports_retry_unfinished_replies_but_stop_on_400_and_403(self) -> None:
+        self.check_not_saved_list(r"""
+  const fixtureFetch=window.fetch,counts=new Map();
+  const wrong='a'.repeat(32),denied='b'.repeat(32),unfinished='c'.repeat(32);
+  const reply=attempt=>({body:new URLSearchParams({row:key,failure_attempt:attempt})});
+  let stage=0;
+  const replies=[
+   ()=>Response.json({reason:'Try again.'},{status:503}),
+   ()=>{throw new TypeError('The connection dropped.');},
+   ()=>{throw new DOMException('The request timed out.','TimeoutError');},
+   ()=>new Response('Invalid JSON.'),
+   ()=>Response.json({outcome:'unsupported'}),
+   ()=>Response.json({outcome:'pending'},{status:202}),
+   ()=>Response.json({outcome:'unknown'}),
+   ()=>Response.json({outcome:'missing',bug_pending:true}),
+   ()=>Response.json({outcome:'missing',bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}),
+  ];
+  window.fetch=async(url,options)=>{
+   if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
+   const attempt=options.body.get('failure_attempt');
+   counts.set(attempt,(counts.get(attempt) || 0)+1);
+   if(attempt!==unfinished) return Response.json({}, {status:attempt===wrong ? 400 : 403});
+   return replies[stage++]?.() ?? Response.json({outcome:'undone'});
+  };
+  for(const attempt of [wrong,denied,unfinished]) reviewSaveReports.add(attempt,reply(attempt));
+  await until(()=>!reviewSaveReports.active,'The first reports did not finish.');
+  for(let index=1;index<replies.length;index++) await reviewSaveReports.flush();
+  check(counts.get(wrong)===1 && counts.get(denied)===1,'A 400 or 403 ends its report.');
+  check(stage===replies.length,'Retry malformed, unavailable, and unfinished replies until the Bug link arrives.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_terminal_bug_reply_keeps_a_replacement_and_stops_timer_and_online_retries(self) -> None:
+        self.check_not_saved_list(r"""
+  const fixtureFetch=window.fetch,realTimeout=window.setTimeout,realClear=window.clearTimeout,checks=[];
+  const timers=new Map(),attempt='b'.repeat(32),other='c'.repeat(32);
+  let timer=-1;
+  window.setTimeout=(callback,delay,...args)=>{
+   if(delay>=2000 && delay<=16000){timers.set(--timer,callback);return timer;}
+   return realTimeout(callback,delay,...args);
+  };
+  window.clearTimeout=id=>{if(id<0) timers.delete(id);else realClear(id);};
+  window.fetch=(url,options)=>{
+   if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
+   return new Promise(reply=>checks.push({body:options.body,reply}));
+  };
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>requests.length===1,'Got it did not submit.');
+  refuse(0,400,'Keep the refusal.','b'.repeat(32));
+  await until(()=>checks.length===1 && entry(key),'The refused save did not report.');
+  const original=checks[0],record=reviewDrafts.get(key),pending=reviewDrafts.pendingSaveReports;
+  const body=new URLSearchParams(original.body);
+  body.set('reason','The replacement report.');
+  reviewSaveReports.add(attempt,{body,edit:record.edit});
+  reviewSaveReports.add(other,{body:new URLSearchParams({row:key,failure_attempt:other})});
+  const replacement=pending.get(attempt);
+  original.reply(Response.json({}, {status:403}));
+  await paint();
+  check(pending.get(attempt)===replacement,'The older 403 leaves the replacement report queued.');
+  checks.find(check=>check.body===body).reply(Response.json({}, {status:400}));
+  checks.find(check=>check.body.get('failure_attempt')===other).reply(Response.json({outcome:'pending'},{status:202}));
+  await paint();
+  check(!pending.has(attempt) && pending.has(other),'Remove the terminal report and keep the pending report.');
+  for(const [id,callback] of [...timers]){timers.delete(id);callback();}
+  await paint();
+  checks.at(-1).reply(Response.json({outcome:'undone'}));
+  await paint();
+  window.dispatchEvent(new Event('online'));
+  await paint();
+  check(checks.filter(check=>check.body.get('failure_attempt')===attempt).length===2,
+   'Timer expiry and reconnect do not retry either terminal report.');
+  check(checks.filter(check=>check.body.get('failure_attempt')===other).length===2,'The other report retries on time.');
+  check(entry(key).querySelector('p').textContent==='Not saved.' && entry(key).querySelector('textarea').value===words,
+   'The terminal response keeps the failure line and the draft.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_reports_a_lost_save_after_reconnect(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,attempts=[],reports=[];

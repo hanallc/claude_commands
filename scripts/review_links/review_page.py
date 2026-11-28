@@ -2200,9 +2200,16 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   clearTimeout(report.retryTimer);
   report.checking=true;
   try{
-   const response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});
+   let response;
+   try{response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});}
+   catch{return;}
+   if(pending.get(attempt)!==report) return;
+   if(response.status===400 || response.status===403){
+    removeReport(attempt);
+    return;
+   }
    if(!response.ok) return;
-   const result=await response.json();
+   const result=await response.json().catch(()=>null);
    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
    const bug=result.bug;
    const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
@@ -2223,7 +2230,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     }
    }
    presentOutcome(key,draft,result);
-  }catch{}finally{
+  }finally{
    report.checking=false;
    if(pending.get(attempt)===report){
     report.retryTimer=setTimeout(()=>void checkReport(attempt,report),report.retryDelay);

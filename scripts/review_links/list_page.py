@@ -4908,7 +4908,16 @@ function bindFeedbackForm(form,view=tableView){
     if(clearWords) persistDraft();
    };
    const request=view.startItemRequest(key);
-   item.listRequest=request;
+   latestListRequests.set(key,request);
+   const latestRequest=()=>latestListRequests.get(key)===request;
+   const currentRequest=()=>latestRequest() && view.currentItemRequest(request);
+   const previousReport=linkedReviewDrafts.get(key);
+   if(previousReport?.listRead){
+    linkedReviewDrafts.delete(key);
+    const tableRow=view!==tableView && rowIn(content,key);
+    if(tableRow && tableView.actionNotice(tableRow)===previousReport.message)
+     tableView.showActionResult(tableRow,undefined,'Item '+tableRow.dataset.number,{kind:'success',message:''});
+   }
    startListSave();
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
    let focusChoice;
@@ -4943,6 +4952,44 @@ function bindFeedbackForm(form,view=tableView){
     const hiddenMessage=unparked ? label+' unparked.' : label+': '+message+'.';
     view.showActionResult(item,submission,label,{kind:'success',message,hiddenMessage});
    };
+   const reportReadFailure=error=>{
+    const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
+     request:data.get('request'),token:data.get('token'),feedback:data.get('words'),
+     failure_attempt:saveAttempt,reason:error.message});
+    const edit={draft:{feedback:data.get('words')}};
+    if(latestRequest()){
+     const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,request,
+      settle(result){
+       if(!latestRequest()) return;
+       const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+       const tableRow=tableView.openItem?.dataset.key===key ? tableView.openItem : rowIn(content,key) ?? item;
+       const row=card?.item ?? tableRow,resultView=card?.view ?? tableView;
+       const label='Item '+row.dataset.number;
+       const showResult=notice=>{
+        if(card && view===tableView) tableView.showActionResult(tableRow,undefined,label,notice);
+        resultView.showActionResult(row,undefined,label,notice);
+       };
+       const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
+       if(!reviewReceiptSavedWords(result)){
+        if(result.outcome==='missing' || result.outcome==='refused'){
+         draft.message=saveFailureMessage;
+         showResult({kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
+        }
+        if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
+        return;
+       }
+       unconfirmed.delete(attempt);
+       if(drafts.get(key)?.stamp===stampAtSubmit){
+        drafts.set(key,{...drafts.get(key),words:''});
+        if(currentForm?.elements.words.value===attempt.words) currentForm.elements.words.value='';
+       }
+       showResult({kind:'success',message:''});
+       refreshAfterListSave(true);
+      }};
+     linkedReviewDrafts.set(key,draft);
+    }
+    linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
+   };
    const post=async()=>{
     if(repair){
      const outcome=await repairRequests.send(key,actionPath,hold,repair.resume);
@@ -4950,8 +4997,8 @@ function bindFeedbackForm(form,view=tableView){
      if(outcome.error) throw new Error(outcome.error);
      repairDelivered=outcome.delivered;
      saved=true;
-     stale=!view.currentItemRequest(request);
-     if(item.listRequest!==request) return;
+     stale=!currentRequest();
+     if(!latestRequest()) return;
      if(!stale && outcome.clearDraft && draftStamp===repair.payload.stamp && words.value===repair.payload.words)
       words.value='';
      return outcome.result;
@@ -4979,16 +5026,17 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(questionRead && response.ok){
      saved=true;
-     linkedReviewDrafts.delete(key);
+     if(latestRequest()) linkedReviewDrafts.delete(key);
     }
-    if(saved && view.currentItemRequest(request) && (usesWords || questionRead) &&
+    if(questionRead && !response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+    if(saved && currentRequest() && (usesWords || questionRead) &&
        draftStamp===stampAtSubmit && words.value===attempt.words){
      words.value='';
      retainDraft();
      persistDraft();
     }
-    stale=!view.currentItemRequest(request);
-    if(item.listRequest!==request) return;
+    stale=!currentRequest();
+    if(!latestRequest()) return;
     delete item.dataset.undoPending;
     if(priorityWithWords){
      const matches=result?.priority_request===data.get('request');
@@ -5013,7 +5061,7 @@ function bindFeedbackForm(form,view=tableView){
      retried=true;
      result=await post();
     }
-    if(item.listRequest!==request) return;
+    if(!latestRequest()) return;
     saved=true;
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
@@ -5061,7 +5109,7 @@ function bindFeedbackForm(form,view=tableView){
      revision=updated.dataset.detailRevision;
      text=recordDetails(updated).innerHTML;
     }
-    stale=!view.currentItemRequest(request);
+    stale=!currentRequest();
     if(stale) return;
     const hasDetail=typeof text==='string' && Boolean(revision);
     hold.restore();
@@ -5095,11 +5143,15 @@ function bindFeedbackForm(form,view=tableView){
      }
     });
    }catch(error){
-    stale=!view.currentItemRequest(request);
-    if(item.listRequest!==request) return;
-    delete item.dataset.undoPending;
+    stale=!currentRequest();
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
+    const unknownRead=questionRead && !saved && !refused && !undone;
+    if(!latestRequest()){
+     if(unknownRead) reportReadFailure(error);
+     return;
+    }
+    delete item.dataset.undoPending;
     if(carriesActionWords && !undone && !refused && (!questionRead || saved) && (!parkingReceipt || saved))
      void checkActionWords(item,submission,data,{unknown:true});
     focusDraft=undone;
@@ -5118,7 +5170,6 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    const unknownRead=questionRead && !refused && !undone;
     const wasHidden=item.hidden;
     let current;
     if(retried || (!refused && (parkingReceipt || action==='remove'))){
@@ -5129,8 +5180,8 @@ function bindFeedbackForm(form,view=tableView){
       if(!response.ok) throw new Error('HTTP '+response.status);
       current=await response.json();
      }catch(_){}
-     stale=!view.currentItemRequest(request);
-     if(item.listRequest!==request) return;
+     stale=!currentRequest();
+     if(!latestRequest()) return;
      // A failed read back after a retry does not show that the server refused the park.
      if(retried && !current) refused=false;
     }
@@ -5177,42 +5228,7 @@ function bindFeedbackForm(form,view=tableView){
      // The return animation uses the confirmed sort keys.
      if(!saved && refused && wasHidden && !item.hidden) view.applyAction();
     });
-    if(unknownRead){
-     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
-      request:data.get('request'),token:data.get('token'),feedback:data.get('words'),
-      failure_attempt:saveAttempt,reason:error.message});
-     const edit={draft:{feedback:data.get('words')}};
-     const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,
-      settle(result){
-       if(item.listRequest!==request) return;
-       const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
-       const tableRow=tableView.openItem?.dataset.key===key ? tableView.openItem : rowIn(content,key) ?? item;
-       const row=card?.item ?? tableRow,resultView=card?.view ?? tableView;
-       const label='Item '+row.dataset.number;
-       const showResult=notice=>{
-        if(card && view===tableView) tableView.showActionResult(tableRow,undefined,label,notice);
-        resultView.showActionResult(row,undefined,label,notice);
-       };
-       const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
-       if(!reviewReceiptSavedWords(result)){
-        if(result.outcome==='missing' || result.outcome==='refused'){
-         draft.message=saveFailureMessage;
-         showResult({kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
-        }
-        if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
-        return;
-       }
-       unconfirmed.delete(attempt);
-       if(drafts.get(key)?.stamp===stampAtSubmit){
-        drafts.set(key,{...drafts.get(key),words:''});
-        if(currentForm?.elements.words.value===attempt.words) currentForm.elements.words.value='';
-       }
-       showResult({kind:'success',message:''});
-       refreshAfterListSave(true);
-      }};
-     linkedReviewDrafts.set(key,draft);
-     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
-    }
+    if(unknownRead) reportReadFailure(error);
    }
    finally{
     if(hold.restore()) view.applyAction();
@@ -5225,7 +5241,7 @@ function bindFeedbackForm(form,view=tableView){
      }
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
-      if(view.currentItemRequest(request))
+      if(currentRequest())
        view.showDraftCopy(drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
      }
     });
@@ -5251,9 +5267,9 @@ function bindFeedbackForm(form,view=tableView){
       parkToggle.focus({preventScroll:true});
      }
     }
-    if(focusDraft && view.currentItemRequest(request)){
+    if(focusDraft && currentRequest()){
      await view.rowSettled(item);
-     if(view.currentItemRequest(request))
+     if(currentRequest())
       recordDetails(item).querySelector('textarea[name="words"]')?.focus();
     }
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
@@ -5269,9 +5285,9 @@ function bindFeedbackForm(form,view=tableView){
       }
      }
     }
-    refreshAfterListSave(stale || Boolean(view.deliveryRequest()) ||
+    refreshAfterListSave(latestRequest() && (stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || action==='remove' || action==='top' || item.dataset.waitingForAnswer!=='true')) ||
-      (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove'))));
+      (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
   });
 }
@@ -5674,8 +5690,9 @@ const listHost=window.frameElement?.matches('iframe[data-console-page="list"],if
  ? window.frameElement : null;
 let activeReview,activeListCard,refreshingReview=false;
 const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
- if(!draft?.listRead) return;
+ if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
  showActionFailure(notice,draft.filedBug ? saveFailureMessage : draft.message);
  showSaveBug(notice,draft.filedBug);
 }

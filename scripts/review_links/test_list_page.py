@@ -3793,6 +3793,139 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(reopened.elements.words.value==='','Clear the saved words in the reopened dialog.');
 """)
 
+    def check_overlapping_mark_reads(self, steps: str) -> None:
+        self.file_answered_studio_question()
+        source = self.add("Read the linked question", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const posts=[],reports=[],realFetch=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath)
+   return new Promise(reply=>reports.push({reply,body:new URLSearchParams(options.body)}));
+  if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+   return new Promise(reply=>posts.push(reply));
+  return realFetch(url,options);
+ };
+ const linked=()=>{
+  if(!recordIsOpen(row(2))) row(2).querySelector('.list-toggle').click();
+  recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+  return dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+ };
+ const table=()=>{
+  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+  return recordDetails(row(1)).querySelector('[data-question-read]');
+ };
+ const status=form=>form.querySelector('[data-send-status]');
+ const edit=(form,words)=>{
+  form.elements.words.value=words;
+  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const send=async(form,words)=>{
+  const count=posts.length;
+  edit(form,words);
+  form.querySelector('[value="read"]').click();
+  await paint();
+  if(posts.length!==count+1) throw new Error('Mark read did not submit '+words);
+  return posts[count];
+ };
+ const unknown=reply=>reply(Response.json({state:'read'}));
+ const saved=reply=>reply(Response.json({words_saved:true}));
+ const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
+  bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}));
+ const checkReports=async count=>{
+  await paint();
+  if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');
+ };
+""" + steps)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_older_mark_read_receipt_keeps_a_newer_pending_or_refused_request(self) -> None:
+        self.check_overlapping_mark_reads(r"""
+ const first=linked();
+ unknown(await send(first,'First words.'));
+ await checkReports(1);
+ close();
+ const second=linked(),reply=await send(second,'Second words.');
+ check(second.dataset.sending && status(second).hidden,'The newer request is pending.');
+ missing(reports[0].reply);
+ await paint();
+ check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
+ reply(Response.json({reason:'The second save was refused.'},{status:409}));
+ await paint();
+ check(status(second).textContent==='Not saved: The second save was refused.','The newer refusal stays visible.');
+ check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
+ close();
+ const third=linked();
+ check(status(third).hidden && third.elements.words.value==='Second words.','A second close keeps the words and retires the old report.');
+ unknown(await send(third,'Third words.'));
+ await checkReports(2);
+ close();
+ const fourth=linked(),refuse=await send(fourth,'Fourth words.');
+ refuse(Response.json({reason:'The fourth save was refused.'},{status:409}));
+ await paint();
+ reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
+ await paint();
+ check(status(fourth).textContent==='Not saved: The fourth save was refused.',
+  'The older save receipt leaves the newer refusal visible.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_older_mark_read_receipt_keeps_newer_undo_and_edited_words(self) -> None:
+        self.check_overlapping_mark_reads(r"""
+ const first=linked();
+ unknown(await send(first,'First words.'));
+ await checkReports(1);
+ close();
+ const reopened=linked();
+ edit(reopened,'Edited without sending.');
+ reports[0].reply(Response.json({outcome:'saved',words_saved:true}));
+ await paint();
+ check(status(reopened).hidden && reopened.elements.words.value==='Edited without sending.',
+  'A matching receipt clears the old line and keeps edited words.');
+ unknown(await send(reopened,'Another attempt.'));
+ await checkReports(2);
+ close();
+ const newer=linked(),reply=await send(newer,'Undo these words.');
+ reply(Response.json({hold_state:reviewHeldUndone},{status:404}));
+ await paint();
+ const undone=status(newer).textContent;
+ check(undone==='Undone. Edit and send again.','Show Undo for the newer request.');
+ reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
+ await paint();
+ check(status(newer).textContent===undone,'The old receipt keeps the Undo message.');
+ check(newer.elements.words.value==='Undo these words.','The old receipt keeps the Undo draft.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_overlapping_mark_reads_keep_the_latest_report_between_table_and_dialog(self) -> None:
+        self.check_overlapping_mark_reads(r"""
+ const older=await send(linked(),'Dialog words.');
+ close();
+ unknown(await send(table(),'Table words.'));
+ await checkReports(1);
+ saved(older);
+ await paint();
+ const inDialog=linked();
+ check(status(inDialog).textContent===reviewSaveUnknown,'Keep the newer report when it moves to the dialog.');
+ missing(reports[0].reply);
+ await paint();
+ check(status(inDialog).querySelector('a')?.textContent==='Bug 42','Show the newer Bug in the dialog.');
+ check(inDialog.elements.words.value==='Table words.','Keep the newer draft in the dialog.');
+ const oldFailure=await send(inDialog,'Another dialog attempt.');
+ close();
+ const final=table();
+ saved(await send(final,'Latest table words.'));
+ await paint();
+ check(status(final).hidden && final.elements.words.value==='','The newer request saves its own words.');
+ unknown(oldFailure);
+ await checkReports(2);
+ missing(reports[1].reply);
+ await paint();
+ check(status(final).hidden && final.elements.words.value==='','The older failure can file a Bug without replacing the saved result.');
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_with_an_unconfirmed_reply_files_one_bug(self) -> None:
         self.file_answered_studio_question()
