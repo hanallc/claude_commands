@@ -6396,6 +6396,10 @@ class BuildsPageProofTests(unittest.TestCase):
         _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
         self.assertEqual(verdict.get("proof"), "New item focus")
 
+    def test_builds_version_change_keeps_the_new_item_draft(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--new-item-reload")
+        self.assertEqual(verdict.get("proof"), "New item reload")
+
     def test_builds_updates_restore_focus_to_a_replaced_swap_button(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--swap-focus")
         self.assertEqual(verdict.get("proof"), "Swap focus")

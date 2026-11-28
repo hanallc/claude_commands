@@ -78,6 +78,7 @@ const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const newItemProof = previousPage === '--new-item-focus';
+const newItemReloadProof = previousPage === '--new-item-reload';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
 const draftReloadProof = previousPage === '--draft-reload';
@@ -91,7 +92,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof || draftReloadProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof || newItemReloadProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -492,7 +493,7 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const server = createServer(async (req, res) => {
-    if (newItemProof && req.url === '/memory_live.html') {
+    if ((newItemProof || newItemReloadProof) && req.url === '/memory_live.html') {
       res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'X-Builds-Page-Version':proofPageVersion});
       const marker = '<meta name="builds-page-version" content="' + proofPageVersion + '">';
       res.end(req.method === 'HEAD' ? undefined : page.toString().replace('</head>', marker + '</head>'));
@@ -751,15 +752,20 @@ try {
           console.log(JSON.stringify({shots,output:folder}));
           break browserProof;
         }
-        if (newItemProof) {
+        if (newItemProof || newItemReloadProof) {
           const watchReload = async attempt => {
             const key = `${sessionId}:Page.loadEventFired`;
             const loaded = new Promise((resolve, reject) => events.set(key, {resolve,reject}));
             if (await attempt()) await loaded;
             else events.delete(key);
           };
-          await checkNewItem(navigate, evaluate, call, watchReload);
-          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
+          if (newItemReloadProof) {
+            await checkNewItemReload(navigate, evaluate, call, watchReload);
+            console.log(JSON.stringify({pass:true,proof:'New item reload'}));
+          } else {
+            await checkNewItem(navigate, evaluate, call, watchReload);
+            console.log(JSON.stringify({pass:true,proof:'New item focus'}));
+          }
           break browserProof;
         }
         if (swapFocusProof) {
@@ -1976,6 +1982,44 @@ try {
           chrome.kill('SIGTERM');
         }
         await exited;
+      }
+
+      async function checkNewItemReload(navigate, evaluate, call, watchReload) {
+        await navigate('memory_live.html', false);
+        await evaluate(`(() => {
+          document.querySelector('.row-add').click();
+          document.querySelector('#review-new-item textarea').focus();
+        })()`);
+        await call('Input.insertText', {text:'Keep this New item draft'});
+        const checkReload = async () => {
+          await watchReload(() => evaluate(`(async () => {
+            let reloaded = false;
+            const recordReload = event => { if (event.navigationType === 'reload') reloaded = true; };
+            navigation.addEventListener('navigate', recordReload);
+            try {
+              await reloadWhenPageChanges();
+              return reloaded;
+            } finally {
+              navigation.removeEventListener('navigate', recordReload);
+            }
+          })()`));
+          return evaluate(`({
+            version:document.querySelector('meta[name="builds-page-version"]').content,
+            open:document.querySelector('#review-new-item').open,
+            text:document.querySelector('#review-new-item textarea').value
+          })`);
+        };
+        proofPageVersion = 'second';
+        assert.deepEqual(await checkReload(),
+          {version:'first', open:true, text:'Keep this New item draft'},
+          'A new page version must keep the unsent New item draft.');
+        await evaluate(`(() => {
+          const dialog = document.querySelector('#review-new-item');
+          dialog.querySelector('textarea').value = '';
+          dialog.querySelector('[data-cancel]').click();
+        })()`);
+        assert.deepEqual(await checkReload(), {version:'second', open:false, text:''},
+          'The same version change must reload after the New item draft clears.');
       }
 
       async function checkNewItem(navigate, evaluate, call, watchReload) {
