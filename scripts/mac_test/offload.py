@@ -775,11 +775,10 @@ MAC_VERDICT_REPORTER = r'''import pathlib, sys
 
 home = pathlib.Path.home()
 relative, key, status = sys.argv[1:4]
-if status == "nextest":
+if status in ("run", "run-trim"):
     sys.path.insert(0, str(home / ".claude"))
     from scripts.mac_test import nextest_log
-    limits = nextest_log.NextestOutputLimits(int(sys.argv[4]), int(sys.argv[5]))
-    exit_status = nextest_log.run_logged(sys.argv[6:], limits, sys.stdout.buffer)
+    exit_status = nextest_log.run_capture(sys.argv[3:], sys.stdout.buffer)
     status = "setup" if exit_status is None else str(exit_status)
 verdict = "mac_nextest_setup=failed" if status == "setup" else "mac_exit=" + status
 line = "dispatch_mac_verdict=" + key + " " + verdict + "\n"
@@ -1376,6 +1375,7 @@ class ProcessController:
         self.mac_repository: claim_state.SavedMacRepository = claim_state.NO_SAVED_MAC_REPOSITORY
         self.mac_machine_id: str = ""
         self.native_verdict: NativeMacVerdictChannel | None = None
+        self.mac_trim_folder: str = ""
 
     def stop(self) -> None:
         active = self.active
@@ -1573,6 +1573,8 @@ class ProcessController:
         cleanup_limit: CleanupAfterVerdict | CleanupOnly | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT,
     ) -> RemoteRunStatus:
         deadline = time.monotonic() + cleanup_limit.seconds if isinstance(cleanup_limit, CleanupOnly) else math.inf
+        trim_folder = self.mac_trim_folder
+        self.mac_trim_folder = ""
 
         def remaining() -> float | None:
             return None if deadline == math.inf else max(0.0, deadline - time.monotonic())
@@ -1627,6 +1629,8 @@ class ProcessController:
                 marker = line.rstrip("\r\n")
                 if marker.startswith("mac_trim="):
                     print(line, end="", flush=True)
+                    if trim_folder and origin is RunStream.RUNNER and record_mac_start_trim(marker, trim_folder):
+                        trim_folder = ""
                     continue
                 if origin is RunStream.SSH:
                     if disconnect is None and eligibility.ssh_transport_failed(marker):
@@ -1763,6 +1767,37 @@ def parse_cleanup(value: str) -> CleanupOutcome:
     if rc == 0:
         return CleanupRemovedWithoutFacts()
     return CleanupFailed(rc) if 0 < rc <= 255 else CleanupUnconfirmed()
+
+
+def record_mac_start_trim(marker: str, mirror_target_path: str) -> bool:
+    """Record the first complete start trim marker for the mirror target."""
+    match = re.fullmatch(
+        r"mac_trim=status=([0-9]{1,3}) elapsed_seconds=[0-9]+ over_budget=(?:yes|no|unknown) "
+        + r"size_kib=(?:[0-9]+|unknown) budget_gib=\S+ removed_kib=([0-9]{1,19})(\.5)? "
+        + r"target_hex=((?:[0-9a-f]{2})+)(?: own_status=([0-9]{1,3}) cull_status=[0-9]{1,3})? detail=[ -~]{0,240}",
+        marker,
+    )
+    if match is None:
+        return False
+    from scripts.buildlog import record
+
+    status, kib, half_block, target_hex, own_status = match.groups()
+    removed = int(kib) * 1024 + (512 if half_block else 0)
+    if int(own_status or status) or not removed:
+        return True
+    try:
+        folder = bytes.fromhex(target_hex).decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    target = Path(folder)
+    if (not target.is_absolute() or ".." in target.parts or "\0" in folder
+            or not folder.endswith("/" + mirror_target_path)):
+        return False
+    try:
+        record.sweep_trim(str(target), removed, "partial", "budget take", time.time())
+    except OSError as error:
+        print(f"mac_test: cannot record the trim of {folder}: {error}", file=sys.stderr, flush=True)
+    return True
 
 
 def report_cleanup(cleanup: CleanupOutcome, target: str, *, path: str, free_floor_gib: float) -> None:
@@ -2796,62 +2831,21 @@ def runner_values(config: OffloadConfig, target: str) -> dict[str, str]:
             'pinned_target': os.environ.get('BUILDLOG_PINNED_TARGET', '')}
 
 
-def remote_cleanup_command(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> str:
-    """Trim the mirror budget before the run releases its lease.
+def mac_uses_custom_target(words: Sequence[str]) -> bool:
+    return any(word == "--target-dir" or word.startswith("--target-dir=") for word in words)
 
-    The cleanup runs after the verdict line. It writes only markers: any other line would clear the verdict.
-    """
-    if any(word == "--target-dir" or word.startswith("--target-dir=") for word in request.nextest_words):
-        return "echo mac_cleanup=skipped"
+
+def remote_start_trim_command(mirror: str, budget: str, repository: str) -> str:
+    """Trim the leased target and cull idle repositories before the build."""
     from scripts.copies import copies
 
-    budget = config.values.get(f"mac_budget_gib.{repository.name}", config.default_target_budget_gib)
-    mirror = remote_mirror(repository, request.target, request.slot)
-    mirror_word = copies.mac_mirror_shell_path(mirror)
     target = copies.mac_mirror_shell_path(f"{mirror}/target")
-    program = """\
-import sys
-from scripts.lib import conf
-from scripts.lib.display_text import display_field
-from scripts.lint import sweep
-
-config = conf.read("lint")
-try:
-    recent_minutes = config.number(sweep.RECENT_KEY)
-except conf.Unusable as error:
-    reason = str(error).removeprefix(f"{config.source}: ")
-    sys.exit(display_field(f"cannot read Mac trim settings: {reason} ({config.source})"))
-sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
-                               mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
-"""
-    program_word = shlex.quote(f"exec({program!r})")
+    program = ("import sys; from pathlib import Path; from scripts.lint import sweep; "
+               "print(sweep.mac_start_trim_marker(Path(sys.argv[1]), *sys.argv[2:]), flush=True)")
     return (
-        f'{{ if cd {mirror_word}; then '
-        + 'trim_started=$(date +%s); '
-        + 'trim_report=$( { '
-        + f'if PYTHONUNBUFFERED=1 LINT_SWEEP_BUDGET_GIB={shlex.quote(budget)} "$HOME/.claude/scripts/lib/py" '
-        + f'-B -c {program_word} {target}; then '
-        + 'trim_status=0; else trim_status=$?; fi; '
-        + """printf '\\n%s\\n' "$trim_status"; } 2>&1 | LC_ALL=C awk '"""
-        + r'{ sub(/\r$/, "") } /[^[:space:]]/ { detail = last; last = $0 } '
-        + 'END { gsub(/[^ -~]+/, " ", detail); '
-        + 'if (length(detail) > 240) detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
-        + """printf "%s %s", last, detail }') """
-        + "|| trim_report='1 cannot read trim output'; "
-        + 'trim_status=${trim_report%% *}; trim_detail=${trim_report#* }; '
-        + 'trim_elapsed=$(( $(date +%s) - trim_started )); '
-        + f'if trim_size=$(du -sk {target} 2>/dev/null); then '
-        + 'trim_size=${trim_size%%[[:space:]]*}; '
-        + f'over_budget=$(awk -v size="$trim_size" -v budget={shlex.quote(budget)} '
-        + "'BEGIN { print (size > budget * 1048576) ? \"yes\" : \"no\" }'); "
-        + 'else trim_size=unknown; over_budget=unknown; fi; '
-        + 'if [ "$over_budget" = yes ] && [ "$trim_status" -eq 0 ]; then trim_status=1; '
-        + 'trim_detail="${trim_detail:-output above budget after trim}"; fi; '
-        + "printf 'mac_trim=status=%s elapsed_seconds=%s over_budget=%s size_kib=%s budget_gib=%s detail=%s\\n' "
-        + f'"$trim_status" "$trim_elapsed" "$over_budget" "$trim_size" {shlex.quote(budget)} "$trim_detail"; '
-        + 'if [ "$trim_status" -eq 0 ]; then echo mac_cleanup=kept; '
-        + 'else echo mac_cleanup="$trim_status"; fi; '
-        + "else echo mac_cleanup=$?; fi; } 2>/dev/null"
+        '{ "$HOME/.claude/scripts/lib/py" -B -c '
+        + f'{shlex.quote(program)} {target} {shlex.quote(budget)} {shlex.quote(repository)} 2>/dev/null'
+        + " || printf '%s\\n' 'mac_trim=status=1 detail=trim interpreter failed'; }"
     )
 
 
@@ -2888,11 +2882,12 @@ def remote_test_command(
     repo_identity = (f"BUILDLOG_REPO_IDENTITY={shlex.quote(history_key)} "
                      if history_key and history_key != store.UNKNOWN_IDENTITY else "")
     target = shlex.quote(mirror_target(repository, request.target, request.slot))
-    custom_target = any(word == "--target-dir" or word.startswith("--target-dir=") for word in words)
-    if isinstance(request.fetch, FetchFolder):
-        cleanup_command = "echo mac_cleanup=kept"
-    else:
-        cleanup_command = remote_cleanup_command(config, request, repository)
+    custom_target = mac_uses_custom_target(words)
+    cleanup_command = "echo mac_cleanup=skipped" if custom_target else "echo mac_cleanup=kept"
+    trim = (remote_start_trim_command(remote_mirror(repository, request.target, request.slot),
+                                     budget, repository.policy_name) if not custom_target else "")
+    lint_ready = 'test -f "$HOME/.claude/scripts/lint/lint" && test -x "$HOME/.claude/scripts/lint/lint" && ' if trim else ""
+    step_prefix = f"{trim} && " if trim else ""
     abandoned_sessions = ""
     if not custom_target:
         abandoned_sessions = removal_script(f'"$HOME"/{target}', config.abandoned_session_minutes) + " && "
@@ -2905,23 +2900,26 @@ def remote_test_command(
         "MAC_PLACEMENT=" + shlex.quote(request.placement.assignment.episode + "/" + request.placement.assignment.attempt) + " "
         if isinstance(request.placement, AssignedOffloadRequest) else ""
     )
-    capture = ""
+    capture = runner = ""
     if request.verb == "nextest":
         limits = nextest_log.output_limits(config.settings)
         if native_verdict is None:
-            capture = nextest_log.capture_function(limits) + " && "
+            capture = nextest_log.capture_function(limits, trim) + " && "
             report_status = f" || echo {MAC_NEXTTEST_SETUP_FAILURE}"
         else:
             reporter = native_verdict.reporter()
-            capture = (f'run_nextest_logged() {{ {reporter} nextest '
-                       + f'{limits.tail_bytes} {limits.summary_bytes} "$@"; }} && ')
+            capture = nextest_log.capture_function(limits, trim, launcher=reporter) + " && "
             report_status = f" || {reporter} setup"
+        if trim:
+            step_prefix = "run_nextest_logged /usr/bin/env "
+        else:
+            runner = "run_nextest_logged "
     else:
         report_status = "; echo mac_exit=$?" if native_verdict is None else f'; {native_verdict.reporter()} "$?"'
-    runner = "run_nextest_logged " if capture else ""
+
     return (
         f"cd {shlex.quote(remote_mirror(repository, request.target, request.slot))} && "
-        f"{abandoned_sessions}{remove_folder}{clear_environment}{capture}{environment}"
+        f"{abandoned_sessions}{remove_folder}{clear_environment}{lint_ready}{capture}{step_prefix}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:$HOME/.cargo/bin:$PATH" '
         f"{mac_placement}"
         "BUILDLOG_CALLER=verify-mac "
@@ -3680,6 +3678,8 @@ def claimed_run(
         if isinstance(identity, claim_state.ClaimIdentity):
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
+        if not linux and not mac_uses_custom_target(request.nextest_words):
+            controller.mac_trim_folder = mirror_target(repository, request.target, request.slot)
         remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(config.leftover_timeout_s))
                          if routed_mac_command else controller.stream_mac_run(arguments))
         if isinstance(remote_status, MacSshDisconnected) and not linux:
@@ -3747,8 +3747,8 @@ def claimed_run(
             verdict = f"mac_exit={remote_status.status}"
             report = [native_verdict.prefix + verdict, verdict] if native_verdict is not None else [verdict]
             status_command = shlex.join(["printf", "%s\\n", *report])
-            cleanup_command = copies.remote_use_command(
-                mirror, status_command + "; " + remote_cleanup_command(config, request, repository))
+            marker = "skipped" if mac_uses_custom_target(request.nextest_words) else "kept"
+            cleanup_command = copies.remote_use_command(mirror, status_command + f"; echo mac_cleanup={marker}")
             arguments = [*ssh_prefix(config), f"(\n{after_mac_floor_group(mirror.path, cleanup_command)}\n) 2>&1"]
             cleanup = (controller.stream_mac_run(arguments, CleanupOnly(config.leftover_timeout_s))
                        if routed_mac_command else controller.stream_mac_run(arguments))

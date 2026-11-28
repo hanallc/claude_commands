@@ -2,7 +2,7 @@
 
 ## What it is
 
-`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and blocks other sessions' new claims. It disables hana's Mac CI and reports skipped runs when the hold ends. A failed CI restore keeps the hold active. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
+`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and blocks other sessions' new claims. It disables hana's Mac CI and reports skipped runs when the hold ends. A failed CI restore keeps the hold active. The Mac releases an inactive claim after 15 minutes and tells its holder. Before an offloaded build, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
 
 Converted verify steps execute only at the destination assigned by the queue.
 The queue preserves configured target order.
@@ -567,22 +567,19 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   A Linux step skips this removal when `--target-dir` selects another folder.
   A Linux step checks tool versions before this removal.
   A missing target or a failed removal does not stop the build.
-- **Cleanup.** The remote command trims the mirror target after it reports the verdict.
-  A custom `--target-dir` produces `mac_cleanup=skipped`. A request that fetches output keeps the mirror target.
-  The trim uses `mac_budget_gib.<repo>` or the default `mac_budget_gib`.
-  It holds the exclusive mirror lease and uses the shared removal guard.
-  It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
-  It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
-  The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
-  The reader treats the marker as diagnostic text.
-  Its final `detail` field contains up to 240 printable ASCII bytes from the last nonblank trim output line.
-  The command removes a trailing carriage return before it selects that line.
-  The command replaces each run of nonprintable bytes with a space.
-  If the line exceeds 240 bytes, the command keeps the first 119 bytes and the last 118 bytes with `...` between them.
-  Refusals put the cause before the path and format both on one line.
-  A `recent_minutes` error starts with the setting and the cause, followed by the configuration path.
-  If the trim succeeds and the size exceeds the budget, the command sets status 1.
-  If the trim gave no detail, the new status has the detail `output above budget after trim`.
+- **Mac start trim.** The claim holder trims its mirror target after setup and before the build.
+  Nextest locks its capture log first. An explicit `--target-dir` skips trim and reports `mac_cleanup=skipped`.
+  One walk measures the target and collects Cargo groups. The command uses `du -sk` if that walk cannot report the size.
+  The trim uses `mac_budget_gib.<repo>` or `mac_budget_gib`.
+  It takes the mirror and Cargo locks and checks for open files before removing the oldest groups.
+  The idle cull skips the current repository and any repository without a use record.
+  It reads claims only when a record shows an idle repository. It uses the floor sweep's leases and removal order.
+  The `mac_trim` marker reports the overall status, `own_status`, `cull_status`, elapsed seconds, and the budget result.
+  It includes the remaining KiB, budget in GiB, removed KiB, and the absolute target path in hexadecimal.
+  It uses a monotonic clock. Its `detail` field includes both failures when they occur.
+  The field holds up to 240 printable ASCII bytes. The formatter preserves the start and end of a long message.
+  Natedev records `budget take` when the own-target trim succeeds, frees bytes, and reports a valid UTF-8 path.
+  A trim or cull failure permits the build to start. The run end and post-fetch command report cleanup status without trimming.
 - **Nextest output.** The Mac saves both output streams in a private file under `~/.local/state/mac-test/logs`.
   After success, the runner sends the full output and deletes the file.
   After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
@@ -1024,7 +1021,7 @@ It reads local and natedev claims again under the lease before each removal.
 The source copy, remote steps, artifact reads, fix reads, and post-fetch cleanup take the shared repository lease.
 The per-run trim converts the same lease to exclusive before removing output.
 The trim keeps the output if another process holds the shared lease.
-The trim restores the shared lease before the caller measures the remaining output.
+The trim restores the shared lease when it finishes checking or removing output.
 Mirror removal and recovery of an interrupted removal also require the exclusive lease.
 Hand-made Mac commands take the same lease before copying and again before running.
 The Mac queue uses the resolved working directory on the Mac to select the lease.
