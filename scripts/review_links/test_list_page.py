@@ -6559,7 +6559,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                       + '<button data-send-receiver="morty" name="action" value="tell" disabled>'
                       + 'Tell morty</button></div>', words)
         self.assertIn("!words.value.trim()", list_page.SCRIPT)
-        self.assertIn("const edit=()=>{draftStamp++;retain();persistDraft();};", list_page.SCRIPT)
+        self.assertIn("draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;", list_page.SCRIPT)
         self.assertIn("words.addEventListener('input',edit)", list_page.SCRIPT)
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
@@ -12237,6 +12237,59 @@ window.fetch=async(_url,options)=>{
   reopened.elements.words.value==='Keep the words after Tell.',
   'An unreadable successful response reports a display error and keeps the draft.');
 ''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_clears_only_the_sent_draft_after_a_panel_refresh(self) -> None:
+        _ = self.add("Check the item after a refresh", number=1)
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = markup.replace("function applyListSnapshot(fresh){",
+            "window.applyListSnapshot=applyListSnapshot;\nfunction applyListSnapshot(fresh){", 1)
+        for action, readonly, edit_after in (
+            ("question", True, False),
+            ("tell", False, False),
+            ("question", False, True),
+            ("tell", True, True),
+        ):
+            with self.subTest(action=action, readonly=readonly, edit_after=edit_after):
+                self.browser_action_sequence("const [action,readonly,editAfter]="
+                    + json.dumps([action, readonly, edit_after]) + r""";
+ const key=row.dataset.key;
+ const snapshot=new DOMParser().parseFromString(listSnapshot(),'text/html').querySelector('[data-list]');
+ const item=page=>page.querySelector('[data-key="'+CSS.escape(key)+'"]');
+ const detail=()=>recordDetails(item(document));
+ const words=()=>detail().querySelector('textarea[name="words"]');
+ const copy=()=>detail().querySelector('[data-review-draft]');
+ const edit=(field,value)=>{field.value=value;field.dispatchEvent(new Event('input'));};
+ const sent='Check the result.';
+ const later=action==='tell' ? sent : 'Keep the later question.';
+ edit(form.elements.words,sent);
+ submit(action);
+ if(editAfter && readonly){
+  edit(form.elements.words,'One more edit.');
+  edit(form.elements.words,later);
+ }
+ const missing=snapshot.cloneNode(true);
+ item(missing).remove();
+ applyListSnapshot(missing);
+ check(!document.querySelector('[data-record-inline-view]'),'The refresh closes the submitted panel.');
+ const replacement=snapshot.cloneNode(true);
+ item(replacement).dataset.detailRevision='replacement';
+ if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
+ applyListSnapshot(replacement);
+ item(document).querySelector('.list-toggle').click();
+ check(!form.isConnected && recordIsOpen(item(document)),
+  'The refresh replaces the submitted panel and its request.');
+ check((readonly ? copy() : words())?.value===sent,'The replacement shows the draft before the reply.');
+ if(editAfter && !readonly) edit(words(),later);
+ finishPost({item_state:'Working',unread:'false'});
+ await flush();
+ const expected=editAfter ? later : '';
+ check(readonly ? (editAfter ? copy()?.value===expected : !copy()) : !copy() && words()?.value===expected,
+  'The reply clears the sent draft and keeps later edits in the replacement.');
+ item(snapshot).dataset.detailRevision='editable';
+ applyListSnapshot(snapshot);
+ check(!copy() && words()?.value===expected,'The editable panel uses the draft after the reply.');
+""", add_item=False, reduced_motion=True, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_undo_keeps_the_words_and_leaves_the_row_unsent(self) -> None:
