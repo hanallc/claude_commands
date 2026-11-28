@@ -252,6 +252,27 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(command[command.index("--ask-for-approval") + 1], "never")
         self.assertEqual(report.read_text().strip(), self.fixture.agent.final)
 
+    def test_an_unpinned_staff_review_uses_the_configured_reviewer_family(self) -> None:
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
+            "assignments": {"design_roles": "claude"},
+            "design_roles.claude": {"designer": "sonnet:high", "reviewer": "opus:high"},
+        })
+        log = self.root / "unpinned" / "codex.log"
+        log.parent.mkdir()
+        _ = log.write_text("", encoding="utf-8")
+        commands: dict[str, list[str]] = {}
+        for target, pinned in (("staff-worker", False), ("consultation-pane", False), ("staff-worker", True)):
+            with patch.object(subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 1)) as launcher:
+                _ = astra_review._managed_review(self.root / "review.md", log, target, self.root, None, pinned)  # pyright: ignore[reportPrivateUsage]
+            commands[f"{target} {pinned}"] = cast(list[str], launcher.call_args.args[0])
+        self.assertNotIn("--model", commands["staff-worker False"])
+        self.assertNotIn("--effort", commands["staff-worker False"])
+        for pinned in ("consultation-pane False", "staff-worker True"):
+            command = commands[pinned]
+            self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra", pinned)
+        self.assertEqual(assign.pane_policy("astra-reviewer").settings[:3], ("claude", "opus", "high"))
+
     def test_consultation_waits_after_idle_until_the_question_and_reply_reach_the_transcript(self) -> None:
         self.fixture.agent.consultation_delivery = "second wait"
         result = self.run_script(str(self.document))

@@ -116,7 +116,7 @@ def consultation_active(run: Path) -> bool:
 
 
 def _managed_review(review: Path, log: Path, target: str, cwd: Path,
-                    dispatch_lock: file_lock.ExclusiveLock | None) -> int:
+                    dispatch_lock: file_lock.ExclusiveLock | None, pinned: bool) -> int:
     """Run one managed review through assign.sh."""
     run = log.parent
     name = f"astra-reviewer-{run.name}" if dispatch_lock is not None else f"astra-reviewer{os.getpid()}"
@@ -129,7 +129,7 @@ def _managed_review(review: Path, log: Path, target: str, cwd: Path,
             "--target", target, "--policy", "astra-reviewer",
             "--new-worker", name, "--session-dir", str(run), "--cwd", str(cwd),
             "--prompt", str(run / "prompt.md"), "--reply-file", str(review.resolve()), "--log", str(run / "turn.log"),
-            "--model", MODEL, "--effort", REASONING,
+            *(("--model", MODEL, "--effort", REASONING) if pinned or target == "consultation-pane" else ()),
         ], stdout=output, stderr=subprocess.STDOUT, text=True, check=False,
             pass_fds=() if dispatch_lock is None else (dispatch_lock.descriptor,))
     if result.returncode == 0 and log.read_text(encoding="utf-8").splitlines()[-1:] == ["submitted"]:
@@ -139,8 +139,13 @@ def _managed_review(review: Path, log: Path, target: str, cwd: Path,
 
 def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
                dispatch_lock: file_lock.ExclusiveLock | None = None,
-               staff_open_lock: Lock | nullcontext[None] = INDEPENDENT_STAFF_OPEN) -> int:
-    """Run each review through its explicit assign.sh target."""
+               staff_open_lock: Lock | nullcontext[None] = INDEPENDENT_STAFF_OPEN,
+               pinned: bool = True) -> int:
+    """Run each review through its explicit assign.sh target.
+
+    A pinned review or a consultation uses gpt-6-astra. An unpinned staff review uses
+    models.conf design_roles.reviewer.
+    """
     manager = staff.runtime_id()
     caller = staff.snapshot().by_current_session(manager) if manager else None
     target = "consultation-pane"
@@ -149,7 +154,7 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
     write_text_atomic(log.parent / "prompt.md", prompt)
     # Staff assign returns after submission. Consultation assign waits for the reply.
     with staff_open_lock if target == "staff-worker" else nullcontext():
-        return _managed_review(review, log, target, cwd if cwd is not None else Path.cwd(), dispatch_lock)
+        return _managed_review(review, log, target, cwd if cwd is not None else Path.cwd(), dispatch_lock, pinned)
 
 
 submitted_review = design_roles.submitted_review
