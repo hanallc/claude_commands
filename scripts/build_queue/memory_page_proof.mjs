@@ -77,6 +77,7 @@ const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const newItemProof = previousPage === '--new-item-focus';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
@@ -87,7 +88,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -469,6 +470,7 @@ try {
   let killRowListed = true;
   let killOfferAvailable = true;
   let submittedItem;
+  let proofPageVersion = 'first';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -486,6 +488,12 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const server = createServer(async (req, res) => {
+    if (newItemProof && req.url === '/memory_live.html') {
+      res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'X-Builds-Page-Version':proofPageVersion});
+      const marker = '<meta name="builds-page-version" content="' + proofPageVersion + '">';
+      res.end(req.method === 'HEAD' ? undefined : page.toString().replace('</head>', marker + '</head>'));
+      return;
+    }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
       res.writeHead(200, {'Content-Type':'application/json'});
       if (req.method === 'POST') {
@@ -737,6 +745,17 @@ try {
           const shots = approvedAwsCostShot ? await captureApprovedAwsCosts(evaluate, call)
             : await captureAwsCosts(evaluate, call, base.report.aws_costs.today);
           console.log(JSON.stringify({shots,output:folder}));
+          break browserProof;
+        }
+        if (newItemProof) {
+          const watchReload = async attempt => {
+            const key = `${sessionId}:Page.loadEventFired`;
+            const loaded = new Promise((resolve, reject) => events.set(key, {resolve,reject}));
+            if (await attempt()) await loaded;
+            else events.delete(key);
+          };
+          await checkNewItem(navigate, evaluate, call, watchReload);
+          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
           break browserProof;
         }
         if (killProof) {
@@ -1908,6 +1927,69 @@ try {
           chrome.kill('SIGTERM');
         }
         await exited;
+      }
+
+      async function checkNewItem(navigate, evaluate, call, watchReload) {
+        const openDraft = async () => {
+          await navigate('memory_live.html', false);
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('.row-add').click();
+            const dialog = document.querySelector('#review-new-item');
+            window.draft = dialog.querySelector('textarea');
+            draft.focus();
+            return dialog.matches(':modal') && document.activeElement === draft;
+          })()`), true, 'The New item textarea must have focus before the update.');
+          await call('Input.insertText', {text:'Hello world'});
+          await evaluate('draft.setSelectionRange(5, 5)');
+        };
+        const draftState = () => evaluate(`({
+          focus:document.activeElement === draft ? 'textarea' : document.activeElement.id,
+          caret:draft.selectionStart, end:draft.selectionEnd,
+          text:draft.value
+        })`);
+        const expected = {focus:'textarea',caret:5,end:5,text:'Hello world'};
+        await openDraft();
+        assert.deepEqual(await draftState(), expected);
+        await evaluate('render({...latest, read_at:latest.read_at+1})');
+        const queue = await draftState();
+        await evaluate("draft.focus(); renderReport({kind:'IndexUnavailable', reason:'Proof report update'})");
+        const report = await draftState();
+        await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
+        await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
+        const space = {...await draftState(), paused:await evaluate('paused')};
+
+        await openDraft();
+        proofPageVersion = 'second';
+        const checkReload = async () => {
+          await watchReload(() => evaluate(`(async () => {
+            await reloadWhenPageChanges();
+            return pageReloading;
+          })()`));
+          return evaluate(`({
+            version:document.querySelector('meta[name="builds-page-version"]').content,
+            open:document.querySelector('#review-new-item').open,
+            text:document.querySelector('#review-new-item textarea').value
+          })`);
+        };
+        const reload = await checkReload();
+        assert.deepEqual({queue,report,space,reload}, {
+          queue:expected, report:expected,
+          space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
+          reload:{version:'first',open:true,text:'Hello world'},
+        });
+        await evaluate(`(() => {
+          draft.value = '';
+          draft.closest('dialog').close();
+          window.pageDraft = document.createElement('textarea');
+          document.body.append(pageDraft);
+          pageDraft.focus();
+        })()`);
+        await call('Input.insertText', {text:'Unsent text'});
+        await evaluate('pageDraft.blur()');
+        assert.equal((await checkReload()).version, 'first', 'Unsent text must keep the current page.');
+        assert.equal(await evaluate('pageDraft.value'), 'Unsent text');
+        await evaluate("pageDraft.value = ''");
+        assert.equal((await checkReload()).version, 'second', 'The new page must load after the draft clears.');
       }
 
       async function checkQueueDrag(navigate, evaluate, call) {

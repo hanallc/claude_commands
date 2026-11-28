@@ -6392,6 +6392,10 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_builds_updates_keep_the_new_item_draft(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
+        self.assertEqual(verdict.get("proof"), "New item focus")
+
     def test_both_builds_tables_use_the_same_kill_control(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
         self.assertEqual(verdict.get("proof"), "Kill control")
