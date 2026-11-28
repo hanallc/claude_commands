@@ -2002,11 +2002,13 @@ import os
 rename = os.rename
 
 def refuse_target_move(source, destination, **options):
-    if Path(source) == Path({str(legacy)!r}):
-        assert Path(destination) == Path({str(fixed)!r})
+    if source == "target" and "src_dir_fd" in options:
+        assert destination == "target"
+        assert os.path.samestat(os.fstat(options["src_dir_fd"]), Path({str(legacy.parent)!r}).stat())
+        assert os.path.samestat(os.fstat(options["dst_dir_fd"]), Path({str(fixed.parent)!r}).stat())
         assert Path({str(self.claim_file)!r}).is_file()
         from scripts.lib import build_folders
-        assert build_folders.build_folder_lock_fd(Path(destination).parent) >= 0
+        assert build_folders.build_folder_lock_fd(Path({str(fixed.parent)!r})) >= 0
         Path({str(proof)!r}).touch()
         raise OSError({errno.EXDEV}, "different volumes")
     return rename(source, destination, **options)
@@ -2051,6 +2053,130 @@ with patch.object(os, "rename", side_effect=refuse_target_move), patch.object(re
         self.assertFalse(fixed.exists())
         self.assertFalse((Path(self.environment["HOME"]) / state).exists())
 
+    def test_fixed_mac_holder_moves_under_both_leases_after_claim_release(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+        legacy.mkdir()
+        _ = (legacy / "warm").write_bytes(b"Cargo output")
+        _ = self.write_kept_claim()
+        claim = claim_state.read_run(self.claim_file)
+        assert not isinstance(claim, claim_state.NoRun)
+        stub = FIXED_FOLDER_HOLDER.replace(
+            "with patch.object(remote, ",
+            f"""
+rename = os.rename
+
+def pause_before_move(source, destination, **options):
+    if source == "target" and "src_dir_fd" in options:
+        assert not Path({str(self.claim_file)!r}).exists()
+        print("moving", flush=True)
+        assert sys.stdin.read(1) == "m"
+    return rename(source, destination, **options)
+
+with patch.object(os, "rename", side_effect=pause_before_move), patch.object(remote, """,
+        )
+        self.write_executable(self.stub_directory / "fixed-folder-holder", stub)
+        mirror = f"hana/{FIXTURE_MIRROR_ROOT}/{legacy.parent.name}"
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac", mirror,
+                              "verify", "dispatch/released.folder"])
+        with START_SUBPROCESS([str(self.stub_directory / "fixed-folder-holder"), command],
+                              env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as child:
+            assert child.stdin is not None and child.stdout is not None
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            try:
+                with closing(offload.bounded_output_lines(child.stdout, lambda: deadline - time.monotonic())) as lines:
+                    offer = "build_folder=" + json.dumps(str(fixed.parent)) + "\n"
+                    self.assertEqual(next(lines)[1], offer.encode())
+                    self.assertFalse(fixed.exists())
+                    paths = claim_state.StatePaths(self.state_directory, "mac", platform="macos")
+                    with mock.patch.dict(os.environ, self.environment, clear=True):
+                        released = mac_test.release_exact_claims(
+                            paths, claim["pid"], claim_state.claim_identity(claim), str(self.config_path))
+                    self.assertIsInstance(released, mac_test.ClaimsReleased)
+                    self.assertFalse(self.claim_file.exists())
+                    _ = child.stdin.write(b"+")
+                    child.stdin.flush()
+                    self.assertEqual(next(lines)[1], b"moving\n")
+                    with mock.patch.dict(os.environ, self.environment, clear=True):
+                        self.assertEqual(build_folders.build_folder_state(fixed.parent), "held")
+                        with self.assertRaises(BlockingIOError):
+                            with build_folders.mac_mirror_hold(
+                                legacy.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=legacy.parent.parent,
+                            ):
+                                self.fail("A second run took the mirror lease")
+                    self.assertFalse(fixed.exists())
+                    _ = child.stdin.write(b"m")
+                    child.stdin.flush()
+                    self.assertEqual(next(lines)[1], b"build_folder_confirmed\n")
+                _ = child.stdin.write(b"\n")
+                child.stdin.flush()
+                self.assertEqual(child.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            finally:
+                child.stdin.close()
+                if child.poll() is None:
+                    child.kill()
+
+        self.assertFalse(legacy.exists())
+        self.assertEqual((fixed / "warm").read_bytes(), b"Cargo output")
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            self.assertEqual(build_folders.build_folder_state(fixed.parent), "free")
+            with build_folders.mac_mirror_hold(
+                legacy.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=legacy.parent.parent,
+            ) as lease:
+                self.assertIsInstance(lease, int)
+
+    def test_fixed_mac_offload_declines_a_busy_mirror_without_saving_records(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+        legacy.mkdir()
+        _ = (legacy / "warm").write_bytes(b"Cargo output")
+
+        with build_folders.mac_mirror_hold(
+            legacy.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=legacy.parent.parent,
+        ) as lease:
+            self.assertIsInstance(lease, int)
+            self.assert_declined(self.command(), "disk")
+
+        home = Path(self.environment["HOME"])
+        dispatch = home / ".local/state/mac-test/dispatch-fences"
+        self.assertEqual(list(dispatch.rglob("*.folder")), [])
+        self.assertEqual(list(dispatch.rglob("*.lock")), [])
+        self.assertEqual(list((self.state_directory / "pending-starts").glob("*")), [])
+        self.assertFalse((self.stub_directory / "fixed-checkout").exists())
+        self.assertFalse(build_folders.copy_keep_file(fixed.parent).exists())
+        self.assertEqual((legacy / "warm").read_bytes(), b"Cargo output")
+        self.assertFalse(fixed.exists())
+        self.assertEqual(self.events_for("rsync"), [])
+
+    def test_fixed_mac_offload_does_not_move_a_replacement_mirror_target(self) -> None:
+        legacy, fixed = self.legacy_target_paths()
+        legacy.mkdir()
+        _ = (legacy / "warm").write_bytes(b"Cargo output")
+        saved_mirror = self.root / "saved-mirror"
+        stub = FIXED_FOLDER_HOLDER.replace(
+            "with patch.object(remote, ",
+            f"""
+rename = os.rename
+mirror = Path({str(legacy.parent)!r})
+
+def replace_mirror_before_move(source, destination, **options):
+    if source == "target" or Path(source) == mirror / "target":
+        rename(mirror, {str(saved_mirror)!r})
+        (mirror / "target").mkdir(parents=True)
+        (mirror / "target/replacement").write_bytes(b"Different output")
+    return rename(source, destination, **options)
+
+with patch.object(os, "rename", side_effect=replace_mirror_before_move), patch.object(remote, """,
+        )
+        self.write_executable(self.stub_directory / "fixed-folder-holder", stub)
+
+        result = self.command()
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertEqual((legacy / "replacement").read_bytes(), b"Different output")
+        self.assertEqual((fixed / "warm").read_bytes(), b"Cargo output")
+        self.assertFalse((saved_mirror / "target").exists())
+
     def test_fixed_mac_offload_refuses_a_linked_legacy_mirror_root(self) -> None:
         legacy, fixed = self.legacy_target_paths()
         legacy.mkdir()
@@ -2073,22 +2199,23 @@ with patch.object(os, "rename", side_effect=refuse_target_move), patch.object(re
             "with patch.object(remote, ",
             f"""
 import stat
-original_stat = os.stat
+original_fstat = os.fstat
 rename = os.rename
+mirror = Path({str(legacy.parent)!r}).stat()
 
-def stat_on_other_device(path, **options):
-    info = original_stat(path, **options)
-    if path != Path({str(legacy)!r}):
+def stat_on_other_device(descriptor):
+    info = original_fstat(descriptor)
+    if not os.path.samestat(info, mirror):
         return info
     fields = list(info)
-    fields[stat.ST_DEV] = original_stat({str(fixed.parent)!r}).st_dev + 1
+    fields[stat.ST_DEV] = info.st_dev + 1
     return os.stat_result(fields)
 
 def reject_rename(source, destination, **options):
-    assert Path(source) != Path({str(legacy)!r}), "rename reached a different device"
+    assert source != "target" and Path(source) != Path({str(legacy)!r}), "rename reached a different device"
     return rename(source, destination, **options)
 
-with patch.object(os, "stat", side_effect=stat_on_other_device), \\
+with patch.object(os, "fstat", side_effect=stat_on_other_device), \\
      patch.object(os, "rename", side_effect=reject_rename), patch.object(remote, """,
         )
         self.write_executable(self.stub_directory / "fixed-folder-holder", stub)
@@ -2112,7 +2239,7 @@ from scripts.mac_test import claim_state
 rename = os.rename
 
 def move_then_die(source, destination, **options):
-    if Path(source) != Path({str(legacy)!r}):
+    if source != "target" or "src_dir_fd" not in options:
         return rename(source, destination, **options)
     claim_file = Path({str(self.claim_file)!r})
     claim = claim_state.read_run(claim_file)
