@@ -306,7 +306,7 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-panel a,.list-counts a{color:var(--accent)}.list-panel ol.list-log{list-style:none;padding:0;font-size:13px}
 .list-log-panel{contain:size;display:flex;flex-direction:column;min-width:0;min-height:0}
 .list-log-panel h3{flex:none}
-.list-log-scroll{min-height:0;overflow-y:auto}
+.list-log-scroll{min-height:0;overflow-y:auto;scrollbar-color:var(--ink-3) transparent}
 .list-log-scroll .list-log{margin-bottom:0}
 .list-log li{display:grid;grid-template-columns:130px 1fr;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line)}
 .list-log time,.list-log small{color:var(--ink-3)}.list-log small{display:inline;font-size:inherit}
@@ -634,9 +634,18 @@ const filterControl={
   }
  }
 };
-function recordItemLink(params,resolve){
- const item=params.get('jump') || params.get('item'),saved=history.state?.recordTable;
- return item && (!saved || saved.pendingItem) ? resolve(item) : item;
+function resolveRecordLink(value,kind,{resolveItem,hasKey}){
+ if(!value || kind==='key') return {key:value,pending:false};
+ const key=resolveItem?.(value) ?? value;
+ return {key,pending:Boolean(resolveItem && hasKey && !hasKey(key))};
+}
+function recordItemKind(params,options){
+ if(options.stableItemLinks) return !params.get('jump') && params.get('item-kind')==='id' ? 'id' : 'key';
+ const saved=history.state?.recordTable;
+ return saved && !saved.pendingItem ? 'key' : 'id';
+}
+function recordItemLink(params,options){
+ return resolveRecordLink(params.get('jump') || params.get('item'),recordItemKind(params,options),options);
 }
 function resolveShownRecordId(index,value){
  if(!value || index.has(value)) return value;
@@ -653,6 +662,7 @@ function createRecordTable(options){
 const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
+const pendingFilterIds=new Set();
 let linkedItem='',revealedLinkedItem='',pendingItem=false;
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
@@ -677,13 +687,17 @@ let shownRevision,statusError='',savedDisplayFailed=false;
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
-function preserveRecordRowTop(update){
- const before=visibleRecordRow(openItem),key=openItem?.dataset.key;
- const top=before?.getBoundingClientRect().top;
+function preserveRecordRowTop(update,{topInset}={}){
+ const before=visibleRecordRow(openItem)?.getBoundingClientRect(),key=openItem?.dataset.key;
+ const oldInset=topInset?.();
+ const wasVisible=before && oldInset!==undefined && before.bottom>oldInset && before.top<innerHeight;
  const result=update();
  const after=visibleRecordRow(openItem);
- if(top!==undefined && after && key===openItem.dataset.key)
+ if(before && after && key===openItem.dataset.key){
+  const newInset=wasVisible ? topInset() : oldInset;
+  const top=newInset>oldInset ? Math.max(before.top,newInset) : before.top;
   trackRecordRowDuringMotion(after,top,rowMotion);
+ }
  return result;
 }
 /** @typedef {{key: string, index: string, offset: number}} LogPosition */
@@ -984,7 +998,7 @@ function presentNewDetail(item,children,wasMissing){
 }
 // The open row keeps its node through a new snapshot and takes the new data.
 function keepOpenRow(){
- const item=openItem,key=item?.dataset.key;
+ const item=openItem,key=item && resolveStoredItem(item.dataset.key);
  const next=inlineView && options.itemRevision && item && !item.isConnected && opened.has(key) && itemWithKey(key);
  if(!next) return;
  for(const {name} of [...item.attributes]) if(!next.hasAttribute(name)) item.removeAttribute(name);
@@ -1052,17 +1066,36 @@ function placeParams(){
  options.place?.(params);
  return params;
 }
-const resolveItem=value=>options.resolveItem?.(value) ?? value;
-const itemLinkKey=()=>recordItemLink(placeParams(),resolveItem);
+const resolveStoredItem=value=>options.resolveStoredItem?.(value) ?? value;
+const resolveItem=value=>options.resolveItem?.(value) ?? resolveStoredItem(value);
+const canResolveItem=Boolean(options.resolveItem || options.resolveStoredItem);
+const linkLookup={stableItemLinks:options.stableItemLinks,hasKey:options.hasKey,resolveItem:canResolveItem ? resolveItem : undefined};
+const itemLinkKey=()=>recordItemLink(placeParams(),linkLookup).key;
+const hasFilterKeys=()=>keys.size>0 || pendingFilterIds.size>0;
+function readFilterKeys(params,saved){
+ if(!options.stableItemLinks){
+  keys=new Set(params.getAll('key').map(saved ? resolveStoredItem : resolveItem));
+  return;
+ }
+ keys=new Set();
+ pendingFilterIds.clear();
+ for(const [field,kind] of [['key','key'],['filter-key','key'],['filter-id','id']]){
+  for(const value of params.getAll(field)){
+   const {key,pending}=resolveRecordLink(value,kind,linkLookup);
+   if(pending) pendingFilterIds.add(value);else keys.add(key);
+  }
+ }
+}
 function place(){return readPlace(placeParams());}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
   [...content.querySelectorAll('[data-list-item]')].find(item=>item.dataset.key===key);
 }
-function readPlace(params,followingItemLink=false){
+function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  placeHash=location.hash;
- keys=new Set(params.getAll('key'));
+ const saved=followingItemLink ? null : history.state?.recordTable;
+ if(!keepKeys) readFilterKeys(params,saved);
  owner=ownerQueryKeys.map(key=>params.get(key)).find(Boolean) || '';show=params.get('show') || defaultShow;query=params.get('q') || '';
  sort=params.get('sort') || '';direction=params.get('dir')==='desc' ? 'desc' : 'asc';
  type=params.get('type') || '';
@@ -1071,13 +1104,13 @@ function readPlace(params,followingItemLink=false){
  if(!options.shows.includes(show)) show=defaultShow;
  show=options.selectShow?.(show,type) ?? show;
  if(!columns.includes(sort)) sort='';
- const item=params.get('item');
- const saved=followingItemLink ? null : history.state?.recordTable;
+ const item=params.has('item') ? resolveStoredItem(params.get('item')) : null;
  if(saved){
-  const key=saved.opened.includes(item) ? item : saved.opened[0];
+  const savedKeys=saved.opened.map(resolveStoredItem);
+  const key=savedKeys.includes(item) ? item : savedKeys[0];
   if(key) openCard(key);else opened.clear();
  }else if(!followingItemLink && item){
-  if(keys.size) keys.add(item);
+  if(hasFilterKeys()) keys.add(item);
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
@@ -1086,9 +1119,10 @@ function readPlace(params,followingItemLink=false){
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
   !options.persistLinkedTarget || params.get('linked')==='1' ? item ?? '' : '') : '';
- pendingItem=Boolean(options.resolveItem && linkedItem && saved?.pendingItem);
+ if(linkedItem) linkedItem=resolveStoredItem(linkedItem);
+ pendingItem=Boolean(canResolveItem && linkedItem && saved?.pendingItem && recordItemKind(params,options)==='id');
  const reveal=options.revealLinked && params.get('reveal')==='1';
- revealedLinkedItem=reveal || saved?.revealedLinkedItem===linkedItem ? linkedItem : '';
+ revealedLinkedItem=reveal || (saved?.revealedLinkedItem && resolveStoredItem(saved.revealedLinkedItem)===linkedItem) ? linkedItem : '';
  owner=options.resolveOwner?.(owner) ?? owner;
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
@@ -1096,12 +1130,7 @@ function readPlace(params,followingItemLink=false){
 function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
- let unresolved=false;
- const key=recordItemLink(params,value=>{
-  const resolved=resolveItem(value);
-  unresolved=Boolean(options.resolveItem && !options.hasKey?.(resolved));
-  return resolved;
- });
+ const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
@@ -1115,18 +1144,31 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  if(inheritFilters){
   for(const [name,value] of Object.entries({owner,show,q:query,sort,dir:direction,type,'source-owner':sourceOwner,...filters}))
    if(!params.has(name)) params.set(name,value);
-  if(!params.has('key')) keys.forEach(key=>params.append('key',key));
  }
- readPlace(params,true);
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved});
+ const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
+ readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
+ jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
  return true;
 }
-function retryItemLink(){
- if(!pendingItem || !linkedItem || location.hash!==placeHash) return false;
- const key=resolveItem(linkedItem);
- if(!options.hasKey?.(key)) return false;
- jump(key,{pushPlace:false,focusTarget:false,keepMatchingFilters:true});
- return true;
+function retryLinks(){
+ if(location.hash!==placeHash) return false;
+ let filtersResolved=false;
+ for(const value of pendingFilterIds){
+  const {key,pending}=resolveRecordLink(value,'id',linkLookup);
+  if(pending) continue;
+  pendingFilterIds.delete(value);
+  keys.add(key);
+  filtersResolved=true;
+ }
+ if(pendingItem && linkedItem){
+  const {key,pending}=resolveRecordLink(linkedItem,'id',linkLookup);
+  if(!pending && options.hasKey?.(key)){
+   jump(key,{pushPlace:false,focusTarget:false,keepMatchingFilters:true});
+   return true;
+  }
+ }
+ if(filtersResolved) writePlace(false,history.state?.recordTable?.top);
+ return false;
 }
 function compare(a,b){
  if(Array.isArray(a)) return a[0]-b[0] || compare(a[1],b[1]);
@@ -1214,7 +1256,6 @@ function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
   animateRow(content.querySelector('table'),restored,true,item);
  }
 }
-function isSelected(item){return !keys.size || keys.has(item.dataset.key);}
 function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
@@ -1244,7 +1285,8 @@ function matches(item,selection,counts){
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){
- return {owner,show,query:normalizeWords(query),type,sourceOwner,keys,filters:{...filters},...overrides};
+ const selectedKeys=pendingFilterIds.size ? new Set([...keys,...pendingFilterIds]) : keys;
+ return {owner,show,query:normalizeWords(query),type,sourceOwner,keys:selectedKeys,filters:{...filters},...overrides};
 }
 function apply(write=true,layout={}){
  holdLog();
@@ -1258,7 +1300,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const hasKey=options.hasKey ?? (key=>rows.some(item=>item.dataset.key===key));
  const missingLinkedItem=linkedItem!=='' && !hasKey(linkedItem);
  if(missingLinkedItem){
-  keys.delete(linkedItem);
+  if(!options.stableItemLinks) keys.delete(linkedItem);
   if(openItem?.dataset.key!==linkedItem) opened.delete(linkedItem);
   if(dismissMissingItem) linkedItem='';
  }
@@ -1359,7 +1401,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   button.querySelector('[data-sort-mark]').textContent=active ? direction==='desc' ? ' ↓' : ' ↑' : '';
  });
  const empty=content.querySelector('[data-empty]');
- const missing=[...keys].filter(key=>!hasKey(key));
+ const missing=[...active.keys].filter(key=>!hasKey(key));
  let notice=content.querySelector('[data-missing-keys]');
  if(missing.length || notice || options.missingItem){
   if(!notice){
@@ -1378,11 +1420,11 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   if(detailLinkNotice) showActionFailure(detailLinkNotice,inside || '');
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
- if(group) group.hidden=!keys.size;
- const selection=items.filter(isSelected);
+ if(group) group.hidden=!hasFilterKeys();
+ const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
- if(countLine) countLine.textContent=options.counts(selection,count,{show,keys,counts});
+ if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
  if(!options.mount) showHiddenActionResults(items);
  restoreLog();
  options.applied?.(selection,active,{rows,matches,count});
@@ -1412,10 +1454,14 @@ function writePlace(push=false,top){
  const place=new URLSearchParams({owner,show,q:query,sort,dir:direction,...(type ? {type} : {}),...(sourceOwner ? {'source-owner':sourceOwner} : {}),
   ...Object.fromEntries(filterNames.filter(name=>filters[name]).map(name=>[name,filters[name]]))});
  const item=linkedItem || [...opened][0];
- if(item) place.set('item',item);
+ if(item){
+  place.set('item',item);
+  if(options.stableItemLinks) place.set('item-kind',linkedItem && pendingItem ? 'id' : 'key');
+ }
  if(options.persistLinkedTarget && linkedItem) place.set('linked','1');
  if(linkedItem && revealedLinkedItem===linkedItem) place.set('reveal','1');
- keys.forEach(key=>place.append('key',key));
+ keys.forEach(key=>place.append(options.stableItemLinks ? 'filter-key' : 'key',key));
+ pendingFilterIds.forEach(id=>place.append('filter-id',id));
  const hash='#'+place,state=placeState(top);
  if(push && hash!==location.hash) history.pushState(state,'',location.pathname+hash);
  else history.replaceState(state,'',location.pathname+hash);
@@ -1426,8 +1472,9 @@ function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
  const top=place();
- if(retryItemLink()) return;
- apply(false,{top,normalizeOwner:!history.state?.recordTable});
+ if(retryLinks()) return;
+ const newPlace=!history.state?.recordTable;
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});
@@ -1440,12 +1487,13 @@ function saveDeparturePlace(){
 }
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
  keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
-  if(keys.size) keys.add(key);
+  if(hasFilterKeys()) keys.add(key);
   openCard(key);
   const selection=currentSelection();
   if(!preserveFilters && !canRevealLinked(target,selection) && !matches(target,selection)){
@@ -1478,6 +1526,8 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  clearTimeout(highlightTimer);
  row.style.scrollMarginTop='16px';
  row.querySelector('.list-toggle').focus({preventScroll:true});
+ // A header resize can precede its observer callback.
+ if(typeof measurePageActions==='function') measurePageActions();
  row.scrollIntoView({block:'start',behavior:'instant'});
  row.dataset.recordHighlight='';
  highlightedRow=row;
@@ -1521,6 +1571,7 @@ function resetSelection(now){
 function resetFilters(){
  const reset=resetSelection();
  ({owner,sourceOwner,show,type,query,keys}=reset);
+ pendingFilterIds.clear();
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
@@ -1533,7 +1584,7 @@ function bind(){
  };
  const changeFilter=()=>{if(sharedWords()) query=currentWords();changePlace(true);};
  content.querySelector('[data-clear-linked-reviews]')?.addEventListener('click',()=>{
-  keys.clear();changeFilter();words().focus({preventScroll:true});
+  keys.clear();pendingFilterIds.clear();changeFilter();words().focus({preventScroll:true});
  });
  content.addEventListener('click',followRecordLink);
  filterSelection('owner').bind(value=>{
@@ -1561,7 +1612,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryItemLink,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
@@ -1609,6 +1660,14 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   for(const gap of windowGaps.splice(0)) gap.remove();
   for(const node of mounted.values()){resize?.unobserve(node);options.unmount?.(node);node.remove();}
   mounted.clear();measured.clear();content=contentProxy();
+  if(options.resolveStoredItem){
+   const resolved=[...opened].map(resolveStoredItem);
+   opened.clear();
+   resolved.forEach(key=>opened.add(key));
+   keys=new Set([...keys].map(resolveStoredItem));
+   if(linkedItem) linkedItem=resolveStoredItem(linkedItem);
+   if(revealedLinkedItem) revealedLinkedItem=resolveStoredItem(revealedLinkedItem);
+  }
   keepOpenRow();
   if(sharedWords()){query=previous;filterControl.setWords(words(),query);}
   bind();if(draw) applyRows(query!==previousQuery);
