@@ -34,7 +34,7 @@ from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport
+from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, reply_tokens, review_actions, review_items, review_later, review_submissions
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -208,6 +208,9 @@ class TidyWrappedTests(unittest.TestCase):
     def test_restart_preserves_the_changed_destination_with_hash_only_proof(self) -> None:
         self.check_wrap_recovery("destination reply", hash_only_proof=True)
 
+    def test_restart_replaces_a_legacy_token_in_the_changed_destination(self) -> None:
+        self.check_wrap_recovery("destination reply", legacy_target=True)
+
     def test_restart_refuses_to_remove_either_copy_when_both_change(self) -> None:
         self.check_wrap_recovery("both replies")
 
@@ -216,7 +219,7 @@ class TidyWrappedTests(unittest.TestCase):
 
     def check_wrap_recovery(
         self, change: Literal["source reply", "destination read", "destination reply", "both replies", "missing digest"],
-        *, remove_receipt: bool = False, hash_only_proof: bool = False,
+        *, remove_receipt: bool = False, hash_only_proof: bool = False, legacy_target: bool = False,
     ) -> None:
         class StoppedWrap(BaseException):
             """The process stops without rolling back the move."""
@@ -276,7 +279,23 @@ class TidyWrappedTests(unittest.TestCase):
                 del move_fields["destination_digest"]
                 _ = journal.write_text(json.dumps(move_fields))
             expected_target = target.read_bytes()
-            if hash_only_proof:
+            if legacy_target:
+                identity = original.details.proof_identity(original.id)
+                token = reply_tokens.RawReplyToken(original.reply_token)
+                expected_proof = reply_proofs.NoteProof(reply=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                lines = expected_target.decode().splitlines(keepends=True)
+                for index, line in enumerate(lines):
+                    if line.startswith("review_submission: "):
+                        submission = cast(str, json.loads(line.removeprefix("review_submission: ")))
+                        fields = cast(dict[str, object], json.loads(submission))
+                        fields["reply_token"] = token
+                        lines[index] = "review_submission: " + json.dumps(json.dumps(fields, ensure_ascii=False)) + "\n"
+                        break
+                else:
+                    self.fail("The destination has no Review submission.")
+                reply_proofs.path_for(identity).unlink()
+                _ = target.write_text("".join(lines))
+            elif hash_only_proof:
                 identity, expected_proof = self.store_hash_only_proof(original)
             else:
                 identity = reply_proofs.SubmissionIdentity(original.id, original.request_id)
@@ -779,7 +798,7 @@ class TidyWrappedTests(unittest.TestCase):
         doc = self.doc("done", "wrapped")
         mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/done"), "done-session")
-        with local_remote_transport(self.root):
+        with local_mirror_removal_transport(self.root):
             self.assertEqual(publish_mirror(mirror), 0)
             _ = tidy_wrapped.tidy("done", doc)
         self.assertFalse(Path(mirror.path).exists())
