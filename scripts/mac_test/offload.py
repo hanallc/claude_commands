@@ -2104,6 +2104,11 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
                 if confirmation != b"build_folder_confirmed\n":
+                    if not confirmation and holder.wait(timeout=max(0.0, deadline - time.monotonic())) == (
+                            build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS):
+                        pending.unlink(missing_ok=True)
+                        armed = False
+                        raise build_folders.LegacyTargetMoveRefused
                     raise ValueError("the remote host did not confirm the build folder lease")
             copies.record_remote_holder(folder)
             _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)

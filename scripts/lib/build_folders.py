@@ -1541,6 +1541,16 @@ def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfig
     return root / resolved.relative_to(root).parts[0]
 
 
+def has_mac_mirror_mark(checkout: Path) -> bool:
+    """Check for a regular mirror registration mark."""
+    from scripts.mac_test import floor_claims
+
+    try:
+        return stat.S_ISREG((checkout / floor_claims.MIRROR_MARK).lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 @contextmanager
 def mac_mirror_hold(
     path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,

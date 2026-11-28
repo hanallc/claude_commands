@@ -4368,9 +4368,8 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
 
 
 def mac_mirror_output(checkout: Path, mirror: Path) -> tuple[MacBuildOutput, ...]:
-    marker = checkout / floor_claims.MIRROR_MARK
     target = checkout / "target"
-    if (removal_guard.is_real_directory(checkout) and marker.is_file() and not marker.is_symlink()
+    if (removal_guard.is_real_directory(checkout) and build_folders.has_mac_mirror_mark(checkout)
             and removal_guard.is_real_directory(target)):
         return (MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror),)
     return ()
@@ -4667,8 +4666,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
                                     checkout.parent.parent)
         if not target.exists():
             return 0
-        marker = checkout / floor_claims.MIRROR_MARK
-        if not marker.is_file() or marker.is_symlink():
+        if not build_folders.has_mac_mirror_mark(checkout):
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
         with ExitStack() as mirror_lease:
