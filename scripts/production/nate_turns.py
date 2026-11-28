@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 
 INTERRUPTIONS = frozenset({"[Request interrupted by user]", "[Request interrupted by user for tool use]"})
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,15 @@ class NateTurn:
 class TranscriptStamp:
     size: int
     mtime_ns: int
+    device: int
+    inode: int
+
+    @classmethod
+    def from_stat(cls, status: os.stat_result) -> TranscriptStamp:
+        return cls(status.st_size, status.st_mtime_ns, status.st_dev, status.st_ino)
+
+    def grew_from(self, previous: TranscriptStamp) -> bool:
+        return self.device == previous.device and self.inode == previous.inode and self.size > previous.size
 
 
 @dataclass(frozen=True)
@@ -64,21 +73,43 @@ class TranscriptTurns:
     turns: list[NateTurn]
 
 
-def read_transcript_turns(path: Path) -> list[NateTurn]:
+@dataclass(frozen=True)
+class TranscriptPosition:
+    offset: int
+    lines: int
+
+
+START = TranscriptPosition(0, 0)
+
+
+@dataclass(frozen=True)
+class PlainTranscriptTurns(TranscriptTurns):
+    position: TranscriptPosition
+
+
+def read_transcript_turns(path: Path, lines: Iterable[bytes], start: TranscriptPosition = START,
+                          *, size_limit: int | None = None) -> tuple[TranscriptPosition, list[NateTurn]]:
+    offset, number = start.offset, start.lines
     turns: list[NateTurn] = []
-    with closing(transcripts.transcript_source_lines(path)) as lines:
-        for number, line in enumerate(lines, 1):
-            # JSON can escape the key or encode the row as UTF-16 or UTF-32.
-            if b'"turnOrigin"' not in line and b"\\u" not in line and b"\x00" not in line[:4]:
-                continue
-            try:
-                row = cast(object, json.loads(line))
-            except (ValueError, UnicodeError):
-                continue
-            for words in typed_turn(row):
-                if words.text.strip() not in INTERRUPTIONS:
-                    turns.append(NateTurn(path, number, words))
-    return turns
+    for line in lines:
+        if not line.endswith(b"\n"):
+            continue
+        end = offset + len(line)
+        if size_limit is not None and end > size_limit:
+            break
+        offset = end
+        number += 1
+        # JSON can escape the key or encode the row as UTF-16 or UTF-32.
+        if b'"turnOrigin"' not in line and b"\\u" not in line and b"\x00" not in line[:4]:
+            continue
+        try:
+            row = cast(object, json.loads(line))
+        except (ValueError, UnicodeError):
+            continue
+        for words in typed_turn(row):
+            if words.text.strip() not in INTERRUPTIONS:
+                turns.append(NateTurn(path, number, words))
+    return TranscriptPosition(offset, number), turns
 
 
 def index_turn(path: Path, row: object) -> NateTurn:
@@ -107,11 +138,18 @@ def read_index(index: Path) -> dict[Path, TranscriptTurns] | None:
             if not path.is_absolute() or not isinstance(entry, list):
                 return None
             match cast(list[object], entry):
-                case [int(size), int(mtime_ns), rows] if size >= 0 and isinstance(rows, list):
-                    result[path] = TranscriptTurns(
-                        TranscriptStamp(size, mtime_ns),
-                        [index_turn(path, row) for row in cast(list[object], rows)],
-                    )
+                case [int(size), int(mtime_ns), int(device), int(inode), rows, *position] if size >= 0 and isinstance(rows, list):
+                    turns = [index_turn(path, row) for row in cast(list[object], rows)]
+                    stamp = TranscriptStamp(size, mtime_ns, device, inode)
+                case _:
+                    return None
+            match position:
+                case [] if path.suffix == ".zst":
+                    result[path] = TranscriptTurns(stamp, turns)
+                case [int(offset), int(lines)] if path.suffix == ".jsonl" and 0 <= lines <= offset <= size:
+                    if any(turn.line > lines for turn in turns):
+                        return None
+                    result[path] = PlainTranscriptTurns(stamp, turns, TranscriptPosition(offset, lines))
                 case _:
                     return None
         return result
@@ -120,14 +158,15 @@ def read_index(index: Path) -> dict[Path, TranscriptTurns] | None:
 
 
 def write_index(index: Path, entries: dict[Path, TranscriptTurns]) -> None:
-    data = {
-        "version": INDEX_VERSION,
-        "transcripts": {
-            str(path): [entry.stamp.size, entry.stamp.mtime_ns,
-                        [[turn.line, turn.words.time.isoformat(), turn.words.text] for turn in entry.turns]]
-            for path, entry in entries.items()
-        },
-    }
+    records: dict[str, list[object]] = {}
+    for path, entry in entries.items():
+        stamp = entry.stamp
+        rows = [[turn.line, turn.words.time.isoformat(), turn.words.text] for turn in entry.turns]
+        record: list[object] = [stamp.size, stamp.mtime_ns, stamp.device, stamp.inode, rows]
+        if isinstance(entry, PlainTranscriptTurns):
+            record.extend((entry.position.offset, entry.position.lines))
+        records[str(path)] = record
+    data = {"version": INDEX_VERSION, "transcripts": records}
     write_bytes_atomic(index, json.dumps(data, separators=(",", ":")).encode("utf-8"), mode=0o600)
 
 
@@ -144,25 +183,37 @@ def live_sources(logical_paths: Iterable[Path], roots: set[Path]) -> dict[Path, 
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(status.st_mode):
-                stamp = TranscriptStamp(status.st_size, status.st_mtime_ns)
+                stamp = TranscriptStamp.from_stat(status)
                 _ = sources.setdefault(path, LiveTranscript(logical, path, stamp))
                 break
     return sources
 
 
-def scan(source: LiveTranscript) -> TranscriptTurns | None:
+def scan(source: LiveTranscript, previous: TranscriptTurns | None) -> TranscriptTurns | None:
     try:
-        return TranscriptTurns(source.stamp, read_transcript_turns(source.path))
+        if source.path.suffix == ".zst":
+            with closing(transcripts.transcript_source_lines(source.path)) as lines:
+                _, turns = read_transcript_turns(source.path, lines)
+            return TranscriptTurns(source.stamp, turns)
+        with source.path.open("rb") as stream:
+            stamp = TranscriptStamp.from_stat(os.fstat(stream.fileno()))
+            if isinstance(previous, PlainTranscriptTurns) and stamp.grew_from(previous.stamp):
+                _ = stream.seek(previous.position.offset)
+                position, turns = read_transcript_turns(source.path, stream, previous.position, size_limit=stamp.size)
+                return PlainTranscriptTurns(stamp, previous.turns + turns, position)
+            position, turns = read_transcript_turns(source.path, stream, size_limit=stamp.size)
+            return PlainTranscriptTurns(stamp, turns, position)
     except FileNotFoundError:
         return None
 
 
-def scan_batch(sources: list[LiveTranscript], receive: Connection | PipeConnection,
+def scan_batch(sources: list[LiveTranscript], previous: dict[Path, TranscriptTurns], receive: Connection | PipeConnection,
                send: Connection | PipeConnection) -> None:
     receive.close()
     with send:
         try:
-            entries = [(source.path, entry) for source in sources if (entry := scan(source)) is not None]
+            entries = [(source.path, entry) for source in sources
+                       if (entry := scan(source, previous.get(source.path))) is not None]
         except OSError as error:
             send.send(error)
         else:
@@ -176,7 +227,8 @@ def finish_scan(process: BaseProcess) -> None:
     process.close()
 
 
-def parallel_scan(pending: list[LiveTranscript], workers: int) -> Iterator[tuple[Path, TranscriptTurns]]:
+def parallel_scan(pending: list[LiveTranscript], previous: dict[Path, TranscriptTurns],
+                  workers: int) -> Iterator[tuple[Path, TranscriptTurns]]:
     """Use pipes so the workers need no writable semaphore files."""
     pending.sort(key=lambda source: source.stamp.size, reverse=True)
     context = multiprocessing.get_context("fork")
@@ -186,7 +238,7 @@ def parallel_scan(pending: list[LiveTranscript], workers: int) -> Iterator[tuple
             receive, send = context.Pipe(duplex=False)
             _ = cleanup.enter_context(receive)
             with send:
-                process = context.Process(target=scan_batch, args=(pending[offset::workers], receive, send))
+                process = context.Process(target=scan_batch, args=(pending[offset::workers], previous, receive, send))
                 process.start()
             _ = cleanup.callback(finish_scan, process)
             readers.append((receive, process))
@@ -211,10 +263,10 @@ def read_entries(sources: Iterable[LiveTranscript], previous: dict[Path, Transcr
             pending.append(source)
     workers = min(len(pending), os.cpu_count() or 1, 12)
     if workers > 1:
-        current.update(parallel_scan(pending, workers))
+        current.update(parallel_scan(pending, previous, workers))
     else:
         for source in pending:
-            if (entry := scan(source)) is not None:
+            if (entry := scan(source, previous.get(source.path))) is not None:
                 current[source.path] = entry
     return current
 

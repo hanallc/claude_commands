@@ -1,18 +1,20 @@
 """Test transcript search against native Claude turn records."""
 from __future__ import annotations
 
+from collections.abc import Buffer
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
-from typing import cast
+from typing import Literal, TextIO, cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import file_lock, transcripts
+from scripts.lib import file_lock
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.production import nate_turns
 
@@ -27,6 +29,16 @@ def typed_turn(content: object = WORDS, **fields: object) -> dict[str, object]:
         "type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
         "timestamp": STAMP, "message": {"role": "user", "content": content}, **fields,
     }
+
+
+class MeasuredTranscript(io.FileIO):
+    bytes_read: int = 0
+
+    @override
+    def readinto(self, buffer: Buffer, /) -> int:
+        size = super().readinto(buffer)
+        self.bytes_read += size
+        return size
 
 
 class NateTurnTests(unittest.TestCase):
@@ -54,7 +66,8 @@ class NateTurnTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "session.jsonl"
             _ = path.write_text("".join(json.dumps(row) + "\n" for row in records) + '{"turnOrigin":"human"\n')
-            turns = nate_turns.read_transcript_turns(path)
+            with path.open("rb") as stream:
+                _, turns = nate_turns.read_transcript_turns(path, stream)
             self.assertEqual([(row.line, row.words.text) for row in turns],
                              [(1, WORDS), (2, f"{WORDS}\nKeep its number.")])
             self.assertEqual([row.path for row in turns], [path, path])
@@ -197,29 +210,105 @@ class NateTurnIndexTests(unittest.TestCase):
         cold = self.search()
         nate_turns.refresh_index()
         self.assertEqual([turn.path for turn in cold], [path])
-        with mock.patch.object(transcripts, "transcript_source_lines", side_effect=AssertionError("Read on warm search")):
+        with mock.patch.object(nate_turns, "scan", side_effect=AssertionError("Read on warm search")):
             self.assertEqual(self.search(), cold)
 
     def test_search_reads_changed_and_new_transcripts(self) -> None:
         projects, _ = self.fixture()
         path = projects / "first.jsonl"
         new = projects / "second.jsonl"
-        _ = path.write_text(json.dumps(typed_turn("Skip this.")) + "\n")
+        _ = path.write_text(json.dumps(typed_turn("Skip this.".ljust(len(WORDS)))) + "\n")
         nate_turns.refresh_index()
         self.assertEqual(self.search(), [])
         previous = path.stat()
-        _ = path.write_text(json.dumps(typed_turn("build slot")) + "\n")
+        _ = path.write_text(json.dumps(typed_turn("build slot".ljust(len(WORDS)))) + "\n")
         os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
         self.assertEqual(path.stat().st_size, previous.st_size)
         self.assertEqual([turn.path for turn in self.search()], [path])
         _ = path.write_text(json.dumps(typed_turn()) + "\n")
-        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(path.stat().st_size, previous.st_size)
         self.assertEqual([turn.words.text for turn in self.search()], [WORDS])
         nate_turns.refresh_index()
         _ = new.write_text(json.dumps(typed_turn()) + "\n")
-        with mock.patch.object(transcripts, "transcript_source_lines", wraps=transcripts.transcript_source_lines) as read:
+        with mock.patch.object(nate_turns, "scan", wraps=nate_turns.scan) as read:
             self.assertEqual([turn.path for turn in self.search()], [path, new])
-        read.assert_called_once_with(new)
+        read.assert_called_once_with(nate_turns.LiveTranscript(new, new, nate_turns.TranscriptStamp.from_stat(new.stat())),
+                                     None)
+
+    def test_search_and_refresh_read_only_appended_bytes(self) -> None:
+        projects, index = self.fixture()
+        path = projects / "first.jsonl"
+        prefix = (b'{"ignored":true}\n' * 4096) + (json.dumps(typed_turn()) + "\n").encode()
+        appended = (json.dumps(typed_turn("Keep the build slot again.")) + "\n").encode()
+        reads: list[MeasuredTranscript] = []
+        open_path = Path.open
+
+        def measured_open(file: Path, mode: Literal["rb", "a"], *, encoding: str | None = None) -> io.BufferedReader | TextIO:
+            if mode == "a":
+                return open_path(file, mode, encoding=encoding)
+            if file == path:
+                stream = MeasuredTranscript(file, mode)
+                reads.append(stream)
+                return io.BufferedReader(stream)
+            return open_path(file, mode)
+
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                _ = path.write_bytes(prefix)
+                index.unlink(missing_ok=True)
+                nate_turns.refresh_index()
+                with path.open("ab") as stream:
+                    _ = stream.write(appended)
+                reads.clear()
+                with mock.patch.object(Path, "open", autospec=True, side_effect=measured_open):
+                    if refresh:
+                        nate_turns.refresh_index()
+                    result = self.search()
+                self.assertEqual([turn.line for turn in result], [4097, 4098])
+                self.assertEqual([stream.bytes_read for stream in reads], [len(appended)])
+
+    def test_search_and_refresh_discard_rows_after_shrink_or_replacement(self) -> None:
+        projects, index = self.fixture()
+        path = projects / "first.jsonl"
+        original = json.dumps(typed_turn()) + "\n"
+        replacement = json.dumps(typed_turn("Keep my build slot.")) + "\n"
+        for change in ("shrink", "same size replacement", "larger replacement"):
+            with self.subTest(change=change):
+                index.unlink(missing_ok=True)
+                _ = path.write_text(original * 2)
+                nate_turns.refresh_index()
+                if change == "shrink":
+                    _ = path.write_text(replacement)
+                else:
+                    temp = path.with_suffix(".tmp")
+                    previous = path.stat()
+                    padding = previous.st_size - len(replacement)
+                    _ = temp.write_text(replacement + " " * padding + (" " if change == "larger replacement" else ""))
+                    os.utime(temp, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                    _ = temp.replace(path)
+                expected = [(1, "Keep my build slot.")]
+                with self.subTest(reader="search"):
+                    self.assertEqual([(turn.line, turn.words.text) for turn in self.search()], expected)
+                nate_turns.refresh_index()
+                with self.subTest(reader="refresh"):
+                    self.assertEqual([(turn.line, turn.words.text) for turn in self.search()], expected)
+
+    def test_search_and_refresh_read_a_partial_record_only_after_its_newline(self) -> None:
+        projects, _ = self.fixture()
+        path = projects / "first.jsonl"
+        row = json.dumps(typed_turn())
+        _ = path.write_text("{}\n" + row)
+        nate_turns.refresh_index()
+        self.assertEqual(self.search(), [])
+        with path.open("a") as stream:
+            _ = stream.write("\n" + row)
+        self.assertEqual([turn.line for turn in self.search()], [2])
+        nate_turns.refresh_index()
+        with path.open("a") as stream:
+            _ = stream.write("\n" + row + "\n")
+        nate_turns.refresh_index()
+        self.assertEqual([turn.line for turn in self.search()], [2, 3, 4])
 
     def test_search_removes_rows_for_a_deleted_transcript(self) -> None:
         projects, index = self.fixture()
@@ -238,13 +327,16 @@ class NateTurnIndexTests(unittest.TestCase):
         _ = path.write_text(json.dumps(typed_turn()) + "\n")
         cold = self.search()
         nate_turns.refresh_index()
-        for invalid in ('{"version":', '{"version":1,"transcripts":{}}', '{"version":2,"transcripts":{"bad":[]}}'):
+        bad_offset = json.dumps({"version": nate_turns.INDEX_VERSION, "transcripts": {
+            str(path): [0, 0, 0, 0, [], 1, 1],
+        }})
+        for invalid in ('{"version":', '{"version":2,"transcripts":{}}', bad_offset):
             with self.subTest(invalid=invalid):
                 _ = index.write_text(invalid)
                 self.assertEqual(self.search(), cold)
                 self.assertEqual(index.read_text(), invalid)
                 nate_turns.refresh_index()
                 self.assertIn(str(path), index.read_text())
-                with mock.patch.object(transcripts, "transcript_source_lines",
+                with mock.patch.object(nate_turns, "scan",
                                        side_effect=AssertionError("Read after index repair")):
                     self.assertEqual(self.search(), cold)
