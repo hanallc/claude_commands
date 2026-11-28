@@ -137,6 +137,18 @@ class ConsoleTests(unittest.TestCase):
                         label = f"New item for {assignee}" if assignee else "New item"
                         self.assertIn(f'aria-label="{label}" title="{label}"', control)
 
+        without_producer = replace(members, rows=(showrunner, owners["accounts"]))
+        accounts_pages = tuple(page for page in pages if page.identity == "accounts")
+        with patch.object(staff, "local_snapshot", return_value=without_producer):
+            surfaces = {
+                "unavailable": console.render(accounts_pages, unavailable),
+                "document": serve.owned_document(document, "accounts"),
+            }
+        for surface, markup in surfaces.items():
+            with self.subTest(page="accounts", surface=surface, producer="unavailable"):
+                self.assertIn(b'data-page-owner="accounts"', markup)
+                self.assertNotIn(b'data-owner-new aria-label=', markup)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the owner dialog.")
     def test_unavailable_aws_machines_opens_new_item_for_aws(self) -> None:
         production = self.root / "builds.md"
