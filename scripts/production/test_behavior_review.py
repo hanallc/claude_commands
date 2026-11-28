@@ -193,7 +193,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
         self.assertIn("Parse only those files for matching user turns.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
-        self.assertIn("saved question answer or feedback.", prompt)
+        self.assertIn("saved question answer.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
         self.assertIn('Use "against" only when the change removes or changes behavior Nate explicitly asked for.', prompt)
         self.assertIn('A refinement of a term Nate did not define, such as "history", does not warrant "against".', prompt)
