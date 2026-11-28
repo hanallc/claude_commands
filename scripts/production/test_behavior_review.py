@@ -22,7 +22,7 @@ from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.notify import review
 from scripts.production import (
-    behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
+    behavior_check, behavior_review, nate_turns, record_store, session_staff, staff, the_list, update_registration, worker,
 )
 from scripts.review_links import list_draft, question_record, reply_proofs, review_events
 
@@ -152,7 +152,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         runner.assert_not_called()
         self.assertFalse(Path(self.environment["SHOWRUNNER_STATE_DIR"]).exists())
 
-    def test_reviewer_prompt_names_the_read_only_transcript_reader(self) -> None:
+    def test_reviewer_prompt_names_the_prepared_transcript_search(self) -> None:
         args, _ = self.changed_range()
         self.reply(CLEAR_REPLY)
         with mock.patch.object(astra_review, "run_review", return_value=0) as runner:
@@ -160,12 +160,14 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
 
         self.assertEqual(code, 0, output)
         prompt = cast(str, runner.call_args.args[1])
+        self.assertIn("`timeout --kill-after=1s 20s ", prompt)
+        self.assertIn("/scripts/lib/py ", prompt)
+        self.assertIn("/scripts/production/nate_turns.py -- 'PATTERN'`", prompt)
+        self.assertIn("Do not write a transcript parser or loop over transcript batches in a tool cell.", prompt)
         checker_root = Path(behavior_review.__file__).resolve().parents[2]
         self.assertEqual(runner.call_args.kwargs["cwd"], self.repo)
         self.assertIn(f"The checker's code root is `{checker_root}`.", prompt)
         self.assertIn(f"`{checker_root}/scripts/production/update_registration.py`", prompt)
-        self.assertIn(f"`{checker_root}/scripts/lib/transcripts.py`", prompt)
-        self.assertIn("`with contextlib.closing(transcript_lines(Path(path))) as lines:`", prompt)
 
         _ = self.write(self.repo / "scripts/__init__.py", 'raise ImportError("The checked repo supplied scripts.")\n')
         temp = self.root / "read-only-temp"
@@ -179,6 +181,21 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [str(checker_root / "scripts/lib/transcripts.py"),
                                                       str(checker_root / "scripts/production/update_registration.py")])
+
+    def test_behavior_check_refreshes_the_index_before_dispatch(self) -> None:
+        args, _ = self.changed_range()
+        source = self.transcript(self.typed_turn(MOVE_QUOTE))
+        self.reply(CLEAR_REPLY)
+
+        def start_reviewer(*_args: object, **_kwargs: object) -> int:
+            snapshot = nate_turns.read_index(Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "nate-turns.json")
+            assert snapshot is not None
+            self.assertEqual([turn.words.text for turn in snapshot[source].turns], [MOVE_QUOTE])
+            return 0
+
+        with mock.patch.object(astra_review, "run_review", side_effect=start_reviewer):
+            code, output = self.cli("run", *args)
+        self.assertEqual(code, 0, output)
 
     def test_reviewer_prompt_requires_a_quote_from_one_source_message(self) -> None:
         args, _ = self.changed_range()
@@ -205,8 +222,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("Run each shell command to completion in one tool call.", prompt)
         self.assertIn("`timeout --kill-after=1s 20s` and set `yield_time_ms` to 25000", prompt)
         self.assertIn("Never call `write_stdin`.", prompt)
-        self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
-        self.assertIn("Parse only those files for matching user turns.", prompt)
+        self.assertIn("If the transcript search fails or times out, report the blocker.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
         self.assertIn("saved question answer.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
