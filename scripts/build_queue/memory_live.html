@@ -3497,7 +3497,6 @@ let nextKillRead = 0;
 let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
-let pendingKillPosts = 0;
 const killItems = new Map();
 
 function killStatusCell(cell) {
@@ -3684,7 +3683,6 @@ $("kill-form").addEventListener("submit", async event => {
   $("kill-dialog").close();
   showKillResults();
   let reason = "";
-  pendingKillPosts++;
   try {
     const reply = fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
@@ -3693,8 +3691,6 @@ $("kill-form").addEventListener("submit", async event => {
     if (!response.ok) reason = payload.reason || "The request failed.";
   } catch {
     reason = "The request failed.";
-  } finally {
-    pendingKillPosts--;
   }
   if (killItems.get(reference) !== item) return;
   if (reason) {
@@ -4305,28 +4301,11 @@ async function loadReport(version,current) {
 }
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
-const originalEditableText = new WeakMap();
-document.addEventListener("beforeinput", event => {
-  const field = event.target;
-  if (field.isContentEditable && !originalEditableText.has(field)) originalEditableText.set(field, field.innerText);
-});
-function hasUnsentDraft() {
-  if (window.reviewNewItem?.hasUnsentDraft) return true;
-  return [...document.querySelectorAll('input:not([type="search"]), textarea, [contenteditable]')].some(field => {
-    if (field.closest("dialog")) return false;
-    if (field.isContentEditable) return originalEditableText.has(field) && field.innerText !== originalEditableText.get(field);
-    return isTextField(field) && field.value !== field.defaultValue;
-  });
-}
-function canReloadPage() {
-  return !consoleHidden() && !paused && !pageReloading && pendingKillPosts === 0 &&
-    !document.querySelector("dialog[open]") && !hasUnsentDraft();
-}
 async function reloadWhenPageChanges() {
-  if (!canReloadPage()) return;
+  if (consoleHidden() || paused || pageReloading) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || !canReloadPage()) return;
+    if (!r.ok || consoleHidden() || paused || pageReloading) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;

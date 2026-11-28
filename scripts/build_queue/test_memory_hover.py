@@ -2666,12 +2666,11 @@ const listeners = [];
 const parent = {name: "console"};
 const location = {origin: "http://natedev:8080", pathname: "/memory_live.html"};
 const window = {frameElement: JSON.parse(process.argv[1])};
-const pendingKillPosts = 0;
 const SECONDS = 5;
 const fetch = url => { calls.push(String(url).split("?")[0]); return new Promise(() => {}); };
 const setInterval = () => 0, clearInterval = () => {}, setTimeout = () => 0, clearTimeout = () => {};
 const performance = {now:()=>0,getEntriesByType:()=>[]};
-const document = {visibilityState:'visible',querySelector:()=>null,querySelectorAll:()=>[],addEventListener:()=>{}};
+const document = {visibilityState:'visible',querySelector:()=>null,addEventListener:()=>{}};
 const addEventListener = (kind, handler) => { listeners.push(handler); };
 window.addEventListener = addEventListener;
 const listener = event => listeners.forEach(run=>run(event));
@@ -2700,11 +2699,10 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
-const document = {visibilityState: "hidden", querySelectorAll: () => [], querySelector: selector =>
+const document = {visibilityState: "hidden", querySelector: selector =>
   selector === 'meta[name="builds-page-version"]' ? {content: "v1"} : null};
 const location = {pathname: "/memory_live.html", reload: () => { reloads++; }};
 const window = {frameElement: null};
-const pendingKillPosts = 0;
 const visibility = [];
 document.addEventListener = (kind, handler) => { if (kind === "visibilitychange") visibility.push(handler); };
 const addEventListener = () => {};
@@ -2751,7 +2749,6 @@ const handlers = {};
 const parent = {name: "console"};
 const location = {origin: "http://natedev:8080", pathname: "/memory_live.html"};
 const window = {frameElement: null};
-const pendingKillPosts = 0;
 const SECONDS = 5;
 const fetch = url => { calls.push(String(url).split("?")[0]); return new Promise(() => {}); };
 const setInterval = () => 0, clearInterval = () => {}, setTimeout = () => 0, clearTimeout = () => {};
@@ -2760,8 +2757,7 @@ const parts = {};
 const line = {dataset:{statusOptions:'{}'},querySelectorAll:()=>[],querySelector:selector=>
   parts[selector] ||= {hidden:false,textContent:'',classList:{toggle(){}}}};
 const outside = {closest: () => null};
-const document = {visibilityState:'visible',querySelector:selector=>selector === '[data-page-status]' ? line : null,
-  querySelectorAll:()=>[],
+const document = {visibilityState:'visible',querySelector:()=>line,
   activeElement:outside,hasFocus:()=>true,addEventListener:()=>{}};
 const badge = {hidden: true};
 const $ = () => badge;

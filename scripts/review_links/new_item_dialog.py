@@ -2494,7 +2494,6 @@ function bindDraft(dialog, fresh = false) {
   get id() { return draftId; },
   get source() { return source; },
   get sending() { return sending; },
-  get hasUnsentDraft() { return sending || keepDraft; },
   pagehide() { if (!sending) discardCapture(); },
   pageshow() { if (dialog.open) startCapture(); },
  };
@@ -2533,7 +2532,6 @@ function bindDraft(dialog, fresh = false) {
  window.reviewNewItem = {
   open: ({trigger, kind = 'question', recipientName, evidence: capture, tipPreview: shownTip}) =>
    openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientName, capture, shownTip}),
-  get hasUnsentDraft() { return drafts.some(draft => draft.hasUnsentDraft); },
   evidenceLimits: Object.freeze(limits.buildEvidence)
  };
  document.addEventListener('click', event => {

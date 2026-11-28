@@ -78,10 +78,8 @@ const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const newItemProof = previousPage === '--new-item-focus';
-const newItemReloadProof = previousPage === '--new-item-reload';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
-const draftReloadProof = previousPage === '--draft-reload';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
@@ -90,9 +88,9 @@ const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof || draftReloadProof;
+const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof || newItemReloadProof || swapFocusProof || parentSpaceProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -474,8 +472,6 @@ try {
   let killRowListed = true;
   let killOfferAvailable = true;
   let submittedItem;
-  const newItemReplies = [];
-  let proofPageVersion = 'first';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -493,12 +489,6 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const server = createServer(async (req, res) => {
-    if ((newItemProof || newItemReloadProof) && req.url === '/memory_live.html') {
-      res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'X-Builds-Page-Version':proofPageVersion});
-      const marker = '<meta name="builds-page-version" content="' + proofPageVersion + '">';
-      res.end(req.method === 'HEAD' ? undefined : page.toString().replace('</head>', marker + '</head>'));
-      return;
-    }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
       res.writeHead(200, {'Content-Type':'application/json'});
       if (req.method === 'POST') {
@@ -510,7 +500,7 @@ try {
           res.end('{}');
         } else {
           submittedItem = payload;
-          res.end(JSON.stringify(newItemReplies.shift() ?? {id:'Q1'}));
+          res.end(JSON.stringify({id:'Q1'}));
         }
       } else {
         res.end(JSON.stringify({token:'proof-token',recipients:[
@@ -752,20 +742,9 @@ try {
           console.log(JSON.stringify({shots,output:folder}));
           break browserProof;
         }
-        if (newItemProof || newItemReloadProof) {
-          const watchReload = async attempt => {
-            const key = `${sessionId}:Page.loadEventFired`;
-            const loaded = new Promise((resolve, reject) => events.set(key, {resolve,reject}));
-            if (await attempt()) await loaded;
-            else events.delete(key);
-          };
-          if (newItemReloadProof) {
-            await checkNewItemReload(navigate, evaluate, call, watchReload);
-            console.log(JSON.stringify({pass:true,proof:'New item reload'}));
-          } else {
-            await checkNewItem(navigate, evaluate, call, watchReload);
-            console.log(JSON.stringify({pass:true,proof:'New item focus'}));
-          }
+        if (newItemProof) {
+          await checkNewItem(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
           break browserProof;
         }
         if (swapFocusProof) {
@@ -833,11 +812,6 @@ try {
           })()`});
           await call('Emulation.setDeviceMetricsOverride',{width:1600,height:1200,deviceScaleFactor:1,mobile:false});
           if (!killStripProof) await navigate('memory_live.html');
-          if (draftReloadProof) {
-            await checkDraftReload(evaluate, call);
-            console.log(JSON.stringify({pass:true,proof:'Draft reload'}));
-            break browserProof;
-          }
           if (killCellProof || killStripProof) {
             const checkCell = async name => {
               const [row, column] = name;
@@ -1984,45 +1958,7 @@ try {
         await exited;
       }
 
-      async function checkNewItemReload(navigate, evaluate, call, watchReload) {
-        await navigate('memory_live.html', false);
-        await evaluate(`(() => {
-          document.querySelector('.row-add').click();
-          document.querySelector('#review-new-item textarea').focus();
-        })()`);
-        await call('Input.insertText', {text:'Keep this New item draft'});
-        const checkReload = async () => {
-          await watchReload(() => evaluate(`(async () => {
-            let reloaded = false;
-            const recordReload = event => { if (event.navigationType === 'reload') reloaded = true; };
-            navigation.addEventListener('navigate', recordReload);
-            try {
-              await reloadWhenPageChanges();
-              return reloaded;
-            } finally {
-              navigation.removeEventListener('navigate', recordReload);
-            }
-          })()`));
-          return evaluate(`({
-            version:document.querySelector('meta[name="builds-page-version"]').content,
-            open:document.querySelector('#review-new-item').open,
-            text:document.querySelector('#review-new-item textarea').value
-          })`);
-        };
-        proofPageVersion = 'second';
-        assert.deepEqual(await checkReload(),
-          {version:'first', open:true, text:'Keep this New item draft'},
-          'A new page version must keep the unsent New item draft.');
-        await evaluate(`(() => {
-          const dialog = document.querySelector('#review-new-item');
-          dialog.querySelector('textarea').value = '';
-          dialog.querySelector('[data-cancel]').click();
-        })()`);
-        assert.deepEqual(await checkReload(), {version:'second', open:false, text:''},
-          'The same version change must reload after the New item draft clears.');
-      }
-
-      async function checkNewItem(navigate, evaluate, call, watchReload) {
+      async function checkNewItem(navigate, evaluate, call) {
         const openDraft = async () => {
           await navigate('memory_live.html', false);
           assert.equal(await evaluate(`(() => {
@@ -2050,177 +1986,9 @@ try {
         await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
         await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
         const space = {...await draftState(), paused:await evaluate('paused')};
-
-        await openDraft();
-        proofPageVersion = 'second';
-        const checkReload = async () => {
-          await watchReload(() => evaluate(`(async () => {
-            await reloadWhenPageChanges();
-            return pageReloading;
-          })()`));
-          return evaluate(`({
-            version:document.querySelector('meta[name="builds-page-version"]').content,
-            open:document.querySelector('#review-new-item').open,
-            text:document.querySelector('#review-new-item textarea').value
-          })`);
-        };
-        const reload = await checkReload();
-        assert.deepEqual({queue,report,space,reload}, {
+        assert.deepEqual({queue,report,space}, {
           queue:expected, report:expected,
           space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
-          reload:{version:'first',open:true,text:'Hello world'},
-        });
-        await evaluate(`(() => {
-          draft.value = '';
-          draft.closest('dialog').close();
-          window.pageDraft = document.createElement('textarea');
-          document.body.append(pageDraft);
-          pageDraft.focus();
-        })()`);
-        await call('Input.insertText', {text:'Unsent text'});
-        await evaluate('pageDraft.blur()');
-        assert.equal((await checkReload()).version, 'first', 'Unsent text must keep the current page.');
-        assert.equal(await evaluate('pageDraft.value'), 'Unsent text');
-        await evaluate("pageDraft.value = ''");
-        assert.equal((await checkReload()).version, 'second', 'The new page must load after the draft clears.');
-      }
-
-      async function checkDraftReload(evaluate, call) {
-        await evaluate('refreshKill()');
-        const openKill = async () => {
-          await evaluate(`(() => {
-            document.querySelector('.kill-run').click();
-            document.querySelector('#kill-words').focus();
-          })()`);
-          await call('Input.insertText', {text:'Fixture words'});
-          return evaluate("document.querySelector('#kill-dialog').matches(':modal') && !canReloadPage()");
-        };
-        const cancelDraft = await openKill();
-        const cancelled = await evaluate(`(async () => {
-          const dialog = document.querySelector('#kill-dialog');
-          const closed = new Promise(resolve => dialog.addEventListener('close', resolve, {once:true}));
-          document.querySelector('#kill-cancel').click();
-          await closed;
-          return canReloadPage();
-        })()`);
-        const submitDraft = await openKill();
-        const posted = once(server, 'kill-post');
-        await evaluate("document.querySelector('#kill-submit').click()");
-        await posted;
-        assert.equal(killPost.words, 'Fixture words');
-        const reloadWithKillPending = await evaluate(`({
-          open:document.querySelector('#kill-dialog').open, allowed:canReloadPage()
-        })`);
-        killPostReply(killedResult);
-        await evaluate('window.killSubmit');
-        const submitted = await evaluate('canReloadPage()');
-        await evaluate("document.querySelector('#kill-words').value = ''");
-
-        await evaluate(`(() => {
-          window.proofSearch = document.createElement('input');
-          proofSearch.type = 'search';
-          document.body.append(proofSearch);
-          proofSearch.focus();
-        })()`);
-        await call('Input.insertText', {text:'fixture filter'});
-        assert.equal(await evaluate('proofSearch.value'), 'fixture filter');
-        const searched = await evaluate('proofSearch.blur(); canReloadPage()');
-        await evaluate(`(() => {
-          proofSearch.remove();
-          window.proofEditable = document.createElement('div');
-          proofEditable.contentEditable = 'plaintext-only';
-          document.body.append(proofEditable);
-          proofEditable.focus();
-        })()`);
-        await call('Input.insertText', {text:'Unsent text'});
-        assert.equal(await evaluate('proofEditable.textContent'), 'Unsent text');
-        const editing = await evaluate('proofEditable.blur(); !canReloadPage()');
-        const cleared = await evaluate("proofEditable.textContent = ''; canReloadPage()");
-        assert.deepEqual({cancelDraft,cancelled,submitDraft,submitted,searched,editing,cleared},
-          {cancelDraft:true,cancelled:true,submitDraft:true,submitted:true,searched:true,editing:true,cleared:true});
-
-        const openNewItem = () => evaluate(`(async () => {
-          const dialog = document.querySelector('#review-new-item');
-          const recipients = dialog.querySelector('[data-recipients]');
-          const loaded = new Promise(resolve => {
-            const observer = new MutationObserver(() => {
-              if (!recipients.querySelector('input')) return;
-              observer.disconnect();
-              resolve();
-            });
-            observer.observe(recipients, {childList:true});
-          });
-          document.querySelector('.row-add').click();
-          await loaded;
-          dialog.querySelector('textarea').focus();
-        })()`);
-        await openNewItem();
-        await call('Input.insertText', {text:'Keep these words'});
-        assert.deepEqual(await evaluate(`(() => {
-          const dialog = document.querySelector('#review-new-item');
-          dialog.querySelector('[data-cancel]').click();
-          return {open:dialog.open, reload:canReloadPage()};
-        })()`), {open:false, reload:false});
-        await openNewItem();
-        assert.deepEqual(await evaluate(`(async () => {
-          const dialog = document.querySelector('#review-new-item');
-          const saved = new Promise(resolve => document.addEventListener('review-item-saved', resolve, {once:true}));
-          const words = dialog.querySelector('textarea').value;
-          dialog.querySelector('[type="submit"]').click();
-          const result = await saved;
-          return {words, id:result.detail.id, open:dialog.open, reload:canReloadPage()};
-        })()`), {words:'Keep these words', id:'Q1', open:false, reload:true});
-
-        newItemReplies.push({}, {id:'Q2', attachment_warning:'The saved screenshot is missing.'}, {id:'Q3'});
-        await openNewItem();
-        await call('Input.insertText', {text:'Confirm this send'});
-        await evaluate(`(async () => {
-          const dialog = document.querySelector('#review-new-item');
-          const send = dialog.querySelector('[type="submit"]');
-          const retry = new Promise(resolve => {
-            const observer = new MutationObserver(() => {
-              if (send.disabled || send.textContent !== 'Retry') return;
-              observer.disconnect();
-              resolve();
-            });
-            observer.observe(send, {childList:true, attributes:true});
-          });
-          send.click();
-          await retry;
-          dialog.querySelector('[data-later-draft]').click();
-          dialog.querySelector('textarea').select();
-        })()`);
-        const originalItem = submittedItem;
-        await call('Input.insertText', {text:'Keep the separate edit'});
-        assert.deepEqual(await evaluate(`(async () => {
-          const dialog = document.querySelector('#review-new-item');
-          dialog.querySelector('[data-later-draft]').click();
-          const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-          dialog.querySelector('[type="submit"]').click();
-          const result = await saved;
-          return {id:result.detail.id, warning:!dialog.querySelector('[data-saved-confirmation]').hidden};
-        })()`), {id:'Q2', warning:true});
-        assert.deepEqual(submittedItem, originalItem, 'Retry must send the original item.');
-        const reloadWithSeparateEdit = await evaluate(`(() => {
-          const dialog = document.querySelector('#review-new-item');
-          dialog.querySelector('[data-done]').click();
-          const words = dialog.querySelector('textarea').value;
-          dialog.querySelector('[data-cancel]').click();
-          return {words, open:dialog.open, allowed:canReloadPage()};
-        })()`);
-        await openNewItem();
-        assert.deepEqual(await evaluate(`(async () => {
-          const dialog = document.querySelector('#review-new-item');
-          const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-          dialog.querySelector('[type="submit"]').click();
-          const result = await saved;
-          return {id:result.detail.id, allowed:canReloadPage()};
-        })()`), {id:'Q3', allowed:true});
-        assert.equal(submittedItem.words, 'Keep the separate edit');
-        assert.notEqual(submittedItem.request_id, originalItem.request_id);
-        assert.deepEqual({reloadWithKillPending, reloadWithSeparateEdit}, {
-          reloadWithKillPending:{open:false, allowed:false},
-          reloadWithSeparateEdit:{words:'Keep the separate edit', open:false, allowed:false},
         });
       }
 
