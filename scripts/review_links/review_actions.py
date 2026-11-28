@@ -57,7 +57,8 @@ def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
     return _save_bug_list_item(keeper, reservation)
 
 
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: staff.StaffId,
+def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_submissions.ReviewSaveFailure,
+                         keeper: staff.StaffId,
                          members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
     """Use an open Bug with an open List item or file a new Bug."""
     request_id = f"r1-{failure.attempt}-bug-{keeper}"

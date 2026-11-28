@@ -34,6 +34,53 @@ class PageStatusTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(status_configuration())
 
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check the save line.')
+    def test_save_action_reports_no_words_and_checks_the_receipt_before_retry(self) -> None:
+        probe = r'''<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch,owner=window.top;
+ const check=(value,message)=>{if(!value) failures.push(message);};
+ const notice=document.querySelector('[data-save-notice]'),reports=[],outcomes=[],retries=[];
+ let attempt,receipt='missing',confirmed;
+ const received=new Promise(resolve=>confirmed=resolve);
+ const report=async (url,options)=>{
+  if(url!=='/console/review-save-failure') return realFetch(url,options);
+  reports.push(new URLSearchParams(options.body));
+  return Response.json(receipt==='missing' ? {
+   outcome:'missing',reason:'The server has no record of this save.',retry:'save',
+   bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}
+  } : {outcome:'saved',words_saved:false});
+ };
+ owner.fetch=window.fetch=report;
+ try{
+  const result=await savePageAction({page:'example',action:'read',item:'keeper/L1',token:'proof',
+   words:{kind:'no_words'},url:'/native',
+   post:async (url,headers)=>{attempt=headers['X-Review-Save-Attempt'];throw new TypeError('Connection lost.');},
+   readReply:()=>{throw new Error('There is no native reply.');},
+   retry:(kind,key)=>retries.push([kind,key])
+  },{notice,onOutcome:result=>{outcomes.push(result.outcome);if(result.outcome==='missing') confirmed();}});
+  await received;
+  check(result.outcome==='unknown','A lost reply starts with an unknown outcome.');
+  check(/^[0-9a-f]{32}$/.test(attempt) && reports[0].get('failure_attempt')===attempt,'The report uses the POST attempt ID.');
+  check(reports[0].get('words_kind')==='no_words' && !reports[0].has('words'),'The report identifies a save without words.');
+  check(notice.textContent.startsWith('Not saved. Bug 12 is filed.') && notice.querySelector('a').textContent==='Bug 12',
+   'The status line includes the filed Bug.');
+  receipt='saved';
+  const checked=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{if(notice.hidden){observer.disconnect();resolve();}});
+   observer.observe(notice,{attributes:true});
+  });
+  notice.querySelector('button').click();
+  await checked;
+  check(reports.length===2 && retries.length===0 && outcomes.join(',')==='unknown,missing,saved',
+   'Retry checks the receipt and leaves the confirmed save alone.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = change_page.document('<p data-save-notice hidden></p><script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT
+                                    + '</script>' + probe, 'Save status')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
     def test_title_places_one_status_directly_after_the_title(self) -> None:
         for page, *_ in STATUS_PAGES:
             with self.subTest(page=page):
