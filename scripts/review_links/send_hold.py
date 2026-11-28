@@ -108,12 +108,18 @@ class HoldReplayUnconfirmed:
     reason: str = MAY_HAVE_LEFT
 
 
+@dataclass(frozen=True)
+class HoldReplayInterrupted:
+    reason: str = MAY_HAVE_LEFT
+
+
 type HoldReplayOutcome = HeldResponse | HoldReplayRefused | HoldReplayUnconfirmed
 type Replay = Callable[[str, Mapping[str, str], bytes], HoldReplayOutcome]
-type RecordHoldReplay = Callable[[str, HoldReplayOutcome], HeldResponse]
+type RecordedHoldReplay = HoldReplayOutcome | HoldReplayInterrupted
+type RecordHoldReplay = Callable[[str, RecordedHoldReplay], HeldResponse]
 
 
-def replay_response(_hold_id: str, outcome: HoldReplayOutcome) -> HeldResponse:
+def replay_response(_hold_id: str, outcome: RecordedHoldReplay) -> HeldResponse:
     return outcome if isinstance(outcome, HeldResponse) else failed(outcome.reason)
 
 
@@ -411,7 +417,7 @@ class Holds:
                       and saved["content_type"] == guard["content_type"] and saved["body"] == guard["body"]):
                     interrupted.append(hold_id)
         for hold_id in interrupted:
-            _ = self._record_outcome(hold_id, HoldReplayUnconfirmed())
+            _ = self._record_outcome(hold_id, HoldReplayInterrupted())
         self.expire()
 
     def expire(self) -> None:

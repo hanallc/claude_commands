@@ -33,7 +33,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, investigation, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.test_investigation import OWNER, OTHER, RUNNER
 from scripts.review_links import change_page, list_page, new_item_dialog, question_record, review_items, review_submissions
 
@@ -2535,16 +2535,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                               source=retired.name, assigned_to=retired, schedule_edits={})
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
-    def top_items(self) -> tuple[staff.TopItem | staff.NoTopItem, ...]:
+    def top_items(self) -> tuple[int | staff.NoTopItem, ...]:
         record = staff.snapshot()
-        return tuple(row.top_item for row in (record.by_id(OTHER.id), record.by_id(BOB.id)) if row is not None)
+        return tuple(row.top_item.number if isinstance(row.top_item, staff.TopItem) else row.top_item
+                     for row in (record.by_id(OTHER.id), record.by_id(BOB.id)) if row is not None)
 
     def test_make_top_priority_replaces_the_producers_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
         second = self.add("Second item", changes={"producer": OTHER.id})
         self.assertEqual(the_list.make_top_priority(MORTY.id, first.id, assigned_to=OTHER.id), first)
         _ = the_list.make_top_priority(MORTY.id, second.id)
-        self.assertEqual(self.top_items(), (staff.TopItem(second.number), staff.NoTopItem()))
+        self.assertEqual(self.top_items(), (second.number, staff.NoTopItem()))
         self.assertEqual(the_list.load(MORTY.id, second.id), second)
 
     def test_priority_words_are_prepared_before_the_staff_write(self) -> None:
@@ -2570,7 +2571,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         native.assert_called_once()
         self.assertTrue(result.new_request)
         self.assertTrue(result.notice.can_deliver())
-        self.assertEqual(self.top_items(), (staff.TopItem(item.number), staff.NoTopItem()))
+        self.assertEqual(self.top_items(), (item.number, staff.NoTopItem()))
 
     def test_make_top_priority_refuses_a_closed_unknown_or_other_producer_item(self) -> None:
         closed = self.add(changes={"producer": OTHER.id})
@@ -2595,7 +2596,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((refused, errors), (1, f"the_list: {other.id} is assigned to another producer\n"))
         self.assertEqual(self.command("top-priority", "--id", other.id),
                          (0, f"{other.id} is the top priority item of bob\n", ""))
-        self.assertEqual(self.top_items(), (staff.TopItem(own.number), staff.TopItem(other.number)))
+        self.assertEqual(self.top_items(), (own.number, other.number))
+
+    def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
+        first = self.add(changes={"producer": OTHER.id})
+        second = self.add("Second item", changes={"producer": OTHER.id})
+        _ = the_list.make_top_priority(MORTY.id, first.id)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("top-priority", "--id", first.id, "--clear"),
+                             (0, "dwight has no top priority item.\n", ""))
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
+            _ = the_list.make_top_priority(MORTY.id, second.id)
+            refused, _, errors = self.command("top-priority", "--id", first.id, "--clear")
+            self.assertEqual((refused, errors), (1, f"the_list: {first.id}: dwight has a different top priority item\n"))
+        self.assertEqual(self.top_items(), (second.number, staff.NoTopItem()))
 
     def test_producer_cli_update_reads_staff_once(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -3738,8 +3752,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
+        exchange, = saved.filed_exchanges
+        self.assertIs(exchange.source, list_exchange.Source.LIST)
+        self.assertEqual(exchange.question, closed.questions[0].words)
+        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
+            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions), closed)
+                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
 
     def test_list_command_keeps_an_item_while_its_question_waits(self) -> None:
         item = self.add("Check the List")
@@ -4481,6 +4500,100 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(self.add().number, next_number)
                 self.assertEqual(path.read_bytes(), data)
                 (path.parent / f"L{next_number}.md").unlink()
+
+    def test_report_reservation_and_filing_require_a_complete_list_scan(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
+        path = self.root / "report-number"
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        folder = the_list.folder(destination.keeper)
+        row = folder / f"L{destination.number}.md"
+        before = row.read_bytes()
+        counter = (folder / ".next-number").read_bytes()
+        with patch.object(the_list, "load", side_effect=PermissionError("The row read failed.")):
+            with self.assertRaisesRegex(the_list.IncompleteListScan, "The row read failed"):
+                _ = the_list.moved_report_candidate(MORTY.id, report.evidence_key)
+            with self.assertRaisesRegex(the_list.IncompleteListScan, "The row read failed"):
+                _ = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                         unit="", source="nate", reservation=path)
+        self.assertEqual(row.read_bytes(), before)
+        self.assertEqual((folder / ".next-number").read_bytes(), counter)
+        self.assertEqual(list(folder.glob("L*.md")), [row])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.notices, [])
+        self.assertEqual(the_list.moved_report_candidate(MORTY.id, report.evidence_key), destination)
+        self.assertEqual(the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                              unit="", source="nate", reservation=path), destination)
+        self.assertEqual(the_list.review_reservation(path), destination)
+        self.assertEqual((folder / ".next-number").read_bytes(), counter)
+
+    def test_report_retry_keeps_the_former_keeper_after_the_native_write_stops(self) -> None:
+        for case in ("typed reservation", "numeric reservation"):
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / case)})):
+                config = self.list_config.with_name("console.conf")
+                _ = config.write_text(f"page.list.owner={MORTY.id}\n")
+                native = investigation.file(RUNNER.id, "Check the report", "Keep the report.",
+                                            waiting_why="The owner checks the report.")
+                source = investigation.review_record_path(native.owner, native.id)
+                evidence = f"investigation/{native.owner}/{native.id}"
+                report = the_list.report_from_investigation(native, the_list.ReportKind.INVESTIGATION, evidence)
+
+                def file_report(keeper: staff.StaffId, reservation: Path | the_list.NextNumber
+                                ) -> investigation.ListDestination:
+                    return the_list.file_report(keeper, report, native.title, owner=RUNNER.id, producer=MORTY.id,
+                                                unit="", source="nate", reservation=reservation)
+
+                destination = file_report(MORTY.id, the_list.NextNumber.AVAILABLE)
+                _ = config.write_text(f"page.list.owner={BOB.id}\n")
+                reservation = self.root / case / "list-number"
+                route = reservation.with_name("list-filing.json")
+                _ = route.write_text(json.dumps({"keeper": BOB.id}))
+                with patch.object(investigation, "_save", side_effect=OSError("The native write stopped.")):
+                    with self.assertRaisesRegex(OSError, "The native write stopped"):
+                        _ = investigation.file_on_list(source, lambda _: file_report(BOB.id, reservation))
+                self.assertEqual(the_list.review_reservation(reservation), destination)
+                self.assertIs(investigation.load(native.owner, native.id).list_destination,
+                              investigation.NoListDestination.ABSENT)
+                if case == "numeric reservation":
+                    _ = reservation.write_text(f"{destination.number}\n")
+                saved = investigation.file_on_list(source, lambda _: file_report(BOB.id, reservation))
+                self.assertEqual(saved.list_destination, destination)
+                self.assertEqual(the_list.review_reservation(reservation), destination)
+                self.assertEqual(the_list.records(BOB.id, include_closed=True), [])
+                row, = the_list.records(MORTY.id, include_closed=True)
+                self.assertEqual((row.number, row.report), (destination.number, report))
+
+    def test_numeric_review_reservation_recovers_the_saved_route_after_a_keeper_change(self) -> None:
+        reservation = self.root / "list-number"
+        route = reservation.with_name("list-filing.json")
+        route_text = json.dumps({"keeper": MORTY.id})
+        _ = route.write_text(route_text)
+
+        def file(keeper: staff.StaffId) -> investigation.ListDestination:
+            return the_list.file_review_item(keeper, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                             unit="", words="", evidence="", review_key="sdlc/C1",
+                                             source="nate", reservation=reservation)
+
+        with patch.object(the_list, "_save", side_effect=OSError("The List write stopped.")):
+            with self.assertRaisesRegex(OSError, "The List write stopped"):
+                _ = file(MORTY.id)
+        destination = the_list.review_reservation(reservation)
+        assert isinstance(destination, investigation.ListDestination)
+        _ = reservation.write_text(f"{destination.number}\n")
+        _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={BOB.id}\n")
+        route.unlink()
+        with self.assertRaisesRegex(the_list.ListError, "cannot verify the keeper"):
+            _ = file(BOB.id)
+        self.assertEqual(the_list.records(MORTY.id, include_closed=True), [])
+        self.assertEqual(the_list.records(BOB.id, include_closed=True), [])
+        self.assertEqual(reservation.read_text(), f"{destination.number}\n")
+        _ = route.write_text(route_text)
+        self.assertEqual(file(BOB.id), destination)
+        self.assertEqual(the_list.review_reservation(reservation), destination)
+        self.assertEqual(the_list.records(BOB.id, include_closed=True), [])
+        saved, = the_list.records(MORTY.id, include_closed=True)
+        self.assertEqual((saved.number, saved.reviews), (destination.number, ("sdlc/C1",)))
 
     def test_invalid_fields_and_inputs_refuse_without_writing(self) -> None:
         item = self.add()

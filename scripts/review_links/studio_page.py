@@ -83,11 +83,15 @@ def tabs(chips: Iterable[record_table.Chip], selected: str) -> str:
 
 
 STYLE = '''<style>
-.studio-tab-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:12px}
-.studio-tab-row>.record-filter-words{margin-block:0}
-.studio-tab-row>.record-filter-words input{display:block}
-@media(max-width:620px){.studio-tab-row>.record-filter-words{width:100%}}
-.studio-tabs{max-width:100%}
+[data-page-top-controls]{display:flow-root;margin-top:20px}
+@media(max-width:640px){[data-page-top-controls]{margin-top:0}}
+@media(width > 640px) and (height <= 500px){
+[data-page-top-controls]{max-height:max(44px,calc(100dvh - 17rem));overflow-y:auto}
+}
+@media(640px < width <= 960px) and (height <= 500px){
+[data-page-top-controls]{margin-top:8px}
+}
+.studio-tabs{margin-bottom:12px}
 .studio-tabs .record-filter-row{display:block;margin-bottom:0}
 .studio-tabs .record-filter-row>span{display:none}
 .studio-tabs .record-filter-row>div{gap:10px}
@@ -110,7 +114,7 @@ border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:co
 letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-what{flex:1 1 240px;min-width:0}
 .list-top-what b{display:block;font-size:16px}
-.list-top-link{color:var(--ink);font-size:16px;font-weight:700;overflow-wrap:anywhere}
+.list-top-link{font-size:16px;font-weight:700}
 .list-top-next{color:var(--ink-2);font-size:13.5px}.list-top-next p{margin:0}
 .list-top-meta{display:flex;flex-direction:column;align-items:flex-end;gap:4px;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}

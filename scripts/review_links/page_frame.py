@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
-from scripts.review_links import send_hold, setting_controls
+from scripts.review_links import console_theme, send_hold, setting_controls
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
@@ -138,7 +138,8 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
 :root{scroll-padding-top:var(--page-top-height,0px)}
-main:has(>.page-top>.page-status,>.page-top>.page-heading>h1):not(.page-wide){max-width:1124px}
+main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
+max-width:1124px}
 .page-top{position:sticky;top:0;z-index:4;display:flow-root;flex:0 0 100%;min-width:0;
 margin-block:-8px 12px;padding-block:8px;background:var(--bg,Canvas)}
 .page-top>.page-status{position:relative;top:auto;z-index:auto;padding-block:0;margin:0}
@@ -253,13 +254,19 @@ ACTIONS_SCRIPT = """<script>
   dialog.addEventListener('close',()=>button.focus({preventScroll:true}),{once:true});
   dialog.showModal();
  });
- // A scroll does not change the left and right edges, so it only moves the copy and the value (measure=false).
+ let frozenBottom=0;
+ // On scroll, keep the last measured bottom of the frozen top and move the action copy.
  function place(measure=true){
   if(!windows.length) return;
   const home=pageActionsArea();
   if(!home) return;
   const box=home.getBoundingClientRect(), area=pageActionsBox(home);
   const top=Math.max(box.top,8);
+  if(measure){
+   const frozen=home.closest('.page-top:has(>[data-page-top-controls])');
+   frozenBottom=frozen?.getBoundingClientRect().bottom ?? 0;
+  }
+  const bottom=Math.max(top+area.height,frozenBottom);
   for(const entry of windows){
    const {dialog,copy}=entry;
    Object.assign(copy.style,{top:top+'px',left:box.left+'px',width:box.width+'px'});
@@ -275,7 +282,7 @@ ACTIONS_SCRIPT = """<script>
     entry.meets=meets() || (dialog.style.getPropertyValue('--page-window-top')!==''
      && (dialog.style.removeProperty('--page-window-top'),meets()));
    }
-   const value=entry.meets ? (top+area.height)+'px' : '';
+   const value=entry.meets ? bottom+'px' : '';
    if(dialog.style.getPropertyValue('--page-window-top')!==value) dialog.style.setProperty('--page-window-top',value);
   }
  }
@@ -339,8 +346,8 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, *, status_companion: str = "") -> str:
-    """Build the title and refresh status with an optional control."""
+def title(text: str, page: str, *, status_companion: str = "", frozen_controls: str = "") -> str:
+    """Build the title, refresh status and optional frozen controls."""
     settings = conf.read_or_repository("console")
     status_page = "list" if page == "studio" else page
     options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
@@ -352,6 +359,7 @@ def title(text: str, page: str, *, status_companion: str = "") -> str:
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
+    controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
     return (PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" data-page-facts>'
@@ -359,7 +367,7 @@ def title(text: str, page: str, *, status_companion: str = "") -> str:
             + '<span data-status-age hidden></span><span data-status-trip hidden></span>'
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
             + '<span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>'
-            + status_companion + '</div>'
+            + status_companion + controls + '</div>'
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
@@ -373,6 +381,179 @@ def action_failure(notice: str | None, message: str = "") -> str:
     identity = f' id="{html.escape(notice, quote=True)}"' if notice else ""
     hidden = " hidden" if not message else ""
     return f'<p class="action-failure"{identity} role="alert"{hidden}>{html.escape(message)}</p>'
+
+
+def with_version_notice(content: bytes, endpoint: str) -> bytes:
+    """Place the notice above all console page frames."""
+    notice = ('<section class="version-notice" aria-labelledby="version-notice-title" hidden>'
+              + '<header><h2 id="version-notice-title">New version loaded</h2>'
+              + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
+              + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
+              + action_failure("version-clear-failure") + '<ul></ul></form></section>')
+    return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
+            .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
+            .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
+
+
+_VERSION_STYLE = '<style>' + console_theme.TOKENS.replace(':root', '.workspace:has(>.version-notice:not([hidden]))') + '''
+.workspace:has(>.version-notice:not([hidden])){background:var(--bg)}
+.version-notice{flex:none;margin:16px auto 0;width:min(1060px,calc(100% - 48px));max-height:45dvh;overflow:auto;
+border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:12px;
+background:var(--card);color:var(--ink);padding:6px 16px;font:15px/1.45 system-ui,sans-serif}
+.version-notice header,.version-notice li{display:flex;align-items:center;gap:16px;padding-block:4px}
+.version-notice h2{margin:0;font-size:16px;font-weight:650}
+.version-notice button{margin-inline-start:auto;flex:none;padding:5px 12px;border-radius:8px;
+background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/18px system-ui,sans-serif;cursor:pointer}
+.version-notice button:hover{background:var(--hover)}
+.version-notice ul{list-style:none;padding:0;margin:0}
+.version-notice li{border-top:1px solid var(--line);color:var(--ink-2)}
+.version-notice li span{min-width:0;overflow-wrap:anywhere}
+.version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
+.version-notice a[aria-expanded=true]{color:var(--ink)}
+.version-notice [role=alert]{color:var(--error)}
+.frame-area > iframe[data-version-card]{z-index:8;background:transparent}
+@media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
+.version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
+</style>'''
+
+_VERSION_SCRIPT = r'''(() => {
+ const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
+ const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
+ const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
+ const listDrafts=new Map();
+ let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
+ let refreshPending=false;
+ const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
+ const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
+ const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
+ function selectItem(key){
+  if(key===selected) return;
+  itemLink(selected)?.setAttribute('aria-expanded','false');
+  selected=key;
+  itemLink(selected)?.setAttribute('aria-expanded','true');
+ }
+ function closeCard(){
+  card?.remove();card=null;
+  requested='';
+  selectItem('');
+  itemLink(opener)?.focus({preventScroll:true});
+  opener='';
+ }
+ function render(data){
+  current=data;
+  const signature=JSON.stringify(data.changes);
+  const focused=notice.contains(document.activeElement);
+  const changed=signature!==visible;
+  const position=changed ? [...rows.children].findIndex(row=>row.contains(document.activeElement)) : -1;
+  if(changed){
+   visible=signature;
+   renderRows(data.changes);
+  }
+  notice.hidden=!data.changes.length && failure.hidden;
+  if(focused && position>=0){
+   const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
+   (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
+    ?.focus({preventScroll:true});
+  }else if(focused && notice.hidden) document.querySelector('.nav-entry[aria-current]')?.focus({preventScroll:true});
+ }
+ function renderRows(changes){
+  rows.replaceChildren(...changes.map(change=>{
+   const row=document.createElement('li'),link=document.createElement('a');
+   const title=document.createElement('span'),button=document.createElement('button');
+   link.href=itemURL(change.key);
+   link.textContent='#'+change.number;
+   link.dataset.versionItem=change.key;
+   link.setAttribute('aria-haspopup','dialog');
+   link.setAttribute('aria-expanded',String(selected===change.key));
+   title.textContent=change.title;
+   button.type='submit';button.name='clear';button.value=String(change.number);button.textContent='Clear';
+   button.setAttribute('aria-label','Clear #'+change.number);
+   row.append(link,title,button);
+   return row;
+  }));
+ }
+ function reportFailure(message){
+  showActionFailure(failure,message);
+  notice.hidden=false;
+ }
+ async function refresh(){
+  if(document.visibilityState!=='visible') return;
+  if(reading){refreshPending=true;return;}
+  if(clearing) return;
+  refreshPending=false;
+  const started=edit;
+  reading=true;
+  try{
+   const response=await fetch(form.action,{cache:'no-store'});
+   if(response.ok){
+    const data=await response.json();
+    if(started===edit) render(data);
+   }
+  }catch(_){}finally{
+   reading=false;
+   if(refreshPending) void refresh();
+  }
+ }
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(clearing || !current) return;
+  clearing=true;
+  edit++;
+  showActionFailure(failure);
+  try{
+   const {revision,token}=current,clear=event.submitter.value;
+   const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
+   const data=await response.json();
+   if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
+   render(data);
+  }catch(error){
+   reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
+  }finally{
+   clearing=false;
+   if(refreshPending && !reading) void refresh();
+  }
+ });
+ function openCard(key){
+  if(cardBusy() || key===requested) return false;
+  if(!card){
+   const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
+   frame.listDrafts=listDrafts;
+   frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-item',event=>{
+    if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
+   });
+   frame.addEventListener('version-card-target',event=>{
+    if(card===frame) openCard(event.detail);
+   });
+   frame.addEventListener('load',()=>{
+    if(card!==frame || frame.contentDocument?.versionListBusy) return;
+    closeCard();
+    reportFailure('The List item could not open. Try again.');
+   });
+  }
+  requested=key;
+  selectItem('');
+  const url=itemURL(key);
+  url.searchParams.set('version-card','1');
+  card.src=url;
+  if(!card.isConnected) frames.append(card);
+  return true;
+ }
+ rows.addEventListener('click',event=>{
+  const link=event.target.closest('a');
+  if(!link || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const key=link.dataset.versionItem;
+  if(openCard(key)) opener=key;
+ });
+ document.addEventListener('keydown',event=>{
+  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();if(!cardBusy()) closeCard();}
+ });
+ document.addEventListener('visibilitychange',refresh);
+ window.addEventListener('focus',refresh);
+ setInterval(refresh,Number(shell.dataset.refreshSeconds)*1000);
+ void refresh();
+})();'''
 
 
 ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
@@ -452,8 +633,10 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
   await frame();if(own!==request) return;
   if(held()){pending={value,began,own};draw();return;}
-  last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;
-  trip=(performance.now()-began)/1000;failure=value.failure || '';reading=false;pending=null;draw();
+  const {aroundStatusDraw,...facts}=value;
+  last=facts;if(line) line.dataset.renderSeconds=facts.renderSeconds;
+  trip=(performance.now()-began)/1000;failure=facts.failure || '';reading=false;pending=null;
+  if(aroundStatusDraw) aroundStatusDraw(draw); else draw();
   }catch(error){failed(error,own);}
  }
  async function refresh(supersede=false){
@@ -504,13 +687,31 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
 }
 '''
 
-CODE_BLOCK = re.compile(r"(?m)^[ \t]*```[^`\n]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)"
-                        + r"|^[ \t]*`([^`\n]+)`[ \t]*(?=\n|$)")
+CODE_FENCE_CLOSE = r"[ \t]*```[ \t]*\r?$"
+CODE_BLOCK = re.compile(
+    rf"(?m)^[ \t]*```[^`\n]*\n((?:(?!{CODE_FENCE_CLOSE})[^\n]*\n)*){CODE_FENCE_CLOSE}"
+    + r"|^[ \t]*`([^`\n]+)`[ \t]*\r?$"
+)
+
+
+def code_block_run(text: str) -> tuple[re.Match[str], ...]:
+    """Find consecutive code blocks when the text has no prose."""
+    blocks: list[re.Match[str]] = []
+    start = 0
+    for block in CODE_BLOCK.finditer(text):
+        if text[start:block.start()].strip():
+            return ()
+        blocks.append(block)
+        start = block.end()
+    return () if text[start:].strip() else tuple(blocks)
 
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1] if block[1] is not None else block[2]
+    text = block[1]
+    if text is None:
+        return copy_code_block(block[2])
+    text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
     return copy_code_block(text)
 
 
@@ -553,7 +754,7 @@ inset 0 0 0 100vmax light-dark(rgb(0 0 0 / 32%),rgb(0 0 0 / 64%))}
 # The heading row with its title also sets the column, so the action area script measures the final width.
 # A page that measures its layout uses the desktop gutter.
 STYLE = (BUTTON_STATES
-         + ':root{scrollbar-gutter:stable}'
+         + ':root{scrollbar-gutter:stable;scrollbar-color:var(--ink-3,CanvasText) var(--bg,Canvas)}'
          + 'body{background:var(--bg,Canvas);color:var(--ink,CanvasText)}'
          + 'main{box-sizing:border-box;margin:0 auto;padding:32px 32px 64px}'
          + '.page-title{font:700 26px/1.25 system-ui,sans-serif;letter-spacing:normal;margin:0 0 8px;color:var(--ink,CanvasText)}'
@@ -610,14 +811,67 @@ NEGATIVE_VERDICT_LABELS = {
 }
 
 
+class SendWithoutName(StrEnum):
+    SAVE_ONLY = "save without a send"
+    UNAVAILABLE = "receiver name unavailable"
+
+
+@dataclass(frozen=True)
+class SendTo:
+    """The displayed name of the send destination."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("A send destination needs a name.")
+
+
+type SendReceiver = SendTo | SendWithoutName
+
+
+@dataclass(frozen=True)
+class SendControl:
+    label_html: str
+    attributes: str
+
+
+def send_control(label: str, receiver: SendReceiver, *, show_receiver: bool = False) -> SendControl:
+    """Use one receiver name for the control and its send message."""
+    if receiver is SendWithoutName.SAVE_ONLY:
+        return SendControl(html.escape(label), ' data-send-receiver=""')
+    if receiver is SendWithoutName.UNAVAILABLE:
+        return SendControl(html.escape(label), "")
+    receiver_html = html.escape(receiver.name, quote=True)
+    attributes = f' data-send-receiver="{receiver_html}"'
+    if show_receiver:
+        label = f"{label} {receiver.name}" if label else receiver.name
+    else:
+        attributes += f' aria-label="{html.escape(label, quote=True)}, {receiver_html}"'
+    return SendControl(html.escape(label), attributes)
+
+
+def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_receiver: bool = False,
+                with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+    control = send_control(label, receiver, show_receiver=show_receiver)
+    alternative = ""
+    if with_words is not SendWithoutName.UNAVAILABLE:
+        named = send_control("", with_words, show_receiver=True)
+        alternative = f'<template data-send-with-words{named.attributes}></template>'
+    return f'<button{control.attributes} {attributes}>{control.label_html}{alternative}</button>'
+
+
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
-                   primary: bool = False, selected: bool = False) -> str:
+                   primary: bool = False, selected: bool = False,
+                   receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
+                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
     style = ' class="primary"' if primary else ""
     disabled = ' disabled' if item_type is VerdictItemType.LIST_REPAIR and action is VerdictAction.NOT_FIXED else ""
-    return f'<button {pressed}name="{item_type}" value="{action}"{style}{disabled}>{label}</button>'
+    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}{disabled}',
+                       with_words=with_words)
 
 
 def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
@@ -1079,6 +1333,7 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 function showFiledReceipt(toast,text,message,remove){
+ toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
  fadeSendToast(toast,3000).finished.then(remove,remove);
 }
@@ -1090,16 +1345,17 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,resumable,filedReceipt){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
- text.textContent=receiver || receiver===null ? sent : 'Sending.';
+ text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
+ if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
- bar.dataset.sendUndoBar='';toast.append(button,bar);
+ const canUndo=!saved || Boolean(hold);
+ if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
- const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
  const removeUndo=()=>{button.remove();bar.remove();};
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
@@ -1142,22 +1398,30 @@ function showSendUndo(request,seconds,receiver,resumable,filedReceipt){
   window.addEventListener('pagehide',close);
   countdown.finished.then(()=>{
    if(done) return;
+   if(saved){finish(false);return;}
    done=true;
    removeUndo();toast.hidden=true;
    resolve(reportResult);
   },()=>{});
+  if(!canUndo) return;
+  const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
   button.addEventListener('click',async()=>{
    button.disabled=true;countdown.pause();shrink.pause();
-   const signal=resumable ? holdRequestSignal() : undefined;
+   const signal=saved || resumable ? holdRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
     try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST',signal}); }
     catch{ if(!signal?.aborted) await pause(500); }
    }
-   if(answer?.ok && (!resumable || (await answer.json().catch(()=>null))?.outcome==='undone')){
-    finish(true);return;
-   }
+   const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
+   if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   if(saved){
+    done=true;remove();
+    reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
+     {undone:result?.outcome==='undone'}));
+    return;
+   }
    if(signal?.aborted){
     done=true;remove();
     reject(new Error('The Undo response timed out. The send can still leave.'));
@@ -1203,7 +1467,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,Boolean(holdId),filedReceipt);
+  const shown=showSendUndo(request,seconds,receiver,{resumable:Boolean(holdId),filedReceipt});
   onHold?.();
   undo=await shown;
  }
@@ -1239,10 +1503,25 @@ heldFetch.resume=id=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true);
 };
-function sendActionReceiver(form,data){
+heldFetch.showSaved=({hold,seconds,reason})=>{
+ const request={hold,closed:false};
+ const done=showSendUndo(request,seconds,null,{saved:true,reason});
+ return {done,close(){request.closed=true;request.closeToast();}};
+};
+function sendReceiver(control){
+ const form=control?.form;
+ const assignee=control?.hasAttribute('data-send-assignee') && form?.elements.assignee;
+ const withWords=control?.querySelector('[data-send-with-words]');
+ if(assignee?.value) control=assignee.selectedOptions[0];
+ else if(withWords && form?.elements.feedback?.value.trim()) control=withWords;
+ const receiver=control?.getAttribute('data-send-receiver');
+ return receiver==='' ? null : receiver ?? undefined;
+}
+function sendActionReceiver(form,data,button){
  const changeAction=data.get('action');
  if(changeAction==='works') return null;
  if(changeAction==='not works') return form.dataset.repairReceiver;
+ if(button?.hasAttribute('data-send-receiver')) return sendReceiver(button);
  const action=data.get('outcome') ?? changeAction;
  if(action==='approve' && data.get('assignee')){
   const option=form.elements.assignee?.selectedOptions[0];
@@ -1252,7 +1531,13 @@ function sendActionReceiver(form,data){
  const withWords=action+'-with-words';
  return labels[data.get('feedback')?.trim() && Object.hasOwn(labels,withWords) ? withWords : action];
 }
-window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceiver=sendActionReceiver;
+function updateSendLabel(button){
+ const receiver=sendReceiver(button);
+ if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
+ else button.removeAttribute('aria-label');
+}
+window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
+window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();
 '''
 

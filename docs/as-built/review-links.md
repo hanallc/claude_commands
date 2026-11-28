@@ -134,25 +134,17 @@ Generated style decisions use their own filing path.
 When the selected recipient becomes unavailable, the dialog clears the selection and disables Send until you choose a recipient.
 Changing the type or reopening a kept draft preserves this empty selection.
 Feedback uses the native Investigation record.
-
-Select **Scheduled** to create a List item directly.
-Select the owner in **To**.
-Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
-The dialog shows an example for the start and repeat.
-The dialog hides page details and attachment controls for Scheduled.
-The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
-If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
-A retry of a filed Scheduled draft returns the same List number.
-
 Bug, Enhancement, and Investigation use the same List workflow.
 Review files a Change on the List when you send feedback or return the change to a team.
 **Ask showrunner to check** files a Validation on the List for the showrunner.
+These paths save the List number, owner, and producer in one row write.
 The List keeps the report type and shows the original words and picture.
 The state shows when the item entered New, Working, Repaired, or Delivered.
 The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
 Needs me shows the repair instructions and the Works and Not fixed buttons.
 Works records Delivered after the Undo timer expires.
-Not fixed sends the user's words to the owner and producer through the same Undo control.
+Not fixed uses the same Undo control and sends a notice to the owner and producer.
+The notice includes the user's words if there are any.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict returns the item to Working.
 The browser stores the signed Not fixed request and its hold ID before sending.
@@ -179,6 +171,16 @@ Rows that become Open before filing stay in Review.
 Replies to moved records appear on the List.
 The moved records stay out of Review counts and `/next`.
 Run the command again to finish a move that stopped before the source log was saved.
+
+Select **Scheduled** to create a List item directly.
+Select the owner in **To**.
+Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
+The dialog shows an example for the start and repeat.
+The dialog hides page details and attachment controls for Scheduled.
+The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
+If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
+A retry of a filed Scheduled draft returns the same List number.
+
 The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
@@ -270,11 +272,18 @@ Images uses the page notice if the image is deleted and the list cannot refresh.
 The shared frame freezes the title, the action area, and the status line at the top of the page.
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
+On a desktop, only the Producer picture tabs freeze among the Studio filters.
+The Tag, Owner and Show chips, Search, and the Unread only switch scroll with the table.
+The Top priority card scrolls below these filters.
 The frozen top has an opaque page background.
 The content scrolls under it.
 At widths of 640 px or less, only the title stays in view.
 The action area and status line scroll with the content at these widths.
 Review Search also scrolls with the content at these widths.
+The Studio picture tabs scroll with the content at these widths.
+In short desktop viewports, the Studio lets the picture tabs scroll inside the frozen top.
+The Studio table header scrolls with the rows.
+When a refresh increases the frozen top height, the Studio keeps a visible open row below the frozen top.
 The action area holds the owner name and the New item button.
 The script puts the actions beside the title when they fit on one line.
 When they do not fit, the actions stay above the title.
@@ -316,6 +325,7 @@ The controls in the copy have no plate and no edge, so each part of the copy tha
 The copy itself takes no clicks: a click beside its controls goes to the window, as a click on the backdrop does.
 A window meets the action area when a part of the window and the controls of the area overlap from left to right.
 While a window meets the copy, the frame sets `--page-window-top` to the bottom of the copy.
+On pages with frozen desktop controls, the value also clears the bottom of the frozen top.
 The frame measures each open window at these times:
 - when the window opens, and when another window closes,
 - when the view or the action area changes size,
@@ -739,7 +749,9 @@ Questions without an owner remain visible under Owner unavailable.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Questions, Responses, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
+An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
 Review opens old Bug filter links with All types selected.
 Only a Question filed through the dialog appears as a Response after an answer.
@@ -1025,7 +1037,7 @@ A proposal body includes its issue text without front matter.
 An item fragment selects its summary before any body request.
 An efficiency card shows its ledger line.
 
-Questions offer Answer and Send feedback in the closing group.
+Legacy Questions in Review offer Answer and Send feedback in the closing group.
 A Response shows the original Question, the owner's latest answer, its time and the log.
 **Got it** sends Your words to the owner as feedback and closes the native Question.
 With an empty field, **Got it** marks the Question read and closes it.
@@ -1037,16 +1049,13 @@ Both actions retain the current filters.
 
 #### Reply tokens for New item
 
-Review stores each reply proof in `review-reply-proofs` under the showrunner state folder.
-The default folder is `~/.local/state/showrunner/review-reply-proofs`.
-The proof stays with the item number and request ID when the item changes folder or owner.
-Each follow-up selects a proof by the reply wait revision in the note.
-Review saves the new proof before it changes the note and retains the previous proof.
-The store also holds staff question request keys for retry.
+The native Question, Proposal, Investigation or Bug stores `review_submission.reply_token_nonce` and
+`review_submission.reply_token_sha256`.
 Each new item or wait gets a random nonce.
 Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
+The note stores only the nonce and the SHA-256 hash for this token.
 The reply command hashes its token and compares the hashes in constant time.
-A missing proof refuses the reply.
+Either machine can verify a reply from the note alone.
 
 Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
 The default path is `~/.local/state/review-links/reply-token.key`.
@@ -1057,23 +1066,21 @@ natedev creates the key once when it needs to mint a token.
 On first use, the Mac copies the key from natedev over SSH and checks its size before saving it.
 If another process saves the key first, the Mac reads that file.
 Both servers keep the existing key if they cannot read it or if it has an invalid size.
-New delivery records store the submission key and a reply exchange ID.
-The sender reads the proof from the state store and checks the derived token before sending it.
+New delivery records store the submission key and hash.
+The sender reads the nonce from the note and checks the derived token against the hash before sending it.
 If token derivation fails during delivery, the server records a delivery failure and returns HTTP 503.
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
-The CLI and browser return the public filing receipt.
-Keep the reply command in the owner session.
+The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
 Use the delivered `change_page.py answer-question` command for every New item type.
 
-Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to resend a waiting item's reply command.
-Use the native item ID or the full submission key.
-The command reads the proof from the state store and renews a legacy proof if necessary.
-The command sends to the current owner session.
-It refuses unknown items and items that no longer wait for a reply.
+Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
+Use the native item ID or the full submission key. The command sends to the current owner session.
+The command reads the reply proof from the native item and renews a legacy proof if necessary.
+The command refuses unknown items and items that no longer wait for a reply.
 
 Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.
 The preview starts with three lines.
@@ -1225,8 +1232,8 @@ An older change with only the showrunner's reply in its log shows both the feedb
 If a delivery slot write fails, a retry of the same Send keeps its ID and uses the existing log entry.
 Ask question sends the words to the owner.
 A question from Open moves the item to Waiting.
-The owner’s answer returns that item to Open.
-The answer stays in the item log.
+An answer without a filed List item returns the Review item to Open.
+An answer with a filed List item returns to that item.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
 The Console text check runs before the answer is saved.
 
@@ -1460,6 +1467,7 @@ A refresh applies the new data immediately.
 The open row keeps its element through a refresh and takes the new summary, data and detail.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
+If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
@@ -1484,8 +1492,7 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
-For a new draft on the Studio, **To** selects the producer from `page.studio.owner`.
-If the Studio has no configured producer, **To** has no selection.
+For a new draft, select a producer in **To**.
 For a Review kind, **Send** files and delivers the Review item to the selected recipient.
 The List assigns numbers when its own record writer creates an item.
 The browser stores the recipient selection with the draft ID and restores both after a reload.
@@ -1515,13 +1522,21 @@ Owner is the recipient.
 The command sends the assignee ID so the server can find the producer and unit.
 For a List window Send, the server uses the recipient's producer.
 Send reads the producer map from disk without Git recovery.
-If the server cannot read a usable map or find a producer, it files the Review item and sends the notice.
-The same path applies if the producer retires, or if the readable staff record has no row for the producer.
+For legacy submissions other than questions, the server can send the notice after it saves a reason to skip the List row.
+An unavailable map or a retired producer can cause that fallback.
+Send and recovery use `scan_list_records` before they select a List destination for a saved source.
+The scan requires readable rows and folders, including the targets of saved links.
+The destination check and reservation use the List lock.
+New reservations save both the keeper and the number.
+Numeric reservations use the saved route or verified List evidence to identify the keeper.
+Only a complete absence check permits the Review-only fallback.
+A retired producer leaves a question filing pending when it still requires a List row.
 The server logs the reason it skipped the List row.
 The window keeps the dialog open and names the saved Review item if it could not file a List row.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
 A retry of the same command uses those saved IDs even if the assignee name changes.
+While the result is uncertain, a retry checks those IDs before it checks the route for a new filing.
 The saved assignee ID can recover a draft after removal of the staff row.
 A legacy draft matches the same request by the typed reference, normalized reference, or resolved staff ID.
 The command refuses a matching legacy draft if its filename cannot prove the assignee ID.
@@ -1627,7 +1642,7 @@ The address identifies the open item or the target of its link.
 Back and Forward can open an item that the table filters hide.
 Select the row again to collapse it.
 Expanding or collapsing a row preserves the table filters and sort order.
-A linked Review card opens over the expanded row.
+A linked Review card opens a window over its expanded item.
 An answer that supports **Undo** closes the card at once.
 **Undo** or a failed answer reopens the card with its draft and the result message.
 **Undo** focuses the feedback field.
@@ -1706,13 +1721,22 @@ An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
 Other types and missing reviews show plain text.
-A review ID opens one card in a dialog on the List.
+A review ID opens one card in the item window.
+A console URL in the item opens the same window when its Review key matches a linked review.
 A summary links to the card when exactly one review is available.
 A summary for zero or multiple available reviews is plain text.
 The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
+The window uses the Studio card route to show a review whose answer has moved to the List.
+The standalone card link still redirects to the item with the filed answer.
 The Review table and the dialog use the same body renderer and action code.
-The dialog places the full title above the metadata, with Close beside the title.
+The window heading shows the item number and title as `Item 499 · The review link of an item opens a window`.
+Close appears beside the heading.
+The review card shows its own title above its metadata.
+Opening a review from the State cell expands that item.
+Close and Escape restore the open item's position in the viewport after a refresh.
+They return focus to the source link and scroll it into view if necessary.
+Review links outside a List item keep their Review page destination.
 The metadata shows the Waiting reason and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.
@@ -1731,9 +1755,9 @@ Escape, Close, and a click outside the card close the dialog.
 Focus returns to the List link.
 The dialog reaches the right edge of the List column, so it meets the action area and starts below it (`--page-window-top`).
 At the console's phone breakpoint, the dialog fills the screen below the action area, including in the Studio.
-On a desktop, the List centers the dialog horizontally, 16 px below the action area.
+On a desktop, the Studio centers the dialog horizontally, 16 px below the frozen top.
 On a page without an action area, the phone dialog fills the screen and the desktop dialog is 16 px from the top.
-The dialog dims the List with a 90 percent black backdrop and a 3 px blur.
+The dialog dims the List with a 47 percent black backdrop.
 Switching browser tabs keeps the dialog and its draft.
 Changing console pages closes an idle dialog when it has no draft.
 The dialog preserves the List and Review addresses and filters.
@@ -1779,6 +1803,12 @@ Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, unread switch, search, column, and direction.
 
 A row opens to show its latest status, completion condition, item links, and log.
+In the Studio, write `Run this command:` in its own Next step paragraph.
+Leave a blank line and put one command in the final paragraph.
+Use one code fence to include blank lines in the command.
+The row and the open item show the command in a code block with a copy button.
+The button copies the command text with LF line endings.
+A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.
 Whitespace, angle brackets, double quotes, and the start of the next URL scheme end a link.
 Only HTTP and HTTPS URLs become links.
@@ -1787,6 +1817,7 @@ The Links section follows the item fields and precedes the actions.
 The section includes jumps to related and blocking items on the List.
 URLs in blocking conditions appear as links beside the blocking item.
 The section lists each distinct URL from the fields, log, and answers in order of first appearance.
+The section uses the Next step label for URLs in schedule instructions.
 Each URL row shows a link label, the oldest source field, and the full URL.
 The Links section uses the original question time after the question closes.
 The section is absent when the item has no jumps or URLs.
@@ -1829,8 +1860,8 @@ The item dialog shows Remove, Park, and a text box for Ask question and `Tell <p
 The text box uses `Your words for <producer> about this item` as its placeholder and accessible name.
 The page reads the producer name from the staff snapshot.
 A producer without a staff row shows as its staff ID.
-The Studio header and its copy above the open Review card use the same New item button.
-The dialog selects the configured Studio producer for a new draft.
+The List New item button uses the configured page owner or its fallback.
+The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
@@ -1908,9 +1939,11 @@ On refresh, the List restores focus to an available action button with the same 
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
-The panel shows each open question with its asked time and the linked review cards.
+The panel shows each open question with its asked time.
+The panel also shows item links and linked Review cards.
+An item with a waiting question uses the same form as other open items.
 An actively parked waiting row shows the parking condition and Unpark.
-A waiting row with an unread answer or delivery release shows Mark read.
+A waiting row with an unread update shows Mark read.
 The waiting row keeps its log after Ask saves.
 A link opens a filtered-out question or read item in a separate section and preserves the current filters.
 The section does not change the results count.
@@ -1954,6 +1987,18 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to Producer answering and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
+The Studio shows **Linked items** in the detail of an open item with `related_to` entries.
+The heading shows how many links point to Closed items and how many links exist.
+The section lists the items in number order, with the Studio row state badges in one column.
+The titles use the same text color and hover and focus underline as the Top priority link.
+The page uses the records it already reads for the snapshot.
+A related link appears in Linked items. Links shows blockers and URLs.
+A full snapshot replaces the links that an action response kept, even when the last link is gone.
+A missing record shows `#N not found`.
+The titled link opens the item.
+A Closed item opens outside the results with its linked items and no actions.
+The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
@@ -2336,11 +2381,9 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Studio puts the Producer picture tabs on the left and centers the words box vertically on the right.
-When space is limited, the words box moves below the tabs and stays on the right.
-On a phone, the words box uses the full width.
-The Top priority band follows the tabs and the words box.
-The Owner and Show rows follow the band.
+The Tag and Owner chips follow the Producer picture tabs.
+Search sits on the right after the Owner chips and before the Show chips and the Unread only switch.
+The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
@@ -2379,15 +2422,24 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
-Each producer has one top priority item: the `top_item` List number in its staff row.
+Each producer can name one top priority item with the `top_item` List number in its staff row.
+`top_item_revision` identifies the current assignment.
+A tool call that sets the current item keeps its revision.
 `list_page.top_priority_mark` reads the mark at render time.
 An item is the top item when it is open, its producer is an active producer row, and that row names its number.
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
 A flag before the title marks the top item in its row, also on the All tab.
-Each other open item of an active producer has the button **Make top priority** in its panel. An item of a retired or unknown producer shows neither the flag nor the button.
-`list_page.top_button` gives the button to both panel forms: beside Remove, or beside Mark read and Unpark when the item waits for an answer.
-The button posts the action `top`. `the_list.make_top_priority` names the item as the top item of its producer, so it takes the place of the old one.
-The List path refuses `top`. The refresh after the save moves the flag and the band.
+The top item has the **Clear top priority** button.
+Each other open item of an active producer has the **Make top priority** button.
+An item of a retired or unknown producer has no priority button or flag.
+`list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
+**Make top priority** posts `top` and replaces the producer's top item.
+The refresh after the save moves the flag and the band.
+**Clear top priority** posts `clear-top` and keeps the unsent words.
+The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+The Studio form signs the producer and the priority revision it displays.
+The List writer checks the signed producer while the item is locked.
+The staff writer checks the item number and revision under its record lock.
 
 The band appears on a producer tab and stays hidden on All.
 It shows the Top priority label with the flag, a link with the item number and title, the next step, the state, and the ETA.
@@ -2396,12 +2448,224 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
+The Studio snapshot supplies the bands and row flags.
+When Remove reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+Studio also updates the row and blocks form submissions when the panel reopened during Remove.
+Studio keeps the reopened panel's draft.
+A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
+After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+The next accepted snapshot shows later changes.
+Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
+A save makes earlier snapshot replies stale.
+Clear keeps the form disabled until Studio applies a snapshot.
+Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
-`CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.
-The Studio header and New item dialog use `page.studio.owner`.
-The List records stay in the store selected by `page.list.owner`.
+`CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
+The New item button and the List store use `page.list.owner`.
+Saved New item requests with either page name use the same List filing path.
+`page.studio.owner` sets the owner when the console shows the Studio as unavailable.
 The Studio uses the List status age limit and has no `status.studio` key.
+
+#### Question and answer inventory
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
+The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
+For each source, it prints the number of records, exchanges, read and unread answers to Nate, and records with and without List links.
+It checks each List link against the saved List items and prints each broken link.
+Go, Approval, verdict replies, and chat transcripts are outside this inventory.
+
+`answer_sources.read_exchanges` keeps the source key and exchange ID with the direction, participants, words, times, read state, and List links.
+Follow-ups share the source key of their original Question.
+The reader preserves missing times and reports answers whose read state is unknown.
+The command reads the existing stores and reserves no List numbers.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources migrate` to preview List filing by source.
+Add `--apply` to file the exchanges and print their List numbers.
+Each source question has one List item.
+Follow-ups use that item and keep their own read state.
+An ordinary List item that receives an exchange keeps its state and links.
+Closed staff questions without a saved answer stay outside the migration.
+
+#### Question items in the Studio
+
+The List saves the question kind and native source key when it files a question item.
+One resolver finds the List item for a staff question or a submitted question.
+
+1. Use the submission's List reservation if it exists.
+2. Defer to Studio Send if it owns a routing decision that is still pending.
+3. Use the exchange's new-item reservation if it exists.
+4. Use the question link in the List item's creation log when it identifies one item.
+5. Use a Review move marker that matches the number and source of one saved Question report.
+6. Use the original List link from a verified transfer receipt when it identifies one item.
+7. Use the exchange's saved linked-item reservation if one exists.
+8. Stop if the history requires a verified destination and the earlier steps give none.
+9. Use a unique current link if the question has no such history.
+10. Allow a new item when the question has no destination history or current link.
+
+A submitted question's native receipt counts as history during migration.
+Live filing can still use the current link or file a new item for an untransferred submission.
+An ambiguous link or a move without verified proof leaves the question unresolved.
+A Question report filed by `move-review-waits` keeps its ordinary List workflow.
+
+- `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
+- `_reload_review` uses that path again during apply and live Review filing.
+- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
+- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
+- `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
+
+The move defers a question if a List filing already owns its destination.
+An unreserved route is pending while it is valid, unavailable, or skipped with a pending first notice.
+The move writes no marker while Studio needs to finish the routing decision or save a filing receipt.
+
+Find unresolved completed questions in Review under **Done**.
+The Studio displays a keyless row as an ordinary item and logs that it needs a source key.
+The loader preserves the saved row and assigns no source.
+Apply reports unresolved keyless rows and continues with other rows.
+Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
+A question to Nate starts in **Waiting for nate** and appears under **Questions**.
+**Answer question** opens the answer window in the item.
+After Nate answers, the item shows **Working** until the asker closes it.
+The asker can use `the_list close` while that question is **Working**.
+A question Nate sends from **New item** starts in **Working**.
+Send and restart recovery file the question with the stable request key from the locked submission.
+They keep the original keeper and number for a reserved row.
+They check the current keeper under the question filing locks for an unreserved route.
+If a keeper is active, they file the question and verify the native source in the saved row before claiming the notice.
+Both paths use the locked resolver and `scan_list_records`.
+The scan reads closed rows and supported legacy rows that lack a source key.
+
+- **Found**. Send and recovery verify the saved native source before claiming the notice.
+- **Reserved**. Filing resumes at the saved keeper and number.
+- **Absent**. A complete scan without a destination permits allocation or the allowed fallback.
+- **Studio pending**. Other writers wait for Studio to finish its filing.
+- **Incomplete or unresolved**. Filing and the notice stay pending. Recovery logs the failure.
+
+Review moves, report filing, exchange filing, and migration apply also use `scan_list_records`.
+List scans and filing checks identify a row by its resolved List folder and number.
+Aliases share one row and one folder lock.
+The Studio maps alias keys to the displayed row for queries, saved links, and refreshes.
+Retries use the keeper saved with the reservation or receipt.
+A legacy number can use verified source evidence to recover a former keeper.
+A link to the reserved number in another folder keeps filing and the first notice pending.
+A link to another number leaves the reserved destination in use.
+The fallback preserves the route for recovery if the keeper returns before the claim.
+The pending delivery marker remains if row verification or fallback saving fails.
+A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
+An unread reply puts a question item under **Answers** in every state, including **Closed** and **Waiting for nate**.
+Only **Mark read** clears a reply mark.
+The reply mark stays when Nate answers the original question or the asker closes it.
+The **Answers** filter includes parked question items with an unread reply.
+An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+**Mark read** saves any words beside the button for delivery to the question owner.
+It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
+When the action closes the question, its tooltip says “Mark read closes this question.”
+If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
+The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+After a restart interrupts a held Mark read, Studio checks the List receipt.
+A missing receipt confirms that the interrupted Mark read did not save.
+A saved receipt clears the unknown outcome message.
+Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
+If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
+**Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
+When the recipients differ, each button names its recipient.
+The browser keeps those words until it receives confirmation of the save.
+The saved request keeps one delivery record so a retry sends the same words only once.
+The List checks question state changes when it saves the item.
+The Park control for a Working question shows the parking choices and omits the schedule fields.
+The Studio uses the same row and **Working** badge for questions and other work.
+
+Migration keeps open questions waiting for Nate.
+It moves Nate's questions with an unread reply to **Answered**, including a closed question.
+It closes questions Nate already answered and logs “Closed when questions became items”.
+Conversion saves the read marks for individual replies that the legacy List acknowledged, including through Park or Close.
+The saved marks keep those replies read when migration runs again.
+
+New questions and answers use the same writer after the source saves.
+The writer keeps the source key, exchange ID, and question and reply origins.
+A reply uses a tag, a verified log event, a slot answer, or a native record answer.
+An unanswered exchange records that it has no answer.
+A slot question uses its source key and question ID.
+An anonymous log question needs independent evidence to share that ID.
+A native Question keeps its saved pairs even when a reply cannot claim a log event.
+A unique request interval can supply reply metadata when saved tags and other stronger evidence permit the match.
+A submitted Question can use its original question for the first owner reply.
+A closed staff Question can recover one log pair from its saved reason.
+A legacy Bug can use its original question when one owner reply matches the saved answer before a later request.
+A different earlier Investigation reply requires a later verified question and reply that match the saved answer.
+One verifier selects the log replies and the current slot answer for filing and Review.
+One verifier reads the source owner, terminal events, slot state, saved pairs, tags, and reply digests.
+It reports verified ownership, conflicting evidence, or missing evidence.
+Approval, decline, or supersession ends the request for every type of reply proof.
+Feedback or a replacement question also ends the initial submitted Question request.
+Each submitted Question and Investigation reply must match its owner.
+An open slot cannot supply proof of an answer.
+A reply identity uses its resolved author ID, time, and words.
+The writer checks the complete source, including saved and pending rows, before it saves an exchange.
+When multiple exchanges claim one reply identity, the writer leaves those exchanges unresolved.
+A Change slot answer can file without a known author.
+An unknown author matches any author when two replies have the same time and words.
+The slot answer and its competing replies stay unresolved when they match.
+If an Investigation restores its original answer to the log, Review uses the verified log position and keeps the saved binding.
+A conflicting or unverified log reply stays in Review.
+The native question and answer can still file when the log association remains unresolved.
+A verified exchange keeps its filed ID.
+New anonymous log exchanges use a digest of the prompt, its time, and the reply event.
+Verified Feedback replies remain in Review outside the unresolved question count.
+The preview reports each unresolved reply source and its reply count.
+The preview and migration log also list unresolved question destinations and keyless rows.
+Review keeps an Investigation or native Question visible while an outgoing question needs action in Review.
+Review also keeps the card visible while a reply remains unresolved.
+Review requires matching `.saved` receipts for the verified List exchanges that cover the question and replies.
+Review hides a moved report only when its readable List row matches the source, report kind, and destination.
+Review counts and card refreshes use the same check as the table.
+Review keeps the source visible if the List row is unavailable or fails verification.
+An Investigation or Bug move saves its mode in the native record before it writes the List row.
+It saves the selected destination before it publishes the row.
+Review keeps the card visible and refuses actions while the move is pending.
+Review hides exact reply copies when the List has matching receipts.
+The move command resumes the saved mode and verifies the source, report kind, and destination.
+One native save records completion and clears the pending move.
+Older pending Bug moves stay visible in Review until verification succeeds.
+An Open Change with one verified slot answer on the List can move to the List when the answerer is unknown.
+A later slot change leaves the filed reply binding and answer text intact.
+A filed question can receive an answer or close after withdrawal.
+The writer also updates read state and verified question metadata.
+The writer rereads the source under its filing lock.
+The List allocator records the destination before it advances the counter.
+Allocation recovery saves the counter and the source reservation before it removes the journal.
+Fresh creation can recover allocation metadata without reading List rows.
+A durable marker identifies a counter that contains only exchange allocations.
+An older journal can restore a missing marker when the folder is empty and the counter equals the reserved number plus one.
+A rejected batch keeps that marker. A corrected batch can reserve new numbers but cannot reuse a reserved number.
+Publishing a row clears the marker so an initialized folder cannot accept a second batch.
+Source recovery checks the complete List before it writes the reserved row.
+The writer saves pending exchanges before it writes the List item.
+A new unread Review answer adds one log entry with its words, time, and author in the same save.
+The Studio shows **New answer** under **Answers** while the reply mark remains.
+An ordinary item uses **Needs me**.
+Mark read clears the mark and keeps the log entry.
+A reply to a question asked on the List keeps its existing route.
+A retry uses the recorded destination and pending exchanges.
+A repeated Proposal or Efficiency reply can finish filing after the reply saves.
+A retry keeps the saved answer entry and its read state.
+Old bindings keep their encoded form for receipt checks.
+Migration rewrites verified bindings in place and issues receipts after the new List data is durable.
+An unverified Investigation binding remains visible in Review and requires a separate repair.
+Review keeps the answer visible if the List receipt write fails.
+A successful retry saves the receipt and hides the Review copy.
+Review reads the List file without taking the writer lock.
+A failed pending exchange read leaves that card in Review.
+A unique reply digest can verify a moved log event.
+Review locates a moved log question in the verified reply's request interval.
+A new reply uses its digest as its ID when a saved reply owns the position ID.
+The handoff hides each filed reply in the card body and log.
+Review keeps separate decisions and unread replies that remain in Review.
+Old links to a filed Review answer open its Studio item.
+Use **Answer question** on a Studio item to answer an open staff question.
 
 ### Images page
 
@@ -3105,8 +3369,23 @@ If the page has no receiver name, the toast says "Sending."
 For an action that saves without a message, the toast says "Saved."
 Later, Validate, Park, Unpark, Mark read, Remove, and Skip also use "Saved."
 The existing sender delivers any notice after the hold ends.
-The toast uses the recipient name shown when the user presses **Send**.
+The toast reads the receiver name from the send control or the selected recipient.
+The control uses the same name in its visible or accessible label.
 For **Tell**, the toast uses the signed producer.
+For **Ask question**, the List form signs the receiver ID and the name on the button.
+A retry uses the button name from its signed form.
+List Ask and Review refuse stale routes and keep the words for the current card.
+A fresh List Ask can send the same words to a new receiver.
+The previous question stays open with its original receiver.
+A Review Question revision includes the owner name, the answer relay, and its name.
+Review checks the legacy Question route under the owner lock and uses it for delivery.
+For an Images answer with a linked List item, the toast names the owner and the producer who receive the words.
+Images checks all pending recipients at release.
+For a new linked answer, Images checks the producer under the List lock before it saves the answer.
+A retry uses the producer saved with the answer.
+The Retry button and toast name the recipients who still need the words.
+The removed-picture success notice names the recipients of that send.
+If the recipient set changes during the hold, Images keeps the words and refreshes the form.
 If a draft can recover an earlier filing, the toast says "Sending."
 The toast appears at the bottom right of the top window.
 It sits 24 px from the bottom and right edges.
@@ -3154,7 +3433,9 @@ Each repeat adds one line to the Bug log.
 Closing or removing the List item makes the next failure file a new Bug with a new List number.
 A repeat report for the same save attempt omits the link when its List item is closed.
 The card and its inline draft can show the refusal before Bug filing.
-The list entry stays visible if filing fails.
+If Bug filing fails, the entry stays visible and the browser retries the report.
+Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
+An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.
 The server keeps one record for each save. Review and the List use it to check the save outcome.
 The server refuses the action if it cannot persist the pending attempt before the save.
@@ -3165,10 +3446,11 @@ The save report uses that refusal to file a Bug.
 If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
 Recovery uses this result to block replay even if the pending file remains.
 If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
-On restart, the replay guard changes an unresolved held attempt to unknown.
+On restart, the replay guard marks an unresolved hold as interrupted.
+Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
-A status check retries each pending or unknown report.
-A report ends when the server confirms the save, refusal, missing record, or Undo.
+A page refresh or reconnect can check a pending report before its timer expires.
+A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.
 For Response feedback, it records the delivery ID and retry target before it saves the feedback.

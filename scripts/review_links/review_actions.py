@@ -11,17 +11,19 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
+from importlib import import_module
 from enum import Enum
 from pathlib import Path
+from typing import Literal, cast
 from urllib.parse import urlencode
 
 from scripts.for_you.action import REVIEW_PATH
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
 from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Production
-from scripts.review_links import change_page, decision_store, efficiency_reviews, list_draft, new_item_dialog, review_items, review_later, review_submissions
+from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, list_draft, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import question_path, question_record, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
@@ -34,9 +36,10 @@ class ReviewSaveBugListState(Enum):
 
 
 def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    number = the_list.reserved_review_number(reservation)
-    if number is the_list.NextNumber.AVAILABLE:
+    destination = the_list.review_reservation(reservation)
+    if destination is the_list.NextNumber.AVAILABLE:
         return ReviewSaveBugListState.AWAITING_PUBLICATION
+    keeper, number = destination.keeper, destination.number
     path = the_list.folder(keeper) / f"L{number}.md"
     try:
         _ = path.stat()
@@ -148,7 +151,7 @@ class ReviewWaitEnded(Exception):
 
 @dataclass(frozen=True)
 class MovedReportNumberChanged(Exception):
-    number: the_list.ReservedReportNumber
+    destination: investigation.ListDestination
 
 
 def migrate_report_words(item: review_items.ReviewItem) -> str:
@@ -170,8 +173,6 @@ def migrate_report_words(item: review_items.ReviewItem) -> str:
                     break
         proof = source.row.get(change_review.CHECK, '').strip()
         return proof or item.title
-    if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        return source.record.item['text']
     if isinstance(source, review_items.ProposalSource):
         original = proposal_issue.read_issue(source.record.path)
         body = original.partition('\n---\n')[2].strip() if original.startswith('---\n') else original.strip()
@@ -183,7 +184,7 @@ def migrate_report_words(item: review_items.ReviewItem) -> str:
     return item.title
 
 
-def move_wait_to_list(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot
+def move_wait_to_list(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot, resume_move: bool = False
                       ) -> investigation.ListDestination | investigation.NoListDestination:
     """File the current native wait while its source is locked."""
     original = item.source
@@ -193,13 +194,18 @@ def move_wait_to_list(root: Path, item: review_items.ReviewItem, members: staff.
                 record, the_list.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG
                 else the_list.ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
                 reservation=the_list.NextNumber.AVAILABLE, source='moved from Review'),
-                mode=investigation.ListFilingMode.MOVE_WAIT)
+                mode=investigation.ListFilingMode.MOVE_WAIT, resume_move=resume_move)
         except FileNotFoundError:
             return investigation.NoListDestination.ABSENT
         return moved.list_destination
+    if isinstance(original, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        move = cast(Callable[[Path, review_items.ReviewItem, staff.StaffSnapshot, staff.StaffId],
+                             investigation.ListDestination | investigation.NoListDestination],
+                    import_module("scripts.review_links.answer_sources").move_question_wait)
+        return move(root, item, members, original.record.owner)
 
     route = the_list.report_route(item.owner, members)
-    reservation = the_list.reserve_moved_report(route.keeper, item.key)
+    expected = the_list.moved_report_candidate(route.keeper, item.key)
 
     def file_current_wait() -> None:
         try:
@@ -210,8 +216,6 @@ def move_wait_to_list(root: Path, item: review_items.ReviewItem, members: staff.
             raise ReviewWaitEnded()
         kind = the_list.ReportKind.VALIDATION if current.state == review_items.ReviewState.VALIDATING else {
             review_items.ReviewType.CHANGE: the_list.ReportKind.CHANGE,
-            review_items.ReviewType.QUESTION: the_list.ReportKind.QUESTION,
-            review_items.ReviewType.RESPONSE: the_list.ReportKind.QUESTION,
             review_items.ReviewType.PROPOSAL: the_list.ReportKind.PROPOSAL,
             review_items.ReviewType.EFFICIENCY: the_list.ReportKind.EFFICIENCY,
         }[current.type]
@@ -220,24 +224,25 @@ def move_wait_to_list(root: Path, item: review_items.ReviewItem, members: staff.
                           if kind is the_list.ReportKind.VALIDATION
                           and isinstance(current.source, review_items.ChangeSource)
                           else review_items.LegacyValidationLog.MOVE_MARKER)
-        number = the_list.file_report(
-            route.keeper, the_list.ListReport(kind, current.key, migrate_report_words(current),
-                                              validation_log=validation_log),
+        report = the_list.ListReport(kind, current.key, migrate_report_words(current), validation_log=validation_log)
+        destination = the_list.file_report(
+            current_route.keeper, report,
             ' '.join(current.title.split()), owner=current.owner or the_list.UnassignedOwner.NOT_RECORDED,
             producer=current_route.producer, unit=current_route.unit, source='moved from Review',
-            state=the_list.ItemState.WORKING, reservation=reservation)
-        if number != reservation.number:
-            raise MovedReportNumberChanged(the_list.ReservedReportNumber(number))
+            state=the_list.ItemState.WORKING)
+        the_list.verify_report_destination(destination, report)
+        if not the_list.same_destination(destination, expected):
+            raise MovedReportNumberChanged(destination)
 
     while True:
         try:
-            record_action(item, f'moved to List item {reservation.number}', root=root, check=file_current_wait)
+            record_action(item, f'moved to List item {expected.number}', root=root, check=file_current_wait)
         except ReviewWaitEnded:
             return investigation.NoListDestination.ABSENT
         except MovedReportNumberChanged as changed:
-            reservation = changed.number
+            expected = changed.destination
         else:
-            return investigation.ListDestination(route.keeper, reservation.number)
+            return expected
 
 
 def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
@@ -263,11 +268,10 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
         route = the_list.report_route(staff.StaffId(owner), members)
         retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                  else the_list.ReportRetry.KEEP)
-        number = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
-                                      source='nate via Review', retry=retry)
+        return the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
+                                    source='nate via Review', retry=retry)
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
-    return investigation.ListDestination(route.keeper, number)
 
 
 def record_superseded(item: review_items.ReviewItem, action: str, *,
@@ -341,7 +345,6 @@ def track_question(delivery: change_page.MessageDelivery, key: str, words: str,
 def question_action(item: review_items.ReviewItem, action: change_page.QuestionOutcome, words: str,
                     status: change_page.DeliveryStatus) -> tuple[change_page.MessageDelivery, str]:
     """Save the action against the selected Question."""
-    from scripts.review_links import change_browser
     source = item.source
     assert isinstance(source, review_items.QuestionSource)
     if not words.strip():
@@ -354,6 +357,72 @@ def question_action(item: review_items.ReviewItem, action: change_page.QuestionO
     question = change_browser.WaitingQuestion(item.key, review_items.name(item.owner, identities.record), source.record,
         update_registration.question_source(scope), item.owner, review_items.name(source.record.asker, identities.record))
     return change_browser.submit_question(question, action, words, status, save=change_browser.SelectedQuestionSave())
+
+
+@dataclass(frozen=True)
+class StudioQuestionTarget:
+    keeper: staff.StaffId
+    number: int
+    owner: staff.StaffId
+
+
+def studio_question_target(item: review_items.ReviewItem) -> StudioQuestionTarget:
+    handoff = item.exchange_handoff
+    if not isinstance(handoff, review_items.FiledReviewExchange) or not handoff.open_staff_question:
+        raise question_record.AnswerRefused('This question is no longer open on the Studio.')
+    destination = handoff.destination
+    row = the_list.load(destination.keeper, f'L{destination.number}')
+    if isinstance(row.owner, the_list.UnassignedOwner):
+        raise question_record.AnswerRefused('This item has no owner.')
+    return StudioQuestionTarget(destination.keeper, row.number, row.owner)
+
+
+def studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
+                           action: Literal['answer', 'question'], words: str,
+                           status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
+                           target: StudioQuestionTarget, *, verify_revision: Callable[[], object]
+                           ) -> tuple[change_page.MessageDelivery, str]:
+    question = change_browser.WaitingQuestion(item.key, '', record, update_registration.question_source(route.production),
+                                              record.owner, '')
+    message = change_browser.question_message(action, route.production.name, item.title, route.relay.unit, words, item.key)
+    document = route.production.doc if isinstance(route.production, Production) else record.path.parent
+    saved: change_page.StoredUserAnswer = {
+        'saved': False, 'source': str(record.path), 'production': str(document), 'owner': record.owner,
+        'question': item.title, 'answer': words if action == 'answer' else '', 'message': message, 'kind': action,
+    }
+    opened: change_page.NoQuestion | change_page.OpenQuestion = change_page.NoQuestion()
+    saved['studio_delivery'] = True
+    if action == 'question':
+        identity = secrets.token_hex(4)
+        saved['question_id'] = identity
+        saved['question_text'] = words.strip()
+        saved['message'] = message.replace(change_page.reply_command(item.key), change_page.reply_command(item.key, identity))
+        opened = change_page.OpenQuestion(identity, words.strip(), change_page.NoDelivery())
+    page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
+
+    def save() -> None:
+        with the_list.locked_item(target.keeper, f'L{target.number}') as current:
+            if current.owner != target.owner:
+                raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+            change_browser.save_question_record(route.production, question, action, words,
+                                                change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None,
+                                                recipient=target.owner)
+
+    return save_delivery(page, target.owner, lambda _key: save(), status, opened), words
+
+
+@dataclass(frozen=True)
+class ListFeedbackDelivery:
+    keeper: staff.StaffId
+    identity: str
+    request: str
+
+
+@dataclass(frozen=True)
+class StudioNoticeDelivery(ListFeedbackDelivery):
+    """Deliver words from a Studio Later or Mark read save."""
+
+    alert_status: change_page.DeliveryStatus = field(compare=False, repr=False)
 
 
 def sent_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
@@ -438,7 +507,6 @@ def _save_review_park(item: review_items.ReviewItem, until: datetime, words: str
                       check_deadline: Callable[[datetime], None],
                       verify_revision: Callable[[], object] | None, root: Path | None) -> str:
     event = 'Later until '+question_path.write_later(until)+(': '+words if words else '')
-
     def record_later(publish_deadline: Callable[[], None]) -> None:
         def check_and_publish() -> None:
             if verify_revision is not None:
@@ -453,6 +521,36 @@ def _save_review_park(item: review_items.ReviewItem, until: datetime, words: str
           else nullcontext()):
         review_later.save(item.key, until, record_log=record_later)
     return 'later until '+until.strftime('%Y-%m-%d %H:%M %Z')
+
+
+def studio_later(target: StudioQuestionTarget, value: str, words: str, request: str,
+                 status: change_page.DeliveryStatus, *,
+                 verify_revision: Callable[[], object]
+                 ) -> tuple[ListFeedbackDelivery | change_page.NoMessageDelivery, str]:
+    identity = f'L{target.number}'
+    zone = user_zone()
+    request = request or secrets.token_hex(16)
+
+    def save(until: datetime, check: Callable[[datetime], None]
+             ) -> tuple[ListFeedbackDelivery | change_page.NoMessageDelivery, str]:
+        until = until.astimezone(zone)
+        label = 'later until '+until.strftime('%Y-%m-%d %H:%M %Z')
+        message = f'Studio: nate parked item {target.number} {label}.\n\n{words}'
+        notice = (the_list.PageItemNotice(request, message, 'park', words, recipient=target.owner,
+                                          origin=the_list.PageNoticeOrigin.STUDIO)
+                  if words.strip() else the_list.NoPageRequest.ABSENT)
+
+        def check_current(moment: datetime) -> None:
+            _ = verify_revision()
+            check(moment)
+
+        _ = the_list.park(target.keeper, identity, until, source=the_list.PAGE_SOURCE, notice=notice,
+                          note='Later: '+words if words.strip() else '', check_deadline=check_current)
+        delivery = (StudioNoticeDelivery(target.keeper, identity, request, status)
+                    if isinstance(notice, the_list.PageItemNotice) else change_page.NoMessageDelivery())
+        return delivery, label
+
+    return save_timed_park(value, zone, save)
 
 
 def later(item: review_items.ReviewItem, value: str, words: str, *,
@@ -646,49 +744,160 @@ def submission_report_row(saved: review_submissions.SavedSubmission) -> the_list
 
 def submission_list_receipt(saved: review_submissions.SavedSubmission,
                             members: staff.StaffSnapshot) -> dict[str, object]:
-    """Read the saved List number, owner and producer for a New item receipt."""
+    """Read the List receipt from the verified destination."""
     record = saved.record
-    report = (record if isinstance(record, investigation.Investigation) and record.belongs_on_list
-              else the_list.NoListReport.ABSENT)
-    number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE
+    fields: dict[str, object] = {}
     try:
-        if isinstance(report, investigation.Investigation) and isinstance(
-                report.list_destination, investigation.ListDestination):
-            number = report.list_destination.number
+        destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+        if isinstance(destination, investigation.ListDestination):
+            fields["list_number"] = destination.number
+        if isinstance(record, investigation.Investigation) and record.belongs_on_list:
+            item = submission_report_row(saved)
+            assert isinstance(item, the_list.ListItem)
+        elif isinstance(destination, investigation.ListDestination):
+            item = the_list.load(destination.keeper, f"L{destination.number}")
         else:
-            number = the_list.reserved_review_number(review_submissions.list_filing_reservation(saved))
-        if isinstance(report, investigation.Investigation):
-            row = submission_report_row(saved)
-            assert isinstance(row, the_list.ListItem)
-        else:
-            if not isinstance(number, int):
-                return {}
-            route = review_submissions.list_filing_route(saved)
-            if isinstance(route, (review_submissions.NoListFiling, review_submissions.ListFilingUnavailable)):
-                raise OSError(f"Cannot read the List route for {saved.id}.")
-            row = the_list.load(route["keeper"], f"L{number}")
-        number = row.number
-        owner = row.owner.value if isinstance(row.owner, the_list.UnassignedOwner) else review_items.name(row.owner, members)
-        return {"list_number": number, "list_owner": owner, "list_producer": review_items.name(row.producer, members)}
+            return fields
     except (OSError, ValueError) as error:
         print(f"review-links New item receipt: {error}", file=sys.stderr)
-        return {"list_number": number} if isinstance(number, int) else {}
+        return fields
+    owner = item.owner.value if isinstance(item.owner, the_list.UnassignedOwner) else review_items.name(item.owner, members)
+    return {"list_number": item.number, "list_owner": owner, "list_producer": review_items.name(item.producer, members)}
+
+
+def _read_question_filing_fields(path: Path) -> dict[str, object]:
+    fields = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    if not isinstance(fields, dict):
+        raise OSError(f"Invalid List route at {path}.")
+    return cast(dict[str, object], fields)
+
+
+def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: dict[str, object],
+                           members: staff.StaffSnapshot) -> review_submissions.ListFilingUnavailable:
+    reason = "The saved question needs a current List keeper."
+    match fields:
+        case {"owner": str(owner), "producer": str(producer), "unit": str(unit), "source": str(source)}:
+            return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
+                staff.StaffId(owner), staff.StaffId(producer), unit, source))
+        case {"assignee": str(assignee)}:
+            return review_submissions.ListFilingUnavailable(reason, review_submissions.list_command_assignee(assignee))
+        case _:
+            pass
+    # Older fallback records saved only the reason. Read the assignment from the native question.
+    details = saved.details
+    if isinstance(details.assignment, new_item_dialog.ChosenAssignee):
+        recipient = members.by_id(saved.owner)
+        if recipient is None:
+            raise OSError(f"The recipient for {saved.id} is unavailable.")
+        assignee_row = review_submissions.assigned_member(details.assignment, recipient, members)
+        notice = details.notice
+        source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice) and notice.from_command
+                  else "nate via New item")
+        unit = assignee_row.name if assignee_row.kind == "unit" else ""
+        return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
+            assignee_row.id, recipient.id, unit, source))
+    return review_submissions.ListFilingUnavailable(reason)
+
+
+def _refresh_studio_question_route(saved: review_submissions.SavedSubmission, reservation: Path,
+                                   route: review_submissions.ListFilingRoute | review_submissions.ListFilingUnavailable
+                                   | review_submissions.NoListFiling, members: staff.StaffSnapshot
+                                   ) -> review_submissions.ListFilingRoute:
+    """Resolve the keeper before publishing a new or reserved row."""
+    path = reservation.with_name("list-filing.json")
+    if record_store.saved_path_exists(reservation):
+        if isinstance(route, dict):
+            return route
+        raise OSError(f"Cannot read the reserved List route for {saved.id}.")
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+    if isinstance(route, dict) and keeper is not None and route["keeper"] == keeper.id:
+        return route
+    if not isinstance(route, review_submissions.ListFilingUnavailable):
+        route = _question_filing_retry(saved, _read_question_filing_fields(path), members)
+    return review_submissions.retry_list_filing_route(saved, route, members)
+
+
+def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
+                             reservation: Path) -> investigation.ListDestination:
+    key = review_items.submission_review_key(saved)
+    evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
+    words = saved.words
+    keeper = route["keeper"]
+    return the_list.file_review_item(keeper, review_submissions.submission_title(words),
+                                     owner=route["owner"], producer=route["producer"],
+                                     unit=the_list.ReviewListUnit(route["unit_id"]) if "unit_id" in route else route["unit"],
+                                     words=words, evidence=evidence, review_key=key, source=route["source"],
+                                     reservation=reservation)
+
+
+def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
+                                   record: update_registration.QuestionRecord) -> None:
+    from scripts.review_links import answer_sources
+
+    with update_registration.wrap_question_locks(record.owner):
+        reservation = review_submissions.list_filing_reservation(saved)
+        path = reservation.with_name("list-filing.json")
+        if not record_store.saved_path_exists(path):
+            if record_store.saved_path_exists(reservation):
+                raise OSError(f"Cannot find the reserved List route for {saved.id}.")
+            return
+        saved_route = review_submissions.list_filing_route(saved)
+        if isinstance(saved_route, review_submissions.NoListFiling):
+            if not record_store.saved_path_exists(reservation.with_name("first-message.json")):
+                return
+            if _read_question_filing_fields(path).keys() == {"skipped"}:
+                return
+        members = staff.snapshot()
+        if (not record_store.saved_path_exists(reservation)
+                and record_store.list_keeper(conf.read_or_repository("console"), members) is None):
+            def save_fallback() -> None:
+                if isinstance(saved_route, review_submissions.NoListFiling):
+                    return
+                reason = "The List has no active producer."
+                fields = _read_question_filing_fields(path)
+                atomic_file.write_text_atomic(path, json.dumps({**fields, "skipped": reason}) + "\n", new_file_mode=0o600)
+                print(f"Review List filing {saved.id}: {reason}", file=sys.stderr)
+
+            answer_sources.finish_studio_question_without_keeper(record, save_fallback)
+            return
+
+        def file_row() -> investigation.ListDestination:
+            route = _refresh_studio_question_route(saved, reservation, saved_route, members)
+            return _add_submission_list_row(saved, route, reservation)
+
+        def skip_unavailable_producer(error: the_list.UnavailableListProducer) -> None:
+            if not isinstance(saved_route, dict):
+                raise error
+            _skip_submission_list_filing(saved, reservation, str(error), saved_route)
+
+        answer_sources.file_list_submission_question(
+            record, reservation, file_row, members, skip_unavailable_producer=skip_unavailable_producer)
 
 
 def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
     """Finish a staged List row before claiming its notice."""
     record = saved.record
+    if isinstance(record, update_registration.QuestionRecord):
+        _ensure_studio_question_filing(saved, record)
+        return
+    reservation = review_submissions.list_filing_reservation(saved)
+    route_saved = record_store.saved_path_exists(reservation.with_name("list-filing.json"))
     route = review_submissions.list_filing_route(saved)
+    if isinstance(record, investigation.Investigation) and isinstance(record.list_move, investigation.PendingListMove):
+        raise investigation.InvestigationError(investigation.LIST_MOVE_PENDING)
     if isinstance(record, investigation.Investigation) and record.belongs_on_list:
-        if not isinstance(record.list_destination, investigation.ListDestination):
-            kind = the_list.investigation_report_kind(record)
-            if isinstance(kind, the_list.ReportKind):
+        kind = the_list.investigation_report_kind(record)
+        if isinstance(kind, the_list.ReportKind):
+            if isinstance(record.list_destination, investigation.ListDestination):
+                report = the_list.report_from_investigation(record, kind, review_items.investigation_record_key(record))
+                the_list.verify_report_destination(record.list_destination, report)
+            else:
                 members = staff.snapshot()
                 if isinstance(route, review_submissions.ListFilingUnavailable):
                     route = review_submissions.retry_list_filing_route(saved, route, members)
                 try:
                     _ = investigation.file_on_list(saved.path, lambda current: the_list.file_investigation_report(
-                        current, kind, members, route=route, reservation=review_submissions.list_filing_reservation(saved),
+                        current, kind, members, route=route, reservation=reservation,
                         source="nate via New item"),
                         mode=(investigation.ListFilingMode.MOVE_BUG
                               if record.purpose is investigation.InvestigationPurpose.MOVING_LEGACY_BUG
@@ -697,27 +906,42 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
                     raise OSError(f"Cannot file {saved.id} on the List: {error}") from error
         return
     if isinstance(route, review_submissions.NoListFiling):
+        if record_store.saved_path_exists(reservation):
+            raise OSError(f"Cannot find the reserved List route for {saved.id}.")
+        if route_saved:
+            with record_store.list_destination_lock():
+                _ = the_list.review_fallback_destination(review_items.submission_review_key(saved))
         return
     if isinstance(route, review_submissions.ListFilingUnavailable):
-        review_submissions.skip_list_filing(saved, route.reason)
+        _skip_submission_list_filing(saved, reservation, route.reason, route)
         return
-    key = review_items.submission_review_key(saved)
-    evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
-    words = saved.words
-    unit = the_list.ReviewListUnit(route["unit_id"]) if "unit_id" in route else route["unit"]
     try:
-        _ = the_list.add_review_item(route["keeper"], review_submissions.submission_title(words), owner=route["owner"],
-                                     producer=route["producer"], unit=unit, words=words, evidence=evidence,
-                                     review_key=key, source=route["source"],
-                                     reservation=review_submissions.list_filing_reservation(saved))
+        _ = _add_submission_list_row(saved, route, reservation)
     except the_list.UnavailableListProducer as error:
-        review_submissions.skip_list_filing(saved, str(error))
+        _skip_submission_list_filing(saved, reservation, str(error), route)
+
+
+def _skip_submission_list_filing(
+    saved: review_submissions.SavedSubmission, reservation: Path, reason: str,
+    route: review_submissions.ListFilingRoute | review_submissions.ListFilingUnavailable,
+) -> None:
+    with record_store.list_destination_lock():
+        destination = the_list.review_fallback_destination(review_items.submission_review_key(saved))
+        if isinstance(destination, investigation.ListDestination):
+            raise the_list.ListError("The Review source still has a List destination.")
+        reserved = the_list.review_reservation(reservation)
+        if isinstance(reserved, investigation.ListDestination):
+            if isinstance(route, review_submissions.ListFilingUnavailable) or record_store.saved_path_exists(
+                    the_list.folder(reserved.keeper) / f"L{reserved.number}.md"):
+                raise the_list.ListError("The Review source still has a List reservation.")
+        review_submissions.skip_list_filing(saved, reason)
 
 
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
-                               claims: ExitStack, *, words: str = "", evidence_page: str = "") -> SubmissionDeliveries:
-    # Finish the List row under the recipient locks before taking the delivery lock.
-    ensure_submission_list_item(address)
+                               claims: ExitStack, *, words: str = "", evidence_page: str = ""
+                               ) -> SubmissionDeliveries:
+    if address.kind is not new_item_dialog.SubmissionKind.QUESTION:
+        ensure_submission_list_item(address)
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):
@@ -734,10 +958,16 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         stored = status.metadata_page(placeholder)
         slots = status.slots(placeholder, row)
         intent = slots.verdict
-        if isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row:
-            if stored.saved.get('submission_delivered'):
-                review_submissions.clear_initial_delivery(address)
-                return SubmissionDeliveries(assignee=copy)
+        stored_request = isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row
+        if isinstance(stored, change_page.ReviewMessagePage) and stored_request and stored.saved.get('submission_delivered'):
+            review_submissions.clear_initial_delivery(address)
+            return SubmissionDeliveries(assignee=copy)
+        if (address.kind is new_item_dialog.SubmissionKind.QUESTION
+                and not (stored_request and isinstance(intent, change_page.DeliveryIntent))):
+            _ensure_list_filing(saved)
+        if not saved.awaiting_reply:
+            review_submissions.clear_initial_delivery(address)
+            return SubmissionDeliveries(assignee=copy)
         if isinstance(intent, change_page.DeliveryIntent) and status.owns_live_claim(placeholder, row, intent.attempt):
             raise SubmissionDeliveryPending("This item is still sending.")
         saved = review_submissions.renew_legacy_reply(located)
@@ -903,17 +1133,29 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
                   question: change_page.NoQuestion | change_page.OpenQuestion) -> change_page.MessageDelivery:
     row = page.rows[0]
     with status.locked():
-        previous_page = status.metadata_page(change_page.ReviewPage(page.review_list, page.production, page.rows, page.token))
+        source = change_page.ReviewPage(page.review_list, page.production, page.rows, page.token)
+        previous_page = status.metadata_page(source)
         previous_slots = status.slots(page, row)
         attempt = secrets.token_hex()
         intent = change_page.DeliveryIntent(attempt,'verdict',recipients=(owner,))
         slots = change_page.DeliverySlots(change_page.NoDelivery(),intent,question)
+        studio = isinstance(page, change_page.UserQuestionPage) and change_page.studio_review_delivery(page)
+        if studio:
+            row = f"{row}/Studio/{attempt}"
+            page = replace(page, rows=(row,), saved={**page.saved, "studio_delivery_row": row})
         status.write_slots(page,row,slots)
         status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page,row),'claimed')
         try:
+            if studio:
+                # The reply uses the source row. Each saved message uses its own row.
+                reply_page = previous_page if previous_slots.intents() else source
+                status.write_slots(reply_page, source.rows[0], replace(previous_slots, question=question))
             _ = save(change_page.review_delivery_key(page.review_list, row, attempt))
         except BaseException:
-            status.write_slots(previous_page, row, previous_slots)
+            _ = status.request_attempts.pop(attempt, None)
+            if studio:
+                status.path(page, row).unlink(missing_ok=True)
+            status.write_slots(previous_page, source.rows[0], previous_slots)
             raise
         page = replace(page,saved={**page.saved,'saved':True})
         status.mark_review_saved(page, row, slots, intent)
