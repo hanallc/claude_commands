@@ -2699,9 +2699,13 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
         last = fields
         if number == boundary and _answer_digest(json.dumps(fields, sort_keys=True)) != saved.get("request_digest"):
             return AnswerBlocked.UNAVAILABLE
+        turn_ended = _transcript_turn_boundary(fields)
         raw = fields.get("payload")
         payload = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
         kind = payload.get("type")
+        turn_started = fields.get("type") == "event_msg" and kind == "task_started"
+        if isinstance(backend, staff.CodexBackend) and (turn_ended or turn_started):
+            question_call = ""
         call = payload.get("call_id")
         if kind == "function_call" and payload.get("name") == "request_user_input" and isinstance(call, str):
             if number > boundary and accepted and status is herdr.AgentStatus.BLOCKED and call != saved.get("question_call"):
@@ -2717,7 +2721,7 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
         if entry.startswith("user:\n"):
             body = entry.removeprefix("user:\n")
             accepted |= _answer_digest(script_prompt(body)) == saved.get("answer_digest")
-        elif accepted and (entry.startswith("assistant:\n") or _transcript_turn_boundary(fields)):
+        elif accepted and (entry.startswith("assistant:\n") or turn_ended):
             next_request = True
     if not number or number < boundary:
         return AnswerBlocked.UNAVAILABLE
@@ -2751,25 +2755,39 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
                 staff.StaffRefused, staff.StaffUnreadable) as error:
             return _refuse_answer(name, str(error))
     blocked_codex = state.status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
-    submitted = text + "\n" + _done_instruction(completion_id) if ask_for_done and not blocked_codex else text
     scope = _answer_digest(json.dumps((row.id, instance, completion_id)))
     path = run / f".{scope}.pending-answer.json"
-    request = _answer_request(path, row, backend, state.status, submitted)
+    request = _answer_request(path, row, backend, state.status, text)
     if isinstance(request, AnswerBlocked):
         code = ExitCode.BUSY if request is AnswerBlocked.PENDING else ExitCode.UNCERTAIN
         return _refuse_answer(name, request.value, code)
     if owner is None:
         return _refuse_answer(name, "the owner is unavailable")
+    use_box = blocked_codex and bool(request.question_call)
+    submitted = text
+    if ask_for_done and not use_box:
+        submitted += "\n" + _done_instruction(completion_id)
+        request = replace(request, answer_digest=_answer_digest(script_prompt(submitted)))
     artifacts = CompletionArtifacts(owner, run)
     artifacts.write(path, json.dumps(asdict(request)))
-    try:
-        if blocked_codex:
+    if use_box:
+        try:
             client.answer_question(state.pane, submitted, target=str(row.current_session))
-        else:
-            client.prompt(state.pane, submitted, target=str(row.current_session))
-    except herdr.HerdrCommandNotStarted:
-        artifacts.unlink(path)
-        raise
+        except herdr.HerdrCommandNotStarted:
+            artifacts.unlink(path)
+            raise
+        return ExitCode.OK
+    submission = herdr.TrackedPromptSubmission(lambda: None)
+    try:
+        client.prompt(state.pane, submitted, target=str(row.current_session), on_submission=submission)
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        refused_before_input = isinstance(error, (herdr.AgentBlocked, herdr.HerdrCommandNotStarted)) or (
+            isinstance(error, herdr_types.HerdrFailure)
+            and error.code in ("agent_not_found", "agent_not_ready", "wrong_target"))
+        if refused_before_input or not submission.may_have_submitted:
+            artifacts.unlink(path)
+            return _refuse_answer(name, f"answer did not submit: {error}")
+        return _refuse_answer(name, f"answer delivery unknown: {error}", ExitCode.UNCERTAIN)
     return ExitCode.OK
 
 
