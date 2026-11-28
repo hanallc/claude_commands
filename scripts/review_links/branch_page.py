@@ -428,7 +428,8 @@ def read_branch_row(raw: object) -> MergedUnitBranch | MergedUnownedBranch:
     return MergedUnitBranch(name, cast(str, row["unit"]), tip, commit_date, merge, merge_date, unit_status)
 
 
-def page_at(root: Path, request_path: str) -> BranchPage:
+def page_at(root: Path, request_path: str, *, allow_unavailable_rows: bool = False) -> BranchPage:
+    """Read a branch manifest. Only a listing can omit damaged rows."""
     match = re.fullmatch(r"/([a-z0-9]{6})/branches\.html", urlsplit(request_path).path)
     if match is None:
         raise FileNotFoundError("not a branch page")
@@ -453,7 +454,9 @@ def page_at(root: Path, request_path: str) -> BranchPage:
     for position, raw in enumerate(cast(list[object], raw_rows), 1):
         try:
             rows.append(read_branch_row(raw))
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError) as error:
+            if not allow_unavailable_rows:
+                raise ValueError(f"Cannot read {MANIFEST} row {position}.") from error
             unavailable.append(UnavailableBranchRow(position, raw))
     unowned_count = sum(isinstance(row, MergedUnownedBranch) for row in rows)
     if unowned_count > 10 or unowned_count > unowned_total:
@@ -510,7 +513,7 @@ def empty_page(failure: str = "") -> bytes:
 
 def render(page: BranchPage, *, failure: str = "", action: str = "") -> bytes:
     unreadable = ', '.join(str(row.position) for row in page.unavailable)
-    notice = (f'<p role="status">Unavailable branch rows · {unreadable}. '
+    notice = (f'<p role="status">Unavailable branch rows in {MANIFEST} · {unreadable}. '
               + '<a href="">Retry</a></p>') if unreadable else ''
     if page.kept_unavailable:
         notice += f'<p role="status">Cannot read {KEPT}. <a href="">Retry</a></p>'
@@ -537,7 +540,7 @@ Merged into main: {html.escape(row.merge[:12])} · {render_date(row.merge_date, 
     content = branch_heading(failure) + notice
     action_attribute = f' action="{html.escape(action, quote=True)}"' if action else ""
     unowned_heading = f"Merged, no owner recorded ({len(unowned_rows)} of {page.unowned_total})"
-    disabled = " disabled" if page.kept_unavailable else ""
+    disabled = " disabled" if page.unavailable or page.kept_unavailable else ""
     content += f'''<p>Clear each branch that you want to keep.</p>
 <form method="post"{action_attribute}><input type="hidden" name="token" value="{html.escape(page.token, quote=True)}">
 {"".join(unit_rows)}<h2>{unowned_heading}</h2>{"".join(unowned_rows)}<button{disabled}>Delete</button></form>'''
@@ -554,6 +557,8 @@ def submit(page: BranchPage, body: str) -> BranchDeletion:
     fields = parse_qs(body, keep_blank_values=True)
     if fields.get("token") != [page.token]:
         raise ValueError("invalid branch form token")
+    if page.unavailable:
+        raise ValueError(f"Cannot read all rows in {MANIFEST}. Retry before deleting branches.")
     if page.kept_unavailable:
         raise ValueError(f"Cannot read {KEPT}. Retry before deleting branches.")
     selected = tuple(dict.fromkeys(fields.get("branch", [])))
