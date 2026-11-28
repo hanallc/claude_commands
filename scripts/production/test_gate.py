@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -34,7 +35,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, scratch
+from scripts.lib import build_folders, conf, process_group, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, gate_job_for_command,
@@ -50,6 +51,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.production.test_gate_default_placement import placed
+from scripts.test_times.gate_record import GateTimeLimit
 
 
 class GateModuleOwnerTests(unittest.TestCase):
@@ -942,6 +944,49 @@ gate.run_gate_suites = fail_suites
         self.assert_all_modules_started()
         self.assertRegex(result.stdout, r"(?m)^folder_from_the_checkout: OK \d+\.\d+s$")
         self.assertEqual(self.pass_records()[0]["suites"], ["folder_from_the_checkout"])
+
+    @gate_suites("alpha", "beta", "gamma")
+    def test_guest_report_prints_failure_tails_and_pending_modules(self) -> None:
+        now = 0.0
+        machine = gate.WholeMachine(rerun_failed_modules=True, report_pending_jobs=True)
+
+        def start(suite: str, path: Path, _argv: Sequence[str], _repo: Path,
+                  _environment: dict[str, str], log: Path) -> gate.RunningGateJob:
+            nonlocal now
+            self.assertIn(suite, ("alpha", "beta"))
+            process = cast(subprocess.Popen[str], mock.Mock(spec=subprocess.Popen, pid=987654321,
+                                                            returncode=1 if suite == "alpha" else None))
+            self.write(log, f"{suite} fixture failure output\n")
+            if suite == "beta":
+                now = 10.0
+            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+
+        def stop(jobs: Sequence[gate.RunningGateJob]) -> None:
+            for job in jobs:
+                job.process.returncode = -signal.SIGTERM
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep"),
+              mock.patch.object(os, "cpu_count", return_value=1),
+              mock.patch.object(gate, "start_gate_job", side_effect=start),
+              mock.patch.object(gate, "stop_gate_jobs", side_effect=stop),
+              mock.patch.object(os, "wait4", return_value=(0, 0, resource.getrusage(resource.RUSAGE_SELF))),
+              mock.patch.object(process_group, "send_process_group"),
+              redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout, machine=machine, time_limit=GateTimeLimit(10))
+
+        self.assertFalse(run.passed)
+        self.assertEqual({job.suite: job.returncode for job in run.jobs}, {"alpha": 1, "beta": -15, "gamma": 124})
+        self.assertIn("alpha fixture failure output", run.time_limit_report)
+        self.assertIn("beta fixture failure output", run.time_limit_report)
+        lines = output.getvalue().splitlines()
+        failure = lines.index("alpha fixture failure output")
+        self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
+        self.assertIn("beta fixture failure output", lines)
+        pending = lines.index("--- gamma/test_first.py exit=124 ---")
+        self.assertEqual(lines[pending + 1], "did not start before the time limit")
+        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
 
     def test_module_folders_are_removed_after_success_and_preparation_error(self) -> None:
         prepare = gate.test_module_environment

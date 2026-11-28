@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import errno
 import fcntl
 import hashlib
-from io import BytesIO
+from io import BytesIO, TextIOBase
 import json
 import math
 from pathlib import Path
@@ -33,9 +33,9 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep, time, time_ns
-from typing import TYPE_CHECKING, Literal, TypedDict, cast, final
+from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -103,6 +103,7 @@ FULL_BUNDLE_RETRY_SUFFIX = '-full'
 # The guest prints this line, with the attempt, before it starts the argv of a command request.
 RUN_START = 'mac-linux run start'
 GUEST_PROGRESS = 'mac-linux progress '
+GUEST_REPORT = 'mac-linux report '
 # The guest prints this line, with the attempt, to stderr when it has taken the run lock.
 RUN_LOCKED = 'mac-linux run locked'
 # The guest prints this line, with the attempt, when it refuses a command word; it starts nothing after it.
@@ -2007,6 +2008,7 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     accepted_line = f'{GUEST_ACCEPTED} {armed.attempt}'.encode()
     start_line = run_start_line(armed.attempt).encode()
     progress_prefix = GUEST_PROGRESS.encode()
+    report_prefix = GUEST_REPORT.encode()
     sidecar = os.environ.get('BUILDLOG_PLACEMENT_SIDECAR', '')
     stdout, stderr = bytearray(), bytearray()
     reply_line = bytearray()
@@ -2041,6 +2043,14 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
             if not budget_sent and reply_line == mac_ready_line:
                 if input_fd not in ready.get_map():
                     _ = ready.register(input_fd, EVENT_WRITE)
+            elif reply_line.startswith(report_prefix):
+                try:
+                    record = cast(object, json.loads(reply_line[len(report_prefix):]))
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if isinstance(record, str):
+                        print(record, end='', flush=True)
             elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
                 stdout.append(10)
@@ -2117,6 +2127,8 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
         raise
     if start_sample is not None:
         dispatch.samples = GuestGateSamples(start_sample, sample_guest_gate())
+    if reply_line.startswith(report_prefix):
+        reply_line.clear()
     return bytes(stdout + reply_line), bytes(stderr)
 
 
@@ -2450,7 +2462,7 @@ def wait_for_start(process: subprocess.Popen[bytes], attempt: str) -> None:
 
 @dataclass(frozen=True, kw_only=True)
 class MacLinuxGateRun(GateRun):
-    """Keep the bundle details and the skip counts from the guest."""
+    """Keep the guest's bundle details and skip counts."""
 
     bundle_bytes: int
     bundle_form: BundleForm
@@ -2528,7 +2540,8 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
 
 def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float | None,
           selected: AllModules | TreeSelection, gate_job: StepJob | GateJobNotRecorded,
-          assignment: PlacementAssignment, type_dirs: Sequence[str] = ()) -> GateRun | GuestNotStarted | GuestGateBlocked | str:
+          assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
+          ) -> MacLinuxGateRun | GuestNotStarted | GuestGateBlocked | str:
     """Run a gate on the assigned guest.
 
     The assignment is the one the gate checked at its start. The route consumes its launch permission.
@@ -3102,7 +3115,7 @@ def run_sandboxed_gate(tmp: Path, command: Sequence[str], copy: Path, environmen
                        reply: int) -> int:
     """Run the gate in the sandbox with its standard output on standard error.
 
-    The gate sends progress and the result through the reply descriptor.
+    The gate sends progress, report lines, and the result through the reply descriptor.
     """
     return subprocess.run(session_command(tmp, command), cwd=copy, env=environment, stdin=subprocess.DEVNULL,
                           stdout=sys.stderr.fileno(), check=False,
@@ -3126,8 +3139,40 @@ def guest_request(path: Path) -> GuestRequest | GuestCommandRequest:
     return cast(GuestRequest | GuestCommandRequest, json.loads(path.read_text(encoding='utf-8')))
 
 
+@final
+class GuestSuiteReportStream(TextIOBase):
+    """Send the lines from gate stdout through the reply descriptor."""
+
+    def __init__(self, reply: TextIO) -> None:
+        super().__init__()
+        self.reply = reply
+        self.lock = Lock()
+        self.pending = ''
+
+    def send_progress(self, line: str) -> None:
+        with self.lock:
+            print(GUEST_PROGRESS + json.dumps(line), file=self.reply, flush=True)
+
+    @override
+    def write(self, text: str, /) -> int:
+        with self.lock:
+            *lines, tail = text.split('\n')
+            for line in lines:
+                print(GUEST_REPORT + json.dumps(self.pending + line + '\n'), file=self.reply, flush=True)
+                self.pending = ''
+            self.pending += tail
+        return len(text)
+
+    @override
+    def flush(self) -> None:
+        with self.lock:
+            if self.pending:
+                print(GUEST_REPORT + json.dumps(self.pending), file=self.reply, flush=True)
+                self.pending = ''
+
+
 def run_copy(request_path: Path, reply: int) -> None:
-    """Run the candidate's gate and send progress and one JSON result on the reply descriptor."""
+    """Send the candidate's progress, report lines, and final result."""
     os.set_inheritable(reply, False)
     from scripts.copies import copies
     from scripts.lib import build_folders
@@ -3165,21 +3210,22 @@ def run_copy(request_path: Path, reply: int) -> None:
     try:
         with (build_folders.inherit_build_lock(RUN_LOCK_FD),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
-            def send_progress(line: str) -> None:
-                print(GUEST_PROGRESS + json.dumps(line), file=output, flush=True)
-
-            # Older gate code can omit these fields.
-            if hasattr(gate.WholeMachine, 'rerun_failed_modules'):
-                machine = gate.WholeMachine(module_progress=send_progress, rerun_failed_modules=True)
-            elif hasattr(gate.WholeMachine, 'module_progress'):
-                machine = gate.WholeMachine(module_progress=send_progress)
-            else:
-                machine = gate.WholeMachine()
-            run = gate.run_suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
-                                  mode=SuiteMode(request['mode']), machine=machine,
-                                  selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
-                                  module_time_limit_s=request['module_time_limit_s'],
-                                  time_limit=GateTimeLimit(request['run_time_limit_seconds']))
+            with GuestSuiteReportStream(output) as report, redirect_stdout(report):
+                # Older gate code can omit these fields.
+                if hasattr(gate.WholeMachine, 'report_pending_jobs'):
+                    machine = gate.WholeMachine(module_progress=report.send_progress, rerun_failed_modules=True,
+                                                report_pending_jobs=True)
+                elif hasattr(gate.WholeMachine, 'rerun_failed_modules'):
+                    machine = gate.WholeMachine(module_progress=report.send_progress, rerun_failed_modules=True)
+                elif hasattr(gate.WholeMachine, 'module_progress'):
+                    machine = gate.WholeMachine(module_progress=report.send_progress)
+                else:
+                    machine = gate.WholeMachine()
+                run = gate.run_suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
+                                      mode=SuiteMode(request['mode']), machine=machine,
+                                      selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
+                                      module_time_limit_s=request['module_time_limit_s'],
+                                      time_limit=GateTimeLimit(request['run_time_limit_seconds']))
             print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
                               'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
                   file=output)
