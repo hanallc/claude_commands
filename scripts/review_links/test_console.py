@@ -23,11 +23,11 @@ from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, staff
+from scripts.production import investigation, producer_map, staff
 from scripts.production.change_routing import UnavailableProduction
 from scripts.review_links import (
     change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
-    review_submissions,
+    review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
 
@@ -93,8 +93,52 @@ class ConsoleTests(unittest.TestCase):
         source = console.render(pages, console.UnavailablePage()).decode()
         self.assertIn('data-page="aws_machines" data-url="" data-title="AWS Machines" aria-label="AWS Machines — Not available"', source)
 
+    def test_new_item_tooltip_names_the_owner_in_the_dialog_route_for_each_page(self) -> None:
+        production = self.root / "production.md"
+        _ = production.write_text("# Production\n> **Status: PRODUCTION — running.**\n")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("showrunner-session"),
+                                    doc=staff.LiveDoc(local_machine(), production))
+        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("producer-session"))
+        owners = {
+            page: producer if page in ("list", "studio") else staff.StaffRow(
+                staff.StaffId(page + "-staff"), "unit", page, staff.ReportsTo(showrunner.id),
+                current_session=staff.StaffId(page + "-session"), unit_type=staff.UnitDetails("direct"))
+            for page in sorted(page_frame.OWNER_PAGES)
+        }
+        owners["accounts"] = replace(owners["accounts"], parent=staff.ReportsTo(staff.StaffId("missing-parent")))
+        members = staff.StaffSnapshot((showrunner, producer, *(row for row in owners.values() if row != producer)))
+        _ = write_config_fixture(self.configuration / "console.conf", "".join(
+            f"page.{page}.owner={row.id}\n" for page, row in owners.items()) + "owner.default=missing-owner\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(
+            f"{showrunner.id}={producer.id}\n{owners['accounts'].id}={producer.id}\n")
+        settings = conf.read_or_repository("console")
+        self.assertIsInstance(review_submissions.page_owners("accounts", settings, members).route,
+                              review_submissions.PageOwnerUnavailable)
+        document = change_page.document("<h1>Fixture page</h1>")
+        unavailable = console.UnavailablePage()
+        pages = tuple(console.ConsolePage(page, page, "inbox", page, unavailable)
+                      for page in owners if page != "rebuilds")
+        with patch.object(staff, "local_snapshot", return_value=members):
+            shell = console.render(pages, unavailable).decode()
+            for page, owner in owners.items():
+                for surface, route_page in (("unavailable", page), ("document", "list" if page == "studio" else page)):
+                    with self.subTest(page=page, surface=surface):
+                        routing = review_submissions.new_item_routing(route_page, settings, members)
+                        self.assertEqual(routing["page_assignee"], "" if route_page == "list" else owner.id)
+                        assignee = next((choice["name"] for choice in routing["assignees"]
+                                         if choice["id"] == routing["page_assignee"]), "")
+                        if surface == "document":
+                            markup = serve.owned_document(document, route_page).decode()
+                            control = markup.partition(f'data-page-owner="{route_page}"')[2].partition("</div>")[0]
+                        else:
+                            control = shell.partition(f'data-unavailable-owner="{page}"')[2].partition("</div>")[0]
+                        label = f"New item for {assignee}" if assignee else "New item"
+                        self.assertIn(f'aria-label="{label}" title="{label}"', control)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the owner dialog.")
-    def test_unavailable_aws_machines_opens_new_item_for_builds(self) -> None:
+    def test_unavailable_aws_machines_opens_new_item_for_aws(self) -> None:
         production = self.root / "builds.md"
         _ = production.write_text("# Builds\n> **Status: PRODUCTION — running.**\n")
         builds = staff.StaffRow(staff.StaffId("builds-staff"), "showrunner", "builds", staff.STAFF_ROOT,
@@ -114,6 +158,7 @@ class ConsoleTests(unittest.TestCase):
                              unit_type=staff.UnitDetails("direct"))
         _ = write_config_fixture(self.configuration / "console.conf",
                                  f"page.aws_machines.owner={aws.id}\npage.list.owner={morty.id}\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(f"{builds.id}={morty.id}\n")
         pages = (console.ConsolePage("aws_machines", "AWS Machines", "server", "AWS Machines", console.UnavailablePage()),
                  console.ConsolePage("list", "List", "list-checks", "The List", console.UnavailablePage()))
         members = staff.StaffSnapshot((aws, builds, sdlc, morty, dwight))
@@ -122,10 +167,8 @@ class ConsoleTests(unittest.TestCase):
         settings = conf.read_or_repository("console")
         options: dict[str, object] = {}
         for page in pages:
-            owner = review_submissions.page_owner(page.identity, settings, members)
-            assert isinstance(owner, staff.StaffRow)
-            options[page.identity] = {"token": "fixture", "page_owner": owner.id,
-                                      "recipients": review_submissions.recipient_options(members, owner=owner)}
+            options[page.identity] = {"token": "fixture",
+                                      **review_submissions.new_item_routing(page.identity, settings, members)}
         probe = b"""<script>
 (async()=>{
  const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -134,6 +177,7 @@ class ConsoleTests(unittest.TestCase):
  window.fetch=async (input, options)=>{
   const route=new URL(input, location.href);
   if(route.pathname==='/console/review/new-item' && route.search) {
+   check(options?.headers?.['X-New-Item-Route']==='producer', 'The dialog requests producer routing.');
    requests.push(route.search);
    return Response.json(pageOptions[route.searchParams.get('page')]);
   }
@@ -149,7 +193,7 @@ class ConsoleTests(unittest.TestCase):
   check(!pane.hidden && pane.textContent.includes('Not available'), 'The unavailable notice is visible.');
   check(control.getClientRects().length && control.querySelector('.page-owner-name').textContent==='aws',
         'The unavailable page shows its configured owner.');
-  check(button.getAttribute('aria-label')==='New item for builds', 'The button names the configured route.');
+  check(button.getAttribute('aria-label')==='New item for aws', 'The button names the page owner.');
   const dialog=document.querySelector('#review-new-item'), recipients=dialog.querySelector('[data-recipients]');
   const loaded=()=>new Promise(resolve=>{
    const observer=new MutationObserver(()=>{if(recipients.firstChild){observer.disconnect();resolve();}});
@@ -159,10 +203,12 @@ class ConsoleTests(unittest.TestCase):
   button.click();
   check(dialog.open, 'The owner button opens the shared dialog.');
   await awsOptions;
-  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='builds-staff',
-        'The dialog requests the AWS Machines owner and selects builds.');
+  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='morty-staff',
+        'The dialog selects the producer for AWS Machines.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='aws',
+        'The dialog preselects the owner named in the tooltip.');
   const choices=()=>[...recipients.querySelectorAll('[data-button-face]')].map(chip=>chip.textContent).sort().join();
-  check(choices()==='builds,dwight,morty,sdlc', 'The dialog offers every producer and showrunner.');
+  check(choices()==='dwight,morty', 'The dialog offers both producers.');
   const screenshot=dialog.querySelector('[name=include_page]');
   check(!screenshot.getClientRects().length && !screenshot.checked,
         'The unavailable page offers no screenshot.');
@@ -176,13 +222,15 @@ class ConsoleTests(unittest.TestCase):
   const listOwner=pane.querySelector('[data-page-owner=list]');
   check(!control.getClientRects().length && listOwner.getClientRects().length,
         'The owner changes with the selected unavailable page.');
+  const listButton=listOwner.querySelector('[data-owner-new]');
+  check(listButton.title==='New item', 'The List tooltip has no assignee.');
   const listOptions=loaded();
-  listOwner.querySelector('[data-owner-new]').click();
+  listButton.click();
   await listOptions;
   check(requests.join()==='?page=aws_machines,?page=list' &&
-        recipients.querySelector('input:checked')?.value==='morty-staff',
-        'The List dialog selects its owner.');
-  check(choices()==='builds,dwight,morty,sdlc', 'The List dialog offers the same recipients.');
+        !recipients.querySelector('input:checked') && !dialog.querySelector('input[name="assignee_id"]:checked'),
+        'The List dialog starts without a producer or assignee.');
+  check(choices()==='dwight,morty', 'The List dialog offers both producers.');
  } catch(error) {failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>""".replace(b"__PAGE_OPTIONS__", json.dumps(options).encode())
