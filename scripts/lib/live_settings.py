@@ -9,7 +9,7 @@ except FileNotFoundError:
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from enum import Enum, StrEnum
+from enum import StrEnum
 import json
 import os
 import platform
@@ -23,10 +23,11 @@ from typing import Literal
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.waiting_rows import (
-    CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
-    WaitingChange as WaitingChange, append_setting, apply_move, check_move, cli_tier_key, cli_tier_text, git,
+    CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, RUN_LIMIT_PREFIX, AcceptedSave, LockedJournal, RemoveValue, SaveAction,
+    SaveOrders, SettingEdit, SetValue, WaitingChange as WaitingChange, apply_move, check_move, cli_tier_key, git,
     journal_path as journal_path, live_text, locked_journal, migrated_setting_name, model_color_host, model_color_key,
-    model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
+    model_color_value, move_target, named_row, publish_setting_text, published_orders, remove_setting, run_limit_key,
+    run_limit_mark, run_limit_template, setting_matches, setting_text, show, tree_value,
 )
 from scripts.production import producer_map_rows
 from scripts.whoami import agent_accounts
@@ -38,16 +39,10 @@ CREDIT_USE_KEY = "codex_credit_accounts"
 
 
 @dataclass(frozen=True)
-class ExistingSetting:
-    """The line and current value of an editable setting."""
+class SettingValue:
+    """The current value of an editable setting."""
 
-    line: int
-    value: str
-
-
-@dataclass(frozen=True)
-class NewModelColor:
-    """The model color has no line yet and can be added."""
+    value: str | None
 
 
 @dataclass(frozen=True)
@@ -58,21 +53,13 @@ class NamedRow:
     comment: str
 
 
-class InheritedCliTier(Enum):
-    INHERITED = "inherit"
-
-
-@dataclass(frozen=True)
-class CliTierSetting:
-    value: str | InheritedCliTier
-
-
 @dataclass(frozen=True)
 class StagedSave:
     """The old value and the order recorded for the new value."""
 
     replaced_value: str
     order: int
+    added_run_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,7 +90,7 @@ class StagedCreditUse:
 
 
 def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
-                     comment: str | None = None) -> ExistingSetting | NewModelColor | NamedRow:
+                     comment: str | None = None, natedev_run_limit: bool = False) -> SettingValue | NamedRow:
     """Validate the change and identify the current setting; only the Mac takes natedev's name comment unchecked."""
     current_stem, _ = migrated_setting_name(stem, key)
     if current_stem != stem:
@@ -122,54 +109,98 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
                 and conf.full_model_color_key(stem, key) and (accepted or model_color_key(stem, key))):
             if not model_color_value(value):
                 raise conf.Unusable(f"{stem}: {key}: use a color in #rrggbb format")
-            return NewModelColor()
-    index, old = conf.editable_line(stem, key)
+            return SettingValue(None)
+    if run_limit_key(stem, key):
+        source = conf.path(stem)
+        text = source.read_text(encoding="utf-8")
+        settings = conf.settings(text)
+        if key not in settings:
+            if (candidate := conf.host_override(stem, settings, key)) is not None:
+                raise conf.Unusable(f"{stem}: {key}: has host override {candidate}")
+            lines = text.splitlines()
+            limit = run_limit_template(lines, run_limit_mark(lines))
+            if not limit:
+                raise conf.Unusable(f"{stem}: {key}: the run limit template is missing")
+            config = conf.ConfigRead(stem, source, {key: conf.Setting(value, limit, 0)}, repository_allowed=False)
+            _ = config.value(key, int, recover_invalid=False)
+            name = key.removeprefix(RUN_LIMIT_PREFIX)
+            if not natedev_run_limit and not _known_repository(name):
+                raise conf.Unusable(f"{stem}: {key}: unknown repository {name}")
+            return SettingValue(None)
+    _, old = conf.editable_line(stem, key)
     conf.check(stem, key, value)
-    return ExistingSetting(index, old)
+    return SettingValue(old)
 
 
-def write_live(stem: str, key: str, value: str, *, accepted: bool = False) -> str:
+def _editable_removal(stem: str, key: str) -> SettingValue:
+    current_stem, _ = migrated_setting_name(stem, key)
+    if current_stem != stem:
+        raise conf.Unusable(f"Use {current_stem} for this Save.")
+    if not run_limit_key(stem, key):
+        raise conf.Unusable(f"{stem}: {key}: removal is not allowed")
+    text = conf.path(stem).read_text(encoding="utf-8")
+    if run_limit_mark(text.splitlines()) is None:
+        raise conf.Unusable(f"{stem}: {key}: removal is not allowed")
+    settings = conf.settings(text)
+    if key not in settings:
+        if (candidate := conf.host_override(stem, settings, key)) is not None:
+            raise conf.Unusable(f"{stem}: {key}: has host override {candidate}")
+        return SettingValue(None)
+    if key in conf.settings(remove_setting(stem, text, key)):
+        raise conf.Unusable(f"{stem}: {key}: multiple rows have this key")
+    _, old = conf.editable_line(stem, key)
+    return SettingValue(old)
+
+
+def _known_repository(name: str) -> bool:
+    from scripts.build_queue import limits_view
+
+    return limits_view.known_repository(name)
+
+
+def write_live(stem: str, key: str, edit: SetValue, *, accepted: bool = False) -> str:
     """Write one value now and return the value it replaced, if any."""
-    setting = editable_setting(stem, key, value, accepted=accepted)
-    return _write_setting(stem, key, value, setting)
+    setting = editable_setting(stem, key, edit.value, accepted=accepted)
+    if setting.value is None and run_limit_key(stem, key):
+        raise conf.Unusable(f"{stem}: {key}: use Save to add a run limit")
+    return _write_setting(stem, key, edit, setting)
 
 
-def _write_setting(stem: str, key: str, value: str, setting: ExistingSetting | NewModelColor | NamedRow) -> str:
+def _write_setting(stem: str, key: str, edit: SettingEdit, setting: SettingValue | NamedRow) -> str:
     source = conf.path(stem)
-    if isinstance(setting, NewModelColor):
-        write_text_atomic(source, append_setting(source.read_text(encoding="utf-8"), key, value))
-        return ""
     if isinstance(setting, NamedRow):
-        write_text_atomic(source, named_row(source.read_text(encoding="utf-8"), key, value, setting.comment))
-        return setting.value or ""
-    if setting.value != value:
-        write_text_atomic(source, replace_value(source.read_text(encoding="utf-8"), setting.line, value))
-    return setting.value
+        assert isinstance(edit, SetValue)
+        write_text_atomic(source, named_row(source.read_text(encoding="utf-8"), key, edit.value, setting.comment))
+    elif not setting_matches(edit, setting.value):
+        write_text_atomic(source, setting_text(stem, source.read_text(encoding="utf-8"), key, edit))
+    return setting.value or ""
 
 
 def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None = None) -> StagedSave | UnchangedSave:
     """Validate the requested value, then decide and issue its order under the lock."""
-    stem, value = change.stem, change.value
+    stem, edit = change.stem, change.edit
     checkout = main_publish.checkout_of(conf.path(stem))
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
         setting = _editable_change(change)
-        current = None if isinstance(setting, NewModelColor) else setting.value
-        requested = InheritedCliTier.INHERITED if change.action == SaveAction.INHERIT else value
-        if current == requested:
+        if setting_matches(edit, setting.value):
             return UnchangedSave()
         if describe is not None:
-            previous = "<missing>" if current is None else current
-            change = replace(change, message=describe(previous.value if isinstance(previous, InheritedCliTier) else previous))
+            change = replace(change, message=describe("<missing>" if setting.value is None else setting.value))
         return _record_save(pending, change, setting)
 
 
-def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor | NamedRow | CliTierSetting:
-    stem, key, value = change.stem, change.key, change.value
-    if not cli_tier_key(stem, key):
-        if change.action == SaveAction.INHERIT:
-            raise conf.Unusable(f"{stem}.{key}: this setting cannot inherit")
-        return editable_setting(stem, key, value, accepted=False)
+def _editable_change(change: WaitingChange) -> SettingValue | NamedRow:
+    stem, key, edit = change.stem, change.key, change.edit
+    if cli_tier_key(stem, key):
+        return _editable_cli_tier(stem, key, edit)
+    if isinstance(edit, RemoveValue):
+        return _editable_removal(stem, key)
+    return editable_setting(stem, key, edit.value, accepted=False)
+
+
+def _editable_cli_tier(stem: str, key: str, edit: SettingEdit) -> SettingValue:
+    """A CLI tier Save sets one of the tiers; a removal makes the task inherit its tier."""
     source = conf.path(stem)
     settings = conf.settings(source.read_text(encoding="utf-8"))
     model_key = key.removesuffix(".service_tier") + ".model"
@@ -178,14 +209,14 @@ def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor |
     if override := conf.host_override(source, settings, key):
         raise conf.Unusable(f"{stem}.{key}: {override} is a host override")
     setting = settings.get(key)
-    if change.action == SaveAction.SET:
-        check_value_line(stem, key, value)
+    if isinstance(edit, SetValue):
+        check_value_line(stem, key, edit.value)
         choices = CLI_TIER_LIMIT.removeprefix("# one of: ").split(", ")
-        if value not in choices:
+        if edit.value not in choices:
             raise conf.Unusable(f"{stem}.{key}: expected one of {', '.join(choices)}")
         if setting is not None:
-            conf.check(stem, key, value)
-    return CliTierSetting(setting.value if setting is not None else InheritedCliTier.INHERITED)
+            conf.check(stem, key, edit.value)
+    return SettingValue(setting.value if setting is not None else None)
 
 
 def credit_use_account(label: str) -> NumberedAccountLabel | InvalidAccountLabel:
@@ -220,7 +251,7 @@ def stage_credit_use(label: str, enabled: bool, *,
     checkout = main_publish.checkout_of(conf.path(stem))
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
-        line, current = conf.editable_line(stem, key)
+        _, current = conf.editable_line(stem, key)
         all_claude = False
         labels: set[str]
         if account.tool == "claude":
@@ -239,25 +270,20 @@ def stage_credit_use(label: str, enabled: bool, *,
         value = " ".join(sorted(updated)) or "none"
         check_value_line(stem, key, value)
         conf.check(stem, key, value)
-        change = WaitingChange(stem, key, value, describe(current, value))
-        saved = _record_save(pending, change, ExistingSetting(line, current))
+        change = WaitingChange(stem, key, SetValue(value), describe(current, value))
+        saved = _record_save(pending, change, SettingValue(current))
         return StagedCreditUse(value, saved.order)
 
 
-def _record_save(pending: LockedJournal, change: WaitingChange,
-                 setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
-    stem, key, value = change.stem, change.key, change.value
+def _record_save(pending: LockedJournal, change: WaitingChange, setting: SettingValue | NamedRow) -> StagedSave:
+    stem, key, edit = change.stem, change.key, change.edit
     order = pending.last_order + 1
-    _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
+    _ = pending.accept_edit(stem, key, order, edit, current=setting.value)
+    accepted = pending.accepted[stem][key]
+    assert isinstance(accepted, AcceptedSave)
     pending.changes.append(replace(change, save_order=order))
     pending.save()
-    if isinstance(setting, CliTierSetting):
-        path = conf.path(stem)
-        text = path.read_text(encoding="utf-8")
-        write_text_atomic(path, cli_tier_text(text, key, value, change.action))
-        previous = setting.value
-        return StagedSave(previous.value if isinstance(previous, InheritedCliTier) else previous, order)
-    return StagedSave(_write_setting(stem, key, value, setting), order)
+    return StagedSave(_write_setting(stem, key, edit, setting), order, added_run_limit=accepted.added_run_limit)
 
 
 def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: SaveOrders, pending: LockedJournal) -> None:
@@ -265,7 +291,9 @@ def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: Sa
     entry = git(checkout, "ls-tree", "HEAD", "--", relative)
     head = show(checkout, "HEAD", relative) if entry else ""
     if change.stem == NAMED_ROWS:
-        text = named_row(head, change.key, change.value, producer_map_rows.name_comment(change.key, change.value))
+        assert isinstance(change.edit, SetValue)
+        value = change.edit.value
+        text = named_row(head, change.key, value, producer_map_rows.name_comment(change.key, value))
     else:
         text = publish_setting_text(head, live_text(checkout / relative) or "", change)
     mode = entry.split()[0] if entry else "100644"
@@ -291,7 +319,8 @@ def _publish_rows(checkout: Path, pending: LockedJournal, changes: list[WaitingC
     for change in changes:
         committed = orders.get(change.stem, {}).get(change.key, 0)
         if change.save_order < pending.order(change.stem, change.key):
-            lines.append(f"main: {change.key}={change.value} has a newer live value; no commit")
+            detail = f"{change.key}={change.edit.value}" if isinstance(change.edit, SetValue) else f"{change.key} removed"
+            lines.append(f"main: {detail} has a newer live value; no commit")
         elif change.save_order > committed:
             relative = str(conf.path(change.stem).resolve().relative_to(checkout.resolve()))
             _commit_row(checkout, relative, change, orders, pending)
@@ -310,11 +339,13 @@ def publish(checkout: Path, *, wait: bool) -> list[str] | None:
             pending.restore(checkout, "HEAD")
             changes = list(pending.changes)
             lines = _publish_rows(checkout, pending, changes)
+            tip = git(checkout, "rev-parse", "HEAD").strip()
         pushed, detail = main_publish.push(checkout, time_limit=main_publish.CommandTimeLimit(_seconds("push_seconds")))
         if not pushed:
             raise main_publish.Refusal(f"main: {detail}")
         lines.append(f"main: {detail}")
         with locked_journal(journal_path()) as pending:
+            pending.restore(checkout, "HEAD", confirmed_main=tip)
             retained = [change for change in pending.changes if change not in changes]
             if retained != pending.changes:
                 pending.changes = retained
@@ -357,13 +388,17 @@ class MacWriteSuperseded(StrEnum):
     NEWER_SAVE = "mac: a newer Save is already live"
 
 
-def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteSuperseded:
+def write_mac(stem: str, key: str, edit: SettingEdit, *, order: int,
+              added_run_limit: bool = False) -> str | MacWriteSuperseded:
     """Write the value live on the Mac now; the Mac pull brings the commit later."""
-    arguments = [stem, key, value]
+    arguments = ["--remove", stem, key] if isinstance(edit, RemoveValue) else [stem, key, edit.value]
     if conf.full_model_color_key(stem, key):
         arguments.insert(0, "--accepted-model-color")
+    if added_run_limit:
+        arguments.insert(0, "--natedev-run-limit")
     if stem == NAMED_ROWS:
-        arguments[:0] = ["--name-comment", producer_map_rows.name_comment(key, value)]
+        assert isinstance(edit, SetValue)
+        arguments[:0] = ["--name-comment", producer_map_rows.name_comment(key, edit.value)]
     command = (f'{SAVE_ORDER_ENV}={order} "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/live_settings.py" '
                + shlex.join(arguments))
     done = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh",
@@ -373,7 +408,7 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
         return f"mac: not live yet ({reason}); the Mac pull brings it"
     if done.stdout.strip() == MacWriteSuperseded.NEWER_SAVE:
         return MacWriteSuperseded.NEWER_SAVE
-    return f"mac: live now: {key}={value}"
+    return f"mac: live now: {key} removed" if isinstance(edit, RemoveValue) else f"mac: live now: {key}={edit.value}"
 
 
 def start_readers(stem: str) -> list[str]:
@@ -397,14 +432,14 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
-    changes = [WaitingChange("cli", key, value, "", action=action)
+    changes = [WaitingChange("cli", key, RemoveValue() if action == SaveAction.INHERIT else SetValue(value), "")
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
         for change in changes:
             _ = _editable_change(change)
         return 0
     for change in changes:
-        value_label = change.value if change.action == SaveAction.SET else "inherit"
+        value_label = change.edit.value if isinstance(change.edit, SetValue) else "inherit"
         _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
     if os.environ.get("MODELS_CONFIG_PUBLISH") not in ("0", "later"):
         for line in publish(main_publish.checkout_of(conf.path("cli")), wait=True) or []:
@@ -420,35 +455,48 @@ def main(arguments: list[str] | None = None) -> int:
         except (conf.InvalidKey, OSError, ValueError, main_publish.Refusal) as error:
             print(f"default_models: {error}", file=sys.stderr)
             return 1
-    accepted = argv[:1] == ["--accepted-model-color"]
-    if accepted:
+    # Natedev checks the repository before it sends this flag.
+    # A local call changes only the Mac. Natedev's journal never publishes that change.
+    natedev_run_limit = argv[:1] == ["--natedev-run-limit"]
+    accepted_model_color = argv[:1] == ["--accepted-model-color"]
+    if accepted_model_color or natedev_run_limit:
         argv = argv[1:]
     comment = argv[1] if argv[:1] == ["--name-comment"] and len(argv) > 1 else None
     if comment is not None:
         argv = argv[2:]
-    if len(argv) != 3:
-        print("usage: live_settings.py [--accepted-model-color | --name-comment <comment>] <stem> <key> <value>",
+    remove = argv[:1] == ["--remove"]
+    if len(argv) != 3 or (remove and (accepted_model_color or natedev_run_limit or comment is not None)):
+        print("usage: live_settings.py [--accepted-model-color | --name-comment <comment> | --natedev-run-limit]"
+              + " <stem> <key> <value>\n"
+              + "       live_settings.py --remove <stem> <key>",
               file=sys.stderr)
         return 2
     try:
-        stem, key, value = argv
         order = int(os.environ.get(SAVE_ORDER_ENV, "0"))
-        if order < 0 or (order == 0 and platform.system() == "Darwin"):
+        on_mac = platform.system() == "Darwin"
+        if order < 0 or (order == 0 and on_mac):
             raise ValueError("the Mac needs a positive Save order from natedev")
+        stem, key = argv[1:] if remove else argv[:2]
+        edit = RemoveValue() if remove else SetValue(argv[2])
+        if natedev_run_limit and (not on_mac or not run_limit_key(stem, key)):
+            raise ValueError("--natedev-run-limit needs a run limit value on the Mac")
         checkout = main_publish.checkout_of(conf.path(stem))
         with locked_journal(journal_path()) as pending:
             pending.restore(checkout, "HEAD")
-            current = pending.order(stem, key)
+            committed = published_orders(checkout, "HEAD").get(stem, {}).get(key, 0)
+            current = max(pending.order(stem, key), committed)
             if order < current:
                 print(MacWriteSuperseded.NEWER_SAVE)
             elif not current or order > current:
-                setting = editable_setting(stem, key, value, accepted=accepted, comment=comment)
-                if not order and not isinstance(setting, NewModelColor) and setting.value == value:
+                setting = (_editable_removal(stem, key) if isinstance(edit, RemoveValue) else editable_setting(
+                    stem, key, edit.value, accepted=accepted_model_color, comment=comment,
+                    natedev_run_limit=natedev_run_limit))
+                if not order and setting_matches(edit, setting.value):
                     return 0
                 base = tree_value(checkout, "HEAD", stem, key) if not order else None
-                _ = pending.accept(stem, key, AcceptedSave(order, value, base))
+                _ = pending.accept_edit(stem, key, order, edit, current=setting.value, legacy_base=base)
                 pending.save()
-                _ = _write_setting(stem, key, value, setting)
+                _ = _write_setting(stem, key, edit, setting)
     except (conf.InvalidKey, OSError, ValueError, main_publish.Refusal) as error:
         print(f"live_settings: {error}", file=sys.stderr)
         return 1

@@ -3426,7 +3426,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess."))):
             with self.assertRaisesRegex(conf.Unusable, "Use a codexN label"):
                 _ = live_settings.stage_credit_use("~/.codex4", True, describe=describe)
-            _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, "codex3 codex2", "Session change."))
+            _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, waiting_rows.SetValue("codex3 codex2"), "Session change."))
             for order, label, enabled, expected in ((2, "codex1", True, "codex1 codex2 codex3"),
                     (3, "codex2", False, "codex1 codex3"), (4, "codex3", False, "codex1"), (5, "codex1", False, "none")):
                 with self.subTest(label=label, enabled=enabled):
@@ -3497,7 +3497,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     _ = write_config_fixture(config, f"{key}=all\n")
                     before = config.read_bytes()
                     with self.assertRaisesRegex(conf.Unusable, "Use all, none"):
-                        _ = live_settings.stage_save(live_settings.WaitingChange("accounts", key, value, "Fixture."))
+                        _ = live_settings.stage_save(live_settings.WaitingChange("accounts", key, waiting_rows.SetValue(value), "Fixture."))
                     self.assertEqual(config.read_bytes(), before)
                     self.assertFalse(live_settings.journal_path().exists())
             _ = write_config_fixture(config, f"{key}=all claude2\n")
