@@ -552,7 +552,17 @@ That function returns `/console/rebuilds.html`.
 `?page=rebuilds` still selects that page for commit details.
 The shell refreshes its grouped details while that page is visible.
 The status line shows session counts under `Review:`.
-It names waiting rebuilds and counts other open actions under `For you:`.
+The question count includes questions from staff that wait for Nate's answer.
+The same count includes questions from Nate that wait for the session's answer.
+Review saves the delivery recipient with each pending follow-up.
+The footer uses that recipient for the count.
+For older follow-ups without a saved recipient, the footer uses the question's relay.
+Older questions from New item use the record owner.
+Ask question in Review sends to the showrunner.
+Followup on the legacy Questions form uses the question's relay.
+When staff answer a question from Nate, Review shows the answer under Responses and the footer count drops.
+The List's other-page counts include only questions that wait for Nate.
+The status line names waiting rebuilds and counts other open actions under `For you:`.
 `assignment.py` reads both rows before it replaces itself with jq.
 The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
@@ -863,19 +873,30 @@ If a named local document cannot be read, Send reports the reason and leaves the
 Send checks native ID allocation and reads the folder registry before it saves a request binding or an image.
 The page owner dialog lists the evidence under **Sent with your words**.
 The server starts a screenshot when the dialog opens with **Include a screenshot** selected.
-The screenshot shows the page as the user sees it, with the window under New item open.
-`window.pageCapturePlace()` adds `console-window=NAME` to the address for the top open window.
-NAME is the `data-window-place` value or the `href` of the control that opened the window.
-When the page loads, the frame removes the parameter from the address and clicks that control again.
-A link that the frame clicks again does not move the page.
-A Review or List row that is open keeps its own place in the address (`item=`).
+The browser copies the live document before it opens New item.
+The copy keeps open rows, open windows, loaded text, form values, canvas pixels, scroll positions, and the focus ring.
+The copy omits page scripts and the New item window.
+The server renders the copy in Firefox at the same viewport size and theme.
+The console address supplies the base for relative asset paths.
+The server restores scroll positions and focus after layout.
+The browser compresses the copy with gzip.
+The screenshot uses a maximum of 5 MiB of compressed data and 32 MiB of decompressed HTML.
+If the snapshot exceeds either limit, Send uses page data and visible text.
+The draft keeps one copy of the snapshot while editing or sending.
+Closing the draft or confirming a filing releases the browser snapshot and its page context.
+If a filing leaves edits in the dialog, the next draft captures fresh page data and a fresh snapshot.
+Closing the draft aborts the preview upload and polling. The browser asks the server to discard the unfiled capture by key.
+Expiry removes an unfiled capture if the discard request reaches the server before it reserves the key.
+A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
 Send uses page data if the preview is still pending.
 Send saves the capture intent with the native item and links the List draft to it.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
-The server recreates a missing capture lookup from the native item after a restart.
+The private capture store retains the snapshot until Firefox finishes or the capture expires.
+After a restart, it resumes a pending snapshot from that store.
+If the screenshot is already attached, the server can restore a missing lookup from the native item.
 The item retains its page data if the screenshot is unavailable.
-An invalid capture object, address, or viewport makes the screenshot unavailable.
+An invalid snapshot, source address, or viewport makes the screenshot unavailable.
 An address for a different page also makes the screenshot unavailable.
 Send rejects an invalid capture key or a key that belongs to another draft or item.
 The server attaches the screenshot when the capture finishes, even if you leave the page.
@@ -919,8 +940,20 @@ A Bug also includes the page title, address, filters, and render time.
 The dialog shows Error lines and Script errors when the page has errors.
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A Bug with a screenshot also includes the viewport.
+A new draft selects the page's default assignee when one is available.
+Select **None** to send the item to the producer without an assignee.
+The route ends with **bob assigns it** when bob is the producer.
+For a Bug, the route says **bob tracks this bug and assigns it.**
+Before you choose a producer, the route ends with **The producer assigns it**.
+The producer notice says **You assign it.**
+Changing the producer keeps **None** selected.
+The browser keeps the assignee choice in the submitted draft for recovery and Retry.
 **Send** closes the New item dialog at once.
-The user can work on the page while the fading **Undo** toast shows.
+The user can work on the page while the **Undo** toast shows.
+The toast fades during the Undo time for every send.
+If the reply includes a List number, the same toast shows the number and any owner and producer names.
+The receipt starts a new fade at full opacity.
+The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
 A failed send reopens the draft and shows the error.
 A retry after a lost response sends the original request again.
@@ -1004,9 +1037,11 @@ An efficiency card shows its ledger line.
 
 Legacy Questions in Review offer Answer and Send feedback in the closing group.
 A Response shows the original Question, the owner's latest answer, its time and the log.
-**Got it** closes the native Question.
+**Got it** sends Your words to the owner as feedback and closes the native Question.
+With an empty field, **Got it** marks the Question read and closes it.
 **Ask a follow-up** sends Your words to the same owner with a new reply token for the same key.
-The Your words placeholder names **Ask a follow-up** as the action that sends the text.
+The Your words placeholder explains what each button does.
+When Undo is enabled, the Response stays visible until the follow-up Undo toast appears.
 The Question waits for that reply, then returns as a Response with the same key.
 Both actions retain the current filters.
 
@@ -1045,16 +1080,69 @@ Use the native item ID or the full submission key. The command sends to the curr
 The command reads the reply proof from the native item and renews a legacy proof if necessary.
 The command refuses unknown items and items that no longer wait for a reply.
 
-From the repository, run `scripts/lib/py -m scripts.review_links.review_submissions scrub-reply-tokens`.
-The command finds native records in their current folders, former folders and archives.
-It replaces each old `reply_token` field with its SHA-256 hash.
-It changes no other fields and creates no nonce.
-It prints each note it changes.
-A second scrub makes no changes.
-The old token still verifies after the scrub.
-A Send that needs to deliver a legacy wait writes a new nonce and hash.
-A replacement wait also writes a new nonce and hash.
-The old token stops working when the note gets the new hash.
+Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.
+The preview starts with three lines.
+
+1. The number of notes and legacy fields to move.
+2. The number of those notes with uncommitted changes or without a tracked Git path.
+3. The number of those notes that are open items.
+
+The preview then prints one path per production backup that Git does not recognize as a repository.
+The preview validates the same byte changes as the move.
+The preview takes the writer locks that already exist.
+It reads a note without its lock when the lock file is absent.
+The move takes all writer locks and checks each note again.
+A wrap saves a legacy proof under the transfer locks before it publishes the destination note without proof fields.
+The server finishes interrupted transfers before it moves legacy proofs.
+The move holds the same transfer lock as wrap through the pending transfer check and the scan.
+The server checks note headers and reads the full record for each note with a legacy proof field.
+The move uses the Issue reader for Questions and Proposals.
+It uses the numbered record reader for Investigations and Bugs.
+The move scans the vaults in `staff.producer_folder_root` and `issue_score.vault_root`.
+It also scans the native state stores, the stores in the local folder registry, and both archive layouts.
+For local production documents, the move uses the same store lookup as the Question reader.
+This lookup finds current stores and former stores in Git history and production backups.
+The lookup skips document and backup history when the production document's folder is absent.
+When Git reports no repository, the lookup skips history for that Git query.
+A discovery read error stops the move and reports the input path.
+For a restored store outside these locations, run this command with its root.
+
+```sh
+scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --root <folder>
+```
+
+Add `--dry-run` to preview the move without writing files or creating folders.
+The move skips source notes that vanish during discovery or a read.
+The move requests remote staff records only to resolve an unknown legacy Question owner.
+The server moves legacy proofs under the record writers' locks before it binds its socket.
+Before rewriting a note, the move saves the entire original note under `review-reply-proof-backups` in the showrunner state folder.
+Each run uses a time-stamped folder with mode `0700` outside the vault and Git.
+The backup mirrors the note's absolute path inside that folder.
+Keep the backup until the director approves its removal.
+The move saves the proof and reads it back before it removes the legacy fields.
+It retains the original note bytes except for the removed fields and their JSON separators.
+It parses the planned rewrite again and checks the remaining values before it writes the note.
+It verifies the saved note against that rewrite.
+The move refuses duplicate proof containers, duplicate nested submissions, and duplicate proof members.
+It leaves a refused note unchanged and reports its path.
+The preview reports each refused path and exits with a failure status if any note is refused.
+The preview checks conflicts against saved proofs and proofs from earlier notes in the same run.
+Discovery checks the header for a proof container on a Question, Proposal, Investigation, or Bug.
+The move refuses a malformed container if it contains a legacy proof field name.
+The preview and the move check the backup location and the existing journal before scanning notes.
+Both check pending legacy transfers and the numbered record metadata that a rewrite uses.
+The report reads `review-reply-proof-backups/rewrites.jsonl` in the showrunner state folder.
+The journal has mode `0600`.
+Before each rewrite, the move appends the note path and field names and syncs the journal.
+After the scan, the move appends each skipped backup path as a `skipped_backup` entry.
+The journal keeps one entry per skipped backup path.
+Before scanning notes, the move discards an incomplete last line from the journal.
+The move syncs the journal and its folder before it uses existing entries.
+A restart reuses entries for notes that still need the rewrite.
+The proof store keeps a verifier for each legacy raw token.
+A failed move stops the server before it can serve requests.
+Run the move before serving notes that still hold proof fields.
+Each server that handles scoped replies needs the proof store for the records it serves.
 
 #### Other Review actions
 
@@ -1075,6 +1163,15 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+Later presets and date Save send words from the box to the record owner.
+Mark read on an Investigation or Bug sends words from the box to the record owner.
+If delivery fails, the card keeps the words and offers **Retry**.
+The retry sends the saved message. The server also retries pending messages at startup.
+Mark read saves the delivery key in the native log with the state change.
+If the receipt is missing, Retry and startup recovery confirm the save with that request's delivery key.
+Recovery clears an unsaved Mark read delivery after it checks the native log.
+A new press can then save Mark read and send the words.
+If the box contains newer words, **Retry** keeps the card open and leaves those words in the box.
 The calendar keeps a valid future Later draft when it opens, including a draft restored after a refresh.
 Otherwise, it opens on tomorrow in the user zone, with `later_morning` as its time.
 The month header has previous and next buttons.
@@ -1202,7 +1299,8 @@ For an efficiency, the command is `candidates.py outcome E<n> accepted`.
 The saved answer and log show the selected name as “approved, assigned to <name>”.
 A proposal Decline stores the declined answer, as `proposal_issue.py decline-answer` does.
 Its message asks the owner to close the issue with `/close_issue`.
-An efficiency Decline writes `candidates.py outcome E<n> declined` on the ledger line and sends no message.
+An efficiency Decline writes `candidates.py outcome E<n> declined` on the ledger line.
+If the box contains text, Decline sends those words to the record owner.
 A proposal keeps its page log in the `review_log` front matter list and its page mark in `review_state`.
 An efficiency keeps them in `<ledger stem>.review.json` beside the ledger.
 That file is keyed by the `E<n>` id and holds only the log and the mark, never a copy of the ledger line.
@@ -1431,8 +1529,17 @@ New reservations save both the keeper and the number.
 Numeric reservations use the saved route or verified List evidence to identify the keeper.
 Only a complete absence check permits the Review-only fallback.
 A retired producer leaves a question filing pending when it still requires a List row.
-The command saves its draft ID and recipient before the POST.
-While the result is uncertain, a retry sends the saved ID and recipient before any routing checks for a new filing.
+The server logs the reason it skipped the List row.
+The window keeps the dialog open and names the saved Review item if it could not file a List row.
+The command reports the same result.
+The command saves its draft ID, recipient ID, and assignee ID before the POST.
+A retry of the same command uses those saved IDs even if the assignee name changes.
+While the result is uncertain, a retry checks those IDs before it checks the route for a new filing.
+The saved assignee ID can recover a draft after removal of the staff row.
+A legacy draft matches the same request by the typed reference, normalized reference, or resolved staff ID.
+The command refuses a matching legacy draft if its filename cannot prove the assignee ID.
+The command ignores other legacy drafts.
+The server resolves the assignee by ID if the first request did not file.
 The command clears the draft after success or a confirmed refusal before filing.
 The result names the type and assignee.
 It includes the List number if the server filed a row.
@@ -1458,7 +1565,7 @@ The page uses the order from the latest server response.
 A column button sorts all matching items by its values.
 A second click reverses that order.
 
-By default, the List starts with All selected in the Owner, Producer, and Show rows.
+By default, the List starts with All selected in the Owner, Producer, Tag, and Show rows.
 Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
 If the resulting name is empty, the chip shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
@@ -1472,6 +1579,35 @@ The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
 The chip order is All, Needs me, Producer answering, Working, Blocked, Parked, and Scheduled.
 The List excludes Closed records from rows, filters, and counts.
+
+Tags appear as chips under each item title.
+The Tag row counts open items that match the words and the other filters.
+The server applies the `tag` query before the first paint.
+The server and browser ignore query tags that contain control characters or lone surrogates.
+Select a chip in the Tag row or under a title to filter the items.
+Each item must have every selected tag.
+Type the first letters of a tag to find it in the suggestions.
+Select All in the Tag row to clear the tag selection.
+
+Opening an item creates its Tags section from a shared template.
+The editor reuses signed List action data when the item has it.
+Otherwise, it requests signed data for the keeper and item when the item opens.
+The Tags section appears before Links.
+Type a tag and press Enter, or select a suggestion.
+The suggestions show matching tags first and offer Create for a new tag.
+The field keeps focus after a save.
+The field shows the tag validation error for invalid text.
+Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
+Select × to remove a tag, or press Backspace in the empty field to remove the last tag.
+The editor offers Undo only for a removal that the server confirms.
+If another session already removed the tag, the editor shows the current tags.
+Select Undo before the notice fades to add the tag again.
+The same signed List action path uses `the_list.add_tag` and `the_list.remove_tag` to save the record header.
+The List sends tag edits for one item in order and shows the pending count.
+Backspace uses the tag order after the pending edits.
+If a save fails, the List reads the item's current tags.
+The editor shows a save error only for the latest edit.
+
 Parked includes items with an active park, no unread answer, and no open Go request.
 Needs me includes each item with an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
@@ -1542,6 +1678,7 @@ Old records without the reviews field load with no links.
 Each List record stores a `producer`: the fixed staff ID of a staff row with the producer role.
 `the_list.py add` and `update` take `--producer <name or staff id>`.
 The option refuses a name or ID that does not resolve to exactly one current producer row.
+New assignments, batch creation, and reopen require a current producer staff row.
 Morty's adds without `--producer` assign the item to morty.
 Another producer's adds without `--producer` assign the item to the caller.
 That producer can name only itself in `--producer`.
@@ -1858,6 +1995,8 @@ The titled link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
 The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
 A Closed item does not affect filter counts.
+Mark read sends words from the box to the item's producer.
+If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
 This rule also applies to direct links, refreshes, and reloads.
 A newer update stays unread if it arrives before the read saves.
@@ -1904,8 +2043,11 @@ Enter an instruction and choose a future start to schedule the item.
 The picker names the owner who receives the instruction and the producer who receives a copy.
 **Edit schedule** opens the picker for a Scheduled item.
 **Start now** moves the pending run to the current time.
+The start message adds the words from the main box after the saved instruction.
+Each press replaces the box words for that run.
 For a series, **Start now** applies to **This run**.
 **Unpark** on a Scheduled item removes the schedule for the selected scope.
+It sends any words from the box to the item's producer.
 Clear the instruction to replace the schedule with a parking time or **Until delivered**.
 
 The **Repeat** menu appears when the picker has an instruction and a start.
@@ -1949,7 +2091,8 @@ The picker aligns with the right edge of the text box.
 The server publishes the earliest active parking deadline.
 The List refreshes at that deadline.
 If the Park menu or picker is open, the List refreshes when it closes.
-**Save** sends the chosen time in UTC.
+**Save** sends the chosen time in UTC and keeps the words in the request.
+Each Park preset also sends the words in the request.
 Park writes a date, a time, or `delivered` through `the_list.park` with the List page source.
 List and Review use the same Later code to read and write their saved values.
 The server reads a date as midnight in the user zone.
@@ -1958,12 +2101,21 @@ The writer checks a Park retry against the parking condition in the receipt or t
 After an unconfirmed Park save, the List retries once with the same request ID, token, and deadline.
 The List uses `frame_retry_seconds` for the retry delay and `page_request_timeout_seconds` for each request.
 A new preset click uses a fresh request ID and calculates the deadline at the time of the click.
+**Retry words** sends the saved words without changing the parking time.
+A queue timeout keeps the words unconfirmed, even when the existing notice has a sent state.
+The item log shows “Feedback delivery unconfirmed to” for those words.
+When the item opens after a reload, the page reads the saved delivery and shows **Retry words**.
 Reopening the picker keeps a draft that matches an unconfirmed request, even after its deadline.
 The calendar gives focus to an enabled day.
-The page keeps the words for Tell.
+Park sends the words to the producer when the box contains text.
+Park and both forms of Unpark send the words to the producer recorded when the action saves.
+If an existing notice goes to that producer, it includes the words.
+If the notice goes to another recipient, the producer gets a separate copy.
 **Unpark** clears parking through `the_list.unpark` and keeps the item state.
-It records one Unparked event and saves one notice for the record keeper.
-If the item has no active parking time, the writer saves only a hidden request receipt.
+It records one Unparked event and saves one notice.
+The record keeper receives the usual notice.
+If the item has no active parking time, the writer saves a hidden request receipt.
+If the box contains words, the writer then sends those words to the producer.
 The receipt records whether the time expired or was absent.
 A replay of that request preserves any newer parking time.
 The response reports the saved request outcome and the current parking state.
@@ -2038,11 +2190,33 @@ The page can mark an item read, close it, park it, unpark it, or append feedback
 The page uses signed forms and rejects invalid fields or tokens with HTTP 400.
 The List record saves the request ID, action, and words with each change in one locked write.
 The same write saves the pending notice and its recipient for actions that send a notice.
+Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
 For Tell, the recipient is the producer named when the page renders the form.
-For Remove, Park, and Unpark, the recipient is the record keeper.
+For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
+Park, Unpark, and Make top priority send words from the box to the producer.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
-A retry changes no item fields and saves no second notice.
+A retry of a saved action changes no item fields and saves no second notice.
+**Make top priority** writes the priority to the staff record.
+Each press of **Make top priority** starts a new action.
+The List prepares the request ID, recipient, words, and delivery key before it changes priority.
+The staff writer saves the request proof and the priority in one write.
+The List uses the proof to release the prepared words for delivery.
+Recovery uses the same proof after a restart and preserves later priority changes.
+If the request did not apply, the staff writer saves a refusal under the same lock.
+The refusal prevents a delayed copy of the request from changing priority.
+A status check with a missing receipt leaves the result unknown.
+An explicit **Retry words** can prepare a missing request under the List lock and ask the staff writer to refuse it.
+If the original POST saves before Retry acquires the lock, Retry uses the saved words.
+A Retry that finds the List lock busy keeps the request unresolved.
+The server reports the final result with the request ID.
+The browser retains unresolved requests across reloads.
+The browser removes each request after confirmed delivery or a final refusal.
+**Retry words** uses the saved recipient, text, and delivery key.
+Each retry button shows the saved words and the recipients for that delivery.
+The retry leaves the current priority and any newer draft edits in place.
+The sender retries pending records and unconfirmed Park words at startup.
+Existing notices use their usual delivery and alert rules.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
 If the record holds the request, the server reports that it saved the action.
@@ -2100,7 +2274,8 @@ A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner
 An open ask whose target has a staff row puts the item in Needs me, also during an active park.
 An open ask whose target has no staff row shows no box and does not hold the item.
 `the_list.answerable_asks` is the one rule for both: the page boxes, Needs me, Mark read and the Go use it.
-Mark read on an item with an open ask that shows a box clears the dot, keeps the state and sends no message.
+Mark read on an item with an open ask that shows a box clears the dot and keeps the state.
+It sends a message to the producer when the words box contains text.
 The open row shows one box for each open ask, above the item fields.
 The box has a warning border and a heading: “Needs your go” or “Needs your approval”.
 It shows What, Who needs it (the target's staff name and role) and Why.
@@ -2109,7 +2284,12 @@ The button is Go for a go ask and Approved for an approval ask. A config ask has
 Small muted text next to the button names the target: “Pressing Go sends your go to <agent>.”
 For an approval ask, it says “Pressing Approved sends your approval to <agent>.”
 The button has `aria-describedby` on that text. The keyboard and a screen reader use it like the other row buttons.
-A click sends a signed POST to `/console/list-go` with the item, the ask id and the page address.
+A click sends a signed POST to `/console/list-go` with the item, the ask id, the page address, and the box words.
+The Go or Approved message adds those words to the existing message.
+The server reports the saved Go before it sends the message.
+If delivery fails, the item keeps the draft and offers **Retry Go delivery**.
+The retry uses the same Go ID and sends only to recipients whose delivery is pending.
+The retry keeps the ask closed and keeps any newer draft edits.
 For each click, the server reads natedev's current Tailscale IPv4 and IPv6 addresses.
 It refuses a client address that matches either address, is loopback, or belongs to natedev.
 A successful socket bind to the client address proves that natedev owns it.
@@ -2144,20 +2324,28 @@ An accepted click does these steps in this order:
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
 3. The server answers the page. The page removes the box and applies the saved state, so a Working row leaves Needs me in place.
 4. The server sends the target and morty one message through the List Tell sender.
-   The message names What and carries only the go id and the check command.
+   The message names What and includes the go id and the check command.
+   The message includes any text from the box under `Nate's words:`.
    When the Go set Working, the producer gets one message.
    A producer that is a Go recipient gets the Go message with the next-step line at its end. The notice becomes sent with it.
    Another producer gets the next-step notice alone, through the List Tell sender.
-   The server sets `sent` to true for each recipient that the message reached.
+   The server sets `sent` to true for each recipient whose send succeeds or returns `pending`.
+   A `pending` result leaves the words unconfirmed for that recipient.
    A failed send alerts the item's showrunners with the title “List Go needs attention”.
    It also adds the log line “Go not delivered to <agent>”, so nate sees it.
    The alert and the log line occur once for each recipient of a Go.
 
-At server start, the server sends each Go that has an unsent recipient again, through the same path.
-It sends only to the recipients that the message did not reach.
+**Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
+The retry shows the ask's **What** text beside the saved words and recipients.
+When the item opens after a reload, the page reads the saved delivery and shows the retry button.
+It also sends to any recipient whose original send failed.
+The retry preserves the closed ask and the next-step notice state for each accepted send.
+
+At server start, the server retries each Go with an unsent message or unconfirmed words.
+It uses the saved delivery key for each affected recipient.
 It removes each record whose item shows no ask with its go id. When the item read fails, the record stays.
 It does this before the List Tell recovery, so a resend to the producer carries its next-step line in the same message.
-The List Tell recovery does not send a next-step notice whose Go record has its recipient unsent.
+The Go recovery handles its next-step notice when the recipient still has an unsent message or unconfirmed Go words.
 Only the Go path sends that notice, with the Go, also when nate presses Go during the start recovery.
 When the producer is not a Go recipient, the List Tell recovery sends the notice alone.
 
@@ -2970,7 +3158,15 @@ The user receives no delivery alert.
 
 At startup, the server delivers pending records with the same retry and alert rules.
 New item saves a first-message marker before it writes the native record.
+A separately selected assignee receives a copy of the saved words.
+The server saves the copy before it claims the first message.
+For a Scheduled draft, the List saves the copy with the item before the server sends the assignment notices.
+Send and Retry attempt the saved copy even when an assignment notice needs a retry.
+The copy omits the main recipient's reply command.
+Retry sends only copies whose delivery is unconfirmed.
 For a List Send, the server saves the List route before it writes the native record.
+The route stores the unit ID. The List write reads the current unit name from the staff record.
+Pending routes with only a unit name retain the name saved with the route.
 The server holds the recipient locks while it reserves a List number and saves the linked row.
 It releases the recipient locks before it takes the delivery lock.
 Recovery reuses the reserved number if the process stops during the List write or before the notice claim.
@@ -3175,15 +3371,75 @@ The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
 Images, Review, and List hide the item while the Undo toast is available.
+A Response follow-up in a List dialog stays open until the Undo toast appears.
+The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
+A confirmed send clears only the draft that it sent.
+Review and the List keep newer words in the card or in a copy beside a notice.
 **Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
 A repeated Undo, after a lost answer, also gets 200.
 The page then shows "Undone. Edit and send again." and keeps the draft.
 **Undo** restores the item. If the item is still open, **Undo** focuses its editable draft field.
 A failed send restores the item and its draft with the failure message.
+Review keeps the draft when the server saves the record and reports a delivery failure.
+Response sends report delivery failures when Undo is off.
+When Review hides or removes a card, the notice shows its unsaved words.
+The notice uses the current draft. A confirmed retry clears the refusal for that draft.
+The **Not saved** button opens the list of unsent words. Each entry offers the original card action.
+A change to the card state, action, or recipient stops the retry.
+The entry shows **Open the card** and asks the user to choose again.
+When Review cannot save an action, it files a Bug for morty with the page, card, refusal, and submitted words.
+If delivery fails, Review sends the reply and then files a Bug for morty.
+The save report supplies a link to the Bug's List item after the first failure or a failed retry.
+The entry shows “Not saved. Bug 556 is filed.” when the report supplies a Bug.
+Without a Bug, the entry shows “Not saved.”
+The Bug number opens the List item in an overlay above Review.
+Closing the overlay returns focus to the Bug link and keeps the draft.
+The List item links to the native Bug and has its own number.
+Failures on the same page with the same cause reuse a Bug when the native Bug and its List item are open.
+Each repeat adds one line to the Bug log.
+Closing or removing the List item makes the next failure file a new Bug with a new List number.
+A repeat report for the same save attempt omits the link when its List item is closed.
+The card and its inline draft can show the refusal before Bug filing.
+The list entry stays visible if filing fails.
+A lost reply or an expired held result shows that the save outcome is unknown.
+The server keeps one record for each save. Review and the List use it to check the save outcome.
+The server refuses the action if it cannot persist the pending attempt before the save.
+Before it admits a hold, the server records the hold ID in the pending attempt.
+Browser attempts for the same hold refer to the same record.
+If a Review hold fails before replay sends any bytes, the server records a refusal.
+The save report uses that refusal to file a Bug.
+If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
+Recovery uses this result to block replay even if the pending file remains.
+If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
+On restart, the replay guard changes an unresolved held attempt to unknown.
+The guard prevents another replay.
+A status check retries each pending or unknown report.
+A report ends when the server confirms the save, refusal, missing record, or Undo.
+A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
+The server records whether it saved the words and records the delivery ID before it sends the message.
+For Response feedback, it records the delivery ID and retry target before it saves the feedback.
+The server continues delivery if the attempt record write fails after the native save.
+The server updates the record with the delivery result. The Undo result uses that record to report the outcome.
+An attempt in progress stays pending. A refused attempt uses the Bug for its refusal.
+An interrupted write stays pending if the server cannot confirm the save.
+If the delivery result write fails for Response feedback, recovery checks the native delivery status.
+A confirmed delivery updates the attempt record, clears the entry, and files no Bug.
+A failed delivery can still retry with its original delivery ID.
+If the server has no record of the attempt, Review reports the connection error.
+The server does not accept a late request for an attempt it reported missing. A retry sends a new attempt.
+A saved attempt clears its Not saved entry when the outcome confirms that the server saved the words and reports no delivery failure.
+A recovered delivery failure keeps the draft and its retry action.
+**Got it** retries the saved feedback delivery, even after the closed Response leaves the index.
+The retry uses the original delivery ID. It clears the draft after delivery succeeds.
+Newer edits stay in the draft.
+The List keeps pending attempts when a linked card closes. A List refresh can check them with the card closed.
+Review reports refusals from the Undo checks with the submitted words.
+Confirmed Undo keeps the draft and files no Bug.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.
 The List keeps a separate recovery slot for each unresolved draft in the browser tab.
-If the server confirms a linked card save and its response is unreadable, the List shows the refresh error.
+An unreadable save response keeps the draft and shows that the save is unconfirmed.
+If a confirmed save has unavailable detail, the List shows the refresh error.
 A successful List refresh clears the error.
 A change browser answer goes back in the list with an **Open it** button.
 **Undo** restores the Review or List row in the current sort order.

@@ -125,15 +125,15 @@ class ConsoleTests(unittest.TestCase):
         with patch.object(staff, "local_snapshot", return_value=members):
             shell = console.render(pages, unavailable).decode()
             for page, owner in owners.items():
-                for surface, route_page in (("unavailable", page), ("document", "list" if page == "studio" else page)):
+                for surface in ("unavailable", "document"):
                     with self.subTest(page=page, surface=surface):
-                        routing = review_submissions.new_item_routing(route_page, settings, members)
-                        self.assertEqual(routing["page_assignee"], "" if route_page == "list" else owner.id)
+                        routing = review_submissions.new_item_routing(page, settings, members)
+                        self.assertEqual(routing["page_assignee"], "" if page in ("list", "studio") else owner.id)
                         assignee = next((choice["name"] for choice in routing["assignees"]
                                          if choice["id"] == routing["page_assignee"]), "")
                         if surface == "document":
-                            markup = serve.owned_document(document, route_page).decode()
-                            control = markup.partition(f'data-page-owner="{route_page}"')[2].partition("</div>")[0]
+                            markup = serve.owned_document(document, page).decode()
+                            control = markup.partition(f'data-page-owner="{page}"')[2].partition("</div>")[0]
                         else:
                             control = shell.partition(f'data-unavailable-owner="{page}"')[2].partition("</div>")[0]
                         label = f"New item for {assignee}" if assignee else "New item"
@@ -237,7 +237,7 @@ class ConsoleTests(unittest.TestCase):
   check(!control.getClientRects().length && listOwner.getClientRects().length,
         'The owner changes with the selected unavailable page.');
   const listButton=listOwner.querySelector('[data-owner-new]');
-  check(listButton.title==='New item for morty', 'The Studio tooltip names its owner.');
+  check(listButton.title==='New item', 'The Studio tooltip has no assignee.');
   const listOptions=loaded();
   listButton.click();
   await listOptions;
