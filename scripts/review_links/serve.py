@@ -27,7 +27,7 @@ import time
 import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from enum import Enum, StrEnum
+from enum import Enum
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -48,6 +48,13 @@ from scripts.review_links import accounts_page, branch_page, change_page, change
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import version_notice
+from scripts.review_links import save_attempts
+from scripts.review_links.save_attempts import (
+    RefusedReviewSave, ReservedResponseSave, ResponseFeedbackDeliveryTarget, ReviewDeliveryFailure,
+    ReviewDeliveryFailureAbsent, ReviewDeliveryInProgress, ReviewHoldAbsent, ReviewHoldReceiptFailed,
+    ReviewSaveAdmission, ReviewSaveAttemptState, ReviewSaveOutcome,
+    SavedReviewAttempt, held_delivery_result,
+)
 from scripts.whoami import usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -868,489 +875,6 @@ class ModuleStampUnavailable(Enum):
     UNREADABLE = "unreadable"
 
 
-class ReviewSaveAttemptState(StrEnum):
-    MISSING = "missing"
-    PENDING = "pending"
-    UNDONE = "undone"
-    UNKNOWN = "unknown"
-
-
-class ReviewHoldAbsent(Enum):
-    DIRECT_SAVE = "direct save"
-
-
-class ReviewDeliveryFailureAbsent(Enum):
-    NO_REPORTED_FAILURE = "no reported failure"
-
-
-@dataclass(frozen=True)
-class ReviewDeliveryFailure:
-    message: str
-    failure_attempt: str
-
-
-@dataclass(frozen=True)
-class ReviewDeliveryInProgress:
-    failure_attempt: str
-    last_failure: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent = ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE
-
-    def failure_after_interruption(self) -> ReviewDeliveryFailure:
-        if isinstance(self.last_failure, ReviewDeliveryFailure):
-            return self.last_failure
-        attempt = hashlib.sha256(f'{self.failure_attempt}:unconfirmed'.encode()).hexdigest()[:32]
-        return ReviewDeliveryFailure("The sender has not confirmed delivery.", attempt)
-
-
-class ReviewDeliveryIdAbsent(Enum):
-    NO_MESSAGE = "no message"
-
-
-class ReviewDeliveryRetryAbsent(Enum):
-    NO_SAVED_RESPONSE = "no saved response"
-
-
-@dataclass(frozen=True)
-class ResponseFeedbackDeliveryTarget:
-    card_key: str
-    source: Path
-    words: str
-
-    def receipt_fields(self) -> dict[str, str]:
-        return {'card': self.card_key, 'source': str(self.source), 'words': self.words}
-
-    def native_outcome(self, status: change_page.DeliveryStatus, attempt: str
-                       ) -> change_page.DeliveryOutcome | Literal[ReviewSaveAttemptState.PENDING]:
-        row = self.source.stem
-        target = change_page.ReviewPage(self.source, self.source.parent, (row,), '')
-        with status.locked():
-            page = status.metadata_page(target)
-            if not isinstance(page, change_page.UserQuestionPage) or page.saved.get('kind') != 'feedback':
-                return ReviewSaveAttemptState.PENDING
-            if status.owns_live_claim(page, row, attempt):
-                return ReviewSaveAttemptState.PENDING
-            closeout = status.closeout_fields(page, row)
-            dispatch = closeout.get('review_dispatch')
-            if dispatch is not None and dispatch['attempt'] == attempt and dispatch['state'] == 'finished':
-                failed = closeout.get('failed_delivery')
-                if failed is None:
-                    return change_page.DeliveryConfirmed()
-                if failed['attempt'] == attempt:
-                    return change_page.FailedDelivery(attempt, self.source, row, failed['last_error'])
-            intent = status.slots(page, row).verdict
-            if (not status.startup_recovery_pending.is_set() and isinstance(intent, change_page.DeliveryIntent)
-                    and intent.attempt == attempt and (page.saved['saved'] or status.has_review_save_receipt(page, row, intent))):
-                return change_page.DeliveryUnconfirmed()
-            return ReviewSaveAttemptState.PENDING
-
-    def claim(self, status: change_page.DeliveryStatus, attempt: str
-              ) -> change_page.MessageDelivery | change_page.DeliveryConfirmed | Literal[ReviewSaveAttemptState.PENDING]:
-        """Claim the original delivery ID without changing the closed Response."""
-        row = self.source.stem
-        target = change_page.ReviewPage(self.source, self.source.parent, (row,), '')
-        with status.locked():
-            page = status.metadata_page(target)
-            if (not isinstance(page, change_page.UserQuestionPage) or page.saved.get('kind') != 'feedback'
-                    or not page.saved['saved']):
-                raise ValueError('The saved Response delivery is unavailable.')
-            slots = status.slots(page, row)
-            closeout = status.closeout_fields(page, row)
-            dispatch = closeout.get('review_dispatch')
-            failed = closeout.get('failed_delivery')
-            if attempt in status.request_attempts:
-                return ReviewSaveAttemptState.PENDING
-            if isinstance(slots.verdict, change_page.DeliveryIntent) and slots.verdict.attempt != attempt:
-                raise ValueError('The saved Response delivery changed.')
-            if dispatch is not None and dispatch['attempt'] == attempt and dispatch['state'] == 'finished':
-                if failed is None:
-                    return change_page.DeliveryConfirmed()
-                if failed['attempt'] != attempt:
-                    raise ValueError('The saved Response delivery changed.')
-            elif not isinstance(slots.verdict, change_page.DeliveryIntent):
-                raise ValueError('The saved Response delivery is unavailable.')
-            owner = staff.StaffId(page.saved['owner'])
-            intent = change_page.DeliveryIntent(attempt, 'verdict', recipients=(owner,))
-            status.write_slots(page, row, slots.updated('verdict', intent))
-            started: change_page.StoredDeliveryCloseout = {**closeout, 'review_dispatch': {
-                'attempt': attempt, 'state': 'started', 'keyed': True}}
-            status.save_dispatch_start(page, row, closeout, started)
-            status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, row), 'claimed')
-            return change_page.MessageDelivery(page, row, (owner,), page.saved['message'], attempt, (owner,))
-
-
-@dataclass(frozen=True)
-class SavedReviewAttempt:
-    words_saved: bool
-    hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
-    delivery_id: str | ReviewDeliveryIdAbsent = ReviewDeliveryIdAbsent.NO_MESSAGE
-    response_delivery: ResponseFeedbackDeliveryTarget | ReviewDeliveryRetryAbsent = ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE
-    delivery_outcome: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent | ReviewDeliveryInProgress = (
-        ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
-
-    def last_failure(self) -> ReviewDeliveryFailure | ReviewDeliveryFailureAbsent:
-        if isinstance(self.delivery_outcome, ReviewDeliveryInProgress):
-            return self.delivery_outcome.last_failure
-        return self.delivery_outcome
-
-    def with_delivery_result(self, outcome: change_page.DeliveryOutcome, failure_attempt: str) -> SavedReviewAttempt:
-        reason = held_delivery_result(outcome).get('send_failure')
-        delivery = (ReviewDeliveryFailure(reason, failure_attempt) if isinstance(reason, str)
-                    else ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
-        return replace(self, delivery_outcome=delivery)
-
-    def reply_fields(self) -> dict[str, object]:
-        fields: dict[str, object] = {'words_saved': self.words_saved}
-        if isinstance(self.hold_id, str):
-            fields['hold'] = self.hold_id
-        if isinstance(self.delivery_outcome, ReviewDeliveryFailure):
-            fields['send_failure'] = self.delivery_outcome.message
-            if isinstance(self.response_delivery, ResponseFeedbackDeliveryTarget):
-                fields['retry_delivery'] = True
-        return fields
-
-
-@dataclass(frozen=True)
-class RefusedReviewSave:
-    status: int
-    reason: str
-    attempt: str
-
-
-@dataclass(frozen=True)
-class ReservedResponseSave:
-    hold_id: str | ReviewHoldAbsent
-    delivery_id: str
-    response_delivery: ResponseFeedbackDeliveryTarget
-    failure_attempt: str
-
-    def confirmed_save(self) -> SavedReviewAttempt:
-        return SavedReviewAttempt(True, self.hold_id, self.delivery_id, self.response_delivery,
-                                  ReviewDeliveryInProgress(self.failure_attempt))
-
-
-class HoldOriginAttemptAbsent(Enum):
-    LEGACY_HOLD = "legacy hold"
-
-
-@dataclass(frozen=True)
-class HeldReviewSave:
-    hold_id: str
-    origin_attempt: str | HoldOriginAttemptAbsent
-    replay_started: bool = False
-    replay_unconfirmed: bool = False
-
-
-@dataclass(frozen=True)
-class ReviewAttemptHoldReference:
-    hold_id: str
-
-
-class ReviewHoldReceiptFailed(OSError):
-    """The receipt could not reserve a hold before admission."""
-
-
-class ReviewSaveAdmission(Enum):
-    ACCEPTED = "accepted"
-    UNRECORDED = "unrecorded"
-
-
-type ReviewSaveOutcome = ReviewSaveAttemptState | SavedReviewAttempt | RefusedReviewSave
-type ReviewSaveReceipt = ReviewSaveOutcome | HeldReviewSave | ReservedResponseSave
-type ReviewAttemptEntry = ReviewSaveReceipt | ReviewAttemptHoldReference | Literal[ReviewSaveAdmission.UNRECORDED]
-
-
-class ReviewSaveAttempts:
-    """Keep Review outcomes after the HTTP reply and any Undo result expire."""
-
-    def __init__(self, folder: Path) -> None:
-        self.folder: Path = folder
-        self._lock: threading.Lock = threading.Lock()
-        self._active: dict[str, object] = {}
-        self._unwritten: dict[str, ReviewSaveReceipt] = {}
-
-    def _read(self, attempt: str) -> ReviewAttemptEntry:
-        if attempt in self._unwritten:
-            return self._unwritten[attempt]
-        try:
-            fields = cast(object, json.loads(self._path(attempt).read_text(encoding='utf-8')))
-        except FileNotFoundError:
-            return ReviewSaveAdmission.UNRECORDED
-        match fields:
-            case {"outcome": "response_reserved", "delivery_id": str(delivery_id),
-                  "response_delivery": {"card": str(card), "source": str(source), "words": str(words)},
-                  "failure_attempt": str(failure_attempt)}:
-                hold_id = cast(dict[str, object], fields).get('hold')
-                return ReservedResponseSave(hold_id if isinstance(hold_id, str) else ReviewHoldAbsent.DIRECT_SAVE,
-                                            delivery_id, ResponseFeedbackDeliveryTarget(card, Path(source), words), failure_attempt)
-            case {"outcome": "saved", "words_saved": bool(words_saved)}:
-                saved = cast(dict[str, object], fields)
-                hold_id = saved.get('hold')
-                delivery_id = saved.get('delivery_id')
-                target: ResponseFeedbackDeliveryTarget | ReviewDeliveryRetryAbsent = ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE
-                match saved.get('response_delivery'):
-                    case {'card': str(card), 'source': str(source), 'words': str(words)}:
-                        target = ResponseFeedbackDeliveryTarget(card, Path(source), words)
-                    case _:
-                        pass
-                failure: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent = ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE
-                match saved.get('delivery_failure'):
-                    case {'reason': str(reason), 'attempt': str(failed_attempt)}:
-                        failure = ReviewDeliveryFailure(reason, failed_attempt)
-                    case _:
-                        pass
-                running = saved.get('delivery_running')
-                delivery_outcome = ReviewDeliveryInProgress(running, failure) if isinstance(running, str) else failure
-                return SavedReviewAttempt(words_saved, hold_id if isinstance(hold_id, str) else ReviewHoldAbsent.DIRECT_SAVE,
-                                          delivery_id if isinstance(delivery_id, str) else ReviewDeliveryIdAbsent.NO_MESSAGE,
-                                          target, delivery_outcome)
-            case {"refused": int(status), "reason": str(reason), "attempt": str(refused_attempt)}:
-                return RefusedReviewSave(status, reason, refused_attempt)
-            case {"hold": str(hold_id), "replay_started": bool(started)} if send_hold.valid_hold_id(hold_id):
-                held = cast(dict[str, object], fields)
-                origin = held.get('origin_attempt')
-                return HeldReviewSave(hold_id, origin if isinstance(origin, str) else HoldOriginAttemptAbsent.LEGACY_HOLD,
-                                      started, held.get('replay_unconfirmed') is True)
-            case {"hold_reference": str(hold_id)} if send_hold.valid_hold_id(hold_id):
-                return ReviewAttemptHoldReference(hold_id)
-            case str(state):
-                return ReviewSaveAttemptState(state)
-            case _:
-                raise ValueError('Invalid Review save receipt.')
-
-    def _path(self, attempt: str) -> Path:
-        return self.folder / attempt[:2] / f'{attempt}.json'
-
-    def _record(self, attempt: str) -> tuple[str, ReviewSaveReceipt | Literal[ReviewSaveAdmission.UNRECORDED]]:
-        entry = self._read(attempt)
-        if not isinstance(entry, ReviewAttemptHoldReference):
-            return attempt, entry
-        record = self._read(entry.hold_id)
-        if isinstance(record, ReviewAttemptHoldReference):
-            raise ValueError('A Review hold cannot refer to another hold.')
-        return entry.hold_id, record
-
-    def _write(self, attempt: str, receipt: ReviewSaveReceipt | ReviewAttemptHoldReference) -> None:
-        fields: dict[str, object] | str
-        match receipt:
-            case ReviewAttemptHoldReference(hold_id):
-                fields = {'hold_reference': hold_id}
-            case HeldReviewSave(hold_id, origin_attempt, replay_started, replay_unconfirmed):
-                fields = {'hold': hold_id, 'replay_started': replay_started}
-                if isinstance(origin_attempt, str):
-                    fields['origin_attempt'] = origin_attempt
-                if replay_unconfirmed:
-                    fields['replay_unconfirmed'] = True
-            case ReservedResponseSave():
-                fields = {'outcome': 'response_reserved', 'delivery_id': receipt.delivery_id,
-                          'response_delivery': receipt.response_delivery.receipt_fields(),
-                          'failure_attempt': receipt.failure_attempt}
-                if isinstance(receipt.hold_id, str):
-                    fields['hold'] = receipt.hold_id
-            case SavedReviewAttempt():
-                fields = {'outcome': 'saved', 'words_saved': receipt.words_saved}
-                if isinstance(receipt.hold_id, str):
-                    fields['hold'] = receipt.hold_id
-                if isinstance(receipt.delivery_id, str):
-                    fields['delivery_id'] = receipt.delivery_id
-                if isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget):
-                    fields['response_delivery'] = target.receipt_fields()
-                if isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
-                    fields['delivery_running'] = receipt.delivery_outcome.failure_attempt
-                if isinstance(failure := receipt.last_failure(), ReviewDeliveryFailure):
-                    fields['delivery_failure'] = {'reason': failure.message, 'attempt': failure.failure_attempt}
-            case RefusedReviewSave(status, reason, refused_attempt):
-                fields = {'refused': status, 'reason': reason, 'attempt': refused_attempt}
-            case ReviewSaveAttemptState():
-                fields = receipt.value
-        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_file.write_text_atomic(self._path(attempt), json.dumps(fields), new_file_mode=0o600)
-        _ = self._unwritten.pop(attempt, None)
-
-    def _remember(self, attempt: str, receipt: ReviewSaveReceipt) -> None:
-        try:
-            self._write(attempt, receipt)
-        except OSError as error:
-            self._unwritten[attempt] = receipt
-            print(f"review-links Review save receipt: {error}", file=sys.stderr)
-
-    def _persist_pending(self, attempt: str, receipt: HeldReviewSave | ReviewAttemptHoldReference |
-                         Literal[ReviewSaveAttemptState.PENDING]) -> None:
-        self._write(attempt, receipt)
-        # The atomic write syncs the shard. Sync the entries for its parent folders.
-        atomic_file.sync_folder(self.folder)
-        atomic_file.sync_folder(self.folder.parent)
-
-    @contextmanager
-    def processing(self, attempt: str, *, from_hold: bool = False, admitting_hold: bool = False
-                   ) -> Generator[ReviewSaveOutcome | Literal[ReviewSaveAdmission.ACCEPTED]]:
-        if not attempt:
-            yield ReviewSaveAdmission.ACCEPTED
-            return
-        admitted: ReviewSaveOutcome | Literal[ReviewSaveAdmission.ACCEPTED]
-        lease = object()
-        with self._lock:
-            record, receipt = self._record(attempt)
-            if admitting_hold and isinstance(receipt, HeldReviewSave):
-                admitted = ReviewSaveAdmission.ACCEPTED
-            elif record in self._active or isinstance(receipt, ReservedResponseSave) or (isinstance(receipt, HeldReviewSave)
-                                             and (not from_hold or receipt.replay_started)) or (
-                    isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
-                admitted = ReviewSaveAttemptState.PENDING
-            elif receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, HeldReviewSave):
-                self._active[record] = lease
-                admitted = ReviewSaveAdmission.ACCEPTED
-            else:
-                admitted = receipt
-        try:
-            yield admitted
-        finally:
-            if admitted is ReviewSaveAdmission.ACCEPTED:
-                with self._lock:
-                    if self._active.get(record) is lease:
-                        del self._active[record]
-
-    def start_save(self, attempt: str) -> str | ReviewHoldAbsent:
-        """Persist the pending attempt before the Review action can write."""
-        if attempt:
-            with self._lock:
-                record, receipt = self._record(attempt)
-                if isinstance(receipt, HeldReviewSave):
-                    self._persist_pending(record, replace(receipt, replay_started=True))
-                    return receipt.hold_id
-                self._persist_pending(attempt, ReviewSaveAttemptState.PENDING)
-        return ReviewHoldAbsent.DIRECT_SAVE
-
-    def finish(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
-        if attempt:
-            with self._lock:
-                record, receipt = self._record(attempt)
-                if (receipt in (ReviewSaveAdmission.UNRECORDED, ReviewSaveAttemptState.PENDING)
-                        or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))):
-                    self._remember(record, outcome)
-
-    def reserve_response(self, attempt: str, reservation: ReservedResponseSave) -> None:
-        with self._lock:
-            record, _ = self._record(attempt)
-            self._write(record, reservation)
-
-    def prepare_delivery(self, attempt: str, receipt: SavedReviewAttempt) -> None:
-        if attempt:
-            with self._lock:
-                record, _ = self._record(attempt)
-                self._write(record, receipt)
-
-    def record_delivery(self, attempt: str, receipt: SavedReviewAttempt) -> None:
-        if attempt:
-            with self._lock:
-                record, _ = self._record(attempt)
-                self._remember(record, receipt)
-
-    @contextmanager
-    def retrying(self, attempt: str) -> Generator[ReviewSaveOutcome]:
-        with self._lock:
-            record, receipt = self._record(attempt)
-            current: ReviewSaveOutcome = ReviewSaveAttemptState.MISSING
-            if record in self._active:
-                current = ReviewSaveAttemptState.PENDING
-            elif isinstance(receipt, ReservedResponseSave):
-                current = ReviewSaveAttemptState.PENDING
-            elif isinstance(receipt, SavedReviewAttempt):
-                current = receipt
-                self._active[record] = current
-        try:
-            yield current
-        finally:
-            if isinstance(current, SavedReviewAttempt):
-                with self._lock:
-                    del self._active[record]
-
-    def hold(self, attempt: str, request_id: str, submit: Callable[[str], send_hold.HeldFields]
-             ) -> send_hold.HeldFields | ReviewSaveOutcome:
-        if not attempt:
-            return submit(request_id)
-        with self._lock:
-            record, receipt = self._record(attempt)
-            hold_id = record if record != attempt else request_id or send_hold.new_hold_id()
-            try:
-                if record == attempt and receipt is ReviewSaveAdmission.UNRECORDED:
-                    _, receipt = self._record(hold_id)
-                    if receipt is ReviewSaveAdmission.UNRECORDED:
-                        receipt = HeldReviewSave(hold_id, attempt)
-                        self._persist_pending(hold_id, receipt)
-                    self._persist_pending(attempt, ReviewAttemptHoldReference(hold_id))
-            except OSError as error:
-                raise ReviewHoldReceiptFailed(str(error)) from error
-            if isinstance(receipt, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
-                return receipt
-            if isinstance(receipt, ReservedResponseSave):
-                return ReviewSaveAttemptState.PENDING
-            if isinstance(receipt, HeldReviewSave) and (receipt.replay_started or receipt.replay_unconfirmed):
-                return {'hold': hold_id, 'seconds': 0}
-            try:
-                held = submit(hold_id)
-            except OSError as error:
-                raise ReviewHoldReceiptFailed(str(error)) from error
-            _ = self._active.pop(attempt, None)
-            return held
-
-    def record_hold_replay(self, hold_id: str, outcome: send_hold.HoldReplayOutcome) -> send_hold.HeldResponse:
-        """Resolve a held receipt if the Review handler did not record the save."""
-        response = send_hold.replay_response(hold_id, outcome)
-        try:
-            with self._lock:
-                receipt = self._read(hold_id)
-                if isinstance(receipt, HeldReviewSave):
-                    if (isinstance(outcome, send_hold.HoldReplayRefused) and not receipt.replay_started
-                            and isinstance(receipt.origin_attempt, str)):
-                        refused = RefusedReviewSave(response.status, "The server could not release the hold.",
-                                                    receipt.origin_attempt)
-                        self._remember(hold_id, refused)
-                        return replace(response, body=b'{"review_save_record": true}')
-                    if not receipt.replay_unconfirmed:
-                        self._remember(hold_id, replace(receipt, replay_unconfirmed=True))
-        except (OSError, ValueError) as error:
-            print(f"review-links Review hold outcome {hold_id}: {error}", file=sys.stderr)
-        return response
-
-    def outcome(self, attempt: str, status: change_page.DeliveryStatus) -> ReviewSaveOutcome:
-        with self._lock:
-            record, receipt = self._record(attempt)
-            if isinstance(receipt, SavedReviewAttempt) and not isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
-                return receipt
-            if isinstance(receipt, (ReviewSaveAttemptState, RefusedReviewSave)):
-                return receipt
-            if record in self._active:
-                return ReviewSaveAttemptState.PENDING
-            if isinstance(receipt, HeldReviewSave):
-                return ReviewSaveAttemptState.UNKNOWN if receipt.replay_unconfirmed else ReviewSaveAttemptState.PENDING
-            if receipt is ReviewSaveAdmission.UNRECORDED:
-                self._remember(record, ReviewSaveAttemptState.MISSING)
-                return ReviewSaveAttemptState.MISSING
-        target, delivery_id = receipt.response_delivery, receipt.delivery_id
-        if not isinstance(target, ResponseFeedbackDeliveryTarget) or not isinstance(delivery_id, str):
-            return ReviewSaveAttemptState.PENDING
-        outcome = target.native_outcome(status, delivery_id)
-        if outcome is ReviewSaveAttemptState.PENDING:
-            return outcome
-        saved = receipt.confirmed_save() if isinstance(receipt, ReservedResponseSave) else receipt
-        running = saved.delivery_outcome
-        if not isinstance(running, ReviewDeliveryInProgress):
-            return saved
-        unconfirmed = isinstance(outcome, change_page.DeliveryUnconfirmed)
-        resolved = saved if unconfirmed else saved.with_delivery_result(outcome, running.failure_attempt)
-        with self._lock:
-            if record in self._active or self._read(record) != receipt:
-                return ReviewSaveAttemptState.PENDING
-            if resolved != receipt:
-                self._remember(record, resolved)
-        return replace(saved, delivery_outcome=running.failure_after_interruption()) if unconfirmed else resolved
-
-    def undo(self, hold_id: str) -> None:
-        with self._lock:
-            if isinstance(self._read(hold_id), HeldReviewSave):
-                self._remember(hold_id, ReviewSaveAttemptState.UNDONE)
-
-
-
 def loaded_module_stamps() -> dict[Path, tuple[int, int] | ModuleStampUnavailable]:
     checkout = Path(__file__).resolve().parents[2]
     stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = {}
@@ -1527,17 +1051,6 @@ def builds_operator(peer: tuple[str, int]) -> bool:
         return not local.get("Tags") and type(owner) is int and owner > 0 and user.get("ID") == owner
     except (OSError, KeyError, TypeError, AttributeError, ValueError, subprocess.SubprocessError):
         return False
-
-
-def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool = False) -> dict[str, object]:
-    """Report the transport result without changing the status of the saved action."""
-    if no_message:
-        return {"no_message": True}
-    if isinstance(outcome, change_page.FailedDelivery):
-        return {"send_failure": "Delivery failed: " + outcome.last_error}
-    if isinstance(outcome, change_page.DeliveryUnconfirmed):
-        return {"send_failure": "The sender has not confirmed delivery."}
-    return {}
 
 
 class FiledReviewSaveBug(TypedDict):
@@ -1961,7 +1474,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
             if seconds or (request_id and server.send_holds.has_hold(request_id)):
                 attempt = self.review_save_attempt() if route.path == review_page.PAGE_PATH else ''
-                with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
+                with server.review_attempts.review_processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
                         self.hold_post(route, seconds, request_id, attempt)
                     else:
@@ -2916,52 +2429,72 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return token.isascii() and secrets.compare_digest(token, change_browser.row_token(browser, key))
 
     def review_failure_fields(self, reason: str, key: str, words: str, attempt: str) -> ReviewSaveFailureFields:
-        """Add the filed Bug's List link to an authenticated failure."""
         server = cast(ReviewLinksServer, self.server)
         result: ReviewSaveFailureFields = {"reason": reason}
         try:
             card = server.review_cache.failure_card_label(key)
-            failure = review_submissions.ReviewSaveFailure(review_page.PAGE_PATH, card, reason, words, attempt)
+        except (ValueError, OSError) as error:
+            print(f'review-links Review save evidence: {error}', file=sys.stderr)
+            return result
+        failure = review_submissions.ReviewSaveFailure(review_page.PAGE_PATH, card, reason, words, attempt)
+        bug = self.save_failure_bug(failure)
+        if bug is not None:
+            result['bug'] = bug
+        return result
+
+    def save_failure_bug(self, failure: review_submissions.PageSaveFailure | review_submissions.ReviewSaveFailure
+                         ) -> FiledReviewSaveBug | None:
+        """File a Bug for an authenticated failure and return its List link."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
                 keeper = the_list.producer_id(members, "morty")
                 with staff.supplied_snapshot(members):
                     item = review_actions.file_review_save_bug(failure, keeper, members)
             if isinstance(item, the_list.ListItem):
-                result['bug'] = FiledReviewSaveBug(
+                server.review_cache.invalidate()
+                return FiledReviewSaveBug(
                     label=new_item.filing_number_label(item.number, label="Bug"),
                     href=studio_page.PAGE_PATH + list_page.item_link(keeper, item.number, only_item=True),
                 )
-                server.review_cache.invalidate()
         except Exception as error:
-            print(f"review-links Review save Bug: {error}", file=sys.stderr)
-        return result
+            print(f"review-links page save Bug: {error}", file=sys.stderr)
+        return None
 
-    def review_attempt_fields(self, query: str, extra: frozenset[str]) -> dict[str, list[str]]:
+    def save_report_form(self, query: str) -> dict[str, list[str]]:
         lengths = self.headers.get_all('Content-Length', [])
         if (query or self.headers.get_content_type() != 'application/x-www-form-urlencoded'
                 or self.headers.get('Transfer-Encoding') or len(lengths) != 1
-                or not re.fullmatch(r'[0-9]{1,10}', lengths[0]) or not int(lengths[0])):
+                or not re.fullmatch(r'[0-9]{1,10}', lengths[0]) or not 0 < int(lengths[0]) <= MAX_NEW_ITEM_BODY):
             raise ValueError('Invalid Review attempt form.')
         size = int(lengths[0])
         body = self.rfile.read(size)
         if len(body) != size:
             raise ValueError('Incomplete Review attempt form.')
         fields = parse_qs(body.decode('utf-8'), keep_blank_values=True, strict_parsing=True)
-        if (fields.keys() != {'row', 'token', 'failure_attempt'} | extra
-                or any(len(values) != 1 for values in fields.values())
-                or not re.fullmatch(r'[0-9a-f]{32}', fields['failure_attempt'][0])):
+        if (any(len(values) != 1 for values in fields.values())
+                or not re.fullmatch(r'[0-9a-f]{32}', fields.get('failure_attempt', [''])[0])):
+            raise ValueError('Invalid Review attempt form.')
+        return fields
+
+    def review_attempt_fields(self, query: str, extra: frozenset[str]) -> dict[str, list[str]]:
+        fields = self.save_report_form(query)
+        if fields.keys() != {'row', 'token', 'failure_attempt'} | extra:
             raise ValueError('Invalid Review attempt form.')
         return fields
 
     def review_failure_post(self, query: str) -> None:
-        """Receive a failed save or a delivery failure from Review."""
+        """Resolve a save or delivery report from a console page."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Report the save from Review."})
             return
         try:
-            fields = self.review_attempt_fields(query, frozenset(('feedback', 'reason')))
-            if not fields['reason'][0].strip():
+            fields = self.save_report_form(query)
+            if 'page' in fields:
+                self.page_save_report({name: values[0] for name, values in fields.items()})
+                return
+            if fields.keys() != {'row', 'token', 'failure_attempt', 'feedback', 'reason'} or not fields['reason'][0].strip():
                 raise ValueError('Invalid Review save report.')
         except ValueError:
             self.json_response(400, {"reason": "Use the Review save report."})
@@ -2973,7 +2506,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not self.signed_review_save(fields):
                 self.json_response(403, {"reason": "Report the save from Review."})
                 return
-            outcome = server.review_attempts.outcome(attempt, server.delivery_status)
+            outcome = server.review_attempts.review_outcome(attempt, server.delivery_status,
+                                                             review_page.read_response_feedback_delivery)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The save outcome is unavailable."})
@@ -3002,6 +2536,53 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             case ReviewSaveAttemptState():
                 self.json_response(200, {"outcome": outcome})
 
+    def page_save_report(self, fields: dict[str, str]) -> None:
+        required = {'page', 'action', 'item', 'token', 'failure_attempt', 'words_kind'}
+        if fields.keys() == required and fields['words_kind'] == 'no_words':
+            words: save_attempts.SaveWords = save_attempts.NoWords()
+        elif (fields.keys() == required | {'words'} and fields['words_kind'] == 'words'
+              and len(fields['words']) <= new_item_dialog.MAX_WORDS_LENGTH):
+            words = save_attempts.SubmittedWords(fields['words'])
+        else:
+            raise ValueError('Invalid page save report.')
+        page = save_attempts.PageId(fields['page'])
+        action = save_attempts.ActionKind(fields['action'])
+        item = save_attempts.ItemIdentity(fields['item'])
+        attempt = save_attempts.AttemptId(fields['failure_attempt'])
+        attempts = cast(ReviewLinksServer, self.server).review_attempts
+        try:
+            if not attempts.authorize(page, action, item, fields['token']):
+                self.json_response(403, {'reason': 'Report the save from its page.'})
+                return
+            outcome = attempts.outcome(page, action, item, attempt, words)
+            if outcome is save_attempts.SaveState.MISSING or isinstance(outcome, (save_attempts.Refused, save_attempts.DeliveryFailed)):
+                words = attempts.failure_words(attempt)
+        except save_attempts.AttemptMismatch as error:
+            self.json_response(409, {'reason': str(error)})
+            return
+        except (OSError, ValueError) as error:
+            print(f'review-links page save outcome: {error}', file=sys.stderr)
+            self.json_response(503, {'reason': 'The save outcome is unavailable.'})
+            return
+        if isinstance(outcome, save_attempts.Saved):
+            self.json_response(200, {'outcome': 'saved', 'words_saved': outcome.words_saved})
+            return
+        if isinstance(outcome, save_attempts.DeliveryFailed):
+            result: dict[str, object] = {'outcome': 'delivery_failed', 'words_saved': outcome.words_saved,
+                                         'part': outcome.part.value}
+            reason, retry = outcome.reason, outcome.retry
+        elif isinstance(outcome, save_attempts.Refused):
+            result = {'outcome': 'refused'}
+            reason, retry = outcome.reason, outcome.retry
+        elif outcome is save_attempts.SaveState.MISSING:
+            result = {'outcome': 'missing'}
+            reason, retry = 'The server has no record of this save.', 'save'
+        else:
+            self.json_response(202 if outcome is save_attempts.SaveState.PENDING else 200, {'outcome': outcome})
+            return
+        failure = review_submissions.PageSaveFailure(page, action, item, reason, words, attempt)
+        self.json_response(200, {**result, 'reason': reason, 'retry': retry, 'bug': self.save_failure_bug(failure)})
+
     def retry_review_delivery(self, server: ReviewLinksServer, attempt: str, receipt: SavedReviewAttempt,
                               target: ResponseFeedbackDeliveryTarget, delivery_id: str) -> ReviewSaveOutcome:
         if receipt.delivery_outcome is ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE:
@@ -3009,7 +2590,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         running = ReviewDeliveryInProgress(secrets.token_hex(16), receipt.last_failure())
         try:
             server.review_attempts.prepare_delivery(attempt, replace(receipt, delivery_outcome=running))
-            claimed = target.claim(server.delivery_status, delivery_id)
+            claimed = review_page.claim_response_feedback_delivery(target, server.delivery_status, delivery_id)
         except (OSError, ValueError) as error:
             print(f"review-links Review delivery retry: {error}", file=sys.stderr)
             reason = str(error) if isinstance(error, ValueError) else "The saved delivery could not retry."
@@ -3038,7 +2619,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         attempt, key = (fields[field][0] for field in ('failure_attempt', 'row'))
         try:
-            if server.review_attempts.outcome(attempt, server.delivery_status) is ReviewSaveAttemptState.PENDING:
+            if server.review_attempts.review_outcome(attempt, server.delivery_status,
+                                                             review_page.read_response_feedback_delivery) is ReviewSaveAttemptState.PENDING:
                 self.json_response(202, {"outcome": "pending"})
                 return
             with server.review_attempts.retrying(attempt) as receipt:
@@ -3094,7 +2676,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = attempt or secrets.token_hex(16)
         refused = RefusedReviewSave(status, reason, attempt)
         try:
-            server.review_attempts.finish(attempt, refused)
+            server.review_attempts.finish_review(attempt, refused)
         except (OSError, ValueError) as receipt_error:
             print(f"review-links Review save refusal receipt: {receipt_error}", file=sys.stderr)
         try:
@@ -3118,7 +2700,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == '1'
         attempt = self.review_save_attempt()
-        with server.review_attempts.processing(attempt) as admission:
+        with server.review_attempts.review_processing(attempt) as admission:
             if admission is not ReviewSaveAdmission.ACCEPTED:
                 self.review_attempt_reply(admission)
                 return
@@ -3134,7 +2716,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(400, str(error), error)
             return
         if replay and not attempt and re.fullmatch(r'[0-9a-f]{32}', held_attempt := fields.get('failure_attempt', [''])[0]):
-            with server.review_attempts.processing(held_attempt, from_hold=True) as admission:
+            with server.review_attempts.review_processing(held_attempt, from_hold=True) as admission:
                 if admission is ReviewSaveAdmission.ACCEPTED:
                     self.save_review(body, fields, held_attempt)
                 else:
@@ -3205,7 +2787,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links Review delivery preparation: {error}", file=sys.stderr)
         else:
-            server.review_attempts.finish(attempt, receipt)
+            server.review_attempts.finish_review(attempt, receipt)
         result: dict[str, object] = {'answer':saved.answer, 'version':saved.version, 'delivery_pending':pending}
         if isinstance(saved.detail, review_page.ConfirmedReviewDetail):
             result.update(detail_html=saved.detail.body, detail_revision=saved.detail.revision)
@@ -3998,7 +3580,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         fields = {"reason": reason}
         if path == review_page.PAGE_PATH and (attempt := self.review_save_attempt()):
             server = cast(ReviewLinksServer, self.server)
-            server.review_attempts.finish(attempt, RefusedReviewSave(status, reason, attempt))
+            server.review_attempts.finish_review(attempt, RefusedReviewSave(status, reason, attempt))
             fields['failure_attempt'] = attempt
         self.json_response(status, fields)
 
@@ -4020,14 +3602,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(body) != size:
             self.hold_admission_refusal(route.path, 400, "The send is incomplete.")
             return
+        headers = dict(self.headers.items())
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
+            headers = {name: value for name, value in headers.items()
+                       if name.lower() != send_hold.SAVE_ATTEMPT_HEADER.lower()}
         try:
             # A restart waits until the browser has the hold id, so it can read the result from the next server.
             with server.send_holds.answering():
                 held = server.review_attempts.hold(review_attempt, request_id, lambda hold_id: server.send_holds.hold(
-                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id))
+                    route.path, headers, body, seconds, request_id=hold_id))
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
@@ -4069,7 +3654,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 fields = cast(dict[str, object], json.loads(result.body))
                 if fields.pop('review_save_record', False) is True:
                     try:
-                        receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+                        receipt = server.review_attempts.review_outcome(hold_id, server.delivery_status,
+                                                                        review_page.read_response_feedback_delivery)
                     except (OSError, ValueError) as error:
                         print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
                         self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
@@ -4182,7 +3768,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIVE:
             _ = sweep_snapshots(self.root, time.time())
         super().__init__(address, ReviewLinksHandler)
-        self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
+        self.review_attempts: save_attempts.SaveAttempts = save_attempts.SaveAttempts(
+            self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER,
+            held_result=lambda hold: self.send_holds.result(hold, wait=0),
+        )
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay)

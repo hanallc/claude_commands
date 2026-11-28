@@ -46,6 +46,15 @@ class HoldsTests(unittest.TestCase):
     def held_files(self) -> list[str]:
         return sorted(path.name for path in self.folder.glob("*.json"))
 
+    def test_page_save_attempt_header_survives_hold_replay(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        header = {send_hold.SAVE_ATTEMPT_HEADER: 'a' * 32}
+        hold = holds.hold('/example', header, b'words', 60)['hold']
+        self.assertTrue(holds.send_now(hold))
+        self.assertEqual(holds.result(hold, wait=5), OK)
+        self.assertEqual(replays.sent, [('/example', header, b'words')])
+
     def test_an_undo_before_the_time_ends_replaces_the_send_with_an_undone_mark(self) -> None:
         replays = Replays()
         holds = Holds(self.folder, replays)

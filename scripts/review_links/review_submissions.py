@@ -27,6 +27,7 @@ from typing import NotRequired, Protocol, TypedDict, cast
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
+from scripts.review_links.save_attempts import ActionKind, AttemptId, ItemIdentity, PageId, SaveWords, SubmittedWords
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
     investigation, issues, producer_map, proposal_issue, record_store, staff, unrouted_alert, update_registration,
@@ -92,6 +93,35 @@ class ReviewSaveFailure:
     def repeat_line(self) -> str:
         card, words = (json.dumps(value, ensure_ascii=False) for value in (self.card, self.words))
         return f"Save {self.attempt}: Card {card}. Your words {words}."
+
+
+@dataclass(frozen=True)
+class PageSaveFailure:
+    page: PageId
+    action: ActionKind
+    item: ItemIdentity
+    reason: str
+    words: SaveWords
+    attempt: AttemptId
+
+    @property
+    def cause(self) -> str:
+        # Keep the same cause as List 495 for Review.
+        page = '/console/review.html' if self.page == 'review' else self.page
+        reason = json.dumps(self.reason, ensure_ascii=False)
+        return f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: {page}\nRefusal: {reason}\n"
+
+    def record_words(self) -> str:
+        evidence = f"Action: {self.action}\nItem: {json.dumps(self.item, ensure_ascii=False)}"
+        if isinstance(self.words, SubmittedWords):
+            evidence += f"\n\nYour words\n\n{self.words.text}"
+        return self.cause + evidence
+
+    def repeat_line(self) -> str:
+        evidence = f"Save {self.attempt}: Action {self.action}. Item {json.dumps(self.item, ensure_ascii=False)}."
+        if isinstance(self.words, SubmittedWords):
+            evidence += f" Your words {json.dumps(self.words.text, ensure_ascii=False)}."
+        return evidence
 
 
 @dataclass(frozen=True)
