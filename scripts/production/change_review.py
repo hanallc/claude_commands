@@ -2094,14 +2094,20 @@ def review_rows(path: Path) -> list[dict[str, str]]:
     return [*snapshot.pending, *snapshot.reviewed]
 
 
-def _review_table(path: Path, lines: list[str], section: str) -> list[dict[str, str]]:
+def _review_table(path: Path, lines: list[str], section: str, *,
+                  skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> list[dict[str, str]]:
     """Decode one review table and refuse rows with missing or extra cells."""
     columns, first, end = _table(path, lines, section)
     result: list[dict[str, str]] = []
-    for line in lines[first:end]:
+    for number, line in enumerate(lines[first:end], first + 1):
         cells = _cells(line)
         if len(cells) != len(columns):
-            raise ChangeReviewError(f"{path}: {cells[0] if cells else line.rstrip()} has the wrong number of cells")
+            identity = cells[0] if cells else f"line {number}"
+            error = ChangeReviewError(f"{path}: {identity} has the wrong number of cells")
+            if skipped_row is None:
+                raise error
+            skipped_row(identity, error)
+            continue
         result.append(dict(zip(columns, map(_plain, cells))))
     return result
 
@@ -2116,7 +2122,8 @@ class ReviewListSnapshot:
     owner_rows: list[dict[str, str]] = field(default_factory=list)
 
 
-def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False) -> ReviewListSnapshot:
+def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False,
+                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> ReviewListSnapshot:
     """Read selected tables and retain only owner fields from excluded history."""
     owner_rows: list[dict[str, str]] = []
     if include_reviewed or not path.exists():
@@ -2140,6 +2147,9 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
                     lines.append(line)
                 elif columns and line.startswith("| "):
                     cells = _cells(line)
+                    if len(cells) != len(columns):
+                        lines.append(line)
+                        continue
                     owner = {column:_plain(value) for column,value in zip(columns,cells)
                              if column in ("#", "Producer", "Production", "Verdict")}
                     if collect_owners:
@@ -2148,8 +2158,9 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
                         lines.append(line)
         text = "".join(lines)
     lines = text.splitlines(keepends=True)
-    pending = _review_table(path, lines, SECTION)
-    history = _review_table(path, lines, REVIEWED) if any(line.strip() == REVIEWED for line in lines) else []
+    pending = _review_table(path, lines, SECTION, skipped_row=skipped_row)
+    history = (_review_table(path, lines, REVIEWED, skipped_row=skipped_row)
+               if any(line.strip() == REVIEWED for line in lines) else [])
     return ReviewListSnapshot(text, pending, history, owner_rows)
 
 
