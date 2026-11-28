@@ -789,7 +789,7 @@ class OrphanReapResult:
                     _alert_failed_push(path, check_receipt=True)
                 _resume_orphan_result(path, replay_completion=pane_wait == CompletionPaneWait.READY_NOW
                                       and _needs_completion(current))
-            except (SystemExit, worker_lifecycle.WorkerStateUnreadable) as error:
+            except (OSError, SystemExit, worker_lifecycle.WorkerStateUnreadable) as error:
                 print(" ".join(str(error).splitlines()), file=sys.stderr)
 
 
@@ -984,13 +984,9 @@ def _replay_completion(path: Path, record: RunRecord, *,
 
 def _settle_completion_diagnostics(path: Path, record: RunRecord, *,
                                    pane_wait: CompletionPaneWait = CompletionPaneWait.ALLOW) -> CompletionReplay:
-    if pane_wait == CompletionPaneWait.READY_NOW:
-        if record.get("pane_dispatch_id", "") != "" or (
-                "pane_dispatch_id" not in record and _cancels_pass(record)):
+    if record.get("pane_dispatch_id", "") or ("pane_dispatch_id" not in record and _cancels_pass(record)):
+        if pane_wait == CompletionPaneWait.READY_NOW:
             return CompletionReplay.RETRY
-        _clear_completion_pending(path)
-        return CompletionReplay.HANDLED
-    if record.get("pane_dispatch_id") != "":
         from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 
         retry = cast(Callable[[Path, staff.StaffId], StoppedDiagnosticRecovery],
@@ -3308,6 +3304,22 @@ def _wait_for_result_retry(settings: conf.ConfigRead) -> None:
     time.sleep(settings.number("result_push_retry_seconds"))
 
 
+def _finish_with_stop_cleanup_retries(path: Path, record: RunRecord, settings: conf.ConfigRead) -> CompletionReplay:
+    """Retry pending Stop cleanup with the configured limit."""
+    completion = _finish_record(path, record)
+    if completion is not CompletionReplay.STOP_CLEANUP_PENDING:
+        return completion
+    for _ in range(settings.whole("result_push_retries")):
+        _wait_for_result_retry(settings)
+        current = _read_record_if_present(path)
+        if current is None:
+            return CompletionReplay.HANDLED
+        completion = _finish_record(path, current)
+        if completion is not CompletionReplay.STOP_CLEANUP_PENDING:
+            break
+    return completion
+
+
 def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
     """Retry this run's delivery after releasing the completion lock."""
     from scripts.herdr import worker_panes
@@ -3364,7 +3376,7 @@ def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
             elif (_needs_stopped_result_completion(current) or _needs_pane_input_retry(current)
                   or (relay_retry and _needs_push_retry(current))):
                 if _needs_stopped_result_completion(current):
-                    if _finish_record(path, current) is CompletionReplay.STOP_CLEANUP_PENDING:
+                    if _finish_with_stop_cleanup_retries(path, current, settings) is CompletionReplay.STOP_CLEANUP_PENDING:
                         return _read_record(path)
                 else:
                     delivery = deliver(current, command_result(current))
@@ -3737,7 +3749,7 @@ def command_supervise(args: argparse.Namespace) -> int:
                     detail = (f"delivery process exited {delivery_exit}" if delivery_exit
                               else "the delivery process saved no outcome")
                     _ = _save_delivery(record_path, _result_send_not_started(record, detail), if_current="")
-                completion = _finish_record(record_path, record)
+                completion = _finish_with_stop_cleanup_retries(record_path, record, retry_settings)
                 break
             except (OSError, ValueError, InvalidDetachedRunRecord) as error:
                 print(f"detached_runs: {record_path.stem}: result completion read failed: {error}", file=sys.stderr)
@@ -3750,12 +3762,12 @@ def command_supervise(args: argparse.Namespace) -> int:
             return int(bool(record.get("scope_error")))
         if (saved.get("delivery") != record.get("delivery") and not _worker_result_pending(saved.get("delivery", ""))
                 and _needs_completion(saved)):
-            completion = _finish_record(record_path, saved)
+            completion = _finish_with_stop_cleanup_retries(record_path, saved, retry_settings)
         if _result_push_failed(saved.get("delivery", "")):
             return 1
         if saved.get("scope_error"):
             return 1
-        if cancelled and completion.needs_retry:
+        if cancelled and completion.needs_retry and _needs_completion(saved):
             return 1
     return 0
 
@@ -3926,7 +3938,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from scripts.agents import detached_runs
+
     if sys.argv[1:2] == ["supervise"]:
         for number in CANCELLATION_SIGNALS:
             _ = signal.signal(number, signal.SIG_DFL)
-    sys.exit(main())
+    sys.exit(detached_runs.main())
