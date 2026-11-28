@@ -77,7 +77,7 @@ def assigned_adapter_main() -> int:
 
 
 class RemoteLine(TypedDict):
-    stream: Literal["stdout", "stderr"]
+    stream: Literal["stdout", "stderr", "ssh_stderr"]
     text: str
 
 
@@ -122,6 +122,8 @@ def mirror_use_payload(case: unittest.TestCase, argv: Sequence[str]) -> list[str
     elif "\n)\nprobe_status=$?\n" in remote:
         case.assertTrue(remote.startswith("(\n"))
         remote = remote.removeprefix("(\n").split("\n)\nprobe_status=$?\n", 1)[0]
+    elif remote.startswith("(\n") and remote.endswith("\n) 2>&1"):
+        remote = remote.removeprefix("(\n").removesuffix("\n) 2>&1")
     words = shlex.split(remote)
     if "mirror-use" not in words:
         return [*argv[:-1], remote]
@@ -140,6 +142,12 @@ def split_mac_run_command(remote: str) -> tuple[list[str], str]:
         invocation, separator, cleanup = remote.rpartition(status)
         if separator:
             return shlex.split(invocation), cleanup
+    reporter = ' "$HOME/.claude/scripts/lib/py" -B -c ' + shlex.quote(offload.MAC_VERDICT_REPORTER) + " "
+    invocation, separator, report_and_cleanup = remote.rpartition(reporter)
+    if separator:
+        _, boundary, cleanup = report_and_cleanup.partition(";")
+        if boundary:
+            return shlex.split(invocation.removesuffix(" ||").removesuffix(";")), boundary + cleanup
     raise AssertionError(f"Missing Mac status command in {remote!r}")
 
 
@@ -605,8 +613,12 @@ def capture(self, arguments, *args, **kwargs):
         clock[0] = 102.0
     return answer
 
-def stream(self, arguments, *args, **kwargs):
-    answer = real_stream(self, arguments, *args, **kwargs)
+def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+    # The launcher hang guard bounds this wait for the fixture SSH stream to close.
+    # The leftover check still uses its configured deadline.
+    if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
+        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+    answer = real_stream(self, arguments, cleanup_limit)
     clock[0] = 103.0
     return answer
 

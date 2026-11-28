@@ -92,6 +92,12 @@ Each sitting selects the account with the earliest unreported login end.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
 
+## waits.conf
+
+Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Choose a kind or a size from the file.
+Use an `[own]` key only when its comment explains the separate limit.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.
