@@ -78,6 +78,9 @@ const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const newItemProof = previousPage === '--new-item-focus';
+const swapFocusProof = previousPage === '--swap-focus';
+const parentSpaceProof = previousPage === '--parent-space';
+const draftReloadProof = previousPage === '--draft-reload';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
@@ -86,9 +89,9 @@ const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
+const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof || draftReloadProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -758,6 +761,46 @@ try {
           console.log(JSON.stringify({pass:true,proof:'New item focus'}));
           break browserProof;
         }
+        if (swapFocusProof) {
+          await navigate('memory_live.html', false);
+          const focus = await evaluate(`(() => {
+            document.querySelector('#pill').click();
+            const dialog = document.querySelector('#builds-swap-dialog');
+            const selector = '.pool-toggle[data-owner-key="pool:outside"]';
+            const button = dialog.querySelector(selector);
+            button.focus();
+            const before = dialog.matches(':modal') && document.activeElement === button;
+            render({...latest, read_at:latest.read_at + 1});
+            return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
+          })()`);
+          assert.deepEqual(focus, {before:true, replaced:true, restored:true});
+          console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
+          break browserProof;
+        }
+        if (parentSpaceProof) {
+          await navigate('memory_live.html');
+          const states = await evaluate(`(async () => {
+            const checked = [];
+            for (const tag of ['select', 'button']) {
+              const control = document.createElement(tag);
+              document.body.append(control);
+              await new Promise(resolve => {
+                window.addEventListener('message', () => {
+                  checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
+                  resolve();
+                }, {once:true});
+                parent.postMessage('console-space', location.origin);
+                control.focus();
+              });
+              control.remove();
+              if (paused) setPaused(false);
+            }
+            return checked;
+          })()`);
+          assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
+          console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
+          break browserProof;
+        }
         if (killProof) {
           const source = structuredClone(base.walk.find(row => row.queued && !row.ci));
           source.progress = {kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'};
@@ -783,6 +826,11 @@ try {
           })()`});
           await call('Emulation.setDeviceMetricsOverride',{width:1600,height:1200,deviceScaleFactor:1,mobile:false});
           if (!killStripProof) await navigate('memory_live.html');
+          if (draftReloadProof) {
+            await checkDraftReload(evaluate, call);
+            console.log(JSON.stringify({pass:true,proof:'Draft reload'}));
+            break browserProof;
+          }
           if (killCellProof || killStripProof) {
             const checkCell = async name => {
               const [row, column] = name;
@@ -1990,6 +2038,90 @@ try {
         assert.equal(await evaluate('pageDraft.value'), 'Unsent text');
         await evaluate("pageDraft.value = ''");
         assert.equal((await checkReload()).version, 'second', 'The new page must load after the draft clears.');
+      }
+
+      async function checkDraftReload(evaluate, call) {
+        await evaluate('refreshKill()');
+        const openKill = async () => {
+          await evaluate(`(() => {
+            document.querySelector('.kill-run').click();
+            document.querySelector('#kill-words').focus();
+          })()`);
+          await call('Input.insertText', {text:'Fixture words'});
+          return evaluate("document.querySelector('#kill-dialog').matches(':modal') && !canReloadPage()");
+        };
+        const cancelDraft = await openKill();
+        const cancelled = await evaluate(`(async () => {
+          const dialog = document.querySelector('#kill-dialog');
+          const closed = new Promise(resolve => dialog.addEventListener('close', resolve, {once:true}));
+          document.querySelector('#kill-cancel').click();
+          await closed;
+          return canReloadPage();
+        })()`);
+        const submitDraft = await openKill();
+        const posted = once(server, 'kill-post');
+        await evaluate("document.querySelector('#kill-submit').click()");
+        await posted;
+        assert.equal(killPost.words, 'Fixture words');
+        killPostReply(killedResult);
+        await evaluate('window.killSubmit');
+        const submitted = await evaluate('canReloadPage()');
+        await evaluate("document.querySelector('#kill-words').value = ''");
+
+        await evaluate(`(() => {
+          window.proofSearch = document.createElement('input');
+          proofSearch.type = 'search';
+          document.body.append(proofSearch);
+          proofSearch.focus();
+        })()`);
+        await call('Input.insertText', {text:'fixture filter'});
+        assert.equal(await evaluate('proofSearch.value'), 'fixture filter');
+        const searched = await evaluate('proofSearch.blur(); canReloadPage()');
+        await evaluate(`(() => {
+          proofSearch.remove();
+          window.proofEditable = document.createElement('div');
+          proofEditable.contentEditable = 'plaintext-only';
+          document.body.append(proofEditable);
+          proofEditable.focus();
+        })()`);
+        await call('Input.insertText', {text:'Unsent text'});
+        assert.equal(await evaluate('proofEditable.textContent'), 'Unsent text');
+        const editing = await evaluate('proofEditable.blur(); !canReloadPage()');
+        const cleared = await evaluate("proofEditable.textContent = ''; canReloadPage()");
+        assert.deepEqual({cancelDraft,cancelled,submitDraft,submitted,searched,editing,cleared},
+          {cancelDraft:true,cancelled:true,submitDraft:true,submitted:true,searched:true,editing:true,cleared:true});
+
+        const openNewItem = () => evaluate(`(async () => {
+          const dialog = document.querySelector('#review-new-item');
+          const recipients = dialog.querySelector('[data-recipients]');
+          const loaded = new Promise(resolve => {
+            const observer = new MutationObserver(() => {
+              if (!recipients.querySelector('input')) return;
+              observer.disconnect();
+              resolve();
+            });
+            observer.observe(recipients, {childList:true});
+          });
+          document.querySelector('.row-add').click();
+          await loaded;
+          dialog.querySelector('textarea').focus();
+        })()`);
+        await openNewItem();
+        await call('Input.insertText', {text:'Keep these words'});
+        assert.deepEqual(await evaluate(`(() => {
+          const dialog = document.querySelector('#review-new-item');
+          dialog.querySelector('[data-cancel]').click();
+          return {open:dialog.open, reload:canReloadPage()};
+        })()`), {open:false, reload:false});
+        await openNewItem();
+        assert.deepEqual(await evaluate(`(async () => {
+          const dialog = document.querySelector('#review-new-item');
+          const saved = new Promise(resolve => document.addEventListener('review-item-saved', resolve, {once:true}));
+          const words = dialog.querySelector('textarea').value;
+          dialog.querySelector('[type="submit"]').click();
+          const result = await saved;
+          return {words, id:result.detail.id, open:dialog.open, reload:canReloadPage()};
+        })()`), {words:'Keep these words', id:'Q1', open:false, reload:true});
       }
 
       async function checkQueueDrag(navigate, evaluate, call) {
