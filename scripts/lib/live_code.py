@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from datetime import UTC, datetime
 from functools import cache
 from importlib import import_module
 from importlib.abc import MetaPathFinder
@@ -14,10 +15,40 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from types import CodeType, ModuleType
 from typing import Callable, Never, cast, override
 
 from scripts.lib import git_files
+from scripts.lib import process_start
+
+
+_EXEC_STARTED_NS = "CLAUDE_LIVE_CODE_EXEC_STARTED_NS"
+_NS_PER_SECOND = 1_000_000_000
+
+
+@cache
+def _interpreter_start_ns() -> int:
+    executed = os.environ.pop(_EXEC_STARTED_NS, "")
+    if executed.isdecimal():
+        return int(executed)
+    start = (process_start.process_start(os.getpid()) if sys.platform == "darwin"
+             else process_start.proc_table_start(os.getpid(), Path("/proc")))
+    # An unknown start cannot prove that the Git files predate this interpreter.
+    if not isinstance(start, process_start.Started):
+        return 0
+    if sys.platform == "darwin":
+        # The process reader requests the C locale and UTC from ps.
+        started = datetime.strptime(start.start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
+        return int(started.timestamp()) * _NS_PER_SECOND
+    try:
+        for line in Path("/proc/stat").read_text(encoding="ascii").splitlines():
+            if line.startswith("btime "):
+                boot_ns = int(line.split()[1]) * _NS_PER_SECOND
+                return boot_ns + int(start.start) * _NS_PER_SECOND // os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        pass
+    return 0
 
 
 @cache
@@ -49,6 +80,7 @@ class _GitFile:
         try:
             info = self.path.stat()
         except FileNotFoundError:
+            self.saved = (), ""
             return ""
         stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         saved_stamp, text = self.saved
@@ -56,6 +88,10 @@ class _GitFile:
             text = _read(self.path)
             self.saved = stamp, text
         return text
+
+    def changed_after(self, started_ns: int) -> bool:
+        stamp, _ = self.saved
+        return bool(stamp and max(stamp[-2:]) > started_ns)
 
 
 class _GitHead:
@@ -80,20 +116,50 @@ class _GitHead:
                 suffix = " " + ref
                 head = next((line.removesuffix(suffix) for line in self.packed.read().splitlines()
                              if line.endswith(suffix)), "")
+            else:
+                self.packed.saved = (), ""
+        else:
+            self.loose = self.head
+            self.packed.saved = (), ""
         return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else ""
+
+    def changed_after(self, started_ns: int) -> bool:
+        return any(file.changed_after(started_ns) for file in (self.head, self.loose, self.packed))
 
 
 class CheckoutCode:
     """Track the Git commit for one service checkout."""
 
-    def __init__(self, checkout: Path, *, guard_imports: bool = False) -> None:
+    def __init__(self, checkout: Path, *, guard_imports: bool = False, keep_fds: Iterable[int] = ()) -> None:
         self.checkout: Path = checkout.resolve()
         try:
             self._head: _GitHead | None = _GitHead(git_files.at(self.checkout))
         except git_files.NotACheckout:
             self._head = None
-        self.start_revision: str = self.revision()
-        if guard_imports and self.start_revision:
+        self.start_revision: str = ""
+        if guard_imports:
+            self._start_guarded(keep_fds)
+        else:
+            self.start_revision = self.revision()
+
+    def _start_guarded(self, keep_fds: Iterable[int]) -> None:
+        head = self._head
+        if head is None:
+            return
+        overlapped = head.move_marker.is_file()
+        started_ns = _interpreter_start_ns()
+        while True:
+            with _move_reader()():
+                if not head.move_marker.is_file():
+                    self.start_revision = head.revision()
+                    if not head.move_marker.is_file():
+                        overlapped = overlapped or head.changed_after(started_ns)
+                        break
+                overlapped = True
+            time.sleep(0.05)
+        if overlapped:
+            restart(keep_fds=keep_fds)
+        if self.start_revision:
             sys.meta_path.insert(0, _CheckoutFinder(self.checkout, self._pin_import, self._committed_spec))
 
     def revision(self) -> str:
@@ -198,17 +264,17 @@ class _CheckoutFinder(MetaPathFinder):
             return spec
 
 
-def start(checkout: Path) -> CheckoutCode:
-    """Record the start commit and guard future imports from the checkout."""
-    # Load the optional lock before the import guard can call it.
-    with _move_reader()():
-        return CheckoutCode(checkout, guard_imports=True)
+def start(checkout: Path, *, keep_fds: Iterable[int] = ()) -> CheckoutCode:
+    """Restart after an overlapping move, then guard imports from the start commit."""
+    return CheckoutCode(checkout, guard_imports=True, keep_fds=keep_fds)
 
 
 def restart(*, keep_fds: Iterable[int] = (), extra_env: Mapping[str, str] | None = None) -> Never:
     """Replace this interpreter and keep the requested descriptors open."""
     for descriptor in keep_fds:
         os.set_inheritable(descriptor, True)
-    if extra_env is None:
-        os.execv(sys.executable, sys.orig_argv)
-    os.execve(sys.executable, sys.orig_argv, os.environ | extra_env)
+    environment = dict(os.environ)
+    if extra_env is not None:
+        environment.update(extra_env)
+    environment[_EXEC_STARTED_NS] = str(time.time_ns())
+    os.execve(sys.executable, sys.orig_argv, environment)

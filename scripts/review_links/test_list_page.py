@@ -34,7 +34,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, live_code
 from scripts.lib.process_group import run_process_group, stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
@@ -840,7 +840,7 @@ document.body.append(result);
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(live_code.CheckoutCode, "moved", return_value=False),
               new_item_notice_log(self.root, MORTY.id, recorded=notice_recorded) as log,
               serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
             server.RequestHandlerClass = Probe
@@ -2179,7 +2179,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                 with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(browser_root)}),
                       patch.object(time, "time", return_value=now.timestamp()),
                       patch.object(serve, "ReviewLinksHandler", Probe),
-                      patch.object(serve, "loaded_module_stamps", return_value={}),
+                      patch.object(live_code.CheckoutCode, "moved", return_value=False),
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
                       patch.object(change_page, "deliver"), patch.object(change_review, "_commit"),

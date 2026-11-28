@@ -9,7 +9,6 @@ except FileNotFoundError:
 import argparse
 import hashlib
 import html
-import importlib
 import json
 import os
 import re
@@ -29,28 +28,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, assert_never, cast, final, overload
 
 
-class CodeRootArguments(argparse.Namespace):
-    code_root: Path = Path(__file__).resolve().parents[2]
-
-
-installed = CodeRootArguments()
-if __name__ == "__main__":
-    bootstrap = argparse.ArgumentParser(add_help=False)
-    _ = bootstrap.add_argument("--code-root", type=Path, default=Path(__file__).resolve().parents[2])
-    installed, _remaining = bootstrap.parse_known_args(namespace=installed)
-
 from scripts.lib import live_code
-
-SERVICE_CODE = (live_code.start(installed.code_root) if __name__ == "__main__"
-                and sys.argv[1:2] != ["link"] and "--once" not in sys.argv[1:] else None)
-FEED_IMPORT_STARTED_AT_NS = time.time_ns()
-
 from scripts.build_queue import execution_identity
-from scripts.build_queue import admission_code
-
-
-# Preserve the schema check across the imports below.
-ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
@@ -96,66 +75,8 @@ from scripts.review_links import staff_names
 if TYPE_CHECKING:
     from scripts.mac_test import claim_state
 
-# These function-level imports also belong to the fixed source list.
-FUNCTION_IMPORT_MODULES = (
-    "scripts.buildlog.record", "scripts.buildlog.holds", "scripts.build_targets.target_config",
-    "scripts.production.production_doc", "scripts.build_hold.override_guard",
-    "scripts.production.change_routing", "scripts.mac_test.offload",
-    "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
-)
 BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge",
                      "unlimited": "infinity", "gpu": "microchip"}
-
-
-def feed_code_paths() -> tuple[str, ...]:
-    """Freeze the feed modules and startup files after the imports finish."""
-    for name in FUNCTION_IMPORT_MODULES:
-        _ = importlib.import_module(name)
-    source_root = Path(__file__).resolve().parents[2]
-    paths = {"scripts/" + relative for relative in admission_code.ADMISSION_CODE_PATHS}
-    from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
-
-    paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
-                  "config/memory_feed.conf"))
-    paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
-    for module in tuple(sys.modules.values()):
-        source = getattr(module, "__file__", None)
-        if isinstance(source, str) and source.endswith(".py"):
-            path = Path(source).resolve()
-            if path.is_relative_to(source_root):
-                paths.add(path.relative_to(source_root).as_posix())
-    return tuple(sorted(paths))
-
-
-FEED_CODE_PATHS = feed_code_paths()
-
-
-def installed_feed_code_version(code_root: Path) -> str:
-    """Hash the fixed feed sources and startup files in the installed copy."""
-    digest = hashlib.sha256()
-    for relative in FEED_CODE_PATHS:
-        try:
-            content = (code_root / relative).read_bytes()
-        except OSError:
-            return ""
-        digest.update(relative.encode() + b"\0" + content + b"\0")
-    return digest.hexdigest()
-
-
-def loaded_feed_code_version(code_root: Path) -> str:
-    """Reject an installation that changes while the feed imports its modules."""
-    if admission_code.admission_code_version(code_root / "scripts") != ADMISSION_VERSION_AT_IMPORT:
-        return ""
-    version = installed_feed_code_version(code_root)
-    try:
-        if any((code_root / relative).stat().st_mtime_ns > FEED_IMPORT_STARTED_AT_NS for relative in FEED_CODE_PATHS):
-            return ""
-    except OSError:
-        return ""
-    return version
-
-
-LOADED_FEED_CODE_VERSION = loaded_feed_code_version(installed.code_root)
 
 
 GIB = 1024 ** 3
@@ -237,7 +158,8 @@ def read_configuration(settings: conf.ConfigRead | conf.UseConfiguredValue = con
                              Path(os.path.expandvars(settings.text("stevie_program"))).expanduser())
 
 
-class PageArguments(CodeRootArguments):
+class PageArguments(argparse.Namespace):
+    code_root: Path = Path(__file__).resolve().parents[2]
     once: bool = False
     command: Literal["feed", "link"] = "feed"
 
@@ -246,7 +168,7 @@ def page_arguments(argv: Sequence[str]) -> PageArguments:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--once", action="store_true", help="Write one reading and exit.")
     _ = parser.add_argument("--code-root", type=Path, default=PageArguments.code_root,
-                            help="Read the installed admission code from this repository.")
+                            help="Check the Git revision of this repository.")
     commands = parser.add_subparsers(dest="command")
     _ = commands.add_parser("link", help="Print the build memory page link.")
     parser.set_defaults(command="feed")
@@ -4187,7 +4109,7 @@ def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
         return page_link()
-    checkout_code = SERVICE_CODE or live_code.CheckoutCode(args.code_root)
+    checkout_code = live_code.start(args.code_root)
     configuration = read_configuration()
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
@@ -4214,7 +4136,7 @@ def main(argv: Sequence[str]) -> int:
     next_tokens_at = 0.0
     notified_mac_runs: set[tuple[int, float]] = set()
     while True:
-        if checkout_code.moved() or installed_feed_code_version(args.code_root) != LOADED_FEED_CODE_VERSION:
+        if checkout_code.moved():
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()

@@ -36,7 +36,7 @@ from scripts.lint.memory_test_support import write_config_fixture, commit_config
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import claim_state, mac_test
-from scripts.lib import conf
+from scripts.lib import conf, live_code
 from scripts.lib import test_hang_guard
 from scripts.lib.test_live_code import CheckoutMove
 
@@ -4429,14 +4429,19 @@ fi
                       mock.patch.object(subprocess, "Popen", _START_FIXTURE_COMMAND)):
                     move.move()
 
-            with (mock.patch.object(mac_test, "SERVICE_CODE", move.code),
+            pause = mock.Mock(side_effect=publish_move)
+            with (mock.patch.object(live_code, "start", return_value=move.code) as guard,
+                  mock.patch.object(mac_test, "state_paths", return_value=self.paths),
                   mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)) as check,
-                  mock.patch.object(time, "sleep", side_effect=publish_move),
-                  mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
-                  self.assertRaisesRegex(OSError, "fixture re-exec")):
-                _ = mac_test.command_watch_claim(self.paths, mac_test.read_config())
+                  mock.patch.object(mac_test, "time", mock.Mock(wraps=time, sleep=pause)),
+                  mock.patch.object(sys, "argv", ["mac_test.py", "--target", "mac", "watch-claim"]),
+                  mock.patch.object(os, "execve", side_effect=SystemExit(88)) as execute,
+                  self.assertRaises(SystemExit) as exit_status):
+                _ = mac_test.main()
+            self.assertEqual(exit_status.exception.code, 88)
+            guard.assert_called_once_with(Path(mac_test.__file__).resolve().parents[2])
             check.assert_called_once()
-            execute.assert_called_once_with(sys.executable, sys.orig_argv)
+            execute.assert_called_once_with(sys.executable, sys.orig_argv, mock.ANY)
 
     def test_start_claim_watcher_skips_unit_when_claim_watch_lock_is_held(self) -> None:
         with (self.paths.directory / "claim_watch.lock").open("a+") as claim_lock:

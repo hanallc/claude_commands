@@ -32,7 +32,7 @@ from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
 from scripts.herdr import worker_panes
-from scripts.lib import process_stop
+from scripts.lib import live_code, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_live_code import CheckoutMove
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -2433,23 +2433,45 @@ class HoldEnforcerTests(unittest.TestCase):
             move = CheckoutMove(self.root / "checkout")
             self.write_holder()
             self.claimed = frozenset()
-            sent.clear()
-            stopper = hold_enforcer.StopBuildsAndTests(
-                self.proc, signal_process=lambda pid, _signum: sent.append(pid))
+            move_signals: list[tuple[int, int]] = []
+            elapsed = 0
+            stopped = (30, 20, 40)
+            term = [(pid, signal.SIGTERM) for pid in stopped]
+            kill = [(pid, signal.SIGKILL) for pid in stopped]
+            stopper = hold_enforcer.StopBuildsAndTests(self.proc,
+                signal_process=lambda pid, signum: move_signals.append((pid, signum)), clock=lambda: elapsed)
 
-            def publish_move(seconds: float) -> None:
+            def advance(seconds: float) -> None:
+                nonlocal elapsed
                 self.assertEqual(seconds, 1)
-                self.assertEqual(sent, [30, 20, 40])
-                if move.code.moved():
-                    self.fail("The enforcer began another pass after the move.")
-                move.move()
+                self.assertEqual(move_signals, term)
+                if elapsed == 0:
+                    move.move()
+                else:
+                    self.assertEqual(elapsed, 1)
+                elapsed += 1
 
-            with (mock.patch.object(hold_enforcer, "SERVICE_CODE", move.code),
-                  mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
-                  self.assertRaisesRegex(OSError, "fixture re-exec")):
-                _ = hold_enforcer.run(self.proc, self.holders, self.root / "enforcer", uid=self.uid,
-                    enforcer_pid=999, stopper=stopper, sleep=publish_move, cgroup_root=self.root / "cgroup")
-            execute.assert_called_once_with(sys.executable, sys.orig_argv)
+            run_enforcer = hold_enforcer.run
+
+            def run_with_fixture(proc_root: Path, holders: Path, directory: Path, *, uid: int,
+                                 enforcer_pid: int, stopper: hold_enforcer.StopBuildsAndTests,
+                                 checkout_code: live_code.CheckoutCode | None = None) -> int:
+                return run_enforcer(proc_root, holders, directory, uid=uid, enforcer_pid=enforcer_pid,
+                    stopper=stopper, sleep=advance, cgroup_root=self.root / "cgroup", checkout_code=checkout_code)
+
+            with (mock.patch.object(live_code, "start", return_value=move.code) as guard,
+                  mock.patch.object(build_hold, "holder_directory", return_value=self.holders),
+                  mock.patch.object(hold_enforcer, "state_directory", return_value=self.root / "enforcer"),
+                  mock.patch.object(hold_enforcer, "StopBuildsAndTests", return_value=stopper),
+                  mock.patch.object(hold_enforcer, "run", side_effect=run_with_fixture),
+                  mock.patch.object(os, "execve", side_effect=SystemExit(88)) as execute,
+                  self.assertRaises(SystemExit) as exit_status):
+                _ = hold_enforcer.main(["--proc-root", str(self.proc), "run"])
+            self.assertEqual(exit_status.exception.code, 88)
+            self.assertEqual(elapsed, 2)
+            self.assertEqual(move_signals, term + kill)
+            guard.assert_called_once_with(Path(hold_enforcer.__file__).resolve().parents[2])
+            execute.assert_called_once_with(sys.executable, sys.orig_argv, mock.ANY)
             self.assertTrue((self.holders / "holder").is_file())
 
         for failure in ("claim file", "target config", "claim after table"):

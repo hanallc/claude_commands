@@ -1097,11 +1097,14 @@ class OffloadSettingsTests(unittest.TestCase):
     def test_probe_that_cannot_start_reports_its_limit_through_run(self) -> None:
         from scripts.build_queue import admission_protocol as wire, placement
         from scripts.build_queue.admission_test_support import AdmissionFixture
-        from scripts.build_queue import admission_records as records, admission_service
+        from scripts.build_queue import admission_records as records
         from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.lib import live_code
 
         _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=\nprobe_timeout_s=2.5\n", template="mac_test")
-        with mock.patch.object(admission_service, "loaded_git_revision", return_value="fixture"):
+        code = live_code.CheckoutCode(self.root)
+        code.start_revision = "fixture"
+        with mock.patch.object(live_code, "CheckoutCode", return_value=code):
             fixture = self.enterContext(AdmissionFixture(root=self.root))
         start = records.process_start_time(os.getpid())
         assert start is not None

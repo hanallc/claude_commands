@@ -1101,8 +1101,7 @@ class ChangePageTests(unittest.TestCase):
         if not legacy_links:
             return
         # Restart tests enable legacy recovery after they create the records.
-        with (patch.object(change_page, "recover_pending"),
-              patch.object(serve, "loaded_module_stamps", return_value={})):
+        with patch.object(change_page, "recover_pending"):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)

@@ -21,7 +21,7 @@ from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
-from scripts.lib import conf
+from scripts.lib import conf, live_code
 from scripts.lib.test_live_code import CheckoutMove
 
 
@@ -73,14 +73,22 @@ class AwsServeTests(unittest.TestCase):
             ticks.append(arguments)
             return subprocess.CompletedProcess(arguments, 0)
 
-        with (mock.patch.object(aws_target, "SERVICE_CODE", move.code),
-              mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
+        serve = aws_target.serve
+
+        def serve_with_fixture(settings: Path, directory: Path, workload: Path) -> int:
+            return serve(settings, directory, workload, run=run, pause=lambda _seconds: move.move())
+
+        with (mock.patch.object(live_code, "start", return_value=move.code) as guard,
+              mock.patch.object(aws_target, "serve", side_effect=serve_with_fixture),
+              mock.patch.object(sys, "argv", ["aws_target.py", "--settings", str(root / "prices.conf"), "serve",
+                                             "--directory", str(root / "state"), "--hana-settings", str(workload)]),
+              mock.patch.object(os, "execve", side_effect=OSError("fixture re-exec")) as execute,
               self.assertRaisesRegex(OSError, "fixture re-exec")):
-            _ = aws_target.serve(root / "prices.conf", root / "state", workload, run=run,
-                                 pause=lambda seconds: move.move())
+            _ = aws_target.main()
+        guard.assert_called_once_with(Path(aws_target.__file__).resolve().parents[2])
         self.assertEqual(len(ticks), 1)
         self.assertEqual(ticks[0][2], "tick")
-        execute.assert_called_once_with(sys.executable, sys.orig_argv)
+        execute.assert_called_once_with(sys.executable, sys.orig_argv, mock.ANY)
 
 
 class HanaGpuSnapshotTests(CostFixture):

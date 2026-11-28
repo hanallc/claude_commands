@@ -570,12 +570,12 @@ class BranchPageTests(unittest.TestCase):
                         self.assertEqual(completed.get(timeout=TEST_HANG_GUARD_SECS), page.folder)
                         self.assertEqual(fixture.remote_names(), before)
                         self.assertEqual(deletions.call_count, 1)
-                        stamps = dict(server.module_stamps)
-                        with patch.object(serve, "loaded_module_stamps",
-                                          return_value={Path(serve.__file__): serve.ModuleStampUnavailable.UNREADABLE}):
+                        start_revision = server.checkout_code.start_revision
+                        with patch.object(server.checkout_code, "moved", return_value=True) as moved:
                             server.next_code_check = 0
                             serve.ReviewLinksServer.service_actions(server)
-                        self.assertEqual(server.module_stamps, stamps)
+                        moved.assert_called_once_with()
+                        self.assertEqual(server.checkout_code.start_revision, start_revision)
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     result = response.read().decode("utf-8")

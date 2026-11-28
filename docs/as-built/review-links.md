@@ -2770,17 +2770,12 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
-- The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
-  It also checks the Git revision at that interval.
-  After a checkout move, `live_code` loads late Python imports from the start commit.
-  It uses a monotonic deadline and reads the interval only when the check is due.
-  It compares each file's modification time in nanoseconds and size.
-  A file modified at or after the process start counts as changed, even before its first stamp.
-  An older module loaded later joins the stamps at the next check without a restart.
-  A checkout move or a changed or unreadable file requires a restart.
-  The server checks live delivery attempts under the delivery lock.
-  It defers the restart while an attempt is live and keeps the old stamps for the next check.
-  When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
+- The server checks for a checkout move after `code_check_seconds`, which starts at five seconds.
+  It reads the interval when the monotonic deadline expires.
+  If a move overlaps startup, the server waits for it to finish and replaces the interpreter.
+  After startup, `live_code` loads late Python imports from the start commit if the checkout moves.
+  The server defers a restart while a delivery, branch deletion, or send replay is active.
+  When these operations are idle, the server leaves the serve loop and keeps the listening socket open.
   The server reports the change and calls `live_code.restart`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
   The new process keeps the pid, arguments and environment.
@@ -2883,7 +2878,7 @@ A server that stops during a replay keeps that result, so it never sends the req
 A handler that runs longer than 5 minutes gives the same result, because it can still finish.
 
 Each saved request is a file, so a server restart sends each request it finds when its time ends.
-A code change restarts the server only when no replay runs and no hold request waits for its answer.
+A checkout move restarts the server only when no replay runs and no hold request waits for its answer.
 After that check, no replay starts, and a new held send gets 503: "The console is restarting. Send again."
 A hold file that the server cannot read gets a stderr line, and the sweep deletes it.
 The sweep also deletes undone marks after 10 minutes, and other files in the folder after 10 minutes.
@@ -2952,7 +2947,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - **Atomic per file, not per bundle.** During a refresh of several files, a reader can see one new file next to one old file.
 - **A bad index stops all publishing.** If `.index.json` is not valid JSON or is not a JSON object, every run exits 2 until someone repairs or removes the file.
 - **`REVIEW_LINKS_ROOT` in a session.** A session that sets it publishes to a folder that the service does not serve, and its links return 404. The `curl` check finds this.
-- **Code changes restart the server.** The next scheduled code check detects changes to loaded modules under the checkout and replaces the server process.
+- **Checkout moves restart the server.** The next scheduled check detects the new Git revision.
   Other publisher changes take effect at the next publisher run.
   These changes need no rebuild.
 - **Sweep and refresh at the same moment.** The sweep takes no lock. A refresh of the folder that the sweep deletes at that moment can fail, or can print a link that returns 404. The `curl` check finds this, and a second run gets a new ID.
@@ -3004,17 +2999,12 @@ Give the link only if the result is `200`. To see the page title too, run `curl 
 
 ### Code changes
 
-`ReviewLinksServer.service_actions` checks loaded checkout modules through `loaded_module_stamps`.
+`ReviewLinksServer.service_actions` checks for a checkout move through `CheckoutCode.moved()`.
 `code_check_seconds` in `config/review_links.conf` sets the interval, initially five seconds.
-Each stamp holds `st_mtime_ns` and `st_size`.
-An unreadable file, a file modified at or after process start, or a changed stamp raises `CodeChanged`.
-The server prints the changed path, closes its socket, and calls `os.execv(sys.executable, sys.orig_argv)`.
-The replacement keeps the pid and environment.
-A failed replacement exits for the service manager to restart.
-An active verdict delivery postpones the code check without replacing the saved stamps.
-The next check can therefore detect the same change.
-No merge-time restart command is needed.
-The verdict code in `change_review`, `feature_log` and `atomic_file` is loaded into the server, so a change to it also replaces the server process.
+A move raises `CodeChanged` when deliveries, branch deletions, and send replays are idle.
+The server replaces the interpreter and passes the listening descriptor to the new code.
+The replacement keeps the PID.
+If the replacement fails, the service manager starts the server again.
 
 ### Settings
 

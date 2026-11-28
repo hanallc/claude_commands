@@ -32,7 +32,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import subprocess
 import unittest
 from typing import TYPE_CHECKING, cast, override
@@ -7152,75 +7151,49 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(saved.identity.name, "unregistered session")
             self.assertEqual(saved.identity.step, request.profile.step)
 
-    def assert_reload_hash_journal(self, journal: str, next_check: float) -> str:
-        provision, schedule, ready, revision = journal.splitlines()
-        self.assertEqual(provision, f"memory admission: Mac Linux state root ready at {Path.home() / '.local/state/build-targets'}")
-        self.assertEqual(schedule, f"memory admission: source watch checks 1 paths first at monotonic {next_check:.3f}")
-        self.assertRegex(ready, r"^memory admission: reload ready, source hash [a-f0-9]{64}$")
-        self.assertEqual(revision, "memory admission: ready with git revision unavailable")
-        return ready
-
-    def test_reload_hash_changes_when_a_watched_staff_source_changes(self) -> None:
+    def test_reload_ready_logs_the_revision_after_a_staff_source_moves(self) -> None:
         with AdmissionFixture() as fixture:
-            sources = fixture.root / "scripts"
-            for relative in (*admission_code.ADMISSION_CODE_PATHS, "production/staff.py"):
-                path = sources / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _ = path.write_text("old\n")
-            watched = sources / "production/staff.py"
+            move = CheckoutMove(fixture.root / "checkout", before={"scripts/production/staff.py": "old"},
+                                after={"scripts/production/staff.py": "new"})
+            fixture.server.close()
 
-            def ready_line() -> str:
+            def ready_line(revision: str) -> str:
                 server = fixture.new_server(start=False)
-                server.source_root = sources
-                server.checkout_code = live_code.CheckoutCode(sources.parent)
-                info = watched.stat()
-                server.sources = {watched: (info.st_ino, info.st_mtime_ns)}
+                server.checkout_code = live_code.CheckoutCode(move.checkout)
                 try:
-                    with mock.patch.dict(os.environ, {service.ADMISSION_SOURCE_RELOAD: "1"}), \
-                            redirect_stderr(io.StringIO()) as journal:
+                    with (mock.patch.dict(os.environ, {service.ADMISSION_SOURCE_RELOAD: "1"}),
+                          redirect_stderr(io.StringIO()) as journal):
                         server.start()
-                    return self.assert_reload_hash_journal(journal.getvalue(), server.next_source_check)
+                    provision, schedule, ready, started = journal.getvalue().splitlines()
+                    self.assertEqual(provision, f"memory admission: Mac Linux state root ready at {Path.home() / '.local/state/build-targets'}")
+                    self.assertEqual(schedule, f"memory admission: checkout check first at monotonic {server.next_source_check:.3f}")
+                    self.assertEqual(ready, f"memory admission: reload ready, Git revision {revision}")
+                    self.assertEqual(started, f"memory admission: ready with git revision {revision}")
+                    return ready
                 finally:
                     server.close()
 
-            fixture.server.close()
-            before = ready_line()
-            _ = watched.write_text("new\n")
-            after = ready_line()
-            self.assertNotEqual(before, after)
+            before = ready_line(move.before)
+            move.move()
+            self.assertNotEqual(before, ready_line(move.after))
 
-    def test_reload_hash_includes_a_source_that_loads_after_ready(self) -> None:
+    def test_reload_ready_logs_a_move_that_changes_an_unloaded_module(self) -> None:
         with AdmissionFixture() as fixture:
+            source = "scripts/mac_test/late_fixture.py"
+            move = CheckoutMove(fixture.root / "checkout", before={source: "old"}, after={source: "new"})
             fixture.server.close()
-            sources = fixture.root / "scripts"
-            startup = sources / "build_queue" / "admission_service.py"
-            late = sources / "mac_test" / "eligibility.py"
-            for path in (startup, late):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _ = path.write_text("old\n")
-            ready: list[str] = []
-            for text in ("old\n", "new\n"):
-                _ = late.write_text(text)
+            for revision in (move.before, move.after):
                 server = fixture.new_server(start=False)
-                server.source_root = sources
-                server.checkout_code = live_code.CheckoutCode(sources.parent)
-                info = startup.stat()
-                server.sources = {startup: (info.st_ino, info.st_mtime_ns)}
+                server.checkout_code = live_code.CheckoutCode(move.checkout)
                 try:
-                    with mock.patch.dict(os.environ, {service.ADMISSION_SOURCE_RELOAD: "1"}), \
-                            redirect_stderr(io.StringIO()) as journal:
+                    with (mock.patch.dict(os.environ, {service.ADMISSION_SOURCE_RELOAD: "1"}),
+                          redirect_stderr(io.StringIO()) as journal):
                         server.start()
-                    ready.append(self.assert_reload_hash_journal(journal.getvalue(), server.next_source_check))
-                    if text == "old\n":
-                        module = types.ModuleType("reload_hash_late_source")
-                        module.__file__ = str(late)
-                        with mock.patch.dict(sys.modules, {module.__name__: module}):
-                            fixture.clock.advance(1)
-                            server.run_once(0)
-                            self.assertIn(late, server.sources)
+                    self.assertIn(f"memory admission: reload ready, Git revision {revision}", journal.getvalue())
+                    if revision == move.before:
+                        move.move()
                 finally:
                     server.close()
-            self.assertNotEqual(ready[0], ready[1])
 
     def test_showrunner_ci_nextest_records_its_caller_on_the_running_row(self) -> None:
         session = staff.StaffId("b6374931-fe3a-4f6d-96b7-ad20415a8346")
@@ -7847,14 +7820,15 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(before_delivery, [service.NoWaitReply()])
             self.assertIsInstance(fixture.server.waiters[request.episode].last_reply, wire.Wait)
             self.assertIsInstance(fixture.server.source_change_at, service.SourcesUnchanged)
-            source = fixture.root / "removed-source.py"
-            _ = source.write_text("loaded")
-            info = source.stat()
-            fixture.server.sources = {source: (info.st_ino, info.st_mtime_ns)}
-            source.unlink()
+            source = "scripts/removed-source.py"
+            move = CheckoutMove(fixture.root / "checkout", before={source: "loaded"}, after={source: None})
+            fixture.server.checkout_code = move.code
+            fixture.server.checked_revision = move.before
+            move.move()
             fixture.clock.advance(1)
             fixture.server.run_once(0)
-            self.assertIsInstance(fixture.server.sources[source], service.SourceMissing)
+            self.assertFalse((move.checkout / source).exists())
+            self.assertEqual(fixture.server.checked_revision, move.after)
             self.assertEqual(fixture.server.source_change_at, fixture.clock.monotonic())
             self.assertTrue(all(isinstance(watch, service.OwnerWatch) for watch in fixture.server.watchers.values()))
 
@@ -7879,26 +7853,6 @@ class ServiceTests(unittest.TestCase):
 
     def test_source_check_and_quiet_window_follow_config(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(source_check_seconds=2, source_settle_seconds=4)
-            fixture.server.next_source_check = fixture.clock.monotonic() + 2
-            source = fixture.root / "loaded-config.py"
-            _ = source.write_text("old")
-            info = source.stat()
-            fixture.server.sources = {source: (info.st_ino, info.st_mtime_ns)}
-            source.unlink()
-            fixture.clock.advance(1)
-            fixture.server.run_once(0)
-            self.assertIsInstance(fixture.server.source_change_at, service.SourcesUnchanged)
-            fixture.clock.advance(1)
-            fixture.server.run_once(0)
-            fixture.clock.advance(2)
-            fixture.server.run_once(0)
-            self.assertFalse(fixture.server.stopped)
-            fixture.clock.advance(2)
-            fixture.server.run_once(0)
-            self.assertTrue(fixture.server.stopped)
-
-        with self.subTest(change="checkout move"), AdmissionFixture() as fixture:
             move = CheckoutMove(fixture.root / "checkout")
             fixture.server.checkout_code = move.code
             fixture.server.checked_revision = move.before
@@ -7993,11 +7947,9 @@ class ServiceTests(unittest.TestCase):
                 notices.bind(str(notify_path))
                 notices.setblocking(False)
 
-                source = fixture.root / "loaded-source.py"
-                revision = subprocess.check_output(
-                    ["git", "-C", str(Path(service.__file__).resolve().parent), "rev-parse", "HEAD"],
-                    text=True).strip()
-                ready_revision = f"memory admission: ready with git revision {revision}"
+                source = "scripts/loaded-source.py"
+                move = CheckoutMove(fixture.root / "checkout", before={source: "old"}, after={source: None})
+                ready_revision = f"memory admission: ready with git revision {move.before}"
                 state_root = fixture.root / ".local/state/build-targets"
                 state_ready = f"memory admission: Mac Linux state root ready at {state_root}"
                 original_watch = ""
@@ -8005,13 +7957,9 @@ class ServiceTests(unittest.TestCase):
 
                 def serve(server: service.AdmissionServer) -> None:
                     nonlocal original_watch
-                    original_watch = (f"memory admission: source watch checks {len(server.sources)} paths "
-                                      f"first at monotonic {server.next_source_check:.3f}")
+                    original_watch = f"memory admission: checkout check first at monotonic {server.next_source_check:.3f}"
                     server.start()
-                    _ = source.write_text("old")
-                    info = source.stat()
-                    server.sources = {source: (info.st_ino, info.st_mtime_ns)}
-                    source.unlink()
+                    move.move()
                     server.next_source_check = fixture.clock.monotonic()
                     for _turn in range(3):
                         if not server.stopped:
@@ -8019,7 +7967,7 @@ class ServiceTests(unittest.TestCase):
                             fixture.clock.advance(1)
                     self.assertTrue(server.stopped)
 
-                execv = mock.Mock(side_effect=OSError("stop before replacement"))
+                execve = mock.Mock(side_effect=OSError("stop before replacement"))
                 environment = {"LISTEN_FDS": "1", "LISTEN_PID": str(os.getpid()),
                                "NOTIFY_SOCKET": str(notify_path), service.ADMISSION_SOURCE_RELOAD: ""}
                 with mock.patch.dict(os.environ, environment), redirect_stderr(io.StringIO()) as journal, \
@@ -8028,18 +7976,20 @@ class ServiceTests(unittest.TestCase):
                      mock.patch.object(service, "SystemReadings", return_value=fixture.readings), \
                      mock.patch.object(service, "SystemProc", return_value=fixture.proc), \
                      mock.patch.object(service.AdmissionServer, "serve_forever", serve), \
-                     mock.patch.object(os, "execv", execv), \
-                     mock.patch.object(sys, "argv", ["admission_service", "serve", "--state-dir", str(fixture.state_dir)]):
+                     mock.patch.object(os, "execve", execve), \
+                     mock.patch.object(live_code, "start", return_value=move.code) as guard, \
+                     mock.patch.object(sys, "argv", ["admission_service", "--state-dir", str(fixture.state_dir), "serve"]):
                     with self.assertRaisesRegex(OSError, "stop before replacement"):
                         _ = service.main()
                     reload_marker = os.environ.get(service.ADMISSION_SOURCE_RELOAD, "")
                 self.assertEqual(journal.getvalue().splitlines(),
                     [state_ready, original_watch, ready_revision,
-                     f"memory admission: source watch detected changes at monotonic {changed_at:.3f} in {source}",
-                     "memory admission: source watch will reload after the changes settled",
-                     f"memory admission: reload for changed source {source}"])
+                     f"memory admission: checkout moved to {move.after} at monotonic {changed_at:.3f}",
+                     "memory admission: checkout settled, will reload",
+                     f"memory admission: reload for Git revision {move.after}"])
                 self.assertTrue(reload_marker)
-                execv.assert_called_once_with(sys.executable, sys.orig_argv)
+                guard.assert_called_once_with(Path(service.__file__).resolve().parents[2], keep_fds=(inherited,))
+                execve.assert_called_once_with(sys.executable, sys.orig_argv, mock.ANY)
                 self.assertTrue(os.get_inheritable(inherited))
                 os.close(inherited)
                 messages: list[str] = []
@@ -8055,9 +8005,9 @@ class ServiceTests(unittest.TestCase):
                      mock.patch.object(service, "LISTEN_FD", os.dup(listener.fileno())), \
                      redirect_stderr(io.StringIO()) as journal:
                     replacement = fixture.new_server(start=False)
+                    replacement.checkout_code = live_code.CheckoutCode(move.checkout)
                     notify = cast(Callable[[str], None], getattr(service, "_notify"))
-                    replacement_watch = (f"memory admission: source watch checks {len(replacement.sources)} paths "
-                                         f"first at monotonic {replacement.next_source_check:.3f}")
+                    replacement_watch = f"memory admission: checkout check first at monotonic {replacement.next_source_check:.3f}"
 
                     def notify_before_journal(message: str) -> None:
                         self.assertEqual(message, "READY=1")
@@ -8069,11 +8019,9 @@ class ServiceTests(unittest.TestCase):
                         with mock.patch.object(service, "_notify", side_effect=notify_before_journal):
                             replacement.start()
                         self.assertEqual(notices.recv(4096).decode(), "READY=1")
-                        version = admission_code.reload_source_version(replacement.source_root)
-                        self.assertRegex(version, r"^[0-9a-f]{64}$")
                         self.assertEqual(journal.getvalue().splitlines(),
-                            [state_ready, replacement_watch, f"memory admission: reload ready, source hash {version}",
-                             ready_revision])
+                            [state_ready, replacement_watch, f"memory admission: reload ready, Git revision {move.after}",
+                             f"memory admission: ready with git revision {move.after}"])
                         self.assertNotIn(service.ADMISSION_SOURCE_RELOAD, os.environ)
                     finally:
                         replacement.close()
@@ -8769,14 +8717,12 @@ class ServiceTests(unittest.TestCase):
     def test_loaded_source_change_or_deletion_stops_after_two_quiet_seconds(self) -> None:
         for delete in (False, True):
             with self.subTest(delete=delete), AdmissionFixture() as fixture:
-                source = fixture.root / "loaded.py"
-                _ = source.write_text("old")
-                info = source.stat()
-                fixture.server.sources = {source: (info.st_ino, info.st_mtime_ns)}
-                if delete:
-                    source.unlink()
-                else:
-                    _ = source.write_text("new code")
+                source = "scripts/loaded.py"
+                move = CheckoutMove(fixture.root / "checkout", before={source: "old"},
+                                    after={source: None if delete else "new code"})
+                fixture.server.checkout_code = move.code
+                fixture.server.checked_revision = move.before
+                move.move()
                 fixture.clock.advance(1)
                 fixture.server.run_once(0)
                 self.assertFalse(fixture.server.stopped)
@@ -8790,57 +8736,45 @@ class ServiceTests(unittest.TestCase):
 
     def test_source_watch_logs_start_change_stop_and_replacement_revision(self) -> None:
         with AdmissionFixture() as fixture, redirect_stderr(io.StringIO()) as journal:
-            fixture.restart()
+            move = CheckoutMove(fixture.root / "checkout")
+            with mock.patch.object(live_code, "CheckoutCode", return_value=move.code):
+                fixture.restart()
             server = fixture.server
-            count = len(server.sources)
             first_check = server.next_source_check
-            source = fixture.root / "loaded.py"
-            _ = source.write_text("old")
-            stamp = source.stat()
-            server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
-            _ = source.write_text("changed")
+            move.move()
             fixture.clock.advance(1)
             server.run_once(0)
             fixture.clock.advance(2)
             server.run_once(0)
             self.assertTrue(server.stopped)
-            fixture.restart()
-            revision = subprocess.check_output(
-                ["git", "-C", str(Path(service.__file__).resolve().parent), "rev-parse", "HEAD"],
-                text=True).strip()
+            replacement = live_code.CheckoutCode(move.checkout)
+            with mock.patch.object(live_code, "CheckoutCode", return_value=replacement):
+                fixture.restart()
             entries = journal.getvalue().splitlines()
-            self.assertIn(f"memory admission: source watch checks {count} paths first at monotonic {first_check:.3f}",
-                          entries)
-            self.assertTrue(any("source watch detected changes" in entry and str(source) in entry
+            self.assertIn(f"memory admission: checkout check first at monotonic {first_check:.3f}", entries)
+            self.assertTrue(any(entry.startswith(f"memory admission: checkout moved to {move.after} at monotonic ")
                                 for entry in entries))
-            self.assertIn("memory admission: source watch will stop after the changes settled", entries)
-            self.assertEqual(entries[-1], f"memory admission: ready with git revision {revision}")
+            self.assertIn("memory admission: checkout settled, will stop", entries)
+            self.assertEqual(entries[-1], f"memory admission: ready with git revision {move.after}")
 
-    def test_a_module_loaded_after_start_stops_the_service_when_it_changes(self) -> None:
-        from scripts.mac_test import eligibility
-
+    def test_a_move_stops_the_service_even_with_no_change_in_the_loaded_modules(self) -> None:
         with AdmissionFixture() as fixture:
-            # eligibility.py loads inside a function on the first Mac read, after the service starts.
-            fixture.server.source_root = fixture.root
-            source = fixture.root / "mac_test" / "eligibility.py"
-            source.parent.mkdir()
-            _ = source.write_text(Path(eligibility.__file__).read_text())
-            module = types.ModuleType("loaded_after_start")
-            module.__file__ = str(source)
-            with mock.patch.dict(sys.modules, {module.__name__: module}):
-                fixture.clock.advance(1)
-                fixture.server.run_once(0)
-                self.assertIn(source, fixture.server.sources)
-                self.assertIsInstance(fixture.server.source_change_at, service.SourcesUnchanged)
-                _ = source.write_text(source.read_text() + "\n# changed\n")
-                fixture.clock.advance(1)
-                fixture.server.run_once(0)
-                fixture.clock.advance(1)
-                fixture.server.run_once(0)
-                self.assertFalse(fixture.server.stopped)
-                fixture.clock.advance(1)
-                fixture.server.run_once(0)
-                self.assertTrue(fixture.server.stopped)
+            source = "scripts/mac_test/late_fixture.py"
+            move = CheckoutMove(fixture.root / "checkout", before={source: "old"}, after={source: "new"})
+            fixture.server.checkout_code = move.code
+            fixture.server.checked_revision = move.before
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            self.assertIsInstance(fixture.server.source_change_at, service.SourcesUnchanged)
+            move.move()
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            self.assertFalse(fixture.server.stopped)
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            self.assertTrue(fixture.server.stopped)
 
     def test_serve_defaults_to_the_private_admission_directory(self) -> None:
         with AdmissionFixture() as fixture:

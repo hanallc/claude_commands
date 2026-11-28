@@ -32,9 +32,6 @@ from urllib.parse import quote
 
 from scripts.lib import live_code
 
-SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
-                if __name__ == "__main__" and sys.argv[1:2] == ["watch-claim"] else None)
-
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -1859,13 +1856,14 @@ def apply_claim_activity(
     return False
 
 
-def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
+def command_watch_claim(paths: StatePaths, config: MacTestConfig, *,
+                        checkout_code: live_code.CheckoutCode | None = None) -> int:
     with ExitStack() as watcher_lock:
         acquired = watcher_lock.enter_context(lock_if_available(paths.claim_watch_lock))
         if not acquired:
             return 0
         while True:
-            if SERVICE_CODE is not None and SERVICE_CODE.moved():
+            if checkout_code is not None and checkout_code.moved():
                 live_code.restart()
             try:
                 if not claim_watch_pass(paths, config):
@@ -3354,7 +3352,7 @@ def dispatch_command(args: CliArguments, paths: StatePaths) -> int:
     if args.command == "watch":
         return command_watch(paths, config)
     if args.command == "watch-claim":
-        return command_watch_claim(paths, config)
+        return command_watch_claim(paths, config, checkout_code=live_code.start(Path(__file__).resolve().parents[2]))
     return command_status(paths, config)
 
 

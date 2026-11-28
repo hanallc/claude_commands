@@ -30,9 +30,6 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib import live_code
 
-SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
-                if __name__ == "__main__" and sys.argv[1:2] == ["run"] else None)
-
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_protocol, admission_service, placement
 from scripts.aws_target import hana_placement
@@ -1298,6 +1295,7 @@ def run(
     cgroup_root: Path = build_hold.SYSTEM_CGROUP_ROOT,
     send: Callable[[str, str], build_hold.HolderMessageSent | build_hold.HolderMessageFailed] = build_hold.send_holder_message,
     clock: Callable[[], datetime] = utc_now,
+    checkout_code: live_code.CheckoutCode | None = None,
 ) -> int:
     override_guard.require_shared_state_write(
         Path(__file__), "build_hold/hold_enforcer.py", proc_root, holder_directory, directory,
@@ -1313,7 +1311,8 @@ def run(
         retry_after: dict[Path, datetime] = {}
         sent: set[Path] = set()
         while True:
-            if SERVICE_CODE is not None and SERVICE_CODE.moved():
+            moved = checkout_code is not None and checkout_code.moved()
+            if moved and not stopper.terminating:
                 live_code.restart()
             holders = build_hold.natedev_holds(holder_directory).in_force
             if not holders:
@@ -1332,6 +1331,11 @@ def run(
                 print("claims readable; enforcement resumes", file=sys.stderr)
             claims_unreadable = False
             claimed = claims.identities
+            if moved:
+                stopper.kill_survivors(processes, holders, enforcer_pid, claimed)
+                if stopper.terminating:
+                    sleep(1)
+                continue
             before = {holder.key: read_clear_cutoff(holder) for holder in holders}
             stop_queued_runs(processes, holders, uid, enforcer_pid, claimed, proc_root,
                              before=before, stopped=cleared, signal_process=stopper.signal_process)
@@ -1399,7 +1403,8 @@ def main(arguments: list[str]) -> int:
             scan(proc_root, build_hold.holder_directory(), os.getuid(), os.getpid())
             return 0
         return run(proc_root, build_hold.holder_directory(), state_directory(),
-                   uid=os.getuid(), enforcer_pid=os.getpid(), stopper=StopBuildsAndTests(proc_root))
+                   uid=os.getuid(), enforcer_pid=os.getpid(), stopper=StopBuildsAndTests(proc_root),
+                   checkout_code=live_code.start(Path(__file__).resolve().parents[2]))
     except override_guard.SharedStateWriteRefused as error:
         print(f"hold enforcer: {error}", file=sys.stderr)
         return 2

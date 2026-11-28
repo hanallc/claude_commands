@@ -1363,21 +1363,19 @@ It sends `READY=1` after listener setup.
 The main loop clears the outage claim once after `silence_seconds` of continuous operation.
 It uses the last usable configuration and retries a failed clear on a later loop.
 A shorter service start preserves the claim.
-The admission service checks the Git revision at `source_check_seconds`.
-After a checkout move, `live_code` loads late Python imports from the start commit.
-Source changes and checkout moves stop the service after the settle interval.
-A missing source also counts as a change.
-The service saves its state before it stops.
-Under systemd, `live_code.restart` replaces the interpreter and keeps the inherited socket.
-It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
-The service logs the changed source paths before `execv`.
-The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
-The hash includes sources that load only after startup.
-A failed start of the new code exits, and `Restart=always` starts the service again.
-A service started without `LISTEN_FDS` stops on a source change and does not run `execv`.
-The memory feed checks the Git revision before each reading.
-After a checkout move, it exits with status 1 and systemd starts it again.
-The feed still checks the installed source and startup file hash for changes without a commit.
+The admission service checks for a checkout move at `source_check_seconds`.
+At startup, `live_code` checks the move marker and the Git file times.
+If a move overlapped startup, the service waits for it to finish and replaces the interpreter.
+After startup, `live_code` loads late Python imports from the start commit if the checkout moves.
+Each new revision restarts the `source_settle_seconds` interval.
+The service saves its state when the interval ends.
+Under systemd, the service sends `RELOADING=1` and replaces the interpreter with the listening socket open.
+The replacement sends `READY=1` after listener setup.
+The service logs the detected revision, the decision to stop or reload, and the revision that is ready.
+If the replacement fails, systemd starts the service again under `Restart=always`.
+A service without an inherited socket exits after a checkout move.
+The memory feed checks for a checkout move before each reading.
+After a move, it exits with status 1 and systemd starts it again.
 `down-alert` waits `silence_seconds` and claims `build-admission`.
 It sends the outage message to the `builds` session first.
 The message names the journal command and the restart command.
@@ -1762,7 +1760,8 @@ After a crash, readers ignore the record when its process identity is stale.
 Cycle release fields grant no permission.
 `hold_enforcer.py run` checks once each second.
 It checks the Git revision before each pass.
-After a checkout move, it replaces the interpreter before it reads the next process table.
+After a checkout move, it completes pending SIGKILL deadlines before it replaces the interpreter.
+It starts no new terminations during this interval.
 It reads the cheap process table once.
 It then reads environments for this user's processes.
 It reads arguments and working folders for candidates, their ancestors, and processes with call ids.

@@ -36,9 +36,6 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.lib import live_code
 
-SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
-                if __name__ == "__main__" and sys.argv[1:2] == ["serve"] else None)
-
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -1854,11 +1851,6 @@ class SourcesUnchanged:
 
 
 @dataclass(frozen=True)
-class SourceMissing:
-    pass
-
-
-@dataclass(frozen=True)
 class OwnerWatch:
     owner: wire.Owner
 
@@ -2170,6 +2162,11 @@ LISTEN_FD = 3
 ADMISSION_SOURCE_RELOAD = "BUILD_ADMISSION_SOURCE_RELOAD"
 
 
+def inherits_listener() -> bool:
+    return bool(int(os.environ.get("LISTEN_FDS") or "0")
+                and int(os.environ.get("LISTEN_PID", str(os.getpid()))) == os.getpid())
+
+
 def _notify(message: str) -> None:
     address = os.environ.get("NOTIFY_SOCKET", "")
     if address:
@@ -2334,7 +2331,8 @@ class AdmissionServer:
                  capture_root: Path = CARGO_CAPTURE_ROOT,
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
-                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None) -> None:
+                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
+                 checkout_code: live_code.CheckoutCode | None = None) -> None:
         state_dir = state_dir.resolve()
         self.writes: ServiceStateWrites = ServiceStateWrites(state_dir)
         self.writes.require()
@@ -2448,22 +2446,17 @@ class AdmissionServer:
         self.epoll.register(self.reading_events, select.EPOLLIN)
         self.listener: socket.socket | NoConnection = NoConnection()
         self.inherited_listener: bool = False
-        # A source change under systemd runs the new code in this process and keeps the socket.
+        # A checkout move under systemd keeps the listening socket.
         self.replace_in_place: bool = False
         self.stopped: bool = False
         self.closed: bool = False
         self.next_pass: float = float("inf")
         self.next_progress_sweep: float = float("-inf")
         self.next_source_check: float = float("inf")
-        # The service watches each loaded module under this folder and stops when one changes.
-        self.source_root: Path = Path(__file__).resolve().parents[1]
-        self.checkout_code: live_code.CheckoutCode = SERVICE_CODE or live_code.CheckoutCode(self.source_root.parent)
+        self.checkout_code: live_code.CheckoutCode = (
+            checkout_code if checkout_code is not None else live_code.CheckoutCode(Path(__file__).resolve().parents[2]))
         self.checked_revision: str = self.checkout_code.start_revision
-        self.source_module_count: int = len(sys.modules)
-        self.sources: dict[Path, tuple[int, int] | SourceMissing] = {
-            path: self._stamp(path) for path in self._source_paths()}
         self.source_change_at: float | SourcesUnchanged = SourcesUnchanged()
-        self.changed_sources: set[Path] = set()
         state_dir.mkdir(parents=True, exist_ok=True)
 
         self.config_path: Path = conf.path("build_admission")
@@ -8050,8 +8043,7 @@ done
         self.writes.require(self.socket_path)
         if not isinstance(self.listener, NoConnection):
             return
-        inherited = int(os.environ.get("LISTEN_FDS") or "0")
-        if inherited and int(os.environ.get("LISTEN_PID", str(os.getpid()))) == os.getpid():
+        if inherits_listener():
             listener = socket.socket(fileno=LISTEN_FD)
             self.inherited_listener = True
         else:
@@ -8092,13 +8084,11 @@ done
             first_check = "after the first usable configuration"
         else:
             first_check = f"at monotonic {self.next_source_check:.3f}"
-        print(f"memory admission: source watch checks {len(self.sources)} paths first {first_check}", file=sys.stderr)
+        print(f"memory admission: checkout check first {first_check}", file=sys.stderr)
         revision = self.checkout_code.start_revision or "unavailable"
         _notify("READY=1")
         if os.environ.pop(ADMISSION_SOURCE_RELOAD, ""):
-            version = admission_code.reload_source_version(self.source_root)
-            print(f"memory admission: reload ready, source hash {version or 'unavailable'}",
-                  file=sys.stderr, flush=True)
+            print(f"memory admission: reload ready, Git revision {revision}", file=sys.stderr, flush=True)
         print(f"memory admission: ready with git revision {revision}", file=sys.stderr)
 
     def _drop_deferred_requests(self, connection: Connection) -> None:
@@ -8236,44 +8226,15 @@ done
         except (BrokenPipeError, ConnectionResetError):
             self._disconnect(connection)
 
-    def _source_paths(self) -> set[Path]:
-        paths: set[Path] = set()
-        for module in list(sys.modules.values()):
-            filename = cast(object, getattr(module, "__file__", None))
-            if isinstance(filename, str):
-                path = Path(filename).resolve()
-                if path.suffix == admission_code.RELOAD_SOURCE_SUFFIX and path.is_relative_to(self.source_root):
-                    paths.add(path)
-        return paths
-
-    @staticmethod
-    def _stamp(path: Path) -> tuple[int, int] | SourceMissing:
-        try:
-            stat = path.stat()
-            return stat.st_ino, stat.st_mtime_ns
-        except FileNotFoundError:
-            return SourceMissing()
-
-    def _check_sources(self) -> None:
+    def _check_checkout(self) -> None:
         configuration = self.last_usable_configuration
-        revision = self.checkout_code.revision()
-        moved = bool(revision and self.checked_revision and revision != self.checked_revision)
-        if revision:
-            self.checked_revision = revision
-        if len(sys.modules) != self.source_module_count:
-            # A function-level import loads its module after start. Watch it from the first check after it loads.
-            self.source_module_count = len(sys.modules)
-            for path in self._source_paths() - self.sources.keys():
-                self.sources[path] = self._stamp(path)
-        current = {path: self._stamp(path) for path in self.sources}
+        pending_move = not isinstance(self.source_change_at, SourcesUnchanged)
+        moved = self.checkout_code.moved()
+        revision = self.checkout_code.revision() if moved or pending_move else self.checked_revision
         now = self.clock.monotonic()
-        if moved or current != self.sources:
-            changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
-            self.changed_sources.update(changed_paths)
-            changed = f"Git revision {revision}" if moved else ", ".join(map(str, changed_paths))
-            print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
-                  file=sys.stderr)
-            self.sources = current
+        if revision and revision != self.checked_revision:
+            self.checked_revision = revision
+            print(f"memory admission: checkout moved to {revision} at monotonic {now:.3f}", file=sys.stderr)
             self.source_change_at = now
         elif (isinstance(configuration, records.MemoryConfig)
               and not isinstance(self.source_change_at, SourcesUnchanged)
@@ -8281,7 +8242,7 @@ done
             self.persist()
             self.replace_in_place = self.inherited_listener
             action = "reload" if self.replace_in_place else "stop"
-            print(f"memory admission: source watch will {action} after the changes settled", file=sys.stderr)
+            print(f"memory admission: checkout settled, will {action}", file=sys.stderr)
             _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
                     else "STOPPING=1")
             self.stopped = True
@@ -8431,7 +8392,7 @@ done
         if self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
             _ = self.run_pass()
         if self.clock.monotonic() >= self.next_source_check:
-            self._check_sources()
+            self._check_checkout()
         self._check_outage_alert()
         _notify("WATCHDOG=1")
 
@@ -8739,7 +8700,9 @@ def main() -> int:
         if args.command == "export-priority":
             export_priority(args.state_dir)
             return 0
-        server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
+        checkout_code = live_code.start(Path(__file__).resolve().parents[2],
+                                         keep_fds=(LISTEN_FD,) if inherits_listener() else ())
+        server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(), checkout_code=checkout_code,
                                  trace_policy=memory_trace.read_policy())
         try:
             server.serve_forever()
@@ -8748,10 +8711,7 @@ def main() -> int:
         if server.replace_in_place:
             # The new code takes the same socket without the systemd restart delay; a failed start restarts as before.
             os.environ[ADMISSION_SOURCE_RELOAD] = "1"
-            changed = (f"Git revision {server.checked_revision}"
-                       if server.checked_revision != server.checkout_code.start_revision
-                       else ", ".join(str(path) for path in sorted(server.changed_sources)))
-            print(f"memory admission: reload for changed source {changed}", file=sys.stderr, flush=True)
+            print(f"memory admission: reload for Git revision {server.checked_revision}", file=sys.stderr, flush=True)
             live_code.restart(keep_fds=(LISTEN_FD,))
         return 0
     except override_guard.SharedStateWriteRefused as error:

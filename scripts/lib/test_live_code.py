@@ -1,8 +1,11 @@
 """Test checkout moves and re-exec in separate processes."""
+from collections.abc import Mapping
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+from typing import cast
 import unittest
 
 from scripts.lib import live_code
@@ -19,12 +22,26 @@ def git(checkout: Path, *arguments: str) -> str:
 class CheckoutMove:
     """Prepare two commits for a service test."""
 
-    def __init__(self, checkout: Path) -> None:
+    def __init__(self, checkout: Path, *, before: Mapping[str, str] | None = None,
+                 after: Mapping[str, str | None] | None = None) -> None:
         self.checkout: Path = checkout
         checkout.mkdir()
         _ = git(checkout, "init", "-q")
+        for relative, text in (before or {}).items():
+            path = checkout / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(text)
+        _ = git(checkout, "add", "-A")
         _ = git(checkout, "commit", "-q", "--allow-empty", "-m", "Before")
         self.before: str = git(checkout, "rev-parse", "HEAD")
+        for relative, text in (after or {}).items():
+            path = checkout / relative
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(text)
+        _ = git(checkout, "add", "-A")
         _ = git(checkout, "commit", "-q", "--allow-empty", "-m", "After")
         self.after: str = git(checkout, "rev-parse", "HEAD")
         _ = git(checkout, "reset", "-q", "--hard", self.before)
@@ -35,6 +52,80 @@ class CheckoutMove:
 
 
 class LiveCodeTests(unittest.TestCase):
+    def test_start_reexecs_once_after_a_move_during_import(self) -> None:
+        probe = """
+import os
+from pathlib import Path
+import sys
+from scripts.lib import live_code
+
+checkout = Path(sys.argv[1])
+sys.path.insert(0, str(checkout))
+first = 'FIXTURE_STARTED' not in os.environ
+if first:
+    os.environ['FIXTURE_STARTED'] = str(os.getpid())
+    print('ready', flush=True)
+    input()
+from scripts.start_fixture import early
+print('first' if first else 'reexec', early.VALUE, flush=True)
+if first:
+    input()
+assert os.getpid() == int(os.environ['FIXTURE_STARTED'])
+code = live_code.start(checkout)
+from scripts.start_fixture import late
+print(code.start_revision, early.VALUE, late.VALUE, flush=True)
+"""
+        before = {"scripts/start_fixture/early.py": "VALUE = 'old'\n",
+                  "scripts/start_fixture/late.py": "VALUE = 'old'\n"}
+        after = {path: "VALUE = 'new code'\n" for path in before}
+        for mode in ("published ref", "packed ref", "detached HEAD", "marker present"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                checkout = Path(folder) / "checkout"
+                move = CheckoutMove(checkout, before=before, after=after)
+                if mode == "detached HEAD":
+                    _ = git(checkout, "checkout", "--detach", move.before)
+                error_log = Path(folder) / "error"
+                with error_log.open("w") as stderr, subprocess.Popen(
+                        [sys.executable, "-B", "-c", probe, str(checkout)],
+                        cwd=Path(__file__).resolve().parents[2],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as child:
+                    assert child.stdin is not None and child.stdout is not None
+                    output = child.stdout
+
+                    def read_line() -> str:
+                        self.assertEqual(select.select([output], [], [], 10)[0], [output], error_log.read_text())
+                        return cast(str, output.readline()).strip()
+
+                    def advance() -> None:
+                        assert child.stdin is not None
+                        _ = child.stdin.write("\n")
+                        child.stdin.flush()
+
+                    marker = checkout / ".git" / "waiting-rows.move"
+                    try:
+                        self.assertEqual(read_line(), "ready")
+                        if mode == "marker present":
+                            _ = marker.write_text("{}")
+                            _ = git(checkout, "read-tree", "-m", "-u", move.before, move.after)
+                        advance()
+                        self.assertEqual(read_line(), "first new code" if marker.exists() else "first old")
+                        if mode == "marker present":
+                            advance()
+                            self.assertEqual(select.select([output], [], [], 0.2)[0], [])
+                            _ = git(checkout, "update-ref", "HEAD", move.after, move.before)
+                            marker.unlink()
+                        else:
+                            move.move()
+                            if mode == "packed ref":
+                                _ = git(checkout, "pack-refs", "--all")
+                            advance()
+                        remaining, _ = child.communicate(timeout=10)
+                        self.assertEqual(child.returncode, 0, error_log.read_text())
+                        self.assertEqual(remaining.splitlines(), ["reexec new code", f"{move.after} new code new code"])
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
     def test_a_late_import_uses_the_start_commit_after_a_move(self) -> None:
         checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = git(checkout, "init", "-q")

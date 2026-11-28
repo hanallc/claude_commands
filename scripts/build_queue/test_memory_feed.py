@@ -54,7 +54,7 @@ from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, 
 from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
-from scripts.lib import atomic_file, build_folders, conf, test_hang_guard
+from scripts.lib import atomic_file, build_folders, conf, live_code, test_hang_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group
 from scripts.lib.test_live_code import CheckoutMove
@@ -3459,80 +3459,56 @@ const refresh = createPageRefresh(tick);
         self.assertIn("top_cost_recent_days", text)
         self.assertTrue(page["walk"])
 
-    def test_installed_feed_sources_and_startup_files_change_the_fixed_version(self) -> None:
-        installed = self.root / "installed"
-        for relative in memory_feed.FEED_CODE_PATHS:
-            target = installed / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _ = target.write_text("fixture\n")
+    def test_only_a_published_checkout_move_changes_the_feed_revision(self) -> None:
         cases = (
-            ("scripts/build_queue/memory_feed.py", True),
-            ("scripts/buildlog/charts.py", True),
-            ("scripts/buildlog/holds.py", True),
-            ("scripts/build_queue/memory_live.html", True),
-            ("config/memory_feed.conf", True),
-            ("config/build_steps.conf", False),
-            ("scripts/unrelated.py", False),
+            "scripts/build_queue/memory_feed.py",
+            "scripts/buildlog/charts.py",
+            "scripts/buildlog/holds.py",
+            "scripts/build_queue/memory_live.html",
+            "config/memory_feed.conf",
+            "config/build_steps.conf",
+            "scripts/unrelated.py",
         )
-        before = memory_feed.installed_feed_code_version(installed)
-        for relative, changes_version in cases:
+        for number, relative in enumerate(cases):
             with self.subTest(path=relative):
-                target = installed / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                previous = target.read_text() if target.exists() else ""
-                _ = target.write_text("changed fixture\n")
-                self.assertEqual(memory_feed.installed_feed_code_version(installed) != before, changes_version)
-                _ = target.write_text(previous)
-        (installed / "scripts/build_queue/memory_feed.py").unlink()
-        self.assertEqual(memory_feed.installed_feed_code_version(installed), "")
+                move = CheckoutMove(self.root / f"checkout-{number}", before={relative: "before"},
+                                    after={relative: None if number == 0 else "after"})
+                source = move.checkout / relative
+                _ = source.write_text("uncommitted")
+                self.assertFalse(move.code.moved())
+                _ = source.write_text("before")
+                move.move()
+                self.assertTrue(move.code.moved())
+                self.assertEqual(move.code.revision(), move.after)
+                self.assertEqual(source.exists(), number != 0)
 
-    def test_an_installed_schema_change_requires_a_restart_before_the_next_read(self) -> None:
-        installed = self.root / "installed"
-        source = installed / "scripts" / "build_queue" / "admission_records.py"
-        for relative in memory_feed.FEED_CODE_PATHS:
-            target = installed / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _ = target.write_text("fixture\n")
-        _ = source.write_text("schema = 'before'\n")
-        before = memory_feed.installed_feed_code_version(installed)
+    def test_an_installed_schema_move_requires_a_restart_before_the_next_read(self) -> None:
+        source = "scripts/build_queue/admission_records.py"
+        move = CheckoutMove(self.root / "installed", before={source: "schema = 'before'"},
+                            after={source: "schema = 'after'"})
 
-        def install_schema(seconds: float) -> None:
+        def publish_move(seconds: float) -> None:
             self.assertEqual(seconds, 0.125)
-            _ = source.write_text("schema = 'after'\n")
-            self.assertNotEqual(memory_feed.installed_feed_code_version(installed), before)
+            self.assertFalse(move.code.moved(), "The feed began another reading after the move.")
+            move.move()
 
-        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as view,
-              mock.patch.object(memory_feed, "LOADED_FEED_CODE_VERSION", before),
-              mock.patch.object(time, "sleep", side_effect=install_schema)):
-            self.assertEqual(memory_feed.main(["--code-root", str(installed)]), 1)
+        pause = mock.Mock(side_effect=publish_move)
+        with (mock.patch.object(live_code, "start", return_value=move.code) as guard,
+              mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())) as view,
+              mock.patch.object(memory_feed, "time", mock.Mock(wraps=time, sleep=pause))):
+            self.assertEqual(memory_feed.main(["--code-root", str(move.checkout)]), 1)
+        guard.assert_called_once_with(move.checkout)
+        pause.assert_called_once_with(0.125)
         view.assert_called_once_with(self.root / "buildlog" / "admission")
-        self.assertNotEqual(memory_feed.installed_feed_code_version(installed), before)
+        self.assertEqual(move.code.revision(), move.after)
         changed = replace(captured_reading(), explanation=replace(captured_reading().explanation, now=200_001))
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(changed)) as restarted,
-              mock.patch.object(memory_feed, "LOADED_FEED_CODE_VERSION", memory_feed.installed_feed_code_version(installed))):
-            self.assertEqual(memory_feed.main(["--once", "--code-root", str(installed)]), 0)
+              mock.patch.object(live_code, "start", return_value=live_code.CheckoutCode(move.checkout))):
+            self.assertEqual(memory_feed.main(["--once", "--code-root", str(move.checkout)]), 0)
         restarted.assert_called_once_with(self.root / "buildlog" / "admission")
         page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
         self.assertEqual(page["read_at"], 200_001)
-
-        with self.subTest(change="checkout move"):
-            move = CheckoutMove(self.root / "checkout")
-            unchanged = memory_feed.installed_feed_code_version(installed)
-
-            def publish_move(seconds: float) -> None:
-                self.assertEqual(seconds, 0.125)
-                if move.code.moved():
-                    self.fail("The feed began another reading after the move.")
-                move.move()
-
-            with (mock.patch.object(memory_feed, "SERVICE_CODE", move.code),
-                  mock.patch.object(memory_feed, "LOADED_FEED_CODE_VERSION", unchanged),
-                  mock.patch.object(queue_snapshot, "read_view_snapshot",
-                                    return_value=fixture_published_view(captured_reading())) as view,
-                  mock.patch.object(time, "sleep", side_effect=publish_move) as pause):
-                self.assertEqual(memory_feed.main(["--code-root", str(installed)]), 1)
-            pause.assert_called_once_with(0.125)
-            view.assert_called_once_with(self.root / "buildlog" / "admission")
 
     def test_each_wait_state_keeps_its_reason_and_the_other_readings(self) -> None:
         reasons = (
@@ -3563,61 +3539,58 @@ const refresh = createPageRefresh(tick);
                 self.assertTrue(page["walk"])
                 self.assertGreater(page["room"], 0)
 
-    def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
+    def test_a_schema_move_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
         for package, module, alias in cases:
             with self.subTest(module=module):
                 installed = self.root / "installed" / module
-                source = Path(memory_feed.__file__).resolve().parents[1]
-                _ = shutil.copytree(source, installed / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                installed.parent.mkdir(exist_ok=True)
+                checkout = Path(memory_feed.__file__).resolve().parents[2]
+                relative = package.replace(".", "/") + "/" + module + ".py"
+                old = (checkout / relative).read_text()
+                revised = old + ("\nfrom dataclasses import dataclass\n"
+                                 + "@dataclass(frozen=True)\nclass InstalledSchemaRevision:\n    revision: str\n")
+                move = CheckoutMove(installed, before={relative: old}, after={relative: revised})
+                _ = shutil.copytree(checkout / "scripts", installed / "scripts", dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
                 (installed / "config").mkdir()
                 _ = shutil.copyfile(conf.path("memory_feed"), installed / "config/memory_feed.conf")
-                _ = write_config_fixture(installed / 'config/console.conf')
+                _ = write_config_fixture(installed / "config/console.conf")
                 _ = write_config_fixture(installed / "config/waits.conf")
                 probe = textwrap.dedent("""
                     import builtins
-                    import json
+                    import os
+                    import subprocess
                     import sys
-                    from pathlib import Path
                     from unittest import mock
 
-                    root = Path(sys.argv[1])
-                    source = root / sys.argv[2].replace('.', '/') / (sys.argv[3] + '.py')
+                    root, package, module, alias, revision = sys.argv[1:]
+                    first = 'FIXTURE_PID' not in os.environ
                     original_import = builtins.__import__
                     changed = False
                     def install_during_import(name, globals=None, locals=None, fromlist=(), level=0):
                         global changed
                         result = original_import(name, globals, locals, fromlist, level)
-                        if name == sys.argv[2] and sys.argv[3] in fromlist and not changed:
+                        if name == package and module in fromlist and not changed:
                             changed = True
-                            source.write_text(source.read_text() + '\\nfrom dataclasses import dataclass\\n'
-                                '@dataclass(frozen=True)\\nclass InstalledSchemaRevision:\\n    revision: str\\n')
+                            subprocess.run(['git', '-C', root, 'reset', '--hard', '-q', revision], check=True)
                         return result
-                    builtins.__import__ = install_during_import
+                    if first:
+                        os.environ['FIXTURE_PID'] = str(os.getpid())
+                        builtins.__import__ = install_during_import
                     from scripts.build_queue import memory_feed
                     builtins.__import__ = original_import
-                    assert changed
-                    assert not hasattr(getattr(memory_feed, sys.argv[4]), 'InstalledSchemaRevision')
-                    with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
-                          mock.patch.object(memory_feed.admission_client, 'view',
-                            side_effect=AssertionError('The old decoder must not read the queue'))):
-                        status = memory_feed.main(['--once', '--code-root', str(root)])
-                    print(json.dumps({'status': status, 'changed':
-                        memory_feed.LOADED_FEED_CODE_VERSION != memory_feed.installed_feed_code_version(root)}))
-                    sys.exit(status)
-                """)
-                result = subprocess.run([sys.executable, "-c", probe, str(installed), package, module, alias], cwd=installed,
-                    env={**os.environ, "PYTHONPATH": str(installed / "scripts/lib/python_startup")}, capture_output=True, text=True,
-                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(json.loads(result.stdout), {"status": 1, "changed": True})
-                restarted = textwrap.dedent("""
-                    import sys
-                    from unittest import mock
-                    from scripts.build_queue import memory_feed
+                    if first:
+                        assert changed
+                        assert not hasattr(getattr(memory_feed, alias), 'InstalledSchemaRevision')
+                        with mock.patch.object(memory_feed, 'reading',
+                                               side_effect=AssertionError('The old decoder must not read the queue')):
+                            memory_feed.main(['--once', '--code-root', root])
+                        raise AssertionError('The old interpreter continued.')
+                    assert os.getpid() == int(os.environ['FIXTURE_PID'])
                     decoded = memory_feed.codec.parse_snapshot_value(
                         {'kind': 'InstalledSchemaRevision', 'revision': 'after'},
-                        getattr(memory_feed, sys.argv[2]).InstalledSchemaRevision)
+                        getattr(memory_feed, alias).InstalledSchemaRevision)
                     with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
                           mock.patch.object(memory_feed.queue_view, 'refresh_mac_builds'),
                           mock.patch.object(memory_feed, 'STEVE_DUMP_COMMAND', (str(memory_feed.PROC / 'missing-steve'),)),
@@ -3626,11 +3599,11 @@ const refresh = createPageRefresh(tick);
                             return_value=memory_feed.charts.IndexUnavailable('private report fixture')),
                           mock.patch.object(memory_feed, 'reading', return_value={
                             'ok': True, 'read_at': 200001, 'decoder_revision': decoded.revision})):
-                        sys.exit(memory_feed.main(['--once', '--code-root', sys.argv[1]]))
+                        sys.exit(memory_feed.main(['--once', '--code-root', root]))
                 """)
-                result = subprocess.run([sys.executable, "-c", restarted, str(installed), alias], cwd=installed,
-                    env={**os.environ, "PYTHONPATH": str(installed / "scripts/lib/python_startup")}, capture_output=True, text=True,
-                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+                result = subprocess.run([sys.executable, "-B", "-c", probe, str(installed), package, module, alias, move.after],
+                    cwd=installed, env={**os.environ, "PYTHONPATH": str(installed / "scripts/lib/python_startup")},
+                    capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
                 self.assertEqual(page["decoder_revision"], "after")

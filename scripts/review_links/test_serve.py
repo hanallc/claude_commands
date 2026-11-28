@@ -4,7 +4,6 @@ from __future__ import annotations
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
-from scripts.lib.checkout_test_support import python_tool_source
 
 import contextlib
 import errno
@@ -75,7 +74,7 @@ from scripts.review_links import (
     accounts_page, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_later, review_page, review_items, send_hold, serve, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
+from scripts.lib import atomic_file, conf, file_lock, live_code, process_start, scratch, session_folder, urgency
 from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_live_code import CheckoutMove
@@ -279,8 +278,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             "STAFF_FILE": str(staff_file)})))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
-        # The startup tests exercise code scans and recovery separately.
-        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+        # The startup tests exercise checkout moves and recovery separately.
+        with (patch.object(live_code.CheckoutCode, "moved", return_value=False),
               patch.object(change_page, "recover_pending"),
               patch.object(list_page, "recover_pending")):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
@@ -5524,7 +5523,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 connection.close()
 
     def test_server_initializes_review_on_a_fresh_root(self) -> None:
-        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+        with (patch.object(live_code.CheckoutCode, "moved", return_value=False),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending")):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root, initialize_review=True))
         server.review_cache.synchronize()
@@ -10034,8 +10033,8 @@ class ServerAddressHealthTests(unittest.TestCase):
         })))
         _ = self.enterContext(patch.object(time, "monotonic", side_effect=lambda: self.elapsed))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", side_effect=self.read_address))
-        # The restart tests exercise scans of loaded modules.
-        _ = self.enterContext(patch.object(serve, "loaded_module_stamps", return_value={}))
+        # The restart tests exercise checkout moves.
+        _ = self.enterContext(patch.object(live_code.CheckoutCode, "moved", return_value=False))
         observations = self
 
         class ClockDrivenServer(serve.ReviewLinksServer):
@@ -10091,23 +10090,31 @@ class ServerAddressHealthTests(unittest.TestCase):
 class ServerCodeHealthTests(unittest.TestCase):
     checkout: Path = Path()
     elapsed: float = 100.0
-    module_file: Path = Path()
+    _move: CheckoutMove | None = None
+
+    @property
+    def move(self) -> CheckoutMove:
+        assert self._move is not None
+        return self._move
 
     @override
     def setUp(self) -> None:
-        self.checkout = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-code-test-")))
-        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.checkout / "state")}))
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-code-test-")))
+        self.checkout = temporary / "checkout"
+        self._move = CheckoutMove(self.checkout, before={
+            "review_code_fixture.py": "VALUE = 'before'\n",
+            "review_code_target.py": "VALUE = 'linked before'\n",
+            "late_review_code_fixture.py": "VALUE = 'late before'\n",
+        }, after={
+            "review_code_fixture.py": None,
+            "review_code_target.py": "VALUE = 'linked after'\n",
+            "late_review_code_fixture.py": "VALUE = 'late after'\n",
+        })
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.checkout / "state")})))
         server_file = self.checkout / "scripts/review_links/serve.py"
-        server_file.parent.mkdir(parents=True)
-        _ = server_file.write_text("# The server uses this temporary checkout.\n")
-        os.utime(server_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
         _ = self.enterContext(patch.object(serve, "__file__", str(server_file)))
         self.elapsed = 100.0
         _ = self.enterContext(patch.object(time, "monotonic", side_effect=lambda: self.elapsed))
-        self.module_file = self.checkout / "review_code_fixture.py"
-        _ = self.module_file.write_text("VALUE = 'before'\n")
-        os.utime(self.module_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
-        self.load_module(self.module_file)
 
     def start_server(self) -> serve.ReviewLinksServer:
         return self.enterContext(started_review_server(("127.0.0.1", 0), self.checkout / "snapshots"))
@@ -10147,120 +10154,96 @@ class ServerCodeHealthTests(unittest.TestCase):
             serve.ReviewLinksServer.service_actions(server)
             self.assertEqual(read.call_count, 2)
 
-    def test_a_module_imported_through_a_file_symlink_keeps_its_target_stamp(self) -> None:
+    def test_a_move_of_a_module_imported_through_a_symlink_requires_a_restart(self) -> None:
         outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
         target = self.checkout / "review_code_target.py"
-        _ = target.write_text("VALUE = 'loaded through a link'\n")
         alias = outside / "review_code_alias.py"
         alias.symlink_to(target)
         self.load_module(alias)
-        stamps = serve.loaded_module_stamps()
-        facts = target.stat()
-        self.assertEqual(stamps.get(target), (facts.st_mtime_ns, facts.st_size))
-        self.assertNotIn(alias, stamps)
-
-    def test_a_deleted_loaded_module_requires_a_restart(self) -> None:
         server = self.start_server()
-        self.module_file.unlink()
         self.elapsed = 105.0
-        with self.assertRaises(serve.CodeChanged) as changed:
+        serve.ReviewLinksServer.service_actions(server)
+        self.move.move()
+        self.assertEqual(alias.read_text(), "VALUE = 'linked after'\n")
+        self.elapsed = 110.0
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
             serve.ReviewLinksServer.service_actions(server)
-        self.assertIn(str(self.module_file), str(changed.exception))
 
-    def test_a_module_loaded_after_start_joins_the_checks_without_a_restart(self) -> None:
+    def test_a_move_that_deletes_a_loaded_module_requires_a_restart(self) -> None:
+        module = self.checkout / "review_code_fixture.py"
+        self.load_module(module)
+        server = self.start_server()
+        self.move.move()
+        self.assertFalse(module.exists())
+        self.elapsed = 105.0
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
+            serve.ReviewLinksServer.service_actions(server)
+
+    def test_a_late_import_keeps_serving_until_the_checkout_moves(self) -> None:
         server = self.start_server()
         late_module = self.checkout / "late_review_code_fixture.py"
-        _ = late_module.write_text("VALUE = 'first'\n")
-        os.utime(late_module, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
         self.load_module(late_module)
         self.elapsed = 105.0
         serve.ReviewLinksServer.service_actions(server)
-        _ = late_module.write_text("VALUE = 'changed later'\n")
+        _ = late_module.write_text("VALUE = 'uncommitted'\n")
         self.elapsed = 110.0
-        with self.assertRaises(serve.CodeChanged) as changed:
+        serve.ReviewLinksServer.service_actions(server)
+        self.move.move()
+        self.elapsed = 115.0
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
             serve.ReviewLinksServer.service_actions(server)
-        self.assertIn(str(late_module), str(changed.exception))
 
-    def test_a_newly_seen_module_modified_after_process_start_requires_a_restart(self) -> None:
+    def test_a_move_before_the_first_code_check_requires_a_restart(self) -> None:
         server = self.start_server()
-        late_module = self.checkout / "late_review_code_fixture.py"
-        _ = late_module.write_text("VALUE = 'promoted before its first check'\n")
-        os.utime(late_module, ns=(serve.STARTED_NS + 1_000_000_000, serve.STARTED_NS + 1_000_000_000))
-        self.load_module(late_module)
+        self.move.move()
         self.elapsed = 105.0
-        with self.assertRaises(serve.CodeChanged) as changed:
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
             serve.ReviewLinksServer.service_actions(server)
-        self.assertIn(str(late_module), str(changed.exception))
 
-    def test_an_active_verdict_defers_restart_and_keeps_the_recorded_stamps(self) -> None:
+    def test_an_active_verdict_defers_restart_and_keeps_the_start_revision(self) -> None:
         server = self.start_server()
-        stamps = dict(server.module_stamps)
         page = change_page.ReviewPage(self.checkout / "changes.md", self.checkout / "production.md", ("C1",), "token")
         status = server.delivery_status
         attempt = status.begin(page, "C1", "verdict")
-        _ = self.module_file.write_text("VALUE = 'changed during the verdict'\n")
-        os.utime(self.module_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
+        self.move.move()
         self.elapsed = 105.0
         serve.ReviewLinksServer.service_actions(server)
-        self.assertEqual(server.module_stamps, stamps)
+        self.assertEqual(server.checkout_code.start_revision, self.move.before)
         status.record(change_page.MessageDelivery(page, "C1", (), "", attempt))
         self.elapsed = 110.0
-        with self.assertRaises(serve.CodeChanged) as changed:
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
             serve.ReviewLinksServer.service_actions(server)
-        self.assertIn(str(self.module_file), str(changed.exception))
 
     def test_a_running_send_replay_defers_restart_until_the_holds_stop(self) -> None:
         server = self.start_server()
-        stamps = dict(server.module_stamps)
-        _ = self.module_file.write_text("VALUE = 'changed during a held send replay'\n")
-        os.utime(self.module_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
         self.elapsed = 105.0
+        serve.ReviewLinksServer.service_actions(server)
+        self.move.move()
+        self.elapsed = 110.0
         with patch.object(server.send_holds, "stop_if_idle", return_value=False) as stop:
             serve.ReviewLinksServer.service_actions(server)
         stop.assert_called_once_with()
-        self.assertEqual(server.module_stamps, stamps)
-        self.elapsed = 110.0
-        with self.assertRaises(serve.CodeChanged) as changed:
+        self.assertEqual(server.checkout_code.start_revision, self.move.before)
+        self.elapsed = 115.0
+        with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
             serve.ReviewLinksServer.service_actions(server)
-        self.assertIn(str(self.module_file), str(changed.exception))
-
-        with self.subTest(change="checkout move"):
-            self.elapsed = 100.0
-            _ = self.module_file.write_text("VALUE = 'before'\n")
-            os.utime(self.module_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
-            move = CheckoutMove(self.checkout / "move")
-            server = self.start_server()
-            server.checkout_code = move.code
-            stamps = dict(server.module_stamps)
-            self.elapsed = 105.0
-            serve.ReviewLinksServer.service_actions(server)
-            move.move()
-            self.elapsed = 110.0
-            with patch.object(server.send_holds, "stop_if_idle", return_value=False) as stop:
-                serve.ReviewLinksServer.service_actions(server)
-            stop.assert_called_once_with()
-            self.assertEqual(server.module_stamps, stamps)
-            self.elapsed = 115.0
-            with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
-                serve.ReviewLinksServer.service_actions(server)
 
 
 class ServerCodeRestartTests(unittest.TestCase):
-    def test_a_changed_module_restarts_the_same_process_and_answers_a_request_sent_during_the_restart(self) -> None:
-        checkout = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-restart-test-")))
-        server_file = checkout / "scripts/review_links/serve.py"
-        server_file.parent.mkdir(parents=True)
-        _ = server_file.write_text("# The server uses this temporary checkout.\n")
-        module_file = checkout / "review_restart_fixture.py"
-        _ = module_file.write_text("VALUE = 'before'\n")
+    def test_a_checkout_move_restarts_the_same_process_and_answers_a_request_sent_during_the_restart(self) -> None:
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-restart-test-")))
+        checkout = temporary / "checkout"
+        source = "review_restart_fixture.py"
+        move = CheckoutMove(checkout, before={source: "VALUE = 'before'\n"},
+                            after={source: "VALUE = 'after_code_change'\n"})
         _ = write_config_fixture(checkout / "review_links.conf", "code_check_seconds=0.05\n")
         root = checkout / "snapshots"
         root.mkdir()
         _ = (root / "answer.txt").write_text("The server answers after the restart.\n")
         driver = checkout / "driver.py"
-        _ = driver.write_text(python_tool_source('''import importlib.util
+        source_checkout = Path(__file__).resolve().parents[2]
+        _ = driver.write_text("import sys\n" + f"sys.path.insert(0, {str(source_checkout)!r})\n" + '''import importlib.util
 import os
-import sys
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -10279,8 +10262,8 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 class ObservedServer(serve.ReviewLinksServer):
-    def __init__(self, address, root, *, initialize_review=False):
-        super().__init__(address, root, initialize_review=initialize_review)
+    def __init__(self, address, root, **options):
+        super().__init__(address, root, **options)
         os.environ["REVIEW_TEST_PORT"] = str(self.server_port)
         line = f"{os.getpid()} {module.VALUE} {self.server_port}"
         with (checkout / "starts.txt").open("a") as output:
@@ -10290,11 +10273,11 @@ class ObservedServer(serve.ReviewLinksServer):
 serve.ReviewLinksServer = ObservedServer
 with redirect_stdout(sys.stderr):
     raise SystemExit(serve.main(["--port", os.environ.get("REVIEW_TEST_PORT", "0")]))
-'''))
+''')
         errors_path = checkout / "errors.txt"
         errors = self.enterContext(errors_path.open("w"))
         child: subprocess.Popen[str] = subprocess.Popen(
-            [str(Path(__file__).resolve().parents[1] / "lib/py"), "-P", "-B", str(driver)],
+            [sys.executable, "-I", "-B", str(driver)],
             cwd=checkout, env={**os.environ, "CONF_DIR": str(checkout), "REVIEW_LINKS_ROOT": str(root),
                                "SHOWRUNNER_STATE_DIR": str(checkout / "state"),
                                "CLAUDE_PYTHON": sys.executable},
@@ -10323,7 +10306,7 @@ with redirect_stdout(sys.stderr):
         first = read_start()
         self.assertEqual(first[0], child.pid)
         self.assertEqual(first[1], "before")
-        _ = module_file.write_text("VALUE = 'after_code_change'\n")
+        move.move()
         assert child.stdout is not None
         ready, _, _ = select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)
         self.assertEqual(ready, [child.stdout], errors_path.read_text())
@@ -10348,7 +10331,7 @@ with redirect_stdout(sys.stderr):
             self.assertEqual(response.read().decode(), (root / "answer.txt").read_text())
         finally:
             connection.close()
-        self.assertIn(f"review-links: code changed: {module_file}", errors_path.read_text())
+        self.assertIn("review-links: checkout moved", errors_path.read_text())
 
 
 class ServerStartupTests(unittest.TestCase):

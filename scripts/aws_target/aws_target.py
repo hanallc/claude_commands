@@ -27,9 +27,6 @@ from uuid import uuid4
 
 from scripts.lib import live_code
 
-SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
-                if __name__ == "__main__" and sys.argv[1:2] == ["serve"] else None)
-
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -746,9 +743,10 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
+    checkout_code = live_code.start(Path(__file__).resolve().parents[2])
     from scripts.aws_target.hana_box import read_settings as lifecycle_settings
     while keep_running():
-        if SERVICE_CODE is not None and SERVICE_CODE.moved():
+        if checkout_code.moved():
             live_code.restart()
         settings = lifecycle_settings(conf.read(workload_path))
         try:

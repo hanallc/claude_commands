@@ -34,12 +34,7 @@ from pathlib import Path
 from typing import BinaryIO, NamedTuple, cast, override
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
-# Detect file changes before the first stamp, including changes during imports.
-STARTED_NS = time.time_ns()
-
 from scripts.lib import live_code
-
-SERVICE_CODE = live_code.start(Path(__file__).resolve().parents[2]) if __name__ == "__main__" else None
 
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page
@@ -760,7 +755,7 @@ class TailscaleAddressLost(RuntimeError):
 
 
 class CodeChanged(RuntimeError):
-    """A loaded module changed and the server must restart."""
+    """The checkout moved and the server must restart."""
 
 
 class FixtureStoreRemoved(Exception):
@@ -770,37 +765,6 @@ class FixtureStoreRemoved(Exception):
 class ServerMode(Enum):
     LIVE = "live console"
     LIST_FIXTURE = "List fixture"
-
-
-class ModuleStampUnavailable(Enum):
-    UNREADABLE = "unreadable"
-
-
-def loaded_module_stamps() -> dict[Path, tuple[int, int] | ModuleStampUnavailable]:
-    checkout = Path(__file__).resolve().parents[2]
-    stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = {}
-    resolved_directories: dict[Path, Path] = {}
-    for module in list(sys.modules.values()):
-        filename = getattr(module, "__file__", None)
-        if not isinstance(filename, str):
-            continue
-        module_path = Path(filename)
-        directory = module_path.parent
-        if directory not in resolved_directories:
-            resolved_directories[directory] = directory.resolve()
-        path = resolved_directories[directory] / module_path.name
-        try:
-            if module_path.name == ".." or path.is_symlink():
-                path = path.resolve()
-        except OSError:
-            path = module_path.resolve()
-        if path.is_relative_to(checkout):
-            try:
-                stat = path.stat()
-                stamps[path] = (stat.st_mtime_ns, stat.st_size)
-            except OSError:
-                stamps[path] = ModuleStampUnavailable.UNREADABLE
-    return stamps
 
 
 def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
@@ -2830,7 +2794,7 @@ class StaffSnapshotAttempt:
 
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
-                 initialize_review: bool = False) -> None:
+                 initialize_review: bool = False, checkout_code: live_code.CheckoutCode | None = None) -> None:
         settings = conf.read("review_links")
         self.mode: ServerMode = mode
         self.store_folder: Path = root.resolve()
@@ -2866,9 +2830,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.question_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
-        self.checkout_code: live_code.CheckoutCode = SERVICE_CODE or live_code.CheckoutCode(
-            Path(__file__).resolve().parents[2])
-        self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
+        self.checkout_code: live_code.CheckoutCode = (
+            checkout_code if checkout_code is not None else live_code.CheckoutCode(Path(__file__).resolve().parents[2]))
         if mode is ServerMode.LIVE:
             _ = sweep_snapshots(self.root, time.time())
         super().__init__(address, ReviewLinksHandler)
@@ -3262,13 +3225,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
-            stamps = loaded_module_stamps()
-            change = "checkout moved" if self.checkout_code.moved() else next((
-                f"code changed: {path}" for path, stamp in stamps.items()
-                if stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
-                or (path in self.module_stamps and self.module_stamps[path] != stamp)
-            ), "")
-            if change:
+            if self.checkout_code.moved():
                 with self.delivery_status.locked():
                     if self.delivery_status.request_attempts or self.delivery_status.question_jobs:
                         return
@@ -3278,8 +3235,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 # Stop after the last replay and before the next replay starts.
                 if not self.send_holds.stop_if_idle():
                     return
-                raise CodeChanged(change)
-            self.module_stamps.update(stamps)
+                raise CodeChanged("checkout moved")
             if (self.delivery_status.has_deferred_questions()
                     and (self.question_recovery is None or not self.question_recovery.is_alive())):
                 def recover_questions() -> None:
@@ -3303,6 +3259,9 @@ def main(arguments: list[str]) -> int:
     args = parser.parse_args(arguments)
     fixture = cast(Path | None, args.list_fixture)
     try:
+        descriptor = os.environ.get(LISTEN_FD, "")
+        checkout_code = live_code.start(Path(__file__).resolve().parents[2],
+                                         keep_fds=(int(descriptor),) if descriptor.isdecimal() else ())
         if fixture is not None:
             fixture = fixture.expanduser().absolute()
             if not fixture.is_dir():
@@ -3312,13 +3271,13 @@ def main(arguments: list[str]) -> int:
         if fixture is None:
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)
-            service = ReviewLinksServer(address, root, initialize_review=True)
+            service = ReviewLinksServer(address, root, initialize_review=True, checkout_code=checkout_code)
         else:
             root = fixture
             os.chdir(root)
             os.environ.update(REVIEW_LINKS_ROOT=".", SHOWRUNNER_STATE_DIR="records", STAFF_FILE="staff.json",
                               CHANGE_REVIEW_DIR="reviews", REBUILD_NEEDS_DIR="rebuild-needs")
-            service = ReviewLinksServer(address, root, mode=ServerMode.LIST_FIXTURE)
+            service = ReviewLinksServer(address, root, mode=ServerMode.LIST_FIXTURE, checkout_code=checkout_code)
         with service as server:
             server.verified_tailscale_address = address[0]
             print(f"review-links: serving {root} on {address[0]}:{server.server_port}", flush=True)
