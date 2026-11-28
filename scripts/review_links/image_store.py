@@ -200,7 +200,7 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
         fields = cast(dict[str, object], attempt)
         if not isinstance(message := fields.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
-        saved: ImageAnswer = {"message": message, "answered": _texts(fields.get("answered")),
+        saved: ImageAnswer = {"message": message, "answered": _texts(fields.get("answered", [])),
                               "recipients": _texts(fields.get("recipients")),
                               "confirmed": _texts(fields.get("confirmed"))}
         if "words" in fields:

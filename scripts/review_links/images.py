@@ -439,9 +439,17 @@ def _answer_delivered(answer: image_store.ImageAnswer) -> bool:
     return bool(answer["recipients"]) and set(answer["recipients"]) <= set(answer["confirmed"])
 
 
-def _attempt_round(attempt: image_store.ImageAnswer) -> str:
+class _UnrecordedAttemptRound(Enum):
+    UNRECORDED = auto()
+
+
+def _attempt_round(attempt: image_store.ImageAnswer) -> str | _UnrecordedAttemptRound:
     proof = attempt.get("signed_answer")
-    return proof["round_id"] if proof is not None else feedback_round(set(attempt["answered"]))
+    if proof is not None:
+        return proof["round_id"]
+    if attempt["answered"]:
+        return feedback_round(set(attempt["answered"]))
+    return _UnrecordedAttemptRound.UNRECORDED
 
 
 def _round_delivered(saved: image_store.ImageAnswers, round_id: str) -> bool:
@@ -473,30 +481,18 @@ class _RemovedRoundReview:
 
 
 def _removed_round_review(saved: image_store.ImageAnswers) -> _RemovedRoundReview:
+    if "feedback_at_deletion" in saved:
+        return _RemovedRoundReview(_RemovedDraftAccess.ANSWERED)
     attempts = saved["attempts"]
-    delivered = [attempt for attempt in attempts.values() if _answer_delivered(attempt)]
-    delivered_rounds = {_attempt_round(attempt) for attempt in delivered}
-    if "feedback_at_deletion" in saved or saved.get("deleted_feedback_round") in delivered_rounds:
+    retries = tuple(key for key, attempt in attempts.items() if not _answer_delivered(attempt))
+    delivered_rounds = {_attempt_round(attempt) for attempt in attempts.values() if _answer_delivered(attempt)}
+    if saved.get("deleted_feedback_round") in delivered_rounds:
+        if retries:
+            return _RemovedRoundReview(_RemovedDraftAccess.UNVERIFIED, retries)
         return _RemovedRoundReview(_RemovedDraftAccess.ANSWERED)
-    pending = {key: attempt for key, attempt in attempts.items() if not _answer_delivered(attempt)}
-    if "unanswered_at_deletion" in saved:
-        return _RemovedRoundReview(_RemovedDraftAccess.EDITABLE, tuple(pending))
-
-    # A strict subset of answered questions identifies an earlier round.
-    delivered_questions = [set(attempt["answered"]) for attempt in delivered
-                           if _attempt_round(attempt) == feedback_round(set(attempt["answered"]))]
-    retries: list[str] = []
-    for key, attempt in pending.items():
-        round_id = _attempt_round(attempt)
-        if round_id in delivered_rounds:
-            continue
-        answered = set(attempt["answered"])
-        if round_id == feedback_round(answered) and any(answered < later for later in delivered_questions):
-            continue
-        retries.append(key)
-    if "deleted_feedback_round" not in saved and delivered_rounds and not retries:
-        return _RemovedRoundReview(_RemovedDraftAccess.ANSWERED)
-    return _RemovedRoundReview(_RemovedDraftAccess.UNVERIFIED, tuple(retries))
+    if "unanswered_at_deletion" in saved and _UnrecordedAttemptRound.UNRECORDED not in delivered_rounds:
+        return _RemovedRoundReview(_RemovedDraftAccess.EDITABLE, retries)
+    return _RemovedRoundReview(_RemovedDraftAccess.UNVERIFIED, retries)
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1041,10 @@ def _send_answer(root: Path, identity: str, answer: str, feedback: str, *, origi
                     removed_round = current.get("deleted_feedback_round", feedback_round(set(delivery["answered"])))
                     round_id = draft.round_id if draft.round_id is not None else removed_round
                     draft_confirmed = _existing_answer_attempt(folder, current, draft, round_id) == key
+                    if (not draft_confirmed and not draft.request_id and draft.round_id is not None
+                            and "signed_answer" not in delivery):
+                        # Old forms put their round in the delivery key.
+                        draft_confirmed = key == draft.delivery_key(folder, current, draft.round_id)
                 return ImageAnswerSent(f"This picture was removed; your words went to {owner}.",
                                        draft_confirmed=draft_confirmed)
             if (record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
@@ -1154,19 +1154,24 @@ function showGroups() {
 }
 const draftStorageKey = 'images.answer-drafts:' + location.pathname;
 const pictureStates = new Map();
+const imageIdsByToken = new Map();
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
-const imageId = form => form.elements.image?.value ?? form.elements.token.value;
+function imageId(form) {
+  const token = form.elements.token.value;
+  return form.elements.image?.value ?? imageIdsByToken.get(token) ?? token;
+}
 const attemptKey = form => form.elements.retry_key?.value;
 const formStatus = form => form.querySelector('[data-image-status]');
 function pictureState(image) {
   if (!pictureStates.has(image)) {
-    pictureStates.set(image, {draft: null, revision: 0, active: null, draftError: '', attempts: new Map()});
+    pictureStates.set(image, {draft: null, revision: 0, active: null, draftError: '', attempts: new Map(), staleNotice: null});
   }
   return pictureStates.get(image);
 }
 try {
   for (const [image, draft] of JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
     pictureState(image).draft = draft;
+    if (draft.token) imageIdsByToken.set(draft.token, image);
   }
 } catch { /* The browser may block storage. */ }
 function preventDraftLoss(event) {
@@ -1194,6 +1199,7 @@ function saveDrafts() {
 }
 function readEdit(form, state, edited = false) {
   const {feedback, token, feedback_round: round} = form.elements;
+  imageIdsByToken.set(token.value, form.elements.image.value);
   const changed = feedback.value !== (state.draft?.words ?? '');
   if (edited || changed) state.revision++;
   const prior = changed ? {needsCurrentForm: state.draft?.needsCurrentForm} : state.draft;
@@ -1228,10 +1234,8 @@ function showStaleNotice(state, reason) {
   const copy = draft.querySelector('[data-draft-copy]');
   copy.hidden = words.hidden;
   copy.addEventListener('click', () => void copyStaleDraft(words, status));
-  draft.querySelector('[data-draft-dismiss]').addEventListener('click', () => {
-    clearDraft(state);
-    draft.remove();
-  });
+  draft.querySelector('[data-draft-dismiss]').addEventListener('click', () => clearDraft(state));
+  state.staleNotice = draft;
   staleDrafts.append(draft);
 }
 function restoreForms(root, previous = []) {
@@ -1299,6 +1303,8 @@ function setPictureSubmitting(image, submitting) {
 function clearDraft(state, form) {
   state.draft = null;
   state.draftError = '';
+  state.staleNotice?.remove();
+  state.staleNotice = null;
   if (form) form.elements.feedback.value = '';
   saveDrafts();
 }
