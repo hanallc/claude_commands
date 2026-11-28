@@ -666,7 +666,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
     cards = (''.join(section(item, feedback_rows, prepared.record, names=names_read) for item in prepared.changes)
              if kind == "changes"
              else ''.join(question_section(item, browser, feedback_rows, names_read) for item in prepared.questions))
-    notice = ('<p role="status">' + html.escape(' '.join(prepared.notices))
+    notice = ('<p role="status">Unavailable sources · ' + html.escape(' '.join(prepared.notices))
               + ' <button type="button" data-retry-review-read>Retry</button></p>') if prepared.notices else ''
     content = (PAGE_STYLE + page_frame.title(change_page.TITLES[kind], "review")
                + f'<div data-review-content data-kind="{kind}" data-refresh-seconds="{refresh_seconds}"'
