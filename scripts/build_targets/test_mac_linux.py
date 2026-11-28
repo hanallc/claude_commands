@@ -39,6 +39,7 @@ from scripts.buildlog import machine_facts, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -191,10 +192,12 @@ forward = ['head', '-c', str(bootstrap_bytes + 16)] if scenario == 'disconnect' 
 _ = subprocess.Popen(forward, stdout=link)
 before_copy = scenario in ('disconnect-before-copy', 'interrupted-before-copy')
 lost_reply = scenario in ('lost-run-reply', 'lost-confirmed-reply')
+report_fault = os.environ.get('FIXTURE_REPORT_FAULT', '')
 # A guest whose SSH server has not seen the end of the link keeps its input open.
 held = before_copy or 'FIXTURE_HELD_LINK' in os.environ
 guest = subprocess.Popen(['bash', '-c', shell], stdin=guest_input,
-                         stdout=subprocess.DEVNULL if before_copy or lost_reply or fault == 'reset-after-start' else None,
+                         stdout=(subprocess.DEVNULL if before_copy or lost_reply or fault == 'reset-after-start'
+                                 else subprocess.PIPE if report_fault else None),
                          stderr=subprocess.PIPE if before_copy or lost_reply else None,
                          env=environment, start_new_session=True, pass_fds=(link,) if held else ())
 os.close(guest_input)
@@ -228,8 +231,26 @@ if before_copy:
         print('fixture local SSH is still active', file=sys.stderr, flush=True)
         signal.pause()
     os._exit(255)
+drop_report = False
+if report_fault:
+    for line in guest.stdout:
+        if drop_report:
+            continue
+        if line.startswith(b'mac-linux report "fixture second failure'):
+            if report_fault == 'missing-frame':
+                continue
+            if report_fault == 'discarded-frame':
+                line = b'mac-linux report malformed\\n'
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        if report_fault == 'drop' and line.startswith(b'mac-linux progress '):
+            drop_report = b'fixture/test_first.py exit=1 ' in line
 status = guest.wait()
 record_bundle()
+if report_fault == 'drop':
+    assert drop_report
+    print('fixture SSH dropped after the first failure', file=sys.stderr, flush=True)
+    sys.exit(255)
 if lost_reply:
     assert status == 0, status
     sys.exit(255)
@@ -254,11 +275,28 @@ if sys.argv[1] == '--json-status-fd':
     os.write(int(words[1]), f'{{"exit-code": {status}}}\\n'.encode())
     sys.exit(status)
 flags = ['--die-with-parent', '--unshare-pid', '--dev-bind', '/', '/',
-         '--proc', '/proc', '--bind', os.environ['TMPDIR'], '/tmp', '--tmpfs', '/dev/shm', '--']
-assert sys.argv[1:1 + len(flags)] == flags, sys.argv[1:]
-assert Path(os.environ['TMPDIR']).is_dir()
+         '--proc', '/proc', '--bind', os.environ['TMPDIR'], '/tmp', '--tmpfs', '/dev/shm',
+         '--setenv', 'TMPDIR', '/tmp']
+parent = Path(os.environ['MAC_LINUX_GUEST_GATE_PARENT'])
+binding = ['--bind', str(parent), str(parent), '--']
+offset = 1 + len(flags) + len(binding)
+assert sys.argv[1:offset] == flags + binding, sys.argv[1:]
+attempt_tmp = Path(os.environ['TMPDIR'])
+assert attempt_tmp.is_dir()
+os.environ['FIXTURE_ATTEMPT_TMP'] = str(attempt_tmp)
 os.environ['FIXTURE_SANDBOX'] = 'bwrap'
-command = sys.argv[1 + len(flags):]
+if real := os.environ.get('FIXTURE_REAL_BWRAP'):
+    guest = Path(os.environ['FIXTURE_GUEST_HOME'])
+    with (guest / '.claude/.git/mac-linux-run.lock').open() as lock:
+        assert int(lock.read().split()[0]) == os.getpgrp()
+    os.environ['FIXTURE_HOST_PID_NAMESPACE'] = str(os.stat('/proc/self/ns/pid').st_ino)
+    setup = []
+    # Keep the fixture paths visible after the sandbox mounts temporary storage.
+    for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
+        path = Path(os.environ[name])
+        setup.extend(['--bind', str(path), str(path)])
+    os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
+command = sys.argv[offset:]
 os.execvp(command[0], command)
 '''
 
@@ -289,7 +327,7 @@ signal.pause()
 '''
 
 
-GATE_FIXTURE = '''from dataclasses import replace
+GATE_FIXTURE = '''from dataclasses import dataclass, replace
 import fcntl
 import os
 from pathlib import Path
@@ -299,6 +337,7 @@ import subprocess
 from time import sleep
 
 from scripts.copies import copies
+from scripts.lib import build_folders
 from scripts.production.gate_modules import discover_test_modules
 from scripts.production.gate_routes import AllModules, GateJobKind, GateJobResult, GateRun, SelectedModules, SuiteMode
 from scripts.test_times.gate_record import TYPE_CHECK_JOB, WallClockSpan
@@ -317,11 +356,37 @@ class WholeMachine:
         self.rerun_failed_modules = rerun_failed_modules
 
 
-def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_limit_s, time_limit):
+@dataclass(frozen=True)
+class MacLinuxGuestGateParent:
+    path: Path
+    account_home: Path
+
+
+def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_limit_s, time_limit, suite_location):
     assert os.environ['FIXTURE_SANDBOX'] == 'bwrap'
     guest = Path(os.environ['FIXTURE_GUEST_HOME'])
-    assert repo == guest / 'build/claude' / os.environ['FIXTURE_EXPECTED_UNIT'] / '1', repo
+    build_root = Path(os.environ.get('FIXTURE_GUEST_BUILD_ROOT', guest / 'build'))
+    assert repo == build_root / 'claude' / os.environ['FIXTURE_EXPECTED_UNIT'] / '1', repo
     assert Path.home().is_relative_to(repo / 'target')
+    assert suite_location.account_home == guest
+    parent = suite_location.path.resolve()
+    assert parent == Path(os.environ['FIXTURE_GATE_ROOT']) / 'test-runs' / repo.relative_to(build_root), parent
+    assert parent.is_dir()
+    if 'FIXTURE_REAL_BWRAP' in os.environ:
+        assert os.stat('/proc/self/ns/pid').st_ino != int(os.environ['FIXTURE_HOST_PID_NAMESPACE'])
+        attempt_tmp = Path(os.environ['FIXTURE_ATTEMPT_TMP']).resolve()
+        assert Path('/tmp').samefile(attempt_tmp)
+        assert not parent.is_relative_to(attempt_tmp)
+        assert not parent.is_relative_to(guest)
+        assert not parent.is_relative_to(repo)
+        probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=parent, capture_output=True)
+        assert probe.returncode == 128, probe
+        parent_stat = parent.stat()
+        (parent / 'mount-proof').write_text(f'{parent_stat.st_dev} {parent_stat.st_ino}')
+    if 'FIXTURE_DIRECT_TEST_PARENT' in os.environ:
+        parent = build_folders.test_runs_parent(repo)
+        assert parent == Path(os.environ['FIXTURE_DIRECT_TEST_PARENT']), parent
+        parent.mkdir(parents=True, exist_ok=True)
     assert Path(os.environ['XDG_RUNTIME_DIR']).is_relative_to(repo / 'target')
     assert isinstance(machine, WholeMachine)
     assert (Path.home() / '.claude/config').resolve() == repo / 'config'
@@ -338,7 +403,8 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
             raise AssertionError('The numbered copy is not locked.')
     with (guest / '.claude/.git/mac-linux-run.lock').open() as lock:
         assert os.path.samestat(os.fstat(run_descriptor), os.fstat(lock.fileno()))
-        assert int(lock.read().split()[0]) == os.getpgrp()
+        if 'FIXTURE_REAL_BWRAP' not in os.environ:
+            assert int(lock.read().split()[0]) == os.getpgrp()
     assert os.environ['USER'] == os.environ['LOGNAME']
     assert os.environ['USER'] == os.environ['FIXTURE_GUEST_USER']
     assert not {'SSH_AUTH_SOCK', 'GH_TOKEN', 'XDG_CONFIG_HOME', 'CONF_DIR'} & os.environ.keys()
@@ -363,6 +429,7 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     if scenario == 'time-limit':
         sleep(time_limit.seconds)
         report = f'time limit: limit {time_limit.seconds:g} s'
+        print(report)
         jobs = tuple(GateJobResult(suite, path.name, 124, time_limit.seconds, report)
                      for suite, path in discover_test_modules(repo))
         return GateRun(jobs, time_limit.seconds, 0, time_limit_report=report)
@@ -389,12 +456,24 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
                                 capture_output=True, text=True)
         jobs += (GateJobResult(*TYPE_CHECK_JOB, result.returncode, 0, result.stdout + result.stderr,
                                kind=GateJobKind.TYPE_CHECK),)
-    executions = jobs
-    if scenario == 'rerun-alone':
-        assert machine.rerun_failed_modules, 'The guest gate did not enable failure reruns.'
-        first = replace(jobs[0], returncode=1, output='fixture first failure')
-        executions = (first, *jobs[1:], jobs[0])
-    return GateRun(jobs, 2.0, 30, selection_certified=isinstance(selected, SelectedModules), executions=executions)
+    return GateRun(jobs, 2.0, 30, selection_certified=isinstance(selected, SelectedModules), executions=jobs)
+'''
+
+
+REPORT_MODULE_RUNNER = '''import os
+from pathlib import Path
+import sys
+
+if sys.argv[-1] == 'test_first.py':
+    case = os.environ['FIXTURE_GUEST_RESULT'] + '-' + os.environ.get('FIXTURE_REPORT_FAULT', '')
+    first = Path('target/report-module-' + case)
+    if not first.exists():
+        first.write_text('started')
+        print('fixture first failure')
+        sys.exit(1)
+    if os.environ['FIXTURE_GUEST_RESULT'] == 'rerun-red':
+        print('fixture second failure')
+        sys.exit(2)
 '''
 
 
@@ -404,7 +483,7 @@ import sys
 
 repo = Path.cwd()
 state = Path(os.environ['GATE_STATE_DIR'])
-assert state.parent == Path(os.environ['TMPDIR']).parent
+assert state.parent == Path(os.environ['FIXTURE_ATTEMPT_TMP']).parent
 assert state.is_relative_to(repo / 'target')
 state.mkdir()
 paths = [str(Path(path).relative_to(repo)) for path in sys.argv[1:]]
@@ -430,12 +509,17 @@ if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted
     signal.pause()
 sys.argv = sys.argv[2:]
 runner_root = Path(sys.argv[0]).parents[2]
+real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
+gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
-    spec = spec_from_file_location('scripts.production.gate', runner_root / 'scripts/production/gate.py')
+    spec = spec_from_file_location('scripts.production.gate', gate_root / 'production/gate.py')
     gate = module_from_spec(spec)
     sys.modules[spec.name] = gate
     spec.loader.exec_module(gate)
+    if real_report:
+        gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
+        os.environ['GATE_PYTHON'] = sys.executable
 runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
@@ -719,6 +803,8 @@ class MacLinuxSandboxTests(unittest.TestCase):
         tmp = root / 'suite-tmp'
         tmp.mkdir()
         tmp_identity = tmp.stat()
+        gate_parent = root / 'gate-parent'
+        gate_parent.mkdir()
         run_lock = root / 'run.lock'
         output_path = root / 'suite.log'
         with run_lock.open('wb') as lock, output_path.open('wb') as output:
@@ -727,7 +813,7 @@ class MacLinuxSandboxTests(unittest.TestCase):
                 sys.executable, '-I', '-S', '-c', SANDBOX_SUITE, str(tmp_identity.st_dev), str(tmp_identity.st_ino),
                 str(os.stat('/dev/shm').st_dev),
                 str(os.stat('/proc/self/ns/pid').st_ino), str(descriptor),
-            ])
+            ], gate_parent=gate_parent)
             # A surviving child must not keep the deadline check waiting for a pipe.
             result = subprocess.run(['timeout', '--signal=KILL', '3', *command], pass_fds=(descriptor,),
                                     stdout=output, stderr=subprocess.STDOUT, timeout=7, check=False)
@@ -1078,7 +1164,10 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = (config / 'machines.conf').write_text(
             'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
             + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
-        _ = write_config_fixture(config / 'build_folders.conf')
+        gate_root = self.root / 'guest-gate-root'
+        gate_root.mkdir()
+        target_gate_key = 'roots.' + 'gate.mac-linux'
+        _ = write_config_fixture(config / 'build_folders.conf', f'{target_gate_key}={gate_root}\n')
         _ = write_config_fixture(config / 'test_times.conf')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             'GATE_STATE_DIR': str(self.root / 'gate-state'),
@@ -1090,6 +1179,8 @@ class MacLinuxRouteTests(unittest.TestCase):
             'CONF_DIR': str(config), 'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
             'GATE_BASEDPYRIGHT': str(binaries / 'basedpyright'), 'GATE_UV': str(binaries / 'uv'),
             'FIXTURE_SSH_TRACE': str(self.trace), 'FIXTURE_GUEST_HOME': str(self.guest_home),
+            'FIXTURE_GATE_ROOT': str(gate_root), 'FIXTURE_ROUTE_ROOT': str(self.root),
+            'FIXTURE_SOURCE_TREE': str(CHECKOUT),
             'FIXTURE_SOURCE_BYTES': str(self.root / 'source.bytes'),
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
             'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
@@ -1129,6 +1220,7 @@ class MacLinuxRouteTests(unittest.TestCase):
         for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
             (self.repo / folder).mkdir(parents=True)
         _ = shutil.copyfile(config / 'build_folders.conf', self.repo / 'config/build_folders.conf')
+        write_private_build_roots(config / 'build_folders.conf', self.root, conf.local_host_key_name())
         _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
         for module in ('test_first.py', 'test_second.py'):
             (self.repo / 'scripts/fixture' / module).touch()
@@ -4461,12 +4553,20 @@ with (patch.object(conf, 'read', read_config),
     def test_guest_returns_its_time_limit_result(self) -> None:
         configuration = self.registry.with_name('mac_linux.conf')
         _ = configuration.write_text(configuration.read_text().replace('seconds=7', 'seconds=2'))
-        with patch.dict(os.environ, {'FIXTURE_RUN_SECONDS': '2'}):
-            result = self.route('time-limit')
+        with (patch.dict(os.environ, {'FIXTURE_RUN_SECONDS': '2', 'FIXTURE_GUEST_RESULT': 'time-limit',
+                                     'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+            result = gate.run_gate_suites(self.repo, full=True, module_time_limit_s=3,
+                                          target=gate.MacLinuxAssignment(self.placed))
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertFalse(result.passed)
         self.assertEqual(result.time_limit_report, 'time limit: limit 2 s')
         self.assertEqual([job.returncode for job in result.jobs], [124, 124])
+        self.assertIn(result.time_limit_report, output.getvalue().splitlines())
+        self.assertIn(result.time_limit_report, errors.getvalue().splitlines())
+        for job in result.jobs:
+            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_retries_one_inner_connect_failure_for_each_ssh_call(self) -> None:
@@ -4645,6 +4745,54 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(result.module_skips, {'scripts/fixture/test_first.py': 0, 'scripts/fixture/test_second.py': 1})
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_direct_runs_keep_the_numbered_copy_test_runs_parent(self) -> None:
+        parent = self.guest_home / 'build/claude/caller/1/target/test-runs'
+        with patch.dict(os.environ, {'FIXTURE_DIRECT_TEST_PARENT': str(parent)}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        self.assertTrue(parent.is_dir())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_gate_uses_a_temporary_parent_outside_home(self) -> None:
+        fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
+        real_bwrap = shutil.which('bwrap', path=fixture_path)
+        if real_bwrap is None:
+            self.fail('The guest gate mount test requires Bubblewrap.')
+        copy = self.guest_home / 'build/claude/caller/1'
+        parent = (self.root / 'guest-gate-root/test-runs/claude/caller/1').resolve()
+        with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        self.assertEqual(gate.gate_suite_parent(copy, gate.MacLinuxGuestGateParent(parent, self.guest_home)), parent)
+        self.assertFalse(parent.is_relative_to((copy / 'target/mac-linux/tmp').resolve()))
+        self.assertFalse(parent.is_relative_to(self.guest_home.resolve()))
+        self.assertFalse(parent.is_relative_to(copy.resolve()))
+        parent_stat = parent.stat()
+        self.assertEqual((parent / 'mount-proof').read_text(), f'{parent_stat.st_dev} {parent_stat.st_ino}')
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_copy_uses_the_account_build_root_with_a_different_checkout_setting(self) -> None:
+        root = self.guest_home / 'configured-output'
+        settings = self.repo / 'config/build_folders.conf'
+        checkout_settings = settings.read_text(encoding='utf-8')
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(settings, f'roots.build={root}\nroots.build.{host}={root}\n')
+        _ = self.git('commit', '-qam', 'Set the guest account build root')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        _ = settings.write_text(checkout_settings, encoding='utf-8')
+        _ = self.git('commit', '-qam', 'Keep the candidate build folder settings')
+
+        parent = root / 'claude/caller/1/target/test-runs'
+        with patch.dict(os.environ, {'FIXTURE_GUEST_BUILD_ROOT': str(root), 'FIXTURE_DIRECT_TEST_PARENT': str(parent)}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        self.assertTrue(parent.is_dir())
+        self.assertFalse((self.guest_home / 'build').exists())
+        self.assertEqual(self.trace.read_text(encoding='utf-8').splitlines(), ['probe', 'arm', 'run', 'cleanup'])
+
     def recorded_guest_gate(self) -> dict[str, object]:
         paths = sorted((store.root() / mac_linux.TARGET).glob('*.jsonl'))
         self.assertEqual(len(paths), 1, 'The guest gate did not save a buildlog file.')
@@ -4758,10 +4906,38 @@ with (patch.object(conf, 'read', read_config),
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_runner_failure_returns_reason_and_cleans(self) -> None:
-        with self.assertRaisesRegex(GateResultUnknown, 'fixture guest runner failed') as result:
+        with (redirect_stdout(io.StringIO()) as output,
+              self.assertRaisesRegex(GateResultUnknown, 'fixture guest runner failed') as result):
             _ = self.route('runner-failure')
+        self.assertEqual(output.getvalue().splitlines(), ['A guest log line must stay outside the JSON result.'])
         self.assertIn('Guest cleanup: ended', str(result.exception))
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_host_prints_report_before_the_guest_exits(self) -> None:
+        armed = mac_linux.ArmedGuestAttempt('stream-attempt', 'f' * 32, 'boot-id', 10, 'guest', '/fixture/checkout')
+        dispatch = self.guest_dispatch()
+        diagnostic = b'fixture SSH diagnostic\n'
+        report = 'Rerun alone: fixture passed\n'
+        frame = ('mac-linux report ' + json.dumps(report) + '\n').encode()
+        host, guest = socket.socketpair()
+        with host, guest:
+            class AcknowledgeReport(io.StringIO):
+                @override
+                def write(self, text: str, /) -> int:
+                    size = super().write(text)
+                    if self.getvalue() == report:
+                        host.sendall(b'1')
+                    return size
+
+            program = ('import os, sys; fd = int(sys.argv[1]); '
+                       + f'os.write(2, {diagnostic!r}); os.write(1, {frame!r}); '
+                       + 'assert os.read(fd, 1) == b"1"; sys.exit(1)')
+            with redirect_stdout(AcknowledgeReport()) as output:
+                result = mac_linux.stream_guest_bundle(
+                    self.repo, [sys.executable, '-c', program, str(guest.fileno())], b'', 5, guest.fileno(),
+                    armed, dispatch)
+        self.assertEqual(output.getvalue(), report)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b'', diagnostic))
 
     def test_runner_failure_before_a_test_reports_an_unconfirmed_start(self) -> None:
         # Without Chromium on the guest PATH, the runner stops before a test starts.
@@ -5132,6 +5308,7 @@ with (patch.object(conf, 'read', read_config),
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_enables_failure_reruns_and_reports_the_pass_on_natedev(self) -> None:
+        self.use_real_gate_report()
         with (patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'rerun-alone',
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
               redirect_stdout(io.StringIO()) as output):
@@ -5140,12 +5317,71 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         attempts = [job for job in result.executions if job.module == 'test_first.py']
         self.assertEqual([job.returncode for job in attempts], [1, 0])
-        self.assertEqual(attempts[0].output, 'fixture first failure')
+        self.assertEqual(attempts[0].output.strip(), 'fixture first failure')
         label = '--- fixture/test_first.py passed on rerun alone; first run exit=1 ---'
-        self.assertEqual(output.getvalue().count(label), 1)
+        self.assertEqual(output.getvalue().splitlines().count(label), 2)
         self.assertIn('fixture first failure', output.getvalue())
         self.assertIn('Mac Linux guest gate passed: 2 modules', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_host_prints_streamed_and_structured_guest_reports(self) -> None:
+        self.use_real_gate_report()
+        for scenario, status, lines in (
+            ('rerun-alone', 0, ('--- fixture/test_first.py passed on rerun alone; first run exit=1 ---',)),
+            ('rerun-red', 2, ('--- fixture/test_first.py first run exit=1 ---',
+                              '--- fixture/test_first.py rerun alone exit=2 ---')),
+        ):
+            with (self.subTest(scenario=scenario),
+                  patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': scenario,
+                                          'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+                  redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+                result = gate.run_gate_suites(self.repo, full=True, module_time_limit_s=3,
+                                              target=gate.MacLinuxAssignment(self.placed))
+                self.assertEqual(result.passed, status == 0)
+                attempts = [job.returncode for job in result.executions if job.module == 'test_first.py']
+                self.assertEqual(attempts, [1, status])
+                streamed = output.getvalue()
+                for line in lines:
+                    self.assertIn(line, streamed.splitlines())
+                self.assertIn('Gate tests: ', streamed)
+                if status == 0:
+                    self.assertIn('Rerun alone: fixture/test_first.py passed', streamed)
+                    self.assertIn('Mac Linux guest gate passed: 2 modules', streamed)
+                else:
+                    self.assertIn('Mac Linux guest gate failed', errors.getvalue())
+                    self.assertIn(f'{lines[0]}\nfixture first failure', errors.getvalue())
+                    self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+
+    def use_real_gate_report(self) -> None:
+        runner = self.repo / 'scripts/test_times/module_run.py'
+        runner.parent.mkdir()
+        _ = runner.write_text(REPORT_MODULE_RUNNER, encoding='utf-8')
+        self.executable(self.repo / 'scripts/lib/py', f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B "$@"\n')
+
+    def test_host_keeps_the_module_failure_tail_when_ssh_drops(self) -> None:
+        self.use_real_gate_report()
+        with (patch.dict(os.environ, {'FIXTURE_REPORT_FAULT': 'drop'}),
+              redirect_stdout(io.StringIO()) as output,
+              self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
+            _ = self.route('rerun-red')
+        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
+        self.assertNotIn('Gate tests:', output.getvalue())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_host_prints_structured_failures_with_missing_or_discarded_frames(self) -> None:
+        self.use_real_gate_report()
+        for fault in ('missing-frame', 'discarded-frame'):
+            with (self.subTest(fault=fault),
+                  patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'rerun-red', 'FIXTURE_REPORT_FAULT': fault}),
+                  redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+                run = gate.run_gate_suites(self.repo, full=True, module_time_limit_s=3,
+                                          target=gate.MacLinuxAssignment(self.placed))
+                self.assertFalse(run.passed)
+                self.assertIn('Runner: 2 modules', output.getvalue())
+                self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                self.assertNotIn('fixture second failure', output.getvalue())
 
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:
         missing = self.root / 'missing-basedpyright'
@@ -5194,7 +5430,6 @@ with (patch.object(conf, 'read', read_config),
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main'),
                                      'BUILDLOG_PLACEMENT_FILE': str(path)}),
               patch.object(gate, 'module_runner', return_value=CHECKOUT / 'scripts/test_times/module_run.py'),
-              patch.object(build_folders, 'configured_gate_root', return_value=self.root),
               patch.object(gate, 'run_suites', side_effect=run_types),
               patch.object(gate, 'release_local_gate') as release,
               redirect_stdout(io.StringIO()) as output):
