@@ -10349,6 +10349,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                         for match in re.finditer(r'<section class="page-question" data-question="(Q[12])">(.*?)</section>',
                                                  markup, re.DOTALL)}
                     self.assertEqual(set(sections), {"Q1", "Q2"})
+                    self.assertIn("Which check passed?", sections["Q1"])
+                    self.assertIn("Which check is next?", sections["Q2"])
+                    self.assertNotIn("data-question-delivery-failed", markup)
                     self.assertNotIn("Question not delivered.", markup)
                     self.assertNotIn('value="resend-', markup)
 
@@ -10576,6 +10579,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(reopened.failed_delivery(page, delivery.row), failure)
         markup = without_scripts(list_page.render(root, include_counts=False).decode())
         self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
+        self.assertNotIn("data-question-delivery-failed", markup)
         self.assertNotIn("Question not delivered.", markup)
         self.assertNotIn('value="resend-', markup)
 
@@ -10983,6 +10987,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         body = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
         self.assertIn('data-waiting-for-answer="false"', body)
         self.assertIn('aria-label="Unread update"', body)
+        self.assertNotIn("data-question-delivery-failed", body)
         self.assertNotIn("Question not delivered.", body)
         self.assertNotIn('value="resend-', body)
         self.assertIn('data-unread-answer="true"', body)
@@ -12802,6 +12807,7 @@ window.fetch=async(_url,options)=>{
         _ = self.add_item_with_failed_question()
         self.browser_action_sequence(r"""
  const ask=form.querySelector('[value="question"]'),input=form.elements.words;
+ check(recordDetails(row).textContent.includes('Which check failed?'),'The older question stays visible.');
  check(!recordDetails(row).querySelector('[data-question-delivery-failed]'),'The older question shows no delivery failure.');
  refreshMarkup=listSnapshot();
  input.value='Which check is next?';input.dispatchEvent(new Event('input'));
@@ -12811,6 +12817,7 @@ window.fetch=async(_url,options)=>{
  finishPost({unread:'false',waiting_for_answer:'false'});await flush();
  const refreshed=document.querySelector('[data-number="1"]');
  check(refreshed===row && !refreshed.hidden,'The refresh keeps the same row visible');
+ check(!recordDetails(refreshed).querySelector('[data-question-delivery-failed]'),'The refresh shows no delivery failure.');
  check(recordIsOpen(refreshed) && document.activeElement===refreshed.querySelector('.list-toggle'),
   'The expanded row keeps focus through refresh');
 """, reduced_motion=True, add_item=False)
@@ -12822,9 +12829,8 @@ window.fetch=async(_url,options)=>{
         _ = self.add("The next unread item", number=2)
         self.browser_action_sequence(r"""
  onlyUnread();
- check(!row.hidden && recordDetails(row).textContent.includes('Which check failed?') &&
-  !recordDetails(row).querySelector('[data-question-delivery-failed]'),
-  'Unread shows the question with no delivery warning.');
+ check(!row.hidden && recordDetails(row).textContent.includes('Which check failed?'),'Unread shows the older question.');
+ check(!recordDetails(row).querySelector('[data-question-delivery-failed]'),'Unread shows no delivery failure.');
  const snapshot=document.documentElement.cloneNode(true);
  snapshot.querySelector('[data-number="1"]').dataset.unread='false';
  refreshMarkup=snapshot.outerHTML;
@@ -12836,6 +12842,7 @@ window.fetch=async(_url,options)=>{
  finishPost({unread:'false',waiting_for_answer:'false'});await flush();
  const refreshed=document.querySelector('[data-number="1"]');
  check(refreshed!==row && refreshed.hidden,'The item leaves Unread and the List refreshes');
+ check(!recordDetails(refreshed).querySelector('[data-question-delivery-failed]'),'The refresh shows no delivery failure.');
  check(document.activeElement===document.querySelector('[data-number="2"] .list-toggle'),
   'Focus moves to the next unread item and stays there through refresh');
 """, reduced_motion=True, add_item=False)
