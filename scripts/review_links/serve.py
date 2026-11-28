@@ -45,7 +45,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, staff_names, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.whoami import usage_store
 
@@ -1622,7 +1622,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(200, owned_document(content, "accounts"), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
-            self.redirect(review_page.legacy_url(route.path, route.query))
+            location = ''
+            if any(name in parse_qs(route.query) for name in ('item', 'row', 'jump')):
+                with server.staff_read_scope():
+                    try:
+                        location = review_page.legacy_completed_item(root, route.path, route.query, staff.snapshot())
+                    except (OSError, ValueError):
+                        pass
+            self.redirect(location or review_page.legacy_url(route.path, route.query))
             return None
         if route.path == QUEUE_MOVE_PATH:
             self.queue_move_token(route.query)
@@ -1651,7 +1658,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         key = fields['body'][0]
                         include_done = view is review_page.ReviewBodyView.CARD or fields.get('saved') == ['1']
-                        content = (snapshot.linked_card(root, key, view=view) if include_done else snapshot.body(key))
+                        legacy = fields.get('legacy', [''])[0]
+                        content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
+                                   if include_done else snapshot.body(key))
                     except LookupError as error:
                         message = str(error)
                         content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
@@ -1712,7 +1721,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.redirect(location)
             return None
         try:
-            branches = branch_page.page_at(root, self.path)
+            branches = branch_page.page_at(root, self.path, allow_unavailable_rows=True)
         except FileNotFoundError:
             pass
         except branch_page.PageSubmitted:
@@ -2120,7 +2129,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             remaining = branch_page.page_at(server.root, self.path)
         except (OSError, ValueError) as error:
             print(f"review-links branch results: {error}", file=sys.stderr)
-            self.html_response(503, branch_page.unavailable_page())
+            confirmed = f'Deletion confirmed for {len(deleted)} branches.' if deleted else ''
+            notice = '\n'.join(part for part in (confirmed, failure, 'The refreshed branch results are unavailable.') if part)
+            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=notice)
             return
         self.branch_response(branch_page.without_branches(remaining, deleted), failure=failure)
 
@@ -2818,7 +2829,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 members = staff.snapshot()
                 keeper = the_list.producer_id(members, "morty")
                 with staff.supplied_snapshot(members):
-                    item = review_actions.file_review_save_bug(failure, keeper, members)
+                    item = review_save_bug.file_review_save_bug(failure, keeper, members)
             if isinstance(item, the_list.ListItem):
                 result['bug'] = FiledReviewSaveBug(
                     label=new_item.filing_number_label(item.number, label="Bug"),
