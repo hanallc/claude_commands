@@ -4007,7 +4007,7 @@ function bindFeedbackForm(form,view=tableView){
    bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'Parks until ',
     formatSummary:formatParkingTime,retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
   }
-  const submit=async(submitter,{followupAfterUpdate=false}={})=>{
+  const submit=async submitter=>{
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,formKey) || current!==view.openItem ||
@@ -4054,7 +4054,7 @@ function bindFeedbackForm(form,view=tableView){
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
    const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : '';
-   const retry=followupAfterUpdate || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
+   const retry=preset && !parkForDelivery ? undefined : matching(action,scheduleKey);
    let parkingTime=parkForDelivery ? deliveryParking : retry?.parkingTime ?? until.value;
    if(action==='schedule' && !schedule.startChanged) parkingTime='';
    else if(action==='park' && !parkForDelivery && !retry && (preset || !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime))){
@@ -4398,7 +4398,7 @@ function bindFeedbackForm(form,view=tableView){
    }
   };
   form.submitFollowupAfterUpdate=()=>{
-   if(ask && !ask.disabled) void submit(ask,{followupAfterUpdate:true});
+   if(ask && !ask.disabled) void submit(ask);
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();

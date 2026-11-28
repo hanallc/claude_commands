@@ -3106,7 +3106,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                         owner=OWNER.id, members=members)
 
-    def studio_question_with_followup(self) -> the_list.ListItem:
+    def studio_question_with_followup(self, *, two_followups: bool = False) -> the_list.ListItem:
         asked = NOW - timedelta(minutes=18)
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/updates", "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which width should the Review page use?", asked, list_exchange.Nate.USER,
@@ -3118,26 +3118,33 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         identity = f"L{destination.number}"
         question = question_record.Question("Q1", (NOW - timedelta(minutes=10)).isoformat(),
                                             "Do the controls fit at that width?")
+        questions = (question,)
+        if two_followups:
+            questions += (question_record.Question("Q2", (NOW - timedelta(minutes=8)).isoformat(),
+                                                   "Do the controls fit on mobile?"),)
         path = the_list.folder(destination.keeper) / f"{identity}.md"
         stored = path.read_text().replace("\n---\n", "\nquestions: "
-                                         + json.dumps(json.dumps([question_record.stored(question)])) + "\n---\n", 1)
+                                         + json.dumps(json.dumps([question_record.stored(question)
+                                                                  for question in questions])) + "\n---\n", 1)
         _ = path.write_text(stored)
         item = the_list.load(destination.keeper, identity)
         self.assertIs(item.state, the_list.ItemState.ANSWERED)
-        self.assertEqual(item.questions, (question,))
+        self.assertEqual(item.questions, questions)
         return item
 
-    def answer_studio_followup(self, item: the_list.ListItem) -> None:
-        moment = NOW - timedelta(minutes=2)
+    def answer_studio_followup(self, item: the_list.ListItem, *,
+                               question_id: str = "Q1", words: str = "Yes. All controls fit at 800 pixels.",
+                               minutes_ago: int = 2) -> None:
+        moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
         with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text",
-                                            "Yes. All controls fit at 800 pixels."]), 0)
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 
-    def browser_studio_question_updates(self, scenario: Literal["refresh", "second update", "stale read"]) -> None:
-        item = self.studio_question_with_followup()
+    def browser_studio_question_updates(
+            self, scenario: Literal["refresh", "second update", "stale read", "two answers"]) -> None:
+        item = self.studio_question_with_followup(two_followups=scenario == "two answers")
         root = self.root / "reviews"
         initial = list_page.render(root, include_counts=False).decode()
         self.answer_studio_followup(item)
@@ -3145,6 +3152,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         latest = ""
         if scenario == "second update":
             _ = the_list.update(MORTY.id, item.id, {"latest_status": "The narrow layout also fits."}, source="morty")
+        elif scenario == "two answers":
+            self.answer_studio_followup(item, question_id="Q2", words="The narrow layout also fits.", minutes_ago=1)
+        if scenario in ("second update", "two answers"):
             latest = list_page.render(root, include_counts=False).decode()
         steps = r"""
  const detail=()=>recordDetails(row);
@@ -3207,26 +3217,41 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(!toast() && read()?.disabled===false,'Show hides the toast and enables Mark read.');
  check(field().value===words && scrollY===top,'Show keeps the draft and scroll position.');
  if(secondUpdate) check(detail().textContent.includes('The narrow layout also fits.'),'Show draws the latest update.');
+ if(TWO_ANSWERS) check(detail().querySelector('[data-question="Q2"] .question-unread')?.textContent==='New',
+  'Show marks the second incoming answer New.');
 """.replace('ANSWERED', json.dumps(answered).replace('<', r'\u003c')).replace(
             'SECOND_UPDATE', json.dumps(latest).replace('<', r'\u003c')).replace(
-            'STALE_READ', json.dumps(scenario == "stale read"))
+            'STALE_READ', json.dumps(scenario == "stale read")).replace(
+            'TWO_ANSWERS', json.dumps(scenario == "two answers"))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
                                      window_size=(1440, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
-        self.browser_studio_question_updates("refresh")
+        with self.subTest(reply="List follow-up"):
+            self.browser_studio_question_updates("refresh")
+        with self.subTest(reply="first filed answer"):
+            self.browser_studio_filed_reply("first answer")
+        with self.subTest(reply="next filed answer"):
+            self.browser_studio_filed_reply("new mark")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_keeps_one_toast_for_two_question_updates(self) -> None:
         self.browser_studio_question_updates("second update")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_one_toast_for_two_incoming_answers(self) -> None:
+        self.browser_studio_question_updates("two answers")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_offers_updates_after_a_stale_mark_read(self) -> None:
-        self.browser_studio_question_updates("stale read")
+        with self.subTest(reply="List follow-up"):
+            self.browser_studio_question_updates("stale read")
+        with self.subTest(reply="filed answer"):
+            self.browser_studio_filed_reply("stale read")
 
     def browser_studio_filed_reply(self, scenario: Literal["first answer", "stale read", "new mark"]) -> None:
-        key = "submission/question/filed-update"
+        key = "submission/question/filed-update/" + scenario.replace(" ", "-")
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW - timedelta(minutes=5),
             list_exchange.Nate.USER, OWNER.id, list_exchange.QuestionWithoutAnswer.OPEN)
@@ -3241,7 +3266,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             destination = the_list.file_exchanges(source, (shown,), exchange.question,
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
         identity = f"L{destination.number}"
-        self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
+        shown_item = the_list.load(destination.keeper, identity)
+        self.assertEqual(shown_item.questions, ())
         root = self.root / "reviews"
         initial = list_page.render(root, include_counts=False).decode()
         with the_list.lock_exchange_source(key) as source:
@@ -3250,6 +3276,12 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                                         owner=OWNER.id, members=members)
         self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
         updated = list_page.render(root, include_counts=False).decode()
+        refusal = ""
+        if scenario == "stale read":
+            with self.assertRaises(the_list.ListError) as rejected:
+                _ = list_page.submit(root, urlencode(self.fields(shown_item, "read")))
+            refusal = str(rejected.exception)
+            self.assertEqual(refusal, "The question changed. Check it again before marking it read.")
         assert isinstance(incoming.answer, list_exchange.ExchangeAnswer)
         steps = r"""
  const detail=()=>recordDetails(row);
@@ -3265,12 +3297,13 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   observer.observe(content.parentElement,{childList:true});
  });
  refreshMarkup=UPDATED_PAGE;
- if(STALE_READ){
+ const refusal=READ_REFUSAL;
+ if(refusal){
   detail().querySelector('[value="read"]').click();
-  finishPost({reason:'A new answer arrived. Read it, then press Mark read again.'});
+  finishPost({reason:refusal});
   await flush();
   if(pageReads) await replaced;
-  check(!document.body.innerText.includes('Read it, then press Mark read again.'),'The old refusal stays hidden.');
+  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
  }else{
   document.dispatchEvent(new Event('visibilitychange'));
   await replaced;
@@ -3286,21 +3319,10 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
    'Show keeps the mark on the earlier answer.');
  }
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
-            'NEW_WORDS', json.dumps(incoming.answer.text)).replace('STALE_READ', json.dumps(scenario == "stale read")).replace(
+            'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(
             'CHECK_MARK', json.dumps(scenario == "new mark"))
-        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_defers_the_first_filed_reply(self) -> None:
-        self.browser_studio_filed_reply("first answer")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_offers_a_filed_reply_after_a_stale_mark_read(self) -> None:
-        self.browser_studio_filed_reply("stale read")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_marks_a_new_filed_reply_new(self) -> None:
-        self.browser_studio_filed_reply("new mark")
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
+                                     open_number=destination.number)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_the_update_before_asking_a_followup(self) -> None:
@@ -3309,6 +3331,12 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         initial = list_page.render(root, include_counts=False).decode()
         self.answer_studio_followup(item)
         updated = list_page.render(root, include_counts=False).decode()
+        with self.subTest(reply="fresh draft"):
+            self.browser_studio_asks_after_update(initial, updated)
+        with self.subTest(reply="lost reply"):
+            self.browser_studio_retries_followup_after_answer(item)
+
+    def browser_studio_asks_after_update(self, initial: str, updated: str) -> None:
         steps = r"""
  const detail=()=>recordDetails(row);
  const toast=()=>detail().querySelector('[data-studio-question-update]');
@@ -3337,6 +3365,68 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  if(sent) finishPost({item_state:'Answered',parked:'false'});
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c'))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
+
+    def browser_studio_retries_followup_after_answer(self, item: the_list.ListItem) -> None:
+        words = "Do the controls fit on mobile?"
+        answer = "All controls fit on mobile."
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=answers")
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const post=window.fetch.bind(window);
+ let lostReplies=2;
+ window.followupPosts=[];
+ window.fetch=async (path,options)=>{
+  const body=new URLSearchParams(options?.body);
+  if(options?.method!=='POST' || body.get('action')!=='question') return post(path,options);
+  followupPosts.push(body);
+  const response=await post(path,options);
+  if(lostReplies>0 && response.ok){
+   lostReplies--;
+   throw new Error('Fixture lost response');
+  }
+  return response;
+ };
+ form.elements.words.value=FOLLOWUP_WORDS;
+ form.elements.words.dispatchEvent(new Event('input'));
+ form.querySelector('[value="question"]').click();
+ await until(()=>!form.dataset.sending);
+ check(followupPosts.length===2 && lostReplies===0,'The first send and its transport retry lose their replies.');
+ check(form.querySelector('[data-send-status]').textContent.includes('Fixture lost response'),
+  'Studio leaves the first follow-up unconfirmed.');
+""".replace("FOLLOWUP_WORDS", json.dumps(words)))
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions
+                              if question.words == words], [("Q2", words)])
+            self.answer_studio_followup(item, question_id="Q2", words=answer, minutes_ago=1)
+            self.studio_review_check(r"""
+ const detail=()=>recordDetails(row(1));
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const list=document.querySelector('[data-list]');
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>!list.isConnected);
+ const ask=detail().querySelector('[value="question"]');
+ if(!toast() || !ask || ask.disabled) throw new Error('The answer must offer Show and enable Ask.');
+ ask.click();
+ const form=detail().querySelector('[data-question-read]');
+ check(!toast() && detail().querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER),
+  'Ask reveals the new answer before it sends the retry.');
+ check(form?.elements.words.value===followupPosts[0].get('words'),'Show keeps the draft during Retry.');
+ await until(()=>!form?.dataset.sending);
+ check(followupPosts.length===3 && form.elements.words.value==='','Retry confirms the saved follow-up.');
+""".replace("FOLLOWUP_ANSWER", json.dumps(answer)))
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions
+                              if question.words == words], [("Q2", words)])
+            send.assert_called_once()
+            self.studio_review_check(r"""
+ const [first,...retries]=followupPosts;
+ check(retries.every(retry=>first.get('request')===retry.get('request') && first.get('token')===retry.get('token')),
+  'Both retries use the original signed request.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
