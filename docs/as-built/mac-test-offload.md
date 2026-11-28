@@ -264,6 +264,7 @@ It starts the `systemd-run --user --collect` unit `mac-test-claim-watch-<pid>` i
 If the start fails, it prints `warning: the Mac claim watcher could not be started`.
 The watcher uses `claim_watch.lock` and runs `claim_watch_pass` every `claim_poll_seconds` (60).
 It releases the lock when no live claim remains.
+After a checkout move, the watcher replaces the interpreter before it reads the next claim.
 
 - The watcher reads the claims under `state.lock` and releases the lock before SSH.
   It checks activity once per host, using the recorded `remote_host` or the configured host for a process-bound claim.

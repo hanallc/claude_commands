@@ -30,6 +30,11 @@ from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 from urllib.parse import quote
 
 
+from scripts.lib import live_code
+
+SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
+                if __name__ == "__main__" and sys.argv[1:2] == ["watch-claim"] else None)
+
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -1860,6 +1865,8 @@ def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
         if not acquired:
             return 0
         while True:
+            if SERVICE_CODE is not None and SERVICE_CODE.moved():
+                live_code.restart()
             try:
                 if not claim_watch_pass(paths, config):
                     with locked(paths.lock):

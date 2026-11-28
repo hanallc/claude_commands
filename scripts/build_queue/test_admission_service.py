@@ -51,7 +51,8 @@ from scripts.buildlog import record as buildlog_record
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, live_code
+from scripts.lib.test_live_code import CheckoutMove
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
@@ -7171,6 +7172,7 @@ class ServiceTests(unittest.TestCase):
             def ready_line() -> str:
                 server = fixture.new_server(start=False)
                 server.source_root = sources
+                server.checkout_code = live_code.CheckoutCode(sources.parent)
                 info = watched.stat()
                 server.sources = {watched: (info.st_ino, info.st_mtime_ns)}
                 try:
@@ -7201,6 +7203,7 @@ class ServiceTests(unittest.TestCase):
                 _ = late.write_text(text)
                 server = fixture.new_server(start=False)
                 server.source_root = sources
+                server.checkout_code = live_code.CheckoutCode(sources.parent)
                 info = startup.stat()
                 server.sources = {startup: (info.st_ino, info.st_mtime_ns)}
                 try:
@@ -7894,6 +7897,27 @@ class ServiceTests(unittest.TestCase):
             fixture.clock.advance(2)
             fixture.server.run_once(0)
             self.assertTrue(fixture.server.stopped)
+
+        with self.subTest(change="checkout move"), AdmissionFixture() as fixture:
+            move = CheckoutMove(fixture.root / "checkout")
+            fixture.server.checkout_code = move.code
+            fixture.server.checked_revision = move.before
+            fixture.configure(source_check_seconds=2, source_settle_seconds=4)
+            fixture.server.next_source_check = fixture.clock.monotonic() + 2
+            move.move()
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            self.assertIsInstance(fixture.server.source_change_at, service.SourcesUnchanged)
+            fixture.clock.advance(1)
+            fixture.server.run_once(0)
+            self.assertEqual(fixture.server.source_change_at, fixture.clock.monotonic())
+            fixture.clock.advance(2)
+            fixture.server.run_once(0)
+            self.assertFalse(fixture.server.stopped)
+            fixture.clock.advance(2)
+            fixture.server.run_once(0)
+            self.assertTrue(fixture.server.stopped)
+            self.assertTrue((fixture.state_dir / "state.json").exists())
 
     def test_start_provisions_the_mac_linux_state_root_before_ready(self) -> None:
         with AdmissionFixture() as fixture:

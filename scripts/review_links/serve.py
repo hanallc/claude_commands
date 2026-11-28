@@ -37,6 +37,10 @@ from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
+from scripts.lib import live_code
+
+SERVICE_CODE = live_code.start(Path(__file__).resolve().parents[2]) if __name__ == "__main__" else None
+
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
@@ -818,8 +822,7 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 def restart(server: ReviewLinksServer) -> None:
     """Run the changed code in this process and keep the listening socket open, so no request is refused."""
     descriptor = server.socket.fileno()
-    os.set_inheritable(descriptor, True)
-    os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
+    live_code.restart(keep_fds=(descriptor,), extra_env={LISTEN_FD: str(descriptor)})
 
 
 def sweep_snapshots(root: Path, now: float) -> int:
@@ -2863,6 +2866,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.question_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
+        self.checkout_code: live_code.CheckoutCode = SERVICE_CODE or live_code.CheckoutCode(
+            Path(__file__).resolve().parents[2])
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
         if mode is ServerMode.LIVE:
             _ = sweep_snapshots(self.root, time.time())
@@ -3258,19 +3263,22 @@ class ReviewLinksServer(ThreadingHTTPServer):
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
             stamps = loaded_module_stamps()
-            for path, stamp in stamps.items():
-                if (stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
-                        or (path in self.module_stamps and self.module_stamps[path] != stamp)):
-                    with self.delivery_status.locked():
-                        if self.delivery_status.request_attempts or self.delivery_status.question_jobs:
-                            return
-                    with self.branch_deletions_lock:
-                        if self.branch_deletions:
-                            return
-                    # A restart waits for each replay, and no replay starts after this stop.
-                    if not self.send_holds.stop_if_idle():
+            change = "checkout moved" if self.checkout_code.moved() else next((
+                f"code changed: {path}" for path, stamp in stamps.items()
+                if stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
+                or (path in self.module_stamps and self.module_stamps[path] != stamp)
+            ), "")
+            if change:
+                with self.delivery_status.locked():
+                    if self.delivery_status.request_attempts or self.delivery_status.question_jobs:
                         return
-                    raise CodeChanged(f"code changed: {path}")
+                with self.branch_deletions_lock:
+                    if self.branch_deletions:
+                        return
+                # Stop after the last replay and before the next replay starts.
+                if not self.send_holds.stop_if_idle():
+                    return
+                raise CodeChanged(change)
             self.module_stamps.update(stamps)
             if (self.delivery_status.has_deferred_questions()
                     and (self.question_recovery is None or not self.question_recovery.is_alive())):

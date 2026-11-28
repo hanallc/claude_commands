@@ -39,6 +39,10 @@ if __name__ == "__main__":
     _ = bootstrap.add_argument("--code-root", type=Path, default=Path(__file__).resolve().parents[2])
     installed, _remaining = bootstrap.parse_known_args(namespace=installed)
 
+from scripts.lib import live_code
+
+SERVICE_CODE = (live_code.start(installed.code_root) if __name__ == "__main__"
+                and sys.argv[1:2] != ["link"] and "--once" not in sys.argv[1:] else None)
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
 from scripts.build_queue import execution_identity
@@ -4183,6 +4187,7 @@ def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
         return page_link()
+    checkout_code = SERVICE_CODE or live_code.CheckoutCode(args.code_root)
     configuration = read_configuration()
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
@@ -4209,7 +4214,7 @@ def main(argv: Sequence[str]) -> int:
     next_tokens_at = 0.0
     notified_mac_runs: set[tuple[int, float]] = set()
     while True:
-        if installed_feed_code_version(args.code_root) != LOADED_FEED_CODE_VERSION:
+        if checkout_code.moved() or installed_feed_code_version(args.code_root) != LOADED_FEED_CODE_VERSION:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()

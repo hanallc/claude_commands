@@ -2771,15 +2771,17 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
+  It also checks the Git revision at that interval.
+  After a checkout move, `live_code` loads late Python imports from the start commit.
   It uses a monotonic deadline and reads the interval only when the check is due.
   It compares each file's modification time in nanoseconds and size.
   A file modified at or after the process start counts as changed, even before its first stamp.
   An older module loaded later joins the stamps at the next check without a restart.
-  A changed or unreadable file requires a restart.
+  A checkout move or a changed or unreadable file requires a restart.
   The server checks live delivery attempts under the delivery lock.
   It defers the restart while an attempt is live and keeps the old stamps for the next check.
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
-  The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
+  The server reports the change and calls `live_code.restart`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
   The new process keeps the pid, arguments and environment.
   It takes that socket when the socket listens on the same address and port, and binds a new one otherwise.

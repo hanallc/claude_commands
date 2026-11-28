@@ -78,6 +78,7 @@ from scripts.review_links import (
 from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
 from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_live_code import CheckoutMove
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import usage_store
 
@@ -10222,6 +10223,26 @@ class ServerCodeHealthTests(unittest.TestCase):
         with self.assertRaises(serve.CodeChanged) as changed:
             serve.ReviewLinksServer.service_actions(server)
         self.assertIn(str(self.module_file), str(changed.exception))
+
+        with self.subTest(change="checkout move"):
+            self.elapsed = 100.0
+            _ = self.module_file.write_text("VALUE = 'before'\n")
+            os.utime(self.module_file, ns=(serve.STARTED_NS - 1_000_000_000, serve.STARTED_NS - 1_000_000_000))
+            move = CheckoutMove(self.checkout / "move")
+            server = self.start_server()
+            server.checkout_code = move.code
+            stamps = dict(server.module_stamps)
+            self.elapsed = 105.0
+            serve.ReviewLinksServer.service_actions(server)
+            move.move()
+            self.elapsed = 110.0
+            with patch.object(server.send_holds, "stop_if_idle", return_value=False) as stop:
+                serve.ReviewLinksServer.service_actions(server)
+            stop.assert_called_once_with()
+            self.assertEqual(server.module_stamps, stamps)
+            self.elapsed = 115.0
+            with self.assertRaisesRegex(serve.CodeChanged, "checkout moved"):
+                serve.ReviewLinksServer.service_actions(server)
 
 
 class ServerCodeRestartTests(unittest.TestCase):

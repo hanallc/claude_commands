@@ -1363,14 +1363,21 @@ It sends `READY=1` after listener setup.
 The main loop clears the outage claim once after `silence_seconds` of continuous operation.
 It uses the last usable configuration and retries a failed clear on a later loop.
 A shorter service start preserves the claim.
-Source changes stop the service after the settle interval. A missing source also counts as a change.
-Under systemd, the service then runs the new code in the same process with `execv`, and keeps the inherited socket.
+The admission service checks the Git revision at `source_check_seconds`.
+After a checkout move, `live_code` loads late Python imports from the start commit.
+Source changes and checkout moves stop the service after the settle interval.
+A missing source also counts as a change.
+The service saves its state before it stops.
+Under systemd, `live_code.restart` replaces the interpreter and keeps the inherited socket.
 It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
 The service logs the changed source paths before `execv`.
 The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
 The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.
 A service started without `LISTEN_FDS` stops on a source change and does not run `execv`.
+The memory feed checks the Git revision before each reading.
+After a checkout move, it exits with status 1 and systemd starts it again.
+The feed still checks the installed source and startup file hash for changes without a commit.
 `down-alert` waits `silence_seconds` and claims `build-admission`.
 It sends the outage message to the `builds` session first.
 The message names the journal command and the restart command.
@@ -1754,6 +1761,8 @@ After a crash, readers ignore the record when its process identity is stale.
 **Hold enforcer.** A holder file always means a hold.
 Cycle release fields grant no permission.
 `hold_enforcer.py run` checks once each second.
+It checks the Git revision before each pass.
+After a checkout move, it replaces the interpreter before it reads the next process table.
 It reads the cheap process table once.
 It then reads environments for this user's processes.
 It reads arguments and working folders for candidates, their ancestors, and processes with call ids.

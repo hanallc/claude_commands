@@ -395,6 +395,7 @@ The new rate therefore belongs to the Hana configuration.
 ## Hana lifecycle controller
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
+After a checkout move, the supervisor replaces the interpreter before it starts the next tick.
 Each child attempts Hana lifecycle recovery before account charge refresh.
 Either operation can fail without suppressing the other operation.
 A refused key is the one exception.

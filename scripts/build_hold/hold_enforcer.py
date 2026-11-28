@@ -28,6 +28,11 @@ from typing import Literal, cast
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.lib import live_code
+
+SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
+                if __name__ == "__main__" and sys.argv[1:2] == ["run"] else None)
+
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_protocol, admission_service, placement
 from scripts.aws_target import hana_placement
@@ -1308,6 +1313,8 @@ def run(
         retry_after: dict[Path, datetime] = {}
         sent: set[Path] = set()
         while True:
+            if SERVICE_CODE is not None and SERVICE_CODE.moved():
+                live_code.restart()
             holders = build_hold.natedev_holds(holder_directory).in_force
             if not holders:
                 shutil.rmtree(directory / "overdue-notices", ignore_errors=True)

@@ -38,6 +38,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.mac_test import claim_state, mac_test
 from scripts.lib import conf
 from scripts.lib import test_hang_guard
+from scripts.lib.test_live_code import CheckoutMove
 
 if TYPE_CHECKING:
     from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
@@ -3125,6 +3126,10 @@ class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
 
 
+_RUN_FIXTURE_COMMAND = subprocess.run
+_START_FIXTURE_COMMAND = subprocess.Popen
+
+
 class ClaimWatchTests(NotificationGuardedTestCase):
     machine_id: str = "11111111-2222-3333-4444-555555555555"
     original_root: str = ".local/state/mac-test/mirror"
@@ -4410,6 +4415,28 @@ fi
                 _ = self.watch_once()
                 fcntl.flock(claim_lock.fileno(), fcntl.LOCK_UN)
         activity.assert_not_called()
+
+        with self.subTest(change="checkout move"):
+            with (mock.patch.object(subprocess, "run", _RUN_FIXTURE_COMMAND),
+                  mock.patch.object(subprocess, "Popen", _START_FIXTURE_COMMAND)):
+                move = CheckoutMove(self.root / "checkout")
+
+            def publish_move(seconds: float) -> None:
+                self.assertEqual(seconds, 60)
+                if move.code.moved():
+                    self.fail("The watcher began another pass after the move.")
+                with (mock.patch.object(subprocess, "run", _RUN_FIXTURE_COMMAND),
+                      mock.patch.object(subprocess, "Popen", _START_FIXTURE_COMMAND)):
+                    move.move()
+
+            with (mock.patch.object(mac_test, "SERVICE_CODE", move.code),
+                  mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)) as check,
+                  mock.patch.object(time, "sleep", side_effect=publish_move),
+                  mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
+                  self.assertRaisesRegex(OSError, "fixture re-exec")):
+                _ = mac_test.command_watch_claim(self.paths, mac_test.read_config())
+            check.assert_called_once()
+            execute.assert_called_once_with(sys.executable, sys.orig_argv)
 
     def test_start_claim_watcher_skips_unit_when_claim_watch_lock_is_held(self) -> None:
         with (self.paths.directory / "claim_watch.lock").open("a+") as claim_lock:

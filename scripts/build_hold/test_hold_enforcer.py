@@ -34,6 +34,7 @@ from scripts.mac_test import claim_state
 from scripts.herdr import worker_panes
 from scripts.lib import process_stop
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_live_code import CheckoutMove
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production import staff
 
@@ -2427,6 +2428,29 @@ class HoldEnforcerTests(unittest.TestCase):
                 enforcer_pid=999, stopper=stopper, sleep=finish_claim, cgroup_root=self.root / "cgroup"), 0)
         self.assertEqual(claims.call_args_list, [mock.call(self.proc), mock.call(self.proc)])
         self.assertEqual(passes, 2)
+
+        with self.subTest(change="checkout move"):
+            move = CheckoutMove(self.root / "checkout")
+            self.write_holder()
+            self.claimed = frozenset()
+            sent.clear()
+            stopper = hold_enforcer.StopBuildsAndTests(
+                self.proc, signal_process=lambda pid, _signum: sent.append(pid))
+
+            def publish_move(seconds: float) -> None:
+                self.assertEqual(seconds, 1)
+                self.assertEqual(sent, [30, 20, 40])
+                if move.code.moved():
+                    self.fail("The enforcer began another pass after the move.")
+                move.move()
+
+            with (mock.patch.object(hold_enforcer, "SERVICE_CODE", move.code),
+                  mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
+                  self.assertRaisesRegex(OSError, "fixture re-exec")):
+                _ = hold_enforcer.run(self.proc, self.holders, self.root / "enforcer", uid=self.uid,
+                    enforcer_pid=999, stopper=stopper, sleep=publish_move, cgroup_root=self.root / "cgroup")
+            execute.assert_called_once_with(sys.executable, sys.orig_argv)
+            self.assertTrue((self.holders / "holder").is_file())
 
         for failure in ("claim file", "target config", "claim after table"):
             with self.subTest(claim_read=failure):

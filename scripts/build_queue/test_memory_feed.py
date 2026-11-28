@@ -57,6 +57,7 @@ from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group
+from scripts.lib.test_live_code import CheckoutMove
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE, GateJobNotRecorded, StepJob
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, read_step_names
@@ -3513,6 +3514,25 @@ const refresh = createPageRefresh(tick);
         restarted.assert_called_once_with(self.root / "buildlog" / "admission")
         page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
         self.assertEqual(page["read_at"], 200_001)
+
+        with self.subTest(change="checkout move"):
+            move = CheckoutMove(self.root / "checkout")
+            unchanged = memory_feed.installed_feed_code_version(installed)
+
+            def publish_move(seconds: float) -> None:
+                self.assertEqual(seconds, 0.125)
+                if move.code.moved():
+                    self.fail("The feed began another reading after the move.")
+                move.move()
+
+            with (mock.patch.object(memory_feed, "SERVICE_CODE", move.code),
+                  mock.patch.object(memory_feed, "LOADED_FEED_CODE_VERSION", unchanged),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(captured_reading())) as view,
+                  mock.patch.object(time, "sleep", side_effect=publish_move) as pause):
+                self.assertEqual(memory_feed.main(["--code-root", str(installed)]), 1)
+            pause.assert_called_once_with(0.125)
+            view.assert_called_once_with(self.root / "buildlog" / "admission")
 
     def test_each_wait_state_keeps_its_reason_and_the_other_readings(self) -> None:
         reasons = (

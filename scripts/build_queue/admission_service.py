@@ -34,6 +34,11 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.lib import live_code
+
+SERVICE_CODE = (live_code.start(Path(__file__).resolve().parents[2])
+                if __name__ == "__main__" and sys.argv[1:2] == ["serve"] else None)
+
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -2292,16 +2297,6 @@ def wait_line_name(waiting: WaitingAdmission) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
-@cache
-def loaded_git_revision(source_root: Path) -> str:
-    """Read the source revision once per process."""
-    try:
-        return subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "--verify", "HEAD"],
-                                       stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
-    except (OSError, subprocess.SubprocessError):
-        return "unavailable"
-
-
 def peer_uid(connection: Connection | NoConnection) -> int:
     """Read the account before any replay or state lookup."""
     if isinstance(connection, NoConnection):
@@ -2462,6 +2457,8 @@ class AdmissionServer:
         self.next_source_check: float = float("inf")
         # The service watches each loaded module under this folder and stops when one changes.
         self.source_root: Path = Path(__file__).resolve().parents[1]
+        self.checkout_code: live_code.CheckoutCode = SERVICE_CODE or live_code.CheckoutCode(self.source_root.parent)
+        self.checked_revision: str = self.checkout_code.start_revision
         self.source_module_count: int = len(sys.modules)
         self.sources: dict[Path, tuple[int, int] | SourceMissing] = {
             path: self._stamp(path) for path in self._source_paths()}
@@ -8096,7 +8093,7 @@ done
         else:
             first_check = f"at monotonic {self.next_source_check:.3f}"
         print(f"memory admission: source watch checks {len(self.sources)} paths first {first_check}", file=sys.stderr)
-        revision = loaded_git_revision(self.source_root)
+        revision = self.checkout_code.start_revision or "unavailable"
         _notify("READY=1")
         if os.environ.pop(ADMISSION_SOURCE_RELOAD, ""):
             version = admission_code.reload_source_version(self.source_root)
@@ -8259,6 +8256,10 @@ done
 
     def _check_sources(self) -> None:
         configuration = self.last_usable_configuration
+        revision = self.checkout_code.revision()
+        moved = bool(revision and self.checked_revision and revision != self.checked_revision)
+        if revision:
+            self.checked_revision = revision
         if len(sys.modules) != self.source_module_count:
             # A function-level import loads its module after start. Watch it from the first check after it loads.
             self.source_module_count = len(sys.modules)
@@ -8266,10 +8267,10 @@ done
                 self.sources[path] = self._stamp(path)
         current = {path: self._stamp(path) for path in self.sources}
         now = self.clock.monotonic()
-        if current != self.sources:
+        if moved or current != self.sources:
             changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
             self.changed_sources.update(changed_paths)
-            changed = ", ".join(map(str, changed_paths))
+            changed = f"Git revision {revision}" if moved else ", ".join(map(str, changed_paths))
             print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
                   file=sys.stderr)
             self.sources = current
@@ -8746,11 +8747,12 @@ def main() -> int:
             server.close()
         if server.replace_in_place:
             # The new code takes the same socket without the systemd restart delay; a failed start restarts as before.
-            os.set_inheritable(LISTEN_FD, True)
             os.environ[ADMISSION_SOURCE_RELOAD] = "1"
-            changed = ", ".join(str(path) for path in sorted(server.changed_sources))
+            changed = (f"Git revision {server.checked_revision}"
+                       if server.checked_revision != server.checkout_code.start_revision
+                       else ", ".join(str(path) for path in sorted(server.changed_sources)))
             print(f"memory admission: reload for changed source {changed}", file=sys.stderr, flush=True)
-            os.execv(sys.executable, sys.orig_argv)
+            live_code.restart(keep_fds=(LISTEN_FD,))
         return 0
     except override_guard.SharedStateWriteRefused as error:
         print(str(error), file=sys.stderr)

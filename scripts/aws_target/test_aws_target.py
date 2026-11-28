@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 from typing import override
 import unittest
 from unittest import mock
@@ -20,6 +22,7 @@ from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixtu
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
+from scripts.lib.test_live_code import CheckoutMove
 
 
 class AwsErrorCodeTests(unittest.TestCase):
@@ -52,6 +55,32 @@ class AwsErrorCodeTests(unittest.TestCase):
                 self.assertEqual(aws_error_code(error, operation='RunInstances'), 'UnauthorizedOperation')
                 self.assertEqual(aws_error_code(error, first_attempt_of='RunInstances'), expected)
                 self.assertEqual(aws_error_code(error, first_attempt_of='ExecuteChangeSet'), '')
+
+
+class AwsServeTests(unittest.TestCase):
+    def test_serve_restarts_between_ticks_after_a_checkout_move(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        move = CheckoutMove(root / "checkout")
+        workload = root / "hana_aws.conf"
+        _ = workload.write_bytes((Path(__file__).resolve().parents[2] / "config/hana_aws.conf").read_bytes())
+        ticks: list[list[str]] = []
+
+        def run(arguments: list[str], *, timeout: float, check: bool, text: bool) -> subprocess.CompletedProcess[str]:
+            self.assertFalse(move.code.moved())
+            self.assertGreater(timeout, 0)
+            self.assertFalse(check)
+            self.assertTrue(text)
+            ticks.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0)
+
+        with (mock.patch.object(aws_target, "SERVICE_CODE", move.code),
+              mock.patch.object(os, "execv", side_effect=OSError("fixture re-exec")) as execute,
+              self.assertRaisesRegex(OSError, "fixture re-exec")):
+            _ = aws_target.serve(root / "prices.conf", root / "state", workload, run=run,
+                                 pause=lambda seconds: move.move())
+        self.assertEqual(len(ticks), 1)
+        self.assertEqual(ticks[0][2], "tick")
+        execute.assert_called_once_with(sys.executable, sys.orig_argv)
 
 
 class HanaGpuSnapshotTests(CostFixture):
