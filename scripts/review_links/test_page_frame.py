@@ -164,13 +164,13 @@ class PageStatusTests(unittest.TestCase):
 (async()=>{
  const failures=[],realFetch=window.fetch,owner=window.top;
  const check=(value,message)=>{if(!value) failures.push(message);};
- const reloaded=location.search==='?reloaded',notice=document.querySelector('p'),checks=[];
+ const phase=location.search,notice=document.querySelector('p'),checks=[];
  const words='Keep this line.\nAnd this line.';
  owner.fetch=window.fetch=async (url,options)=>{
   if(url!=='/console/review-save-failure') return realFetch(url,options);
   const body=new URLSearchParams(options.body);
   checks.push(body.get('failure_attempt'));
-  return Response.json(reloaded ? {outcome:'refused',reason:'The item was locked.',retry:'save',
+  return Response.json(phase ? {outcome:'refused',reason:'The item was locked.',retry:'save',
    bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}} : {outcome:'pending'});
  };
  const until=async condition=>{
@@ -179,9 +179,10 @@ class PageStatusTests(unittest.TestCase):
   return condition();
  };
  try{
-  if(!reloaded){
-   for(const action of ['read','tell']){
-    await savePageAction({page:'studio',action,item:'keeper/L1',token:'proof',words:{kind:'words',text:words},url:'/native',
+  const rows=()=>[...owner.document.querySelectorAll('[data-restored-save-attempt]')];
+  if(!phase){
+   for(const [action,draft] of [['read',{kind:'words',text:words}],['tell',{kind:'no_words'}]]){
+    await savePageAction({page:'studio',action,item:'keeper/L1',token:'proof',words:draft,url:'/native',
      post:async()=>{throw new TypeError('Connection lost.');},readReply:()=>{},retry:()=>{}},
      {notice,onOutcome:()=>{}});
    }
@@ -189,26 +190,205 @@ class PageStatusTests(unittest.TestCase):
    location.replace('?reloaded');
    return;
   }
+  if(phase==='?reloaded'){
+   if(!await until(()=>rows().length===2 && rows().every(row=>row.querySelector('a'))))
+    throw new Error('Both failures need a Bug link.');
+   rows().forEach(row=>row.remove());
+   delete owner.pageSaveReports;
+   delete owner.restoredPageSaveReports;
+   location.replace('?final');
+   return;
+  }
   let retried;
   savePageAction.registerRestore('studio','read',(report,kind)=>{retried={report,kind};});
-  const rows=()=>[...owner.document.querySelectorAll('[data-restored-save-attempt]')];
-  if(!await until(()=>rows().length===2 && rows().every(row=>row.querySelector('a'))))
-   failures.push('Both failures need a Bug link. '+JSON.stringify({rows:rows().map(row=>row.textContent),checks,
-    original:owner.firstSaveAttempts,stored:localStorage.length,active:owner.pageSaveReports.active}));
-  check(rows().every(row=>row.querySelector('textarea').value===words),'Both reports preserve the exact words.');
-  const retry=rows().flatMap(row=>[...row.querySelectorAll('button')]);
+  check(await until(()=>rows().length===2 && rows().every(row=>row.querySelector('a'))),
+   'Both failures restore after the Bug is final.');
+  check(checks.length===0,'A final report needs no automatic check after reload.');
+  const fields=rows().flatMap(row=>[...row.querySelectorAll('textarea')]);
+  check(fields.length===1 && fields[0].value===words,'Only the action with words restores the exact draft.');
+  const retry=rows().flatMap(row=>[...row.querySelectorAll('p button')]);
   check(retry.length===1,'Only the page with a restore hook offers Retry.');
   retry[0]?.click();
   check(await until(()=>retried),'Retry called the restore hook.');
   const attempt=owner.firstSaveAttempts[0];
   check(retried?.kind==='save' && retried?.report.item==='keeper/L1' && retried?.report.attempt===attempt &&
-   retried?.report.words.text===words && checks.filter(check=>check===attempt).length===2,
+   retried?.report.words.text===words && checks.join()===attempt,
    'Retry checked the original attempt and passed the retained words to the hook.');
+  check(rows().length===2,'A callback without a confirmed save keeps the draft.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         page = change_page.document('<p hidden></p><script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT + '</script>' + probe,
                                     'Save reports')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check save retries.')
+    def test_save_retry_keeps_the_refusal_during_failed_receipt_checks(self) -> None:
+        self.assert_save_report_probe(r'''
+ const refusal={outcome:'refused',reason:'The item was locked.',retry:'save'};
+ const closed={label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12',state:'closed'};
+ let reply=()=>Response.json(refusal),checks=0,retries=0;
+ owner.fetch=window.fetch=async(url,options)=>{
+  if(url!=='/console/review-save-failure') return realFetch(url,options);
+  checks++;
+  return reply();
+ };
+ await savePageAction({...request,post:async()=>Response.json(refusal),retry:()=>{retries++;}},view);
+ await owner.pageSaveReports.flush();
+ const retry=()=>notice.querySelector('button');
+ for(const failed of [
+  ()=>Response.json({}, {status:503}),
+  ()=>{throw new TypeError('Connection lost.');},
+  ()=>new Response('{'),
+  ()=>Response.json({outcome:'unknown'}),
+ ]){
+  reply=failed;
+  const count=checks;
+  retry()?.click();
+  await until(()=>checks>count && !retry()?.disabled);
+  check(checks>count && retries===0 && retry() && notice.textContent.startsWith('Not saved.'),
+   'A failed check keeps the refusal and permits a new check.');
+ }
+ reply=()=>Response.json({...refusal,bug:closed});
+ retry()?.click();
+ check(await until(()=>retries===1),'The current receipt permits the native retry.');
+ check(notice.textContent.startsWith('Not saved. Bug 12 is closed.'),'Closure preserves the refusal.');
+ const count=checks;
+ await owner.pageSaveReports.flush();
+ check(checks===count,'A closed Bug stops automatic checks.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check retained words.')
+    def test_save_report_keeps_words_after_undo_or_a_save_without_words(self) -> None:
+        self.assert_save_report_probe(r'''
+ owner.fetch=async(url,options)=>{
+  if(url==='/console/review-save-failure') failures.push('A completed save or Undo needs no Bug.');
+  return realFetch(url,options);
+ };
+ const results=[{outcome:'undone'},{outcome:'saved',words_saved:false},{outcome:'saved',words_saved:true}];
+ for(const result of results)
+  await savePageAction({...request,post:async()=>Response.json(result)},view);
+ const stored=[...Array(localStorage.length)].map((_,index)=>JSON.parse(localStorage.getItem(localStorage.key(index))));
+ check(stored.length===2 && results.slice(0,2).every(result=>stored.some(entry=>
+  entry.result.outcome===result.outcome && new URLSearchParams(entry.body).get('words')===request.words.text)),
+ 'Only a receipt that confirms the words deletes their draft.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check save retry transfer.')
+    def test_save_retry_transfers_the_draft_after_the_new_attempt_is_confirmed(self) -> None:
+        self.assert_save_report_probe(r'''
+ const refusal={outcome:'refused',reason:'The item was locked.',retry:'save',
+  bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}};
+ const key=attempt=>'review-save-report:page:'+attempt;
+ let first,second,confirmed=false,nativeCalls=0,allowRetry=false;
+ owner.fetch=window.fetch=async(url,options)=>{
+  if(url!=='/console/review-save-failure') return realFetch(url,options);
+  return Response.json(options.body.get('failure_attempt')===first ? refusal :
+   confirmed ? {outcome:'saved',words_saved:true} : {outcome:'unknown'});
+ };
+ await savePageAction({...request,post:async(_url,headers)=>{
+  first=headers['X-Review-Save-Attempt'];return Response.json(refusal);
+ },retry:(_kind,_attempt,retrySave)=>{
+  if(!allowRetry) return false;
+  return retrySave({...request,post:async(_url,headers)=>{
+   nativeCalls++;second=headers['X-Review-Save-Attempt'];throw new TypeError('Connection lost.');
+  }},{...view,notice:null});
+ }},view);
+ const button=notice.querySelector('button');
+ button.click();
+ await until(()=>!button.disabled);
+ check(localStorage.getItem(key(first)) && !second,'A retry that cannot start leaves the original draft.');
+ allowRetry=true;
+ const setItem=Storage.prototype.setItem;
+ try{
+  Storage.prototype.setItem=function(name,data){
+   if(JSON.parse(data).retryOf) throw new DOMException('Unavailable.', 'QuotaExceededError');
+   setItem.call(this,name,data);
+  };
+  button.click();
+  await until(()=>!button.disabled);
+  check(!second && localStorage.getItem(key(first)),'Retry waits until it can store the new attempt.');
+ }finally{Storage.prototype.setItem=setItem;}
+ button.click();
+ check(await until(()=>second && !button.disabled),'Retry sends a new attempt.');
+ check(localStorage.getItem(key(first)) && localStorage.getItem(key(second)),
+  'An unknown new attempt keeps the original draft.');
+ button.click();
+ await until(()=>!button.disabled);
+ check(nativeCalls===1,'Retry checks the new attempt before another native send.');
+ let newer;
+ await savePageAction({...request,words:{kind:'words',text:'A newer edit.'},post:async(_url,headers)=>{
+  newer=headers['X-Review-Save-Attempt'];
+  return Response.json({outcome:'saved',words_saved:false});
+ }},{...view,notice:null});
+ confirmed=true;
+ await owner.pageSaveReports.flush();
+ check(localStorage.getItem(key(first))===null && localStorage.getItem(key(second))===null,
+  'The confirmed words retire both entries.');
+ check(new URLSearchParams(JSON.parse(localStorage.getItem(key(newer))).body).get('words')==='A newer edit.',
+  'The earlier result keeps the newer edit.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restored legacy reports.')
+    def test_restored_legacy_delivery_checks_the_receipt_and_keeps_the_closed_bug(self) -> None:
+        steps = r'''
+ const attempt='f'.repeat(32),reason='Delivery failed: The owner is offline.';
+ const body=new URLSearchParams({row:'keeper/L1',token:'proof',feedback:request.words.text,
+  failure_attempt:attempt,reason});
+ const key='review-save-report:legacy-review:'+attempt;
+ const result={outcome:'saved',words_saved:true,send_failure:reason,retry_delivery:true,
+  bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12',state:'closed'}};
+ localStorage.setItem(key,JSON.stringify({body:body.toString(),action:'read',result}));
+ let available=false,checks=0,sends=0;
+ window.fetch=async(url,options)=>{
+  if(url==='/console/review-save-failure'){
+   checks++;
+   return available ? Response.json(result) : Response.json({outcome:'unknown'});
+  }
+  if(url==='/console/review-delivery-retry'){
+   sends++;
+   check(!options.body.has('feedback'),'Retry uses the saved delivery without submitting words.');
+   return Response.json({outcome:'saved',words_saved:true});
+  }
+  return realFetch(url,options);
+ };
+ const reports=createReviewSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{});
+ await reports.flush();
+ const row=()=>owner.document.querySelector('[data-restored-save-attempt]');
+ const button=()=>row()?.querySelector('p button');
+ check(checks===0 && row()?.querySelector('p').textContent.startsWith('Saved. Delivery failed. Bug 12 is closed.'),
+  'The closed Bug restores the legacy delivery result without an automatic check.');
+ check(row()?.querySelector('textarea')?.value===request.words.text && button(),'The words and Retry restore.');
+ button()?.click();
+ await until(()=>checks===1 && !button()?.disabled);
+ check(sends===0 && button(),'An unknown receipt keeps Retry without sending.');
+ available=true;
+ button()?.click();
+ check(await until(()=>sends===1 && !row()),'The receipt permits delivery and confirmation clears the draft.');
+'''
+        self.assert_save_report_probe(steps, script=review_page.REVIEW_SAVE_REPORTS_SCRIPT)
+
+    def assert_save_report_probe(self, steps: str, *, script: str = '') -> None:
+        probe = r'''<script>
+(async()=>{
+ const failures=[],owner=window.top,realFetch=window.fetch;
+ const check=(value,message)=>{if(!value) failures.push(message);};
+ const notice=document.querySelector('[data-save-notice]');
+ const request={page:'studio',action:'read',item:'keeper/L1',token:'proof',url:'/native',
+  words:{kind:'words',text:'Keep these words.\nSecond line.'},readReply:response=>response.json()};
+ const view={notice,onOutcome:()=>{}};
+ const until=async condition=>{
+  const end=performance.now()+1800;
+  while(!condition() && performance.now()<end) await new Promise(requestAnimationFrame);
+  return condition();
+ };
+ try{
+''' + steps + r'''
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = change_page.document('<p data-save-notice hidden></p><script>' + page_frame.PAGE_SAVE_ACTION_SCRIPT
+                                    + script + '</script>' + probe, 'Save reports')
         self.assertEqual(firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check independent save reports.')

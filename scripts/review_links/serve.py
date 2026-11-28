@@ -1056,6 +1056,7 @@ def builds_operator(peer: tuple[str, int]) -> bool:
 class FiledReviewSaveBug(TypedDict):
     label: str
     href: str
+    state: NotRequired[Literal['closed', 'removed']]
 
 
 class ReviewSaveFailureFields(TypedDict):
@@ -2441,6 +2442,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     label=new_item.filing_number_label(item.number, label="Bug"),
                     href=studio_page.PAGE_PATH + list_page.item_link(keeper, item.number, only_item=True),
                 )
+            if isinstance(item, (review_actions.ClosedSaveBug, review_actions.RemovedSaveBug)):
+                destination = item.destination
+                label = new_item.filing_number_label(destination.number, label="Bug")
+                if isinstance(item, review_actions.RemovedSaveBug):
+                    return FiledReviewSaveBug(label=label, href='', state='removed')
+                href = studio_page.PAGE_PATH + list_page.item_link(destination.keeper, destination.number, only_item=True)
+                return FiledReviewSaveBug(label=label, href=href, state='closed')
         except Exception as error:
             print(f"review-links page save Bug: {error}", file=sys.stderr)
         return None

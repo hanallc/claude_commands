@@ -59,20 +59,25 @@ Call `savePageAction(request, view)`, which returns `Promise<SaveOutcome>` for t
 - `words` is `{kind: "words", text}` or `{kind: "no_words"}`. `token` authorizes reports for this target and action.
 - `post(url, headers) -> Promise<Response>` sends the captured payload. Use `fetch` or the existing `heldFetch`.
 - `readReply(response)` returns a validated `SaveOutcome` or `{kind: "check_receipt"}`. An unreadable reply requires a receipt check.
-- `retry(kind, attempt)` runs the page's retry for `save` or `delivery`. It uses the original draft or the saved receipt key.
+- `retry(kind, attempt, retrySave)` runs the page's retry. Use `retrySave(request, view)` for the same draft, or use the saved receipt key for delivery.
 - `view` has `{notice, onOutcome}`. Render in `notice` and call `onOutcome(result)` when the result changes.
 
 Set `X-Review-Save-Attempt` on the native POST. Keep the same ID through transport retries and hold replay.
 Send the report on refusal, delivery failure, or an uncertain reply. Treat `SendUndone` as `undone`.
 An HTTP error alone cannot prove that the save failed.
-Keep unresolved reports by attempt ID in localStorage. Store the page, action, item, words, and report body.
-Check reports on page load and reconnect. Retry each report independently with a delay of at most 30 seconds.
-Remove a report when it has a final result and a Bug link or a confirmed result that needs no Bug.
-Show restored reports in the shared Not saved line with any retained words. Keep the words available to copy.
+Keep one record per attempt in localStorage. Store the action, receipt-check body, and last confirmed outcome, reason, and Bug.
+Track report completion separately from draft retention. Check incomplete reports on reload and reconnect, with a delay of at most 30 seconds.
+Stop automatic checks when the result needs no Bug or identifies a published, closed, or removed Bug.
+Restore the action and its Retry after reload. Include actions without words. Keep any retained words available to copy.
 Register a restored Retry with `savePageAction.registerRestore(page, action, retry)`.
-The handler receives `retry({page, action, item, attempt, words, body}, kind)` after a receipt check.
+The handler receives `retry({page, action, item, attempt, words, body}, kind, retrySave)` after a receipt check.
 Use a valid form and the retained words. Return `false` to keep the restored line if Retry cannot start.
-Keep the page's draft until its exact attempt and edit are confirmed. An older result cannot clear newer words.
+Use the same result acceptance for automatic and manual checks. Keep the last confirmed result during a failed or inconclusive receipt check.
+Keep Retry available in that state. Run the native retry only when the current check permits it.
+Keep the earlier draft while the new attempt is unknown. Check the new attempt before another native send.
+Store the new attempt and its confirmed result before it takes the draft. A callback return does not confirm a save.
+Delete the draft only after a receipt confirms its words for that attempt and edit, or the user discards it.
+Keep words after Undo and after a save with `words_saved=false`. Keep newer edits independent of earlier attempts.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
 Review keeps its card status line and the separate `Not saved.` line in its open draft list.
@@ -83,7 +88,7 @@ Keep the existing Undo display while a hold is pending.
 Use `Saved. Delivery failed.` for `part=delivery` and `Saved. Screenshot failed.` for `part=screenshot`.
 Add the same Bug sentence when available. For a New item screenshot failure, report with the attempt's draft key.
 Show `Retry` only when the result permits it. Check the prior receipt again on Retry and follow its current result.
-For a save retry, call `savePageAction` again with the retained draft and a valid form. This call makes a new attempt ID.
+For a save retry, call `retrySave` with the retained draft and a valid form. This call makes a new attempt ID.
 A delivery retry uses the existing page route and saved receipt key. It cannot repeat the write.
 Set `retry=delivery` for a screenshot only if the page can retry the screenshot without a second save. Otherwise use `retry=none`.
 Successful saves stay silent. Undo keeps the existing Undo feedback and files no Bug.
@@ -97,7 +102,9 @@ Verify the report token for the exact page, action, and item before reading the 
 Use the recorded words for an admitted attempt. Use submitted report words only for a signed missing attempt, within the page's limits.
 Use server reasons for Bug filing. For `missing`, use `The server has no record of this save.`
 
-Return JSON with the following fields. The `bug` field is either `{label, href}` or `null` for a Bug with no available link.
+Return JSON with the following fields. Use `bug={label, href}` for an open Bug and `bug=null` while publication is incomplete.
+Add `state=closed` to a closed Bug. Use `state=removed` and an empty `href` when the published List file is absent.
+Keep the Bug number in both final states. Preserve the save outcome, failed part, and retry policy, including for legacy Review delivery.
 
 | HTTP | Reply fields |
 | --- | --- |
@@ -134,7 +141,10 @@ Pass `PageSaveFailure(page, action, item, reason, words, attempt)` and the verif
 Key the cause by canonical page and exact server reason, as in List 495. Record action and item as evidence.
 Reuse the existing Bug, List reservation, and attempt key under the keeper lock. Record a repeat at most once per failed attempt.
 Reuse an open List item for the cause, including a reopened item. Reuse its Bug while List publication is pending.
-A new failure after closure or removal can file a new Bug.
+The saved native destination or the publication mark proves that publication completed.
+A missing file at that destination ends the check.
+Keep the Bug for a repeated report of the same failure after closure or removal.
+A new attempt ID or a new delivery failure ID can file a new Bug after closure or removal.
 Return the native POST result before filing. Confirm the receipt again before filing a Bug for a failed or missing save.
 If filing fails, leave the line without a number. A report can recover the same reservation when publication completes.
 Treat a filing failure as part of the original report. It cannot start another Bug.

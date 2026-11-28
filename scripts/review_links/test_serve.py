@@ -8397,13 +8397,18 @@ addEventListener('DOMContentLoaded', async () => {
         morty, case, cache = self.review_save_bug_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
-        with patch.object(the_list, 'add_review_item', side_effect=OSError('The List is unavailable.')):
+        with patch.object(the_list, '_save', side_effect=OSError('The List is unavailable.')):
             self.assertEqual(self.review_save_report(form, attempt, reason),
                              (200, {'outcome': 'missing', 'reason': reason}))
         bug, = investigation.records(morty.id)
+        assert isinstance(bug.submission, new_item_dialog.ReviewSubmission)
+        reservation = review_submissions.list_filing_reservation(bug.submission)
+        number = the_list.reserved_review_number(reservation)
+        self.assertIsInstance(number, int)
         self.assertEqual(the_list.records(morty.id), [])
         status, report = self.review_save_report(form, attempt, reason)
         self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
+        self.assertEqual(the_list.records(morty.id)[0].number, number)
         self.assertEqual(self.review_save_report(form, attempt, reason), (status, report))
         self.assertEqual(investigation.records(morty.id), [bug])
 
@@ -8462,7 +8467,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, second_report['bug']), (200, self.review_bug_link(replacement)))
         self.assertEqual(self.review_save_report(second, second_attempt, reason), (status, second_report))
         self.assertEqual(self.review_save_report(first, first_attempt, reason),
-                         (200, {'outcome': 'refused', 'reason': reason}))
+                         (200, {'outcome': 'refused', 'reason': reason,
+                                'bug': {**cast(serve.FiledReviewSaveBug, first_report['bug']), 'state': 'closed'}}))
 
         status, third_report = refuse(third, third_attempt)
         old, repeated = investigation.records(morty.id)
@@ -8470,6 +8476,88 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, third_report), (200, second_report))
         self.assertEqual(repeated.id, replacement.id)
         self.assertIn(f'Save {third_attempt}:', repeated.log[-1].words)
+        _ = the_list.close(morty.id, new_row.id, 'Closed.', source=the_list.PAGE_SOURCE)
+        self.assertEqual(self.review_save_report(third, third_attempt, reason), (status, {
+            **third_report, 'bug': {**cast(serve.FiledReviewSaveBug, third_report['bug']), 'state': 'closed'},
+        }))
+        self.assertEqual(investigation.records(morty.id), [old, repeated])
+
+    def test_page_save_report_preserves_the_screenshot_result_after_bug_closure(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action, item = saves.PageId('example'), saves.ActionKind('read'), saves.ItemIdentity('keeper/L1')
+        attempts = self.server.review_attempts
+        attempts.register(page, action, lambda _key, token: token == 'proof',
+                          lambda _attempt: saves.SaveState.UNKNOWN, word_limit=40)
+        attempt = saves.SaveAttempt(
+            page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.NoWords(),
+            saves.NativeReceipt('read-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(),
+            saves.SaveState.PENDING,
+        )
+        failure = saves.DeliveryFailed(False, 'Failed to save the screenshot.', 'none', saves.SavedPart.SCREENSHOT)
+        with attempts.processing(attempt) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+            attempts.finish(attempt, failure)
+        form = urlencode({'page': page, 'action': action, 'item': item, 'token': 'proof',
+                          'failure_attempt': attempt.attempt, 'words_kind': 'no_words'})
+        origin = f'http://127.0.0.1:{self.port}'
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, form, origin=origin)
+        bug, = investigation.records(morty.id)
+        row, = the_list.records(morty.id)
+        opened = self.review_bug_link(bug)
+        self.assertEqual((status, json.loads(body)), (200, {
+            'outcome': 'delivery_failed', 'words_saved': False, 'part': 'screenshot',
+            'reason': failure.reason, 'retry': 'none', 'bug': opened,
+        }))
+        _ = the_list.close(morty.id, row.id, 'Closed.', source=the_list.PAGE_SOURCE)
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, form, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {
+            'outcome': 'delivery_failed', 'words_saved': False, 'part': 'screenshot',
+            'reason': failure.reason, 'retry': 'none', 'bug': {**opened, 'state': 'closed'},
+        }))
+
+    def test_save_report_finishes_when_its_published_bug_file_is_absent(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+        attempt = secrets.token_hex(16)
+        self.assertEqual(self.review_save_report(form, attempt, 'Connection lost.')[0], 200)
+        bug, = investigation.records(morty.id)
+        row, = the_list.records(morty.id)
+        (the_list.folder(morty.id) / f'{row.id}.md').unlink()
+
+        expected = {'outcome': 'missing', 'reason': 'Connection lost.',
+                    'bug': {'label': f'Bug {row.number}', 'href': '', 'state': 'removed'}}
+        self.assertEqual(self.review_save_report(form, attempt, 'Connection lost.'), (200, expected))
+        self.assertEqual(investigation.records(morty.id), [bug])
+        self.assertEqual(the_list.records(morty.id), [])
+        _, replacement = self.review_save_report(form, secrets.token_hex(16), 'Connection lost.')
+        self.assertNotEqual(replacement['bug'], expected['bug'])
+        self.assertEqual(len(investigation.records(morty.id)), 2)
+
+    def test_closed_review_delivery_bug_keeps_the_result_and_the_new_failure_has_its_own_bug(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        key, _, snapshot = self.answered_review_submission(case, cache)
+        form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
+        attempt = secrets.token_hex(16)
+        with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')):
+            self.assertEqual(self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+            status, original = self.review_save_report(form, attempt, 'The reply was lost.')
+            self.assertEqual(status, 200)
+            row, = the_list.records(morty.id)
+            _ = the_list.close(morty.id, row.id, 'Closed.', source=the_list.PAGE_SOURCE)
+            self.assertEqual(self.review_save_report(form, attempt, 'The reply was lost.'), (200, {
+                **original, 'bug': {**cast(serve.FiledReviewSaveBug, original['bug']), 'state': 'closed'},
+            }))
+            fields = review_page.review_fields(form)
+            retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempt})
+            status, _ = self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=f'http://127.0.0.1:{self.port}')
+            self.assertEqual(status, 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        _, report = self.review_save_report(form, attempt, 'The retry reply was lost.')
+        self.assertEqual((report['outcome'], report['send_failure'], report['retry_delivery']),
+                         ('saved', original['send_failure'], True))
+        _, replacement = investigation.records(morty.id)
+        self.assertEqual(report['bug'], self.review_bug_link(replacement))
 
     def test_a_different_review_save_refusal_files_a_separate_bug(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

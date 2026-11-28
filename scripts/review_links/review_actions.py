@@ -28,38 +28,64 @@ from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, Rev
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
 
 
-class ReviewSaveBugListState(Enum):
+class SaveBugPublication(Enum):
     AWAITING_PUBLICATION = "awaiting publication"
-    CLOSED = "closed"
 
 
-def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    number = the_list.reserved_review_number(reservation)
-    if number is the_list.NextNumber.AVAILABLE:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    path = the_list.folder(keeper) / f"L{number}.md"
+@dataclass(frozen=True)
+class ClosedSaveBug:
+    destination: investigation.ListDestination
+
+
+@dataclass(frozen=True)
+class RemovedSaveBug:
+    destination: investigation.ListDestination
+
+
+type SaveBugResult = the_list.ListItem | SaveBugPublication | ClosedSaveBug | RemovedSaveBug
+
+
+def _save_bug_list_item(keeper: staff.StaffId, bug: investigation.Investigation, reservation: Path) -> SaveBugResult:
+    published = bug.list_destination
+    publication = reservation.with_name('list-number-published')
+    if isinstance(published, investigation.ListDestination):
+        destination = published
+    else:
+        number = the_list.reserved_review_number(reservation)
+        if number is the_list.NextNumber.AVAILABLE:
+            return SaveBugPublication.AWAITING_PUBLICATION
+        destination = investigation.ListDestination(keeper, number)
+        if the_list.reserved_review_number(publication) == number:
+            published = destination
+    identity = f"L{destination.number}"
+    path = the_list.folder(destination.keeper) / f"{identity}.md"
     try:
         _ = path.stat()
     except FileNotFoundError:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    item = the_list.load(keeper, f"L{number}")
+        if isinstance(published, investigation.ListDestination):
+            return RemovedSaveBug(destination)
+        return SaveBugPublication.AWAITING_PUBLICATION
+    item = the_list.load(destination.keeper, identity)
+    if not isinstance(published, investigation.ListDestination):
+        atomic_file.sync_folder(the_list.folder(keeper))
+        atomic_file.write_text_atomic(publication, f'{destination.number}\n', new_file_mode=0o600)
     if item.state is the_list.ItemState.CLOSED:
-        return ReviewSaveBugListState.CLOSED
+        return ClosedSaveBug(destination)
     return item
 
 
 def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
-                      reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
+                      reservation: Path) -> SaveBugResult:
     key = review_items.investigation_record_key(bug)
     evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
                                  evidence=evidence, review_key=key, source="nate via Review", reservation=reservation)
-    return _save_bug_list_item(keeper, reservation)
+    return _save_bug_list_item(keeper, bug, reservation)
 
 
 def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_submissions.ReviewSaveFailure,
                          keeper: staff.StaffId,
-                         members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
+                         members: staff.StaffSnapshot) -> SaveBugResult:
     """Use the open Bug for this cause or file a new Bug."""
     request_id = f"r1-{failure.attempt}-bug-{keeper}"
     attempt_log = f"Save {failure.attempt}: "
@@ -77,8 +103,8 @@ def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_su
                 continue
             reservation = review_submissions.list_filing_reservation(origin)
             if origin.request_id == request_id or any(event.words.startswith(attempt_log) for event in bug.log):
-                item = _save_bug_list_item(keeper, reservation)
-                if item is ReviewSaveBugListState.CLOSED:
+                item = _save_bug_list_item(keeper, bug, reservation)
+                if isinstance(item, (ClosedSaveBug, RemovedSaveBug)):
                     return item
                 return _publish_save_bug(keeper, bug, reservation)
             if bug.state is investigation.InvestigationState.OPEN and bug.question.startswith(cause):
@@ -87,12 +113,12 @@ def file_review_save_bug(failure: review_submissions.PageSaveFailure | review_su
             unpublished: list[tuple[investigation.Investigation, Path]] = []
             with list_draft.list_records(keeper).locked():
                 for bug, reservation in matching:
-                    item = _save_bug_list_item(keeper, reservation)
+                    item = _save_bug_list_item(keeper, bug, reservation)
                     if isinstance(item, the_list.ListItem):
                         atomic_file.sync_folder(the_list.folder(keeper))
                         investigation.record_review_log(keeper, bug.id, failure.repeat_line())
                         return item
-                    if item is ReviewSaveBugListState.AWAITING_PUBLICATION:
+                    if item is SaveBugPublication.AWAITING_PUBLICATION:
                         unpublished.append((bug, reservation))
             if unpublished:
                 bug, reservation = unpublished[0]

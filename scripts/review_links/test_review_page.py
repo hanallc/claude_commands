@@ -884,6 +884,68 @@ window.fetch=(url,options)=>{
             self.assertEqual(window_probe_results(pages, review_page.PAGE_PATH, 'firefox'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_reloaded_review_refusal_retries_the_original_action_after_receipt_check(self) -> None:
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ const check=(value,message)=>{if(!value) failures.push(message);};
+ const attempt='f'.repeat(32),storageKey='review-save-report:legacy-review:'+attempt;
+ const words='Keep this line.\nAnd this line.',reason='The item was locked.';
+ const result={outcome:'refused',reason,bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}};
+ let reachable=false,checks=0,sends=0;
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath){
+   checks++;
+   return Promise.resolve(Response.json(reachable ? result : {outcome:'unknown'}));
+  }
+  if(options?.method==='POST'){
+   sends++;
+   const data=new URLSearchParams(options.body);
+   check(data.get('feedback')===words && data.get('outcome')==='read','Retry sends the original action and words.');
+   check(options.headers['X-Review-Save-Attempt']!==attempt,'Retry sends a new attempt.');
+   return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'}));
+  }
+  return realFetch(url,options);
+ };
+ try{
+  if(!top.restoreReviewProof){
+   const row=document.querySelector('[data-list-item][data-type="response"]'),key=row.dataset.key;
+   const toggle=row.querySelector('.list-toggle');
+   toggle?.click();
+   const form=toggle ? await readyReviewCard(row) : row.querySelector('[data-review-form]');
+   const route=JSON.parse(form.dataset.reviewRecipients);
+   const body=new URLSearchParams({row:key,token:form.elements.token.value,feedback:words,failure_attempt:attempt,reason});
+   const reviewDraft={cardId:row.dataset.cardId,fields:{...readReviewDraft(form),feedback:words},retry:{
+    cardType:form.dataset.reviewType,cardState:form.dataset.reviewState,label:'Got it',refusedRevision:'',
+    action:{outcome:'read',until:'',assignee:'',recipients:route['read-with-words'] ?? route.read}}};
+   localStorage.setItem(storageKey,JSON.stringify({body:body.toString(),action:'read',result,reviewDraft}));
+   top.restoreReviewProof=true;
+   location.replace('?restored');
+   return;
+  }
+  const row=()=>top.document.querySelector('[data-restored-save-attempt]');
+  await until(()=>row()?.querySelector('p button'),'The failed action did not restore with Retry.');
+  check(checks===0 && row().querySelector('textarea').value===words,'Restore keeps the draft without polling the filed Bug.');
+  row().querySelector('p button').click();
+  await until(()=>checks===1 && !row().querySelector('p button').disabled,'The Retry check did not finish.');
+  check(sends===0 && localStorage.getItem(storageKey),'An unknown receipt keeps the old action.');
+  reachable=true;
+  row().querySelector('p button').click();
+  await until(()=>sends===1 && !row(),'Confirmation did not remove the failed action.');
+  check(checks===2 && localStorage.getItem(storageKey)===null,'The confirmed new attempt clears the old draft.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        listing = self.long_review_with_response()
+        snapshot = review_page.build_snapshot(self.root)
+        response, = (item for item in snapshot.records.values() if item.type is review_items.ReviewType.RESPONSE)
+        card = snapshot.body(response.key, view=review_page.ReviewBodyView.CARD).decode()
+        for view, source in (('Review', listing), ('single card', card)):
+            with self.subTest(view=view):
+                markup = source.replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_the_bug_number_on_the_card_line(self) -> None:
         morty = fixture_member('producer', name='morty')
         item = the_list.add(morty.id, 'Review save failed', owner=morty.id, source='nate', changes={}, number=42)
