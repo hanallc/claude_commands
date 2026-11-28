@@ -35,8 +35,8 @@ The remote claim checks the place again before the step starts.
 
 ## Mac Linux gate type checks
 
-A gate that runs in the Mac Linux guest runs its requested type checks and tests in the same numbered copy.
-The guest puts the type-check environment in the copy's gate tool folder.
+A gate that runs in the Mac Linux guest uses the fixed repository checkout for type checks and tests.
+The guest puts the type-check environment in the checkout's gate tool folder.
 For a run with type checks, the guest checks for `basedpyright` and `uv` before it starts the gate.
 If a tool is missing, the guest stops the run before a test starts.
 The guest returns the type-check result with the test results.
@@ -196,19 +196,19 @@ The bootstrap tar carries `request.json` with the runner commit.
 The guest extracts the runner's scripts and default configuration from that commit.
 Both guest entry points use the extracted Python shim and scripts.
 The guest main still resets to the candidate's `origin/main`.
-The gate runs the selected modules in the numbered copy of the candidate.
+The gate runs the selected modules in the fixed checkout for the repository.
 The guest removes the bootstrap folder when the shell exits.
 After a forced stop, cleanup removes the folder under the run lock before it reports the end of the run.
 The reply descriptor is a copy of the stream standard output.
 The runner starts the sandbox, and `dbus-run-session` if the guest has it, for the gate run with standard output on standard error.
-Only the JSON reply line goes to the reply descriptor, so other output cannot come before it.
-It makes a per-run tool folder under the copy's `target` directory.
+The reply descriptor carries progress, report lines, and the JSON result.
+It makes a tool folder for each run under the checkout's `target` directory.
 Bubblewrap binds the tool folder's `tmp` directory to `/tmp` and mounts a private tmpfs at `/dev/shm`.
-The guest gate puts suite folders in `<build root>/test-runs/<repo>/<unit>/<copy>`.
+The guest gate puts suite folders in `<guest gate root>/test-runs/<repo>/mac-linux`.
 The guest reads its account build root before it changes `HOME` for the tests.
 It resolves the build root from the guest account's home.
 The guest removes the tool folder when the suite returns.
-A forced stop can leave the tool folder in the numbered copy.
+A forced stop can leave the tool folder in the fixed checkout.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.
 The suite uses a private PID namespace and mounts its own `/proc`.
 At the guest deadline, the namespace ends all suite processes, including processes that change groups.
@@ -1023,7 +1023,9 @@ The sweep takes a repository's mirror leases for one removal group at a time.
 It skips a repository with a busy lease.
 It reads local and natedev claims again under the lease before each removal.
 The source copy, remote steps, artifact reads, fix reads, and post-fetch cleanup take the shared repository lease.
-The per-run trim converts the same lease to exclusive before removing output.
+The per-run trim accepts a registered legacy mirror or the configured fixed checkout for the local Mac.
+It converts the lease for that checkout to exclusive before removing output.
+Both forms use the same repository budget.
 The trim keeps the output if another process holds the shared lease.
 The trim restores the shared lease before the caller measures the remaining output.
 Mirror removal and recovery of an interrupted removal also require the exclusive lease.
