@@ -31,7 +31,7 @@ from enum import Enum, StrEnum
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO, Literal, NamedTuple, NotRequired, TypedDict, cast, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 # Detect file changes before the first stamp, including changes during imports.
@@ -50,6 +50,9 @@ from scripts.review_links.review_link import private_name, tailscale_ip as tails
 from scripts.review_links import version_notice
 from scripts.whoami import usage_store
 
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
+
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
 # Allow page state and rows in addition to the existing words and image budget.
@@ -65,6 +68,8 @@ SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
 GZIP_FILE_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".json", ".svg", ".txt"})
+type NativeSaveResult = Literal["saved", "refused", "refused-no-retry", "unknown", "undone"]
+type FinishNativeSave = Callable[[NativeSaveResult, str], None]
 
 
 class ListedKillRows(NamedTuple):
@@ -1583,7 +1588,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             try:
                 with server.staff_read_scope():
-                    content = console.render(console.read_pages(), console.read_rebuilds())
+                    content = console.render(console.read_pages(), console.read_rebuilds(), save_tokens=server.page_save_tokens)
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -1600,7 +1605,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.send_error(403)
                 return None
             try:
-                content = settings_page.render(root, conf.read("review_links"), server.new_item_token)
+                tokens = server.page_save_tokens
+                content = settings_page.render(root, conf.read("review_links"), server.new_item_token,
+                                               report_token=tokens.issue(settings_page.SAVE_TARGET) if tokens else "")
             except (OSError, ValueError) as error:
                 print(f"review-links settings: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>Settings is not available.</p>", "Settings"))
@@ -1637,6 +1644,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
+            if (tokens := server.page_save_tokens) is not None:
+                content = accounts_page.with_save_tokens(content, tokens)
             self.html_response(200, owned_document(content, "accounts"), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
@@ -2215,6 +2224,77 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
 
+    @contextmanager
+    def native_page_save(self, target: page_frame.PageSaveTarget, payload: tuple[str, ...], *,
+                         receipt_key: str = "", revision: str = ""
+                         ) -> Generator[FinishNativeSave | None]:
+        """Admit the marked native POST or return its recorded result."""
+        server = cast(ReviewLinksServer, self.server)
+        ids = self.headers.get_all(page_frame.SAVE_ATTEMPT_HEADER, [])
+        if not ids:
+            yield lambda _outcome, _reason: None
+            return
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Save from the console page."})
+            yield None
+            return
+        if len(ids) != 1 or re.fullmatch(r"[0-9a-f]{32}", ids[0]) is None:
+            self.json_response(400, {"reason": "The save attempt ID is invalid."})
+            yield None
+            return
+        supplied = self.headers.get_all(page_frame.SAVE_TOKEN_HEADER, [])
+        tokens = server.page_save_tokens
+        if tokens is None:
+            self.json_response(503, {"reason": "The page save service is unavailable."})
+            yield None
+            return
+        if len(supplied) != 1 or not tokens.allows(target, supplied[0]):
+            self.json_response(403, {"reason": "The page save token does not match this action."})
+            yield None
+            return
+        from scripts.review_links import save_attempts
+
+        key = receipt_key or (f"{revision}:{ids[0]}" if revision else ids[0])
+        attempt = page_frame.page_save_attempt(target, ids[0], key, payload)
+        store: save_attempts.SaveAttempts = server.review_attempts
+        with ExitStack() as context:
+            try:
+                admission = context.enter_context(store.processing(attempt))
+            except save_attempts.AttemptMismatch as error:
+                self.json_response(409, {"reason": str(error)})
+                yield None
+                return
+            except OSError as error:
+                self.browser_failure(503, "The server could not record the save attempt.", error)
+                yield None
+                return
+            if admission is not save_attempts.SaveAdmission.ACCEPTED:
+                reply: dict[str, object]
+                match admission:
+                    case save_attempts.Saved(words_saved):
+                        reply = {"outcome": "saved", "words_saved": words_saved}
+                    case save_attempts.Refused(reason, retry):
+                        reply = {"outcome": "refused", "reason": reason, "retry": retry}
+                    case save_attempts.DeliveryFailed(words_saved, reason, retry):
+                        reply = {"outcome": "delivery_failed", "words_saved": words_saved, "reason": reason, "retry": retry}
+                    case save_attempts.SaveState():
+                        reply = {"outcome": admission.value}
+                self.json_response(202 if admission is save_attempts.SaveState.PENDING else 200, reply)
+                yield None
+                return
+
+            def finish(outcome: NativeSaveResult, reason: str) -> None:
+                result: save_attempts.SaveOutcome
+                if outcome == "saved":
+                    result = save_attempts.Saved(words_saved=False)
+                elif outcome in ("refused", "refused-no-retry"):
+                    result = save_attempts.Refused(reason, "save" if outcome == "refused" else "none")
+                else:
+                    result = save_attempts.SaveState(outcome)
+                store.finish(attempt, result)
+
+            yield finish
+
     def version_notice_request(self, query: str) -> None:
         """Read the current version notice or clear lines from it."""
         post = self.command == "POST"
@@ -2243,7 +2323,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     scope = version_notice.ClearOne(int(selected))
                 else:
                     raise ValueError("Choose one change to clear or use Clear all.")
-                notice = version_notice.clear(server.root, fields["revision"][0], scope)
+                revision = fields["revision"][0]
+                attempt_id = self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")
+                key = f"{revision}:{attempt_id}" if attempt_id else ""
+                with self.native_page_save(version_notice.clear_target(selected), (revision, selected), revision=revision) as finish:
+                    if finish is None:
+                        return
+                    try:
+                        notice = version_notice.clear(server.root, revision, scope, request_key=key)
+                    except version_notice.VersionChanged as error:
+                        finish("refused-no-retry", str(error))
+                        raise
+                    finish("saved", "")
             else:
                 notice = version_notice.read(server.root)
         except version_notice.VersionChanged as error:
@@ -2257,7 +2348,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The version notice could not save." if post else
                                  "The version notice is unavailable.", error)
         else:
-            self.json_response(200, notice.payload(server.new_item_token))
+            self.json_response(200, notice.payload(server.new_item_token, save_tokens=server.page_save_tokens))
 
     def build_kill_options(self, query: str) -> None:
         if query or self.command != "GET":
@@ -3428,17 +3519,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")
             server = cast(ReviewLinksServer, self.server)
-            saved = settings_page.save(server.store_folder, conf.read("review_links"), fields["seconds"][0])
+            seconds = fields["seconds"][0]
+            with self.native_page_save(settings_page.SAVE_TARGET, (seconds,)) as finish:
+                if finish is None:
+                    return
+                try:
+                    saved = settings_page.save(server.store_folder, conf.read("review_links"), seconds,
+                                               request_key=self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, ""))
+                except settings_page.SaveSyncUnconfirmed:
+                    finish("unknown", "")
+                    raise
+                except ValueError as error:
+                    finish("refused-no-retry", str(error))
+                    raise
+                finish("saved", "")
         except settings_page.SaveSyncUnconfirmed as error:
             print(f"review-links settings sync: {error.__cause__}", file=sys.stderr)
-            self.json_response(503, {**error.visible, "reason": str(error),
+            self.json_response(503, {**error.visible, **self.settings_undo_token(error.visible["hold"]), "reason": str(error),
                                      "processing_seconds": time.monotonic() - started})
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
         except OSError as error:
             self.browser_failure(503, "The Undo time could not be saved.", error)
         else:
-            self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
+            self.json_response(200, {**saved, **self.settings_undo_token(saved["hold"]),
+                                     "processing_seconds": time.monotonic() - started})
+
+    def settings_undo_token(self, hold_id: str) -> dict[str, str]:
+        tokens = cast(ReviewLinksServer, self.server).page_save_tokens
+        if tokens is None or not hold_id:
+            return {}
+        return {"undo_token": tokens.issue(page_frame.PageSaveTarget("settings", "undo", hold_id))}
 
     def accounts_post(self) -> None:
         """Apply one Accounts page action."""
@@ -3456,11 +3567,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": str(error)})
             return
         server = cast(ReviewLinksServer, self.server)
-        result = (accounts_page.clear_quota(server.root, fields["quota_account"][0], fields["quota_level"][0],
-                                            fields["quota_reset"][0]) if set(fields) == quota_fields
-                  else accounts_page.save_color(fields["key"][0], fields["value"][0]) if "key" in fields
-                  else accounts_page.clear_next_move(fields["group"][0]) if "clear" in fields
-                  else accounts_page.save_next_move(fields["group"][0], fields["to"][0]))
+        key = self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")
+        if set(fields) == quota_fields:
+            action, item, value = "clear-quota", fields["quota_account"][0], fields["quota_level"][0]
+            payload = (value, fields["quota_reset"][0])
+            save = partial(accounts_page.clear_quota, server.root, item, value, payload[1], request_key=key)
+        elif "key" in fields:
+            action, item, value = "save-color", fields["key"][0], fields["value"][0]
+            payload = (value,)
+            save = partial(accounts_page.save_color, item, value)
+        elif "clear" in fields:
+            action, item, value = "clear-next-move", fields["group"][0], "first"
+            payload = (value,)
+            save = partial(accounts_page.clear_next_move, item)
+        else:
+            action, item, value = "set-next-move", fields["group"][0], fields["to"][0]
+            payload = (value,)
+            save = partial(accounts_page.save_next_move, item, value)
+        target = page_frame.PageSaveTarget(accounts_page.SAVE_PAGE, action, item)
+        with self.native_page_save(target, payload) as finish:
+            if finish is None:
+                return
+            try:
+                result = (accounts_page.record_account_save(server.store_folder, target, key, value, save)
+                          if key and action != "clear-quota" else save())
+                if isinstance(result, accounts_page.Refused):
+                    finish("refused-no-retry", result.reason)
+                elif isinstance(result, accounts_page.Saved):
+                    finish("saved", "")
+            except OSError as error:
+                self.browser_failure(503, "The Accounts save could not be confirmed.", error)
+                return
         if isinstance(result, accounts_page.Refused):
             self.json_response(400, {"reason": result.reason})
         elif isinstance(result, accounts_page.SaveFailed):
@@ -3838,14 +3975,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 # Rebuilds has no navigation entry, so its request uses an empty name.
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
-                fresh = console.news(server.root, tuple(pages), identity)
+                key = self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")
+                if key and not self.same_origin(required=True):
+                    self.json_response(403, {"reason": "Open the page in this console."})
+                    return
+                with self.native_page_save(console.seen_target(identity), (identity,)) as finish:
+                    if finish is None:
+                        return
+                    try:
+                        fresh = console.news(server.root, tuple(pages), identity, request_key=key)
+                    except console.PageSeenRefused as error:
+                        finish("refused", str(error))
+                        self.json_response(503, {"reason": str(error)})
+                        return
+                    finish("saved", "")
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
         except (OSError, ImportError) as error:
             self.browser_failure(503, "The console is not available.", error)
             return
-        self.json_response(200, {"new": list(fresh)})
+        self.json_response(200, {"new": list(fresh), **({"outcome": "saved",
+                            "words_saved": False} if key else {})})
 
     def is_disks_measure(self) -> bool:
         """Whether the request posts to the measure name beside the Disks page."""
@@ -3910,9 +4061,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if action not in ("undo", "send") or not send_hold.valid_hold_id(hold_id):
             self.json_response(404, {"reason": "No such send."})
             return
+        target = page_frame.PageSaveTarget("send-hold", "release" if action == "send" else "undo", hold_id)
+        tokens = server.page_save_tokens
+        if action == "undo" and tokens is not None:
+            settings_target = page_frame.PageSaveTarget("settings", "undo", hold_id)
+            if tokens.allows(settings_target, self.headers.get(page_frame.SAVE_TOKEN_HEADER, "")):
+                target = settings_target
+        with self.native_page_save(target, (action, hold_id), receipt_key=hold_id) as finish:
+            if finish is not None:
+                self.undo_native_post(server, hold_id, action, finish)
+
+    def undo_native_post(self, server: ReviewLinksServer, hold_id: str, action: str,
+                         finish: FinishNativeSave) -> None:
         if action == "send":
             try:
                 sent = server.send_holds.send_now(hold_id, expect_post=self.headers.get(send_hold.REQUEST_HEADER) == hold_id)
+                if sent:
+                    finish("saved", "")
+                elif server.send_holds.control_receipt(hold_id) is send_hold.HoldControlReceipt.UNDONE:
+                    finish("undone", "")
+                else:
+                    finish("refused-no-retry", "The send is no longer held.")
             except OSError as error:
                 print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
                 self.json_response(503, {"reason": "The send could not release early."})
@@ -3922,9 +4091,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             outcome = server.send_holds.undo(hold_id)
             if outcome is send_hold.UndoResult.MISSING and server.mode is not ServerMode.LIST_FIXTURE:
-                outcome = settings_page.undo(server.store_folder, hold_id)
+                outcome = settings_page.undo(server.store_folder, hold_id,
+                                             record_sync=bool(self.headers.get(page_frame.SAVE_ATTEMPT_HEADER, "")))
         except settings_page.SettingsSyncUnconfirmed as error:
             print(f"review-links settings sync: {error}", file=sys.stderr)
+            finish("unknown", "")
             self.json_response(503, {"outcome": "undone",
                                      "reason": "The previous time is active. The server could not confirm the save. "
                                      + "Select this time again to retry."})
@@ -3936,6 +4107,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         status = {send_hold.UndoResult.UNDONE: 200, send_hold.UndoResult.ALREADY_SENT: 409}.get(outcome, 404)
         if outcome is send_hold.UndoResult.UNDONE:
             server.review_attempts.undo(hold_id)
+            finish("undone", "")
+        elif outcome is send_hold.UndoResult.ALREADY_SENT:
+            finish("refused-no-retry", "The send has already left.")
+        else:
+            finish("unknown", "")
         self.json_response(status, {"outcome": outcome.value})
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
@@ -3976,7 +4152,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
-                    self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+                    tokens = server.page_save_tokens
+                    controls = ({action + "_token": tokens.issue(page_frame.PageSaveTarget("send-hold", action, held["hold"]))
+                                 for action in ("undo", "release")} if tokens is not None else {})
+                    self.json_response(202, {**held, **controls}, hold=send_hold.HoldHeader.HELD)
         except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
             if isinstance(error, send_hold.HoldsStopped):
                 reason = "The console is restarting. Send again."
@@ -4131,6 +4310,16 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay)
+        self.page_save_tokens: page_frame.PageSaveTokens | None = None
+        if hasattr(self.review_attempts, "register"):
+            store: save_attempts.SaveAttempts = self.review_attempts
+            tokens = page_frame.PageSaveTokens.load(self.store_folder)
+            self.page_save_tokens = tokens
+            settings_page.register_saves(store, tokens, self.store_folder)
+            accounts_page.register_saves(store, tokens, self.store_folder, self.root)
+            version_notice.register_saves(store, tokens, self.root)
+            console.register_saves(store, tokens, self.root)
+            page_frame.register_hold_saves(store, tokens, self.send_holds)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return

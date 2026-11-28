@@ -3,25 +3,151 @@
 from __future__ import annotations
 
 import html
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from urllib.parse import urlencode
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
 from scripts.review_links import console_theme, send_hold, setting_controls
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
+
+SAVE_ATTEMPT_HEADER = "X-Review-Save-Attempt"
+SAVE_TOKEN_HEADER = "X-Page-Save-Token"
+SAVE_KEY_FILE = ".review-link-page-save-key"
+
+
+@dataclass(frozen=True)
+class PageSaveTarget:
+    page: str
+    action: str
+    item: str
+
+
+@dataclass(frozen=True)
+class PageSaveTokens:
+    key: bytes
+
+    @classmethod
+    def load(cls, root: Path) -> PageSaveTokens:
+        """Read the private key that keeps report tokens valid across restart."""
+        path = root / SAVE_KEY_FILE
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            try:
+                key = bytes.fromhex(path.read_text(encoding="ascii"))
+            except FileNotFoundError:
+                key = secrets.token_bytes(32)
+                atomic_file.write_text_atomic(path, key.hex() + "\n", new_file_mode=0o600)
+        if len(key) != 32:
+            raise ValueError("The page save key is invalid.")
+        return cls(key)
+
+    def issue(self, target: PageSaveTarget) -> str:
+        scope = json.dumps([target.page, target.action, target.item], ensure_ascii=True).encode("ascii")
+        return hmac.digest(self.key, scope, "sha256").hex()
+
+    def allows(self, target: PageSaveTarget, token: str) -> bool:
+        return token.isascii() and hmac.compare_digest(token, self.issue(target))
+
+
+type NativePageSaveState = Literal["saved", "unknown", "undone"]
+
+
+def register_page_save(store: save_attempts.SaveAttempts, tokens: PageSaveTokens, page: str, action: str,
+                       read_receipt: Callable[[str, str], NativePageSaveState]) -> None:
+    """Register the scope and read the page's native receipt."""
+    from scripts.review_links import save_attempts
+
+    def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
+        return tokens.allows(PageSaveTarget(page, action, item), token)
+
+    def read(attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
+        if not isinstance(attempt.receipt, save_attempts.NativeReceipt):
+            return save_attempts.SaveState.UNKNOWN
+        match read_receipt(attempt.item, attempt.receipt.request_key):
+            case "saved":
+                return save_attempts.Saved(words_saved=False)
+            case "undone":
+                return save_attempts.SaveState.UNDONE
+            case "unknown":
+                return save_attempts.SaveState.UNKNOWN
+
+    store.register(save_attempts.PageId(page), save_attempts.ActionKind(action), authorize, read)
+
+
+def register_hold_saves(store: save_attempts.SaveAttempts, tokens: PageSaveTokens, holds: send_hold.Holds) -> None:
+    def read_undo(item: str, key: str) -> NativePageSaveState:
+        return "undone" if item == key and holds.control_receipt(key) is send_hold.HoldControlReceipt.UNDONE else "unknown"
+
+    def read_release(item: str, key: str) -> NativePageSaveState:
+        receipt = holds.control_receipt(key) if item == key else send_hold.HoldControlReceipt.NO_CONTROL_RECEIPT
+        match receipt:
+            case send_hold.HoldControlReceipt.UNDONE:
+                return "undone"
+            case send_hold.HoldControlReceipt.CLOSE_REQUESTED:
+                return "saved"
+            case send_hold.HoldControlReceipt.NO_CONTROL_RECEIPT:
+                return "unknown"
+
+    register_page_save(store, tokens, "send-hold", "undo", read_undo)
+    register_page_save(store, tokens, "send-hold", "release", read_release)
+
+
+def page_save_attempt(target: PageSaveTarget, attempt_id: str, request_key: str,
+                      payload: tuple[str, ...]) -> save_attempts.SaveAttempt:
+    """Bind a page action to the exact native fields."""
+    from scripts.review_links import save_attempts
+
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True).encode("ascii")).hexdigest()
+    return save_attempts.SaveAttempt(save_attempts.PageId(target.page), save_attempts.ActionKind(target.action),
+        save_attempts.ItemIdentity(target.item), save_attempts.AttemptId(attempt_id), save_attempts.NoWords(),
+        save_attempts.NativeReceipt(request_key), save_attempts.AdmittedPayloadDigest(digest),
+        save_attempts.DirectSave(), save_attempts.SaveState.PENDING)
+
+
+NATIVE_PAGE_SAVE_SCRIPT = r'''
+window.runNativePageSave ??= (request,view)=>{
+ const {token,init,readReply,...scope}=request;
+ return window.savePageAction({...scope,token,words:{kind:'no_words'},readReply,
+  post:(url,attemptHeaders)=>{
+   const headers=new Headers(init.headers);
+   for(const [name,value] of Object.entries(attemptHeaders)) headers.set(name,value);
+   headers.set('X-Page-Save-Token',token);
+   return fetch(url,{...init,headers});
+  }},view);
+};
+window.nativePageOutcome ??= (response,result,saved)=>{
+ if(!response.ok) return {kind:'check_receipt'};
+ if(result?.outcome==='undone') return {outcome:'undone'};
+ if(result?.outcome==='pending' || result?.outcome==='unknown') return {outcome:result.outcome};
+ if((result?.outcome==='saved' && result.words_saved===false) || saved(result)) return {outcome:'saved',words_saved:false};
+ return {kind:'check_receipt'};
+};
+'''
+
+
+def native_page_save_script() -> str:
+    """Include the core script when this checkout contains it."""
+    script: object = globals().get("PAGE_SAVE_ACTION_SCRIPT")
+    return (script if isinstance(script, str) else "") + NATIVE_PAGE_SAVE_SCRIPT
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
@@ -384,7 +510,7 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
               + action_failure("version-clear-failure") + '<ul></ul></form></section>')
     return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
             .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
-            .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
+            .replace(b"</body>", ("<script>" + native_page_save_script() + _VERSION_SCRIPT + "</script></body>").encode(), 1))
 
 
 _VERSION_STYLE = '<style>' + console_theme.TOKENS.replace(':root', '.workspace:has(>.version-notice:not([hidden]))') + '''
@@ -486,24 +612,50 @@ _VERSION_SCRIPT = r'''(() => {
    if(refreshPending) void refresh();
   }
  }
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
+ async function clearVersion(clear,revision=current?.revision){
   if(clearing || !current) return;
   clearing=true;
   edit++;
   showActionFailure(failure);
   try{
-   const {revision,token}=current,clear=event.submitter.value;
-   const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
-   const data=await response.json();
-   if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
-   render(data);
+   const {token,save_tokens}=current;
+   const init={method:'POST',body:new URLSearchParams({revision,token,clear})};
+   if(save_tokens?.[clear]){
+    let data;
+    await runNativePageSave({page:'console',action:clear==='all' ? 'clear-all' : 'clear-one',item:clear,
+     token:save_tokens[clear],url:form.action,init,
+     async readReply(response){
+      data=await response.json();
+      return nativePageOutcome(response,data,value=>Array.isArray(value?.changes) && value.revision===revision);
+     },
+     async retry(kind){
+      if(kind!=='save') return;
+      await refresh();
+      if(current?.revision===revision && current.save_tokens?.[clear]) await clearVersion(clear,revision);
+     }
+    },{notice:failure,onOutcome(result){
+     if(result.outcome==='saved'){
+      if(data?.revision===revision && current?.revision===revision && Array.isArray(data.changes)){
+       showActionFailure(failure);render(data);
+      }else if(clearing) refreshPending=true;
+      else void refresh();
+     }else notice.hidden=false;
+    }});
+   }else{
+    const response=await fetch(form.action,init),data=await response.json();
+    if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
+    render(data);
+   }
   }catch(error){
    reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
   }finally{
    clearing=false;
    if(refreshPending && !reading) void refresh();
   }
+ }
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(event.submitter) void clearVersion(event.submitter.value);
  });
  function openCard(key){
   if(cardBusy() || key===requested) return false;
@@ -1198,13 +1350,26 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
-HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
+HELD_SEND_SCRIPT = NATIVE_PAGE_SAVE_SCRIPT + (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
 function sendUndoHost(){
  try{ return window.top.document; }catch{ return document; }
+}
+function holdActionNotice(){
+ const host=sendUndoHost();
+ let notice=host.querySelector('[data-hold-action-notice]');
+ if(!notice){
+  notice=host.createElement('p');notice.dataset.holdActionNotice='';notice.className='action-failure';notice.hidden=true;
+  (host.querySelector('main') || host.body).prepend(notice);
+ }
+ return notice;
+}
+function holdSaveRunner(){
+ const view=sendUndoHost().defaultView;
+ return view?.savePageAction && view.runNativePageSave || window.savePageAction && window.runNativePageSave;
 }
 const pause=(ms,view=window)=>new Promise(resolve=>view.setTimeout(resolve,ms));
 const holdRequestSignal=()=>AbortSignal.timeout(30000);
@@ -1226,8 +1391,19 @@ function trackHeldRequest(key,id){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
-  fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
-   {method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true}).catch(()=>{});
+  const url=SEND_HOLD_PATH+'/'+request.hold+'/send';
+  const init={method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true};
+  const run=holdSaveRunner();
+  if(run && request.releaseToken){
+   const release=()=>run({page:'send-hold',action:'release',item:request.hold,token:request.releaseToken,url,init,
+    async readReply(response){
+     const data=await response.json();
+     return nativePageOutcome(response,data,value=>value && typeof value==='object' && !Array.isArray(value)
+      && Object.keys(value).length===0);
+    },async retry(kind){if(kind==='save') await release();}
+   },{notice:holdActionNotice(),onOutcome(){}});
+   void release().catch(()=>{});
+  }else void fetch(url,init).catch(()=>{});
  }
  view.addEventListener('pagehide',close);
  if(view!==window) addEventListener('pagehide',close);
@@ -1326,9 +1502,37 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   button.addEventListener('click',async()=>{
    button.disabled=true;countdown.pause();shrink.pause();
    const signal=saved || resumable ? holdRequestSignal() : undefined;
+   const run=holdSaveRunner(),url=SEND_HOLD_PATH+'/'+hold+'/undo';
+   if(run && request.undoToken){
+    let native;
+    const notice=request.notice || holdActionNotice();
+    const undo=()=>run({page:saved ? 'settings' : 'send-hold',action:'undo',item:hold,token:request.undoToken,url,
+     init:{method:'POST',signal:saved || resumable ? holdRequestSignal() : undefined},
+     async readReply(response){
+      native=await response.json();
+      return nativePageOutcome(response,native,()=>false);
+     },async retry(kind){if(kind==='save') await undo();}
+    },{notice,onOutcome(result){
+     if(result.outcome==='undone'){
+      if(done) request.onUndo?.();
+      else finish(true);
+     }
+    }});
+    const result=await undo();
+    if(result.outcome==='undone' || request.closed) return;
+    if(saved){
+     done=true;remove();
+     reject(Object.assign(new Error(native?.reason || 'The Undo time could not be restored.'),
+      {undone:native?.outcome==='undone',reported:true}));
+    }else{
+     done=true;removeUndo();countdown.cancel();
+     resolve(response=>reportResult(response));
+    }
+    return;
+   }
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
-    try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST',signal}); }
+    try{ answer=await fetch(url,{method:'POST',signal}); }
     catch{ if(!signal?.aborted) await pause(500); }
    }
    const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
@@ -1380,9 +1584,11 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
   if(filedReceipt) await showImmediateReceipt(request,first,filedReceipt);
   return first;
  }
- const {hold,seconds}=await first.json();
+ const {hold,seconds,undo_token,release_token}=await first.json();
  if(holdId && hold!==holdId) throw new Error('The send hold does not match this request.');
  request.hold=hold;
+ request.undoToken=undo_token;
+ request.releaseToken=release_token;
  let undo=false;
  if(!request.closed && seconds>0){
   const shown=showSendUndo(request,seconds,receiver,{resumable:Boolean(holdId),filedReceipt});
@@ -1403,7 +1609,7 @@ async function readHeldResult(hold,request,undo,resumable){
    if(response.headers.get('X-Send-Hold')==='pending') continue;
    if(resumable || response.status!==404 || !request?.expired()) request?.finish();
    if(typeof undo==='function') await undo(response);
-   if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
+   if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
     throw new SendUndone();
    return response;
   }catch(error){
@@ -1421,8 +1627,8 @@ heldFetch.resume=id=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true);
 };
-heldFetch.showSaved=({hold,seconds,reason})=>{
- const request={hold,closed:false};
+heldFetch.showSaved=({hold,seconds,reason,undoToken,notice,onUndo})=>{
+ const request={hold,closed:false,undoToken,notice,onUndo};
  const done=showSendUndo(request,seconds,null,{saved:true,reason});
  return {done,close(){request.closed=true;request.closeToast();}};
 };

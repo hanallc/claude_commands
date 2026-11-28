@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 
@@ -47,6 +47,7 @@ class PendingFile(TypedDict):
     headers: dict[str, str]
     body: str
     due: float
+    close_requested: NotRequired[bool]
 
 
 class ReleasedFile(TypedDict):
@@ -55,6 +56,7 @@ class ReleasedFile(TypedDict):
     content_type: str
     body: str
     released_at: float
+    close_requested: NotRequired[bool]
 
 
 class UndoneFile(TypedDict):
@@ -127,6 +129,12 @@ class UndoResult(Enum):
     UNDONE = "undone"
     ALREADY_SENT = "already sent"
     MISSING = "missing"
+
+
+class HoldControlReceipt(Enum):
+    CLOSE_REQUESTED = "close requested"
+    UNDONE = "undone"
+    NO_CONTROL_RECEIPT = "no control receipt"
 
 
 def new_hold_id() -> str:
@@ -245,6 +253,7 @@ class Holds:
                 if existing["state"] != "closing":
                     return {"hold": hold_id, "seconds": 0}
                 saved["due"] = time.time()
+                saved["close_requested"] = True
                 seconds = 0
             self._write(hold_id, saved)
             self._schedule(hold_id, saved["due"])
@@ -277,6 +286,21 @@ class Holds:
             return UndoResult.MISSING
         return UndoResult.UNDONE if saved["state"] == "undone" else UndoResult.ALREADY_SENT
 
+    def control_receipt(self, hold_id: str) -> HoldControlReceipt:
+        """Read the persisted control for this hold without replaying the send."""
+        if not valid_hold_id(hold_id):
+            return HoldControlReceipt.NO_CONTROL_RECEIPT
+        with self._lock:
+            saved = self._existing(hold_id)
+        if saved is BadFile.UNREADABLE:
+            return HoldControlReceipt.NO_CONTROL_RECEIPT
+        if saved["state"] == "undone":
+            return HoldControlReceipt.UNDONE
+        if saved["state"] == "closing" or (saved["state"] in ("pending", "released")
+                                           and saved.get("close_requested") is True):
+            return HoldControlReceipt.CLOSE_REQUESTED
+        return HoldControlReceipt.NO_CONTROL_RECEIPT
+
     def send_now(self, hold_id: str, *, expect_post: bool = False) -> bool:
         """Release a pending send or record that its POST must send at once."""
         with self._lock:
@@ -289,6 +313,11 @@ class Holds:
                     self._write(hold_id, {"state": "closing", "closed_at": time.time()})
                     return True
                 return saved["state"] == "closing"
+            if expect_post:
+                saved = self._existing(hold_id)
+                if saved is BadFile.UNREADABLE or saved["state"] != "pending":
+                    raise OSError("The pending send could not be read for release.")
+                self._write(hold_id, {**saved, "due": time.time(), "close_requested": True})
             timer.cancel()
         threading.Thread(target=self._release, args=(hold_id,), daemon=True).start()
         return True
@@ -316,13 +345,18 @@ class Holds:
 
     def _send(self, hold_id: str) -> None:
         guarded = False
+        close_requested = False
         outcome: HoldReplayOutcome = HoldReplayRefused("The held send could not start.")
         try:
             try:
                 saved = cast(PendingFile, json.loads(self._file(hold_id).read_text(encoding="utf-8")))
+                close_requested = saved.get("close_requested") is True
                 path, headers, body = saved["path"], saved["headers"], base64.b64decode(saved["body"])
                 # The guard prevents a second replay if the server stops during the request.
-                self._write(hold_id, released_file(REPLAY_GUARD_RESPONSE))
+                guard = released_file(REPLAY_GUARD_RESPONSE)
+                if close_requested:
+                    guard["close_requested"] = True
+                self._write(hold_id, guard)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
                 outcome = HoldReplayRefused(f"The held send failed: {error}")
@@ -337,11 +371,13 @@ class Holds:
                 except (OSError, http.client.HTTPException, ValueError) as error:
                     outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         finally:
-            self._record_replay(hold_id, outcome, guarded=guarded)
+            self._record_replay(hold_id, outcome, guarded=guarded, close_requested=close_requested)
 
-    def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool) -> None:
+    def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool, close_requested: bool) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
+        if close_requested:
+            released["close_requested"] = True
         try:
             if guarded:
                 self._write(hold_id, released)

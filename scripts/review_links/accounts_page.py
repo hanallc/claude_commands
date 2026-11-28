@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
@@ -14,7 +14,7 @@ from statistics import median
 import subprocess
 import sys
 import time
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from scripts.accounts import accounts, next_moves, role_activity
 from scripts.lib import atomic_file, conf, file_lock, waiting_rows
@@ -22,6 +22,9 @@ from scripts.review_links import change_page, console_theme, page_frame, review_
 from scripts.whoami import mac_fallback_token, quota_alert, run_out, token_expiry
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 PAGE_NAME = "accounts.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
@@ -49,6 +52,65 @@ class SaveFailed:
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
+SAVE_RECEIPTS = ".review-link-accounts-receipts"
+SAVE_PAGE = "accounts"
+
+
+def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSaveTokens, root: Path,
+                   quota_root: Path) -> None:
+    def quota_receipt(item: str, key: str) -> page_frame.NativePageSaveState:
+        saved = cleared_quotas(quota_state(quota_root)).get(item)
+        request = saved.get("request") if saved is not None else None
+        return "saved" if request is not None and request["key"] == key else "unknown"
+
+    page_frame.register_page_save(store, tokens, SAVE_PAGE, "clear-quota", quota_receipt)
+    for action in ("save-color", "set-next-move", "clear-next-move"):
+        def read(item: str, key: str, kind: str = action) -> page_frame.NativePageSaveState:
+            return "saved" if confirms_account_save(root, kind, item, key) else "unknown"
+        page_frame.register_page_save(store, tokens, SAVE_PAGE, action, read)
+
+
+def confirms_account_save(root: Path, action: str, item: str, request_key: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{32}", request_key):
+        return False
+    try:
+        fields = cast(object, json.loads((root / SAVE_RECEIPTS / f"{request_key}.json").read_bytes()))
+    except FileNotFoundError:
+        return False
+    match fields:
+        case {"request_key": str(key), "action": str(kind), "item": str(target), "value": str()}:
+            return (key, kind, target) == (request_key, action, item)
+        case _:
+            return False
+
+
+def record_account_save(root: Path, target: page_frame.PageSaveTarget, request_key: str, value: str,
+                        save: Callable[[], Saved | Refused | SaveFailed]) -> Saved | Refused | SaveFailed:
+    """Record success after the native Accounts write returns."""
+    if not re.fullmatch(r"[0-9a-f]{32}", request_key):
+        raise ValueError("The Accounts request key is invalid.")
+    folder = root / SAVE_RECEIPTS
+    with file_lock.exclusive(root / (SAVE_RECEIPTS + ".lock")):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        result = save()
+        if isinstance(result, Saved):
+            fields = {"request_key": request_key, "action": target.action, "item": target.item, "value": value}
+            atomic_file.write_text_atomic(folder / f"{request_key}.json", json.dumps(fields) + "\n", new_file_mode=0o600)
+    return result
+
+
+def with_save_tokens(content: bytes, tokens: page_frame.PageSaveTokens) -> bytes:
+    """Add report tokens to the controls in the cached Accounts page."""
+    attrs = {"data-color-key": ("save-color",), "data-move-group": ("set-next-move", "clear-next-move"),
+             "data-quota-account": ("clear-quota",)}
+
+    def add(match: re.Match[bytes]) -> bytes:
+        item = html.unescape(match[2].decode())
+        fields = {action: tokens.issue(page_frame.PageSaveTarget(SAVE_PAGE, action, item))
+                  for action in attrs[match[1].decode()]}
+        return match[0] + f' data-save-tokens="{html.escape(json.dumps(fields), quote=True)}"'.encode()
+
+    return re.sub(rb'\b(data-color-key|data-move-group|data-quota-account)="([^"]*)"', add, content)
 
 
 class QuotaLevel(StrEnum):
@@ -82,9 +144,16 @@ class QuotaAlertSettings:
                 and abs(first - second).total_seconds() < self.same_window_seconds)
 
 
+class QuotaClearRequest(TypedDict):
+    key: str
+    level: str
+    reset: str
+
+
 class ClearedQuota(TypedDict):
     level: QuotaLevel
     reset: str
+    request: NotRequired[QuotaClearRequest]
 
 
 @dataclass(frozen=True)
@@ -152,7 +221,15 @@ def _parse_cleared_quotas(value: object) -> dict[str, ClearedQuota]:
             raise ValueError("The cleared quota file has an invalid level or reset.")
         if reset and datetime.fromisoformat(reset).tzinfo is None:
             raise ValueError("The quota reset needs a time zone.")
-        cleared[label] = {"level": QuotaLevel(level), "reset": reset}
+        saved: ClearedQuota = {"level": QuotaLevel(level), "reset": reset}
+        match fields.get("request"):
+            case {"key": str(key), "level": str(request_level), "reset": str(request_reset)}:
+                saved["request"] = {"key": key, "level": request_level, "reset": request_reset}
+            case None:
+                pass
+            case _:
+                raise ValueError("The cleared quota file has an invalid request.")
+        cleared[label] = saved
     return cleared
 
 
@@ -182,7 +259,13 @@ def nav_quota(root: Path) -> NavQuota:
     return {"level": alert.level, "name": alert.name}
 
 
-def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
+def confirms_quota_clear(root: Path, label: str, request: QuotaClearRequest) -> bool:
+    """Check the saved request for this account, alert level and reset."""
+    saved = cleared_quotas(quota_state(root)).get(label)
+    return bool(request["key"]) and saved is not None and saved.get("request") == request
+
+
+def clear_quota(root: Path, label: str, level: str, reset: str, *, request_key: str = "") -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
     if not account_label(label) or level not in (QuotaLevel.WARNING, QuotaLevel.URGENT):
         return Refused("Use an account label and a warning or urgent level.")
@@ -198,10 +281,15 @@ def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refus
                 return Refused("The quota alert changed. Read the Accounts page again.")
             receipt = cleared.get(label)
             saved_reset = alert.reset or (receipt["reset"] if receipt is not None else "")
+            saved: ClearedQuota = {"level": alert.level, "reset": saved_reset}
             if (receipt and receipt["level"] is QuotaLevel.URGENT
                     and settings.same_weekly_window(receipt["reset"], saved_reset)):
-                return Saved()
-            cleared[label] = {"level": alert.level, "reset": saved_reset}
+                if not request_key:
+                    return Saved()
+                saved = {"level": receipt["level"], "reset": receipt["reset"]}
+            if request_key:
+                saved["request"] = {"key": request_key, "level": level, "reset": reset}
+            cleared[label] = saved
             atomic_file.write_text_atomic(path, json.dumps(cleared, sort_keys=True) + "\n", new_file_mode=0o600)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         return SaveFailed(str(error))
@@ -880,7 +968,7 @@ def page() -> bytes:
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}">' + page_frame.title("Accounts", "accounts")
             + f'<div data-accounts>{body}</div></main>' + POPUP + MENU + QUOTA_PANEL
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
-            + f"<script>{SCRIPT}</script></body></html>").encode()
+            + f"<script>{page_frame.native_page_save_script()}{SCRIPT}</script></body></html>").encode()
 
 
 def render() -> bytes:
@@ -1336,15 +1424,47 @@ popup.addEventListener('cancel',event=>{event.preventDefault();close(true);});
 popup.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();close(true);}
 });
+const colorEdits=new Map(), moveEdits=new Map(), quotaEdits=new Map();
+const reportToken=(button,action)=>JSON.parse(button.dataset.saveTokens || '{}')[action];
+function postAccount(action,item,form,token,onOutcome,retry){
+ return runNativePageSave({page:'accounts',action,item,token,url:location.pathname,
+  init:accountPost(form),
+  async readReply(response){
+   const result=await response.json();
+   return nativePageOutcome(response,result,value=>value?.state==='saved');
+  },
+  async retry(kind){if(kind==='save') await retry();}
+ },{notice:message,onOutcome});
+}
+function accountPost(form){
+ return {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+  body:new URLSearchParams(form).toString()};
+}
+function queueColor(save){
+ const pending=queue(save.key);
+ colorEdits.set(save.key,save);paint(save.key,save.value);pending.push(save);pendingSaves.add(save);
+ if(pending.length===1) void publish(save);
+}
 async function publish(save){
  const pending=queue(save.key);
+ const form={key:save.key,value:save.value};
  try{
-  const response=await fetch(location.pathname,{method:'POST',
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams({key:save.key,value:save.value}).toString()});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'The color could not be saved.');
-  for(const button of swatches(save.key)) button.dataset.savedColor=save.value;
+  const saved=()=>{for(const button of swatches(save.key)) button.dataset.savedColor=save.value;};
+  if(save.token){
+   await postAccount('save-color',save.key,form,save.token,result=>{
+    if(result.outcome==='saved' && (pending[0]===save || colorEdits.get(save.key)===save)){
+     saved();
+     if(!pending.includes(save) && selected?.dataset.colorKey!==save.key) restore(save.key);
+    }
+   },()=>{
+    if(colorEdits.get(save.key)===save) queueColor({...save,oldColor:savedColor(save.key)});
+   });
+  }else{
+   const response=await fetch(location.pathname,accountPost(form));
+   const result=await response.json();
+   if(!response.ok) throw new Error(result.reason || 'The color could not be saved.');
+   saved();
+  }
  }catch(error){
   for(const button of swatches(save.key)) button.dataset.savedColor=save.oldColor;
   paint(save.key,save.oldColor);
@@ -1361,11 +1481,11 @@ async function publish(save){
 }
 popup.querySelector('[data-color-save]').addEventListener('click',()=>{
  if(!readHex()){picker.reportValidity();return;}
- const button=selected,key=button.dataset.colorKey,pending=queue(key);
- const save={key,name:button.dataset.colorName,value:picker.value,oldColor:button.dataset.savedColor};
- paint(key,save.value);pending.push(save);pendingSaves.add(save);
+ const button=selected,key=button.dataset.colorKey;
+ const save={key,name:button.dataset.colorName,value:picker.value,oldColor:button.dataset.savedColor,
+  token:reportToken(button,'save-color')};
  showActionFailure(message);close(false);
- if(pending.length===1) void publish(save);
+ queueColor(save);
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMenu(){
@@ -1405,15 +1525,21 @@ function openMenu(button){
  (menuItems.querySelector('button') || menu).focus({preventScroll:true});
  updates.abandon();
 }
-async function saveMove(form){
+async function saveMove(form,token){
  const group=form.group, save={form};
+ const action=form.clear ? 'clear-next-move' : 'set-next-move';
+ moveEdits.set(group,save);
  pendingMoves.add(save);showActionFailure(message);
  try{
-  const response=await fetch(location.pathname,{method:'POST',
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams(form).toString()});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'The move could not be saved.');
+  if(token){
+   await postAccount(action,group,form,token,result=>{
+    if(result.outcome==='saved' && moveEdits.get(group)===save && !pendingMoves.has(save)) void updates.refresh(true);
+   },async()=>{if(moveEdits.get(group)===save) await saveMove(form,token);});
+  }else{
+   const response=await fetch(location.pathname,accountPost(form));
+   const result=await response.json();
+   if(!response.ok) throw new Error(result.reason || 'The move could not be saved.');
+  }
  }catch(error){
   showActionFailure(message,group+': '+(error.message || 'The move could not be saved.'));
  }finally{
@@ -1439,7 +1565,7 @@ menu.addEventListener('click',event=>{
  if(!item || !menuRow) return;
  const form=item.dataset.moveClear ? {group:menuButton.dataset.moveGroup,clear:'first'}
   : {group:menuButton.dataset.moveGroup,to:item.dataset.moveTarget};
- void saveMove(form);closeMenu();
+ void saveMove(form,reportToken(menuButton,form.clear ? 'clear-next-move' : 'set-next-move'));closeMenu();
 });
 menu.addEventListener('keydown',event=>{
  const items=[...menuItems.querySelectorAll('button')], at=items.indexOf(document.activeElement);
@@ -1483,28 +1609,41 @@ document.addEventListener('pointerdown',event=>{
 document.addEventListener('keydown',event=>{
  if(event.key==='Escape' && quotaButton){event.preventDefault();closeQuota(true);}
 });
-quotaClear.addEventListener('click',async()=>{
- if(!quotaButton || quotaSaving) return;
- const button=quotaButton, {quotaAccount,quotaLevel,quotaReset}=button.dataset;
+async function clearQuota(button,token){
+ if(quotaSaving) return;
+ const {quotaAccount,quotaLevel,quotaReset}=button.dataset;
+ const form={quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset}, edit={};
+ quotaEdits.set(quotaAccount,edit);
  quotaSaving=true;quotaClear.disabled=true;showActionFailure(message);
- try{
-  const response=await fetch(location.pathname,{method:'POST',
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'The quota alert could not be cleared.');
-  const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
-  closeQuota(false);
+ const saved=()=>{
+  const cell=button.closest('td'), hadFocus=quotaButton===button && quotaPanel.contains(document.activeElement);
+  if(quotaButton===button) closeQuota(false);
   for(const icon of view.querySelectorAll('[data-quota-account]')){
-   if(icon.dataset.quotaAccount===quotaAccount) icon.remove();
+   if(icon.dataset.quotaAccount===quotaAccount && icon.dataset.quotaLevel===quotaLevel &&
+    icon.dataset.quotaReset===quotaReset) icon.remove();
   }
-  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
+  if(hadFocus && cell){cell.tabIndex=-1;cell.focus({preventScroll:true});}
   window.parent.postMessage('accounts-quota-cleared',location.origin);
+ };
+ try{
+  if(token){
+   await postAccount('clear-quota',quotaAccount,form,token,result=>{
+    if(result.outcome==='saved' && quotaEdits.get(quotaAccount)===edit) saved();
+   },async()=>{if(quotaEdits.get(quotaAccount)===edit) await clearQuota(button,token);});
+  }else{
+   const response=await fetch(location.pathname,accountPost(form));
+   const result=await response.json();
+   if(!response.ok) throw new Error(result.reason || 'The quota alert could not be cleared.');
+   saved();
+  }
  }catch(error){
   showActionFailure(message,error.message || 'The quota alert could not be cleared.');
  }finally{
   quotaSaving=false;quotaClear.disabled=false;updates.changed();
  }
+}
+quotaClear.addEventListener('click',()=>{
+ if(quotaButton) void clearQuota(quotaButton,reportToken(quotaButton,'clear-quota'));
 });
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll','blur']) addEventListener(name,closeMenu,{passive:true});

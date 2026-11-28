@@ -1,18 +1,62 @@
 """Render Settings and store the console's Undo time."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.review_links import console_theme, page_frame, record_table, send_hold
 
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
+
 PAGE_PATH = "/console/settings.html"
 SETTINGS_FILE = ".review-link-settings.json"
+SYNC_RECEIPTS = ".review-link-settings-sync"
+SAVE_TARGET = page_frame.PageSaveTarget("settings", "set-undo-time", "undo-time")
+
+
+def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSaveTokens, root: Path) -> None:
+    def read_save(item: str, key: str) -> page_frame.NativePageSaveState:
+        return "saved" if item == SAVE_TARGET.item and confirms_sync(root, "save", key) else "unknown"
+
+    def read_undo(item: str, key: str) -> page_frame.NativePageSaveState:
+        return "undone" if item == key and confirms_sync(root, "undo", key) else "unknown"
+
+    page_frame.register_page_save(store, tokens, SAVE_TARGET.page, SAVE_TARGET.action, read_save)
+    page_frame.register_page_save(store, tokens, SAVE_TARGET.page, "undo", read_undo)
+
+
+def _sync_receipt(root: Path, action: str, key: str) -> Path:
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return root / SYNC_RECEIPTS / f"{action}-{digest}"
+
+
+def confirms_sync(root: Path, action: str, key: str) -> bool:
+    if not key or action not in ("save", "undo"):
+        return False
+    try:
+        return _sync_receipt(root, action, key).read_text(encoding="ascii") == "confirmed\n"
+    except FileNotFoundError:
+        return False
+
+
+def _record_sync(root: Path, action: str, key: str) -> None:
+    if not key:
+        return
+    receipt = _sync_receipt(root, action, key)
+    try:
+        if not receipt.parent.exists():
+            receipt.parent.mkdir(mode=0o700)
+            atomic_file.sync_folder(root)
+        atomic_file.write_text_atomic(receipt, "confirmed\n", new_file_mode=0o600)
+    except OSError as error:
+        raise SettingsSyncUnconfirmed(str(error)) from error
 
 
 @dataclass(frozen=True)
@@ -38,6 +82,7 @@ class UndoReceipt:
     previous: UndoChoice
     undo_id: str
     expires_ns: int
+    save_request_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +94,11 @@ class UndoneReceipt:
 
 
 type UndoPreference = UndoChoice | UndoReceipt | UndoneReceipt
+
+
+@dataclass(frozen=True)
+class NoMatchingSaveReceipt:
+    """The request key does not identify the visible save."""
 
 
 class SavedUndoTime(TypedDict):
@@ -97,11 +147,13 @@ def _read(root: Path) -> UndoPreference:
     fields = cast(dict[str, object], value)
     current = _choice(fields.get("seconds"))
     undo_id, expires_ns = fields.get("undo_id"), fields.get("expires_ns")
+    save_request_key = fields.get("save_request_key")
     if isinstance(undo_id, str) and send_hold.valid_hold_id(undo_id):
         if fields.get("undone") is True:
             return UndoneReceipt(current, undo_id)
         if isinstance(current, SavedPick) and type(expires_ns) is int and expires_ns > 0:
-            return UndoReceipt(current, _choice(fields.get("previous")), undo_id, expires_ns)
+            return UndoReceipt(current, _choice(fields.get("previous")), undo_id, expires_ns,
+                               save_request_key if isinstance(save_request_key, str) else "")
     return current
 
 
@@ -144,6 +196,8 @@ def _write(root: Path, preference: UndoReceipt | UndoneReceipt) -> None:
         previous = preference.previous
         fields.update(previous=previous.seconds if isinstance(previous, SavedPick) else None,
                       expires_ns=preference.expires_ns)
+        if preference.save_request_key:
+            fields["save_request_key"] = preference.save_request_key
     else:
         fields["undone"] = True
     try:
@@ -168,7 +222,21 @@ def _saved_time(receipt: UndoReceipt, choices: tuple[int, ...], config: conf.Con
             "remaining_seconds": max(0.0, remaining)}
 
 
-def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
+def visible_save_receipt(root: Path, request_key: str) -> UndoReceipt | NoMatchingSaveReceipt:
+    """Find the exact visible save. This read cannot confirm a folder sync."""
+    preference = _read(root)
+    if isinstance(preference, UndoReceipt) and request_key and preference.save_request_key == request_key:
+        return preference
+    return NoMatchingSaveReceipt()
+
+
+def visible_undo(root: Path, undo_id: str) -> bool:
+    """Check the visible restore for this Undo ID."""
+    saved = _read(root)
+    return isinstance(saved, UndoneReceipt) and saved.undo_id == undo_id
+
+
+def save(root: Path, config: conf.ConfigRead, value: str, *, request_key: str = "") -> SavedUndoTime:
     """Save one choice and keep the earlier choice for Undo."""
     choices = undo_choices(config)
     numbers = {str(seconds): seconds for seconds in choices}
@@ -178,30 +246,33 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
     with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
         saved = _read(root)
         if isinstance(saved, UndoReceipt) and saved.current.seconds == seconds:
-            receipt = saved
+            receipt = (replace(saved, save_request_key=request_key)
+                       if request_key and request_key != saved.save_request_key else saved)
         else:
             previous = _allowed_choice(_current(saved), choices)
             current = _effective_seconds(previous, config)
             if seconds == current:
                 visible: SavedUndoTime = {"seconds": seconds, "hold": "", "previous": current, "remaining_seconds": 0.0}
-                if isinstance(saved, UndoneReceipt):
-                    try:
+                try:
+                    if isinstance(saved, UndoneReceipt):
                         _sync_folder(root)
-                    except SettingsSyncUnconfirmed as error:
-                        raise SaveSyncUnconfirmed(visible) from error
+                    _record_sync(root, "save", request_key)
+                except SettingsSyncUnconfirmed as error:
+                    raise SaveSyncUnconfirmed(visible) from error
                 return visible
             expires_ns = time.time_ns() + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
-            receipt = UndoReceipt(SavedPick(seconds), previous, send_hold.new_hold_id(), expires_ns)
+            receipt = UndoReceipt(SavedPick(seconds), previous, send_hold.new_hold_id(), expires_ns, request_key)
         try:
             if receipt is saved:
                 _sync_folder(root)
             else:
                 _write(root, receipt)
+            _record_sync(root, "save", request_key)
         except SettingsSyncUnconfirmed as error:
             raise SaveSyncUnconfirmed(_saved_time(receipt, choices, config)) from error
         return _saved_time(receipt, choices, config)
 
-def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
+def undo(root: Path, undo_id: str, *, record_sync: bool = False) -> send_hold.UndoResult:
     """Restore the previous choice if this change is still current."""
     saved = _read(root)
     if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
@@ -212,14 +283,18 @@ def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
             return send_hold.UndoResult.MISSING
         if isinstance(saved, UndoneReceipt):
             _sync_folder(root)
+            if record_sync:
+                _record_sync(root, "undo", undo_id)
             return send_hold.UndoResult.UNDONE
         if time.time_ns() >= saved.expires_ns:
             return send_hold.UndoResult.ALREADY_SENT
         _write(root, UndoneReceipt(saved.previous, undo_id))
+        if record_sync:
+            _record_sync(root, "undo", undo_id)
     return send_hold.UndoResult.UNDONE
 
 
-def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
+def render(root: Path, config: conf.ConfigRead, token: str, *, report_token: str = "") -> bytes:
     """Render the Settings page in the shared frame."""
     try:
         choices = undo_choices(config)
@@ -236,8 +311,10 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     control = control.replace('role="group"', 'role="group" aria-describedby="undo-time-help"', 1)
     form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+            + f'<input type="hidden" data-save-token value="{html.escape(report_token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(form, page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + SCRIPT)
+    return _document(form, page_frame.native_page_save_script() + page_frame.HELD_SEND_SCRIPT
+                     + page_frame.ACTION_STATUS_SCRIPT + SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
@@ -269,28 +346,41 @@ SCRIPT = r'''
  const form=document.getElementById('undo-time'), error=document.getElementById('settings-error');
  const choices=[...form.querySelectorAll('button')];
  const select=seconds=>choices.forEach(button=>button.setAttribute('aria-pressed',String(Number(button.value)===seconds)));
- let toast;
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  if(!event.submitter || form.dataset.saving) return;
-  const body=new URLSearchParams(new FormData(form,event.submitter));
+ let toast,edit=0;
+ async function freshChoice(updateValue){
+  const response=await fetch(form.action,{cache:'no-store'});
+  if(!response.ok) return;
+  const documentCopy=new DOMParser().parseFromString(await response.text(),'text/html');
+  const current=documentCopy.querySelector('#undo-time');
+  if(!current) return;
+  form.elements.token.value=current.elements.token.value;
+  form.querySelector('[data-save-token]').value=current.querySelector('[data-save-token]').value;
+  if(updateValue && edit===updateValue){
+   const selected=current.querySelector('[aria-pressed=true]');
+   if(selected) select(Number(selected.value));
+  }
+ }
+ async function saveTime(seconds){
+  if(form.dataset.saving) return;
+  const body=new URLSearchParams({token:form.elements.token.value,seconds});
+  const token=form.querySelector('[data-save-token]').value, currentEdit=++edit;
   form.dataset.saving='true';
   showActionFailure(error);
   try{
    const started=performance.now();
-   const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(Number.isInteger(result.seconds)) select(result.seconds);
-   const reason=response.ok ? '' : result.reason || 'The Undo time could not be saved.';
-   if(result.hold){
+   const init={method:'POST',body};
+   function apply(result,reason=''){
+    if(!Number.isInteger(result?.seconds)) return false;
+    select(result.seconds);
+    if(!result.hold){if(reason) showActionFailure(error,reason);return true;}
     toast?.close();
     toast=undefined;
     const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
     const remaining=result.remaining_seconds-transit;
-    if(reason && remaining<=0){showActionFailure(error,reason);return;}
-    showActionFailure(error);
+    if(reason && remaining<=0){showActionFailure(error,reason);return true;}
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-     seconds:remaining>0 ? remaining : 3,reason});
+     seconds:remaining>0 ? remaining : 3,reason,undoToken:result.undo_token,notice:error,
+     onUndo(){if(toast===current) select(result.previous);}});
     current.done.then(undone=>{
      if(toast!==current) return;
      if(undone) select(result.previous);
@@ -298,12 +388,38 @@ SCRIPT = r'''
     }).catch(failure=>{
      if(toast!==current) return;
      if(failure.undone) select(result.previous);
-     showActionFailure(error,failure.message);
+     if(!failure.reported) showActionFailure(error,failure.message);
     });
-   }else if(reason) showActionFailure(error,reason);
+    return true;
+   }
+   if(token){
+    let visible;
+    await runNativePageSave({page:'settings',action:'set-undo-time',item:'undo-time',token,url:form.action,init,
+     async readReply(response){
+      const result=await response.json();
+      visible=apply(result);
+      return nativePageOutcome(response,result,value=>Number.isInteger(value?.seconds));
+     },
+     async retry(kind){
+      if(kind!=='save' || edit!==currentEdit) return;
+      await freshChoice(0);
+      if(edit===currentEdit) await saveTime(seconds);
+     }
+    },{notice:error,onOutcome(result){
+     if(result.outcome==='saved' && !visible && edit===currentEdit) void freshChoice(currentEdit).catch(()=>{});
+    }});
+   }else{
+    const response=await fetch(form.action,init),result=await response.json();
+    const reason=response.ok ? '' : result.reason || 'The Undo time could not be saved.';
+    if(!apply(result,reason) && reason) showActionFailure(error,reason);
+   }
   }catch(failure){
    showActionFailure(error,'The Undo time could not be saved. '+(failure.message || ''));
   }finally{delete form.dataset.saving;}
+ }
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(event.submitter) void saveTime(event.submitter.value);
  });
 })();
 '''

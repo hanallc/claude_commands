@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.lib import atomic_file, conf, file_lock
@@ -22,6 +22,9 @@ from scripts.review_links import (
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import review_place
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 PHONE_QUERY = "(max-width:680px)"
 
@@ -46,7 +49,19 @@ REFERENCE = re.compile(r"python:([a-zA-Z_][\w.]*)\:([a-zA-Z_]\w*)")
 # The console folder keeps the items each page held when the user last opened it, for every browser.
 SEEN_NAME = ".review-link-seen.json"
 SEEN_LOCK = ".review-link-seen.lock"
+SEEN_REQUESTS = "_seen_requests"
 ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
+
+
+def seen_target(page: str) -> page_frame.PageSaveTarget:
+    return page_frame.PageSaveTarget("console", "page-seen", page)
+
+
+def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSaveTokens, root: Path) -> None:
+    def read_seen(item: str, key: str) -> page_frame.NativePageSaveState:
+        return "saved" if confirms_seen(root, item, key) else "unknown"
+
+    page_frame.register_page_save(store, tokens, "console", "page-seen", read_seen)
 
 
 class NewsRequest:
@@ -156,24 +171,49 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
-def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
+def _read_seen(folder: Path) -> dict[str, object]:
+    try:
+        stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(stored, dict):
+        raise ValueError(f"{SEEN_NAME}: expected an object")
+    return cast(dict[str, object], stored)
+
+
+def _seen_requests(stored: dict[str, object]) -> dict[str, str]:
+    receipts = stored.get(SEEN_REQUESTS, {})
+    if not isinstance(receipts, dict):
+        raise ValueError(f"{SEEN_NAME}: expected page request keys")
+    return {page: key for page, key in cast(dict[str, object], receipts).items() if isinstance(key, str)}
+
+
+def confirms_seen(root: Path, page: str, request_key: str) -> bool:
+    """Check the request that recorded this page as seen."""
+    stored = _read_seen(change_page.console_folder(root))
+    return bool(request_key) and isinstance(stored.get(page), list) and _seen_requests(stored).get(page) == request_key
+
+
+class PageSeenRefused(ValueError):
+    """The selected page could not supply its items."""
+
+
+def news(root: Path, pages: tuple[ConsolePage, ...], opened: str, *, request_key: str = "") -> tuple[str, ...]:
     """Record the open page's items as seen, and name each page with an item added after its last open."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
-        try:
-            stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            stored = {}
-        if not isinstance(stored, dict):
-            raise ValueError(f"{SEEN_NAME}: expected an object")
+        stored = _read_seen(folder)
         seen = {page: frozenset(str(key) for key in cast(list[object], keys))
-                for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
+                for page, keys in stored.items() if isinstance(keys, list)}
+        receipts = _seen_requests(stored)
+        original_receipts = dict(receipts)
         fresh: list[str] = []
         updated = dict(seen)
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
         request = NewsRequest(root)
+        opened_recorded = False
         for page in pages:
             if page.items is None or not isinstance(page.destination, AvailablePage):
                 continue
@@ -185,11 +225,18 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
             # A page with no record starts from its present items, so a first visit marks nothing as new.
             if page.identity == opened or page.identity not in updated:
                 updated[page.identity] = items
+                if page.identity == opened and request_key:
+                    receipts[opened] = request_key
+                    opened_recorded = True
             elif items - updated[page.identity]:
                 fresh.append(page.identity)
-        if updated != seen:
-            atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
-                {page: sorted(keys) for page, keys in updated.items()}, indent=1) + "\n")
+        if request_key and not opened_recorded:
+            raise PageSeenRefused(f"The console could not record {opened} as seen.")
+        if updated != seen or receipts != original_receipts:
+            fields: dict[str, object] = {page: sorted(keys) for page, keys in updated.items()}
+            if receipts:
+                fields[SEEN_REQUESTS] = receipts
+            atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(fields, indent=1) + "\n")
     return tuple(fresh)
 
 
@@ -305,7 +352,8 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     return '<div class="unavailable-owners">' + "".join(controls) + "</div>" + dialog
 
 
-def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
+def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage, *,
+           save_tokens: page_frame.PageSaveTokens | None = None) -> bytes:
     """Render navigation, the action notifier, and the page frames."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
@@ -314,10 +362,12 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
         path = page.destination.path if isinstance(page.destination, AvailablePage) else ""
         label = html.escape(page.label)
         quota = available and page.identity == "accounts"
+        seen_token = (f' data-seen-token="{save_tokens.issue(seen_target(page.identity))}"'
+                      if save_tokens is not None and available and page.items is not None else "")
         entries.append(f'<a class="nav-entry" href="?page={page.identity}" data-page="{page.identity}" '
                        + f'data-url="{html.escape(path, quote=True)}" data-title="{html.escape(page.title, quote=True)}" '
                        + f'aria-label="{label}' + ('' if available else ' — Not available') + '"'
-                       + (' aria-describedby="nav-quota"' if quota else '') + '>'
+                       + (' aria-describedby="nav-quota"' if quota else '') + seen_token + '>'
                        + icon_svg(page.icon) + f'<span class="entry-label">{label}'
                        + ('' if available else '<small>Not available</small>') + '</span>'
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
@@ -353,7 +403,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
-    content = content.replace('<script>', '<script>'+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+page_frame.native_page_save_script()
+                              + record_table.PLACE_SCRIPT + REVIEW_PLACE_SCRIPT, 1)
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
@@ -626,6 +677,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <span class="rebuild-count" id="rebuild-count" aria-hidden="true"></span><span class="tooltip" id="rebuild-tooltip" aria-hidden="true"></span></a></div>
 <button class="dismiss" id="nav-dismiss" type="button" aria-label="Collapse navigation" tabindex="-1"></button>
 <main class="workspace">
+<p class="action-failure" id="console-news-failure" role="status" hidden></p>
 <div class="frame-area">
 <section id="page-unavailable" hidden>
 <div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
@@ -846,6 +898,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const marked = entries.filter(entry => entry.querySelector('.new-mark'));
   const labels = new Map(marked.map(entry => [entry, entry.getAttribute('aria-label')]));
   const menuNew = document.getElementById('menu-new');
+  const newsFailure = document.getElementById('console-news-failure');
+  const readingNews = new Set();
   let fresh = new Set();
   function showNews() {
     marked.forEach(entry => {
@@ -858,15 +912,31 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   }
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
-    if (!current?.dataset.url || document.visibilityState !== 'visible') return;
+    if (!current?.dataset.url || document.visibilityState !== 'visible' || readingNews.has(current)) return;
+    readingNews.add(current);
+    const item=current === rebuildLink ? '' : current.dataset.page;
+    const init={method:'POST',cache:'no-store',body:new URLSearchParams({open:item})};
+    function updateNews(result){
+      if(current.hasAttribute('aria-current') && Array.isArray(result?.new)){
+        fresh=new Set(result.new);showNews();
+      }
+    }
     try {
-      // The Rebuilds page has no navigation entry, so its news request names no open page.
-      const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
-        body: new URLSearchParams({open: current === rebuildLink ? '' : current.dataset.page})});
-      if (!response.ok) return;
-      fresh = new Set((await response.json()).new);
-      showNews();
-    } catch (_) {}
+      if(current.dataset.seenToken){
+        let data;
+        await runNativePageSave({page:'console',action:'page-seen',item,token:current.dataset.seenToken,
+          url:shell.dataset.news,init,
+          async readReply(response){
+            data=await response.json();
+            return nativePageOutcome(response,data,()=>false);
+          },
+          async retry(kind){if(kind==='save' && current.hasAttribute('aria-current')) await loadNews();}
+        },{notice:newsFailure,onOutcome(){updateNews(data);}});
+      }else{
+        const response=await fetch(shell.dataset.news,init);
+        if(response.ok) updateNews(await response.json());
+      }
+    }catch(_){}finally{readingNews.delete(current);}
   }
   function select(identity, navigate = false, destination) {
     const kind = legacyTypes.get(identity);

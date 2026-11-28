@@ -1,6 +1,7 @@
 """Test the revision scan and the saved notice."""
 
 from dataclasses import asdict
+from functools import partial
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from scripts.production import staff, the_list
 from scripts.review_links import list_page, version_notice
+from scripts.review_links.test_page_frame import check_native_recovery
 
 
 def commit(checkout: Path, subject: str) -> None:
@@ -18,6 +20,39 @@ def commit(checkout: Path, subject: str) -> None:
 
 
 class VersionNoticeTests(unittest.TestCase):
+    def test_clear_one_and_clear_all_reports_recover_after_restart(self) -> None:
+        for item, scope in (("493", version_notice.ClearOne(493)), ("all", version_notice.ClearAll())):
+            with self.subTest(item=item), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                revision = "a" * 40
+                notice = version_notice.Notice(revision, (version_notice.Change(493, "fixture/L493", "Change"),))
+                _ = (root / version_notice.FILE).write_text(json.dumps(asdict(notice)), encoding="utf-8")
+                key = revision + ":request"
+                check_native_recovery(self, root, version_notice.clear_target(item),
+                                      partial(version_notice.register_saves, root=root), key,
+                                      partial(version_notice.clear, root, revision, scope, request_key=key))
+
+    def test_clear_receipt_identifies_the_request_after_a_lost_reply(self) -> None:
+        for scope in (version_notice.ClearOne(493), version_notice.ClearAll()):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                revision = "a" * 40
+                notice = version_notice.Notice(revision, (version_notice.Change(493, "fixture/L493", "Change"),))
+                state = folder / version_notice.FILE
+                _ = state.write_text(json.dumps(asdict(notice)), encoding="utf-8")
+                _ = version_notice.clear(folder, revision, scope)
+                self.assertFalse(version_notice.confirms_clear(folder, revision, scope, "request"))
+                with self.assertRaises(version_notice.VersionChanged):
+                    _ = version_notice.clear(folder, "b" * 40, scope, request_key="request")
+                self.assertFalse(version_notice.confirms_clear(folder, revision, scope, "request"))
+                _ = version_notice.clear(folder, revision, scope, request_key="request")
+                durable = state.read_bytes()
+                self.assertTrue(version_notice.confirms_clear(folder, revision, scope, "request"))
+                self.assertTrue(version_notice.confirms_clear(folder, revision, scope, "request"))
+                self.assertFalse(version_notice.confirms_clear(folder, revision, scope, "other"))
+                self.assertFalse(version_notice.confirms_clear(folder, "b" * 40, scope, "request"))
+                self.assertEqual(state.read_bytes(), durable)
+
     def test_scan_keeps_one_line_per_list_item_across_merged_commits(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         checkout = folder / "checkout"

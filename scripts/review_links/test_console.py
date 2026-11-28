@@ -4,6 +4,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import replace
+from functools import partial
 import threading
 import json
 import os
@@ -21,7 +22,7 @@ from scripts.agents.remote import local_machine
 from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.production import investigation, staff
@@ -31,7 +32,7 @@ from scripts.review_links import (
     review_submissions,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_page_frame import window_probe_results
+from scripts.review_links.test_page_frame import check_native_recovery, window_probe_results
 
 
 class ConsoleMarkup(HTMLParser):
@@ -449,6 +450,33 @@ addEventListener('load', async () => {
         self.assertEqual(console.news(root, pages, "changes"), ())
         _ = investigation.mark_read(owner, item.id)
         self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)), frozenset())
+
+    def test_page_seen_reports_recover_after_restart(self) -> None:
+        root = self.root / "snapshots"
+        root.mkdir()
+        check_native_recovery(self, root, console.seen_target("changes"), partial(console.register_saves, root=root),
+                              "open", partial(console.news, root, self.news_pages({"a/C1"}, {"q1"}), "changes",
+                                              request_key="open"))
+
+    def test_page_seen_receipt_identifies_the_open_page_after_a_lost_reply(self) -> None:
+        root = self.root / "snapshots"
+        pages = self.news_pages({"a/C1"}, {"q1"})
+        _ = console.news(root, pages, "changes")
+        self.assertFalse(console.confirms_seen(root, "changes", "open"))
+        with self.assertRaisesRegex(console.PageSeenRefused, "could not record absent as seen"):
+            _ = console.news(root, pages, "absent", request_key="open")
+        with patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture write failure")):
+            with self.assertRaises(OSError):
+                _ = console.news(root, pages, "changes", request_key="open")
+        self.assertFalse(console.confirms_seen(root, "changes", "open"))
+        _ = console.news(root, pages, "changes", request_key="open")
+        path = change_page.console_folder(root) / console.SEEN_NAME
+        recorded = path.read_bytes()
+        for _ in range(2):
+            self.assertTrue(console.confirms_seen(root, "changes", "open"))
+        self.assertFalse(console.confirms_seen(root, "questions", "open"))
+        self.assertFalse(console.confirms_seen(root, "changes", "other"))
+        self.assertEqual(path.read_bytes(), recorded)
 
     def test_a_page_is_new_when_an_item_arrives_after_its_last_open(self) -> None:
         root = self.root / "snapshots"

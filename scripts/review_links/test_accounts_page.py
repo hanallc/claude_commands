@@ -5,6 +5,7 @@ from scripts.lint.memory_test_support import copy_config_fixture, write_config_f
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import html
 import json
 import os
@@ -27,6 +28,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, new_item_dialog, page_frame, serve
+from scripts.review_links.test_page_frame import check_native_recovery
 from scripts.whoami import agent_accounts, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 
@@ -392,6 +394,60 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
             with cache.condition:
                 self.assertTrue(cache.condition.wait_for(lambda: not cache.rendering, TEST_HANG_GUARD_SECS))
             self.assertTrue(marker in reply)
+
+    def test_account_action_reports_recover_after_restart(self) -> None:
+        for action, item, value in (("save-color", "account.claude1", "#aabbcc"), ("set-next-move", "units", "claude2"),
+                                    ("clear-next-move", "units", "first"), ("clear-quota", "claude1", "urgent")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                key = "c" * 32
+                target = page_frame.PageSaveTarget("accounts", action, item)
+                register = partial(accounts_page.register_saves, root=root, quota_root=root)
+                settings = accounts_page.quota_alert_settings()
+                reading = {"claude1": accounts.WeeklyQuota(settings.urgent, AT)}
+                with patch.object(accounts, "stored_weekly_quotas", return_value=reading):
+                    if action == "clear-quota":
+                        write = partial(accounts_page.clear_quota, root, item, value, AT.isoformat(), request_key=key)
+                    else:
+                        write = partial(accounts_page.record_account_save, root, target, key, value, accounts_page.Saved)
+                    check_native_recovery(self, root, target, register, key, write)
+
+    def test_account_receipt_does_not_confirm_a_write_without_its_record(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = "c" * 32
+        target = page_frame.PageSaveTarget("accounts", "save-color", "account.claude1")
+        def save() -> accounts_page.Saved:
+            return accounts_page.Saved()
+
+        with patch("scripts.lib.atomic_file.write_text_atomic", side_effect=OSError("fixture receipt failure")):
+            with self.assertRaises(OSError):
+                _ = accounts_page.record_account_save(root, target, key, "#aabbcc", save)
+        self.assertFalse(accounts_page.confirms_account_save(root, target.action, target.item, key))
+        self.assertIsInstance(accounts_page.record_account_save(root, target, key, "#aabbcc", save), accounts_page.Saved)
+        self.assertTrue(accounts_page.confirms_account_save(root, target.action, target.item, key))
+        self.assertFalse(accounts_page.confirms_account_save(root, "clear-next-move", target.item, key))
+
+    def test_quota_clear_receipt_matches_the_account_level_reset_and_request(self) -> None:
+        settings = accounts_page.quota_alert_settings()
+        reset = AT.isoformat()
+        request: accounts_page.QuotaClearRequest = {"key": "clear", "level": "urgent", "reset": reset}
+        reading = {"claude1": accounts.WeeklyQuota(settings.urgent, AT)}
+        with patch.object(accounts, "stored_weekly_quotas", return_value=reading):
+            self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude1", request))
+            self.assertIsInstance(accounts_page.clear_quota(self.review_root, "claude1", "warning", reset,
+                                                            request_key="clear"), accounts_page.Refused)
+            self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude1", request))
+            self.assertIsInstance(accounts_page.clear_quota(self.review_root, "claude1", "urgent", reset,
+                                                            request_key="clear"), accounts_page.Saved)
+        path = accounts_page.quota_state(self.review_root)
+        recorded = path.read_bytes()
+        for _ in range(2):
+            self.assertTrue(accounts_page.confirms_quota_clear(self.review_root, "claude1", request))
+        self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude2", request))
+        self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude1", {**request, "key": "other"}))
+        self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude1", {**request, "level": "warning"}))
+        self.assertFalse(accounts_page.confirms_quota_clear(self.review_root, "claude1", {**request, "reset": ""}))
+        self.assertEqual(path.read_bytes(), recorded)
 
     def test_quota_clear_survives_reset_time_drift_until_the_next_week(self) -> None:
         reset = AT + timedelta(days=1, microseconds=299911)

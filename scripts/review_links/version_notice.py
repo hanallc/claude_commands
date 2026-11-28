@@ -10,14 +10,34 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.lib import atomic_file, file_lock
-from scripts.review_links import list_page
+from scripts.review_links import list_page, page_frame
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 PATH = "/console/version-notice"
 FILE = ".review-link-version.json"
 LIST_ITEM = re.compile(r"\bList\s+([1-9][0-9]*)\b", re.IGNORECASE)
+
+
+def clear_target(selection: str) -> page_frame.PageSaveTarget:
+    return page_frame.PageSaveTarget("console", "clear-all" if selection == "all" else "clear-one", selection)
+
+
+def register_saves(store: save_attempts.SaveAttempts, tokens: page_frame.PageSaveTokens, root: Path) -> None:
+    def read_clear(item: str, request_key: str) -> page_frame.NativePageSaveState:
+        revision, separator, _ = request_key.partition(":")
+        if not separator or (item != "all" and not re.fullmatch(r"[1-9][0-9]*", item)):
+            return "unknown"
+        scope = ClearAll() if item == "all" else ClearOne(int(item))
+        return "saved" if confirms_clear(root, revision, scope, request_key) else "unknown"
+
+    for selection in ("all", "1"):
+        target = clear_target(selection)
+        page_frame.register_page_save(store, tokens, target.page, target.action, read_clear)
 
 
 @dataclass(frozen=True)
@@ -32,10 +52,15 @@ class Change:
 class Notice:
     revision: str = ""
     changes: tuple[Change, ...] = ()
+    clear_receipts: tuple[ClearReceipt, ...] = ()
 
-    def payload(self, token: str) -> dict[str, object]:
-        return {"revision": self.revision, "token": token,
-                "changes": [asdict(change) for change in self.changes if not change.cleared]}
+    def payload(self, token: str, *, save_tokens: page_frame.PageSaveTokens | None = None) -> dict[str, object]:
+        changes = [change for change in self.changes if not change.cleared]
+        result: dict[str, object] = {"revision": self.revision, "token": token, "changes": [asdict(change) for change in changes]}
+        if save_tokens is not None:
+            result["save_tokens"] = {item: save_tokens.issue(clear_target(item))
+                                     for item in ("all", *(str(change.number) for change in changes))}
+        return result
 
 
 class VersionChanged(ValueError):
@@ -49,6 +74,16 @@ class ClearOne:
 
 class ClearAll:
     """Clear every change in the version."""
+
+
+@dataclass(frozen=True)
+class ClearReceipt:
+    selection: str
+    request_key: str
+
+
+def _clear_selection(scope: ClearOne | ClearAll) -> str:
+    return "all" if isinstance(scope, ClearAll) else str(scope.number)
 
 
 def git(checkout: Path, *arguments: str) -> str:
@@ -78,9 +113,11 @@ def read(root: Path) -> Notice:
     try:
         data = cast(dict[str, object], json.loads(raw))
         rows = cast(list[dict[str, object]], data["changes"])
+        receipts = cast(list[dict[str, str]], data.get("clear_receipts", []))
         return Notice(cast(str, data["revision"]), tuple(Change(
             cast(int, row["number"]), cast(str, row["key"]), cast(str, row["title"]),
-            cast(bool, row["cleared"])) for row in rows))
+            cast(bool, row["cleared"])) for row in rows),
+            tuple(ClearReceipt(receipt["selection"], receipt["request_key"]) for receipt in receipts))
     except (KeyError, TypeError) as error:
         raise ValueError("Invalid console version record.") from error
 
@@ -117,7 +154,16 @@ def start(root: Path, checkout: Path) -> None:
         _write(root, Notice(revision, tuple(changes.values())))
 
 
-def clear(root: Path, revision: str, scope: ClearOne | ClearAll) -> Notice:
+def confirms_clear(root: Path, revision: str, scope: ClearOne | ClearAll, request_key: str) -> bool:
+    """Check the exact clear request and its effect in the recorded revision."""
+    notice = read(root)
+    return (notice.revision == revision
+            and ClearReceipt(_clear_selection(scope), request_key) in notice.clear_receipts
+            and all(change.cleared for change in notice.changes
+                    if isinstance(scope, ClearAll) or change.number == scope.number))
+
+
+def clear(root: Path, revision: str, scope: ClearOne | ClearAll, *, request_key: str = "") -> Notice:
     """Clear one line or all lines in the version the user saw."""
     with file_lock.exclusive(root / (FILE + ".lock")):
         current = read(root)
@@ -127,8 +173,13 @@ def clear(root: Path, revision: str, scope: ClearOne | ClearAll) -> Notice:
             replace(change, cleared=True) if isinstance(scope, ClearAll) or change.number == scope.number else change
             for change in current.changes
         )
-        if changes == current.changes:
+        receipts = current.clear_receipts
+        if request_key and (isinstance(scope, ClearAll) or any(change.number == scope.number for change in changes)):
+            selection = _clear_selection(scope)
+            receipts = tuple(receipt for receipt in receipts if receipt.selection != selection)
+            receipts += (ClearReceipt(selection, request_key),)
+        if changes == current.changes and receipts == current.clear_receipts:
             return current
-        updated = replace(current, changes=changes)
+        updated = replace(current, changes=changes, clear_receipts=receipts)
         _write(root, updated)
         return updated
