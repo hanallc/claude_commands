@@ -117,6 +117,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         return {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
                 "timestamp": "2026-11-25T23:30:00-08:00", "message": {"role": "user", "content": text}}
 
+    def queued_turn(self, text: str, **attachment_fields: object) -> dict[str, object]:
+        return {"type": "attachment", "isSidechain": False, "timestamp": "2026-11-25T23:30:00-08:00",
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "humanTurn": True,
+                               "commandMode": "prompt", "prompt": text, **attachment_fields}}
+
     def transcript(self, *turns: dict[str, object]) -> Path:
         path = self.home / ".claude/projects/fixture/conversation.jsonl"
         return self.write(path, "".join(json.dumps(turn) + "\n" for turn in turns))
@@ -443,9 +448,15 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         queued = {**self.typed_turn(queued_words), "promptSource": "queued"}
         sentences = "read the roles on the mac.  show the unassigned count. check the next item."
         lines = "move @ 1% default - plus the % can be changed\nmove based on all models (default)"
+        with_paste = ('Show the row.\n<pasted_content id="808e">\nexample\n</pasted_content id="808e">\n'
+                      'Keep the item open.')
         for case, turn, quote, expected in (
             ("queued human", queued, queued_words, behavior_review.NateRequest),
             ("queued peer", {**queued, "origin": {"kind": "peer"}}, queued_words, behavior_review.NateSpecified),
+            ("human queue attachment", self.queued_turn("Text not Word"), "Text not Word", behavior_review.NateRequest),
+            ("before paste", self.typed_turn(with_paste), "Show the row.", behavior_review.NateRequest),
+            ("after paste", self.typed_turn(with_paste), "Keep the item open.", behavior_review.NateRequest),
+            ("queued after paste", self.queued_turn(with_paste), "Keep the item open.", behavior_review.NateRequest),
             ("lowercase after a period", self.typed_turn(sentences), "show the unassigned count.", behavior_review.NateRequest),
             ("lowercase after a question", self.typed_turn("is this clear? keep the row. next item."),
              "keep the row.", behavior_review.NateRequest),
@@ -503,8 +514,17 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("cross-session", {**typed, "origin": {"kind": "peer"}}),
             ("hook", {**typed, "promptSource": "system"}),
             ("forwarded", {**typed, "turnOrigin": "forwarded"}),
+            ("peer queue attachment", self.queued_turn(quote, origin={"kind": "peer"})),
+            ("nonhuman queue attachment", self.queued_turn(quote, humanTurn=False)),
+            ("queued reminder", self.queued_turn(f"<system-reminder>{quote}</system-reminder>")),
+            ("queued generated prefix", self.queued_turn(f"Another Claude session sent a message\n{quote}")),
             ("paste", self.typed_turn(f"<pasted_content>{quote}</pasted_content>")),
             ("paste metadata", {**typed, "pastedContents": {"1": quote}}),
+            ("words inside paste", self.typed_turn(f"Show the row.\n<pasted_content>{quote}</pasted_content>")),
+            ("words across paste", self.typed_turn("Wait for the <pasted_content>example</pasted_content> running step.")),
+            ("unclosed paste", self.typed_turn(f"{quote}\n<pasted_content>example")),
+            ("reminder after paste",
+             self.typed_turn(f"{quote}\n<pasted_content>example</pasted_content>\n<system-reminder>notice</system-reminder>")),
             ("missing provenance", {"type": "user", "timestamp": typed["timestamp"], "message": typed["message"]}),
             ("missing date", {**typed, "timestamp": ""}),
             ("missing quote", self.typed_turn("The move starts at once.")),

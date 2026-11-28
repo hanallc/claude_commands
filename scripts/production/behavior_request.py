@@ -28,6 +28,13 @@ SENTENCE_END = re.compile(
     r"(?:(?<=[!?])|(?<=\.)(?<!\.\.)(?<!\b[a-z]\.)(?<!\b(?:mr|ms|dr|st|vs)\.)(?<!\b(?:mrs|etc)\.))\s+",
     re.IGNORECASE,
 )
+PASTE_BLOCK = re.compile(
+    r'<pasted_content(?:\s+id="(?P<id>[^"<>]+)")?\s*>'
+    + r'(?:(?!</?pasted_content\b).)*'
+    + r'</pasted_content(?:\s+id="(?P=id)")?\s*>',
+    re.IGNORECASE | re.DOTALL,
+)
+UNTRUSTED_TAG = re.compile(rf"</?pasted_content\b|<(?:{catch_up.GENERATED_TAGS})(?:\s|>)", re.IGNORECASE)
 
 
 def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[str]:
@@ -48,50 +55,84 @@ def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[st
             yield original
 
 
+def user_prompt(fields: dict[str, object]) -> str:
+    if (fields.get("origin") != {"kind": "human"} or fields.get("turnOrigin") != "human"
+            or fields.get("promptSource") not in ("typed", "queued")):
+        return ""
+    message = fields.get("message")
+    if not isinstance(message, dict):
+        return ""
+    message = cast(dict[str, object], message)
+    if message.get("role") != "user" or "source" in message:
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in cast(list[object], content):
+        if not isinstance(part, dict):
+            return ""
+        block = cast(dict[str, object], part)
+        match block:
+            case {"type": "text", "text": str(text)} if len(block) == 2:
+                parts.append(text)
+            case _:
+                return ""
+    return "\n".join(parts)
+
+
+def queued_prompt(fields: dict[str, object]) -> str:
+    attachment = fields.get("attachment")
+    if fields.get("isSidechain") is not False or not isinstance(attachment, dict):
+        return ""
+    match cast(dict[str, object], attachment):
+        case {"type": "queued_command", "origin": origin, "humanTurn": True,
+              "commandMode": "prompt", "prompt": str(text)} if origin == {"kind": "human"}:
+            return text
+        case _:
+            return ""
+
+
 def typed_turn(row: object) -> Iterator[NateWords]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    if (fields.get("type") != "user" or fields.get("origin") != {"kind": "human"}
-            or fields.get("turnOrigin") != "human" or fields.get("promptSource") not in ("typed", "queued")
+    stamp = fields.get("timestamp")
+    if (not isinstance(stamp, str)
             or any(fields.get(key) for key in ("isSidechain", "isMeta", "isCompactSummary",
                                                "isSynthetic", "isVisibleInTranscriptOnly"))
             or fields.keys() & {"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
                                 "turnCompanion", "pastedContents"}):
         return
-    message = fields.get("message")
-    stamp = fields.get("timestamp")
-    if not isinstance(message, dict) or not isinstance(stamp, str):
-        return
-    message = cast(dict[str, object], message)
-    if message.get("role") != "user" or "source" in message:
-        return
-    content = message.get("content")
-    if isinstance(content, str):
-        words = content
-    else:
-        if not isinstance(content, list):
+    match fields.get("type"):
+        case "user":
+            words = user_prompt(fields)
+        case "attachment":
+            words = queued_prompt(fields)
+        case _:
             return
-        parts: list[str] = []
-        for part in cast(list[object], content):
-            if not isinstance(part, dict):
-                return
-            fields = cast(dict[str, object], part)
-            match fields:
-                case {"type": "text", "text": str(text)} if len(fields) == 2:
-                    parts.append(text)
-                case _:
-                    return
-        words = "\n".join(parts)
-    if (re.search(rf"<(?:pasted_content|{catch_up.GENERATED_TAGS})(?:\s|>)", words, flags=re.I)
-            or words.lstrip().startswith(catch_up.GENERATED_PREFIXES)):
+    if not words:
         return
+
+    parts: list[str] = []
+    start = 0
+    for paste in PASTE_BLOCK.finditer(words):
+        parts.append(words[start:paste.start()])
+        start = paste.end()
+    parts.append(words[start:])
+    if any(UNTRUSTED_TAG.search(part) or part.lstrip().startswith(catch_up.GENERATED_PREFIXES) for part in parts):
+        return
+
     try:
         moment = datetime.fromisoformat(stamp)
     except ValueError:
         return
     if moment.utcoffset() is not None:
-        yield NateWords(words, moment)
+        for part in parts:
+            if part.strip():
+                yield NateWords(part, moment)
 
 
 def transcript_words(path: Path) -> Iterator[NateWords]:
