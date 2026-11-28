@@ -1489,3 +1489,17 @@ Ordered after the red main repair and the guard repair (builds). It does not mov
   6. `affected_modules` treats `test_config/*.conf` like `config/*.conf`, and `copy_for_test` like `copytree`.
 - **Acceptance gate:** confsweep lands first; merge main; a full gate passes (every module runs under the new runner); a guard run lists each module that still reads live config, and the list goes to resources and builds.
 - **Follow-on (add-on, not in this phase):** about 30 single test modules still copy or read the repository `config/` by path.
+### Phase 445 — five tests that fail under load get a root-cause fix  · status: in progress (phase id lf396, worktree natest-lf396)
+**Depends on:** none
+
+#### Work Order
+- **Goal:** builds (15:27 EST): five tests fail at one-minute load 134 to 173 and pass alone. Root cause each as a bug.
+- **Spec:**
+  1. `production/test_worker.py` `test_compaction_dispatch_returns_before_completion_and_reports_detached_failure` ('busy twice', 11 != 10).
+  2. `production/test_the_list.py` `test_scheduled_run_cycle` (`listener.accept()` timed out).
+  3. `aws_target/test_real_aws_cli.py` `test_fixture_commands_pass_the_real_aws_cli_parser` (the CLI timed out).
+  4. `direct/test_assign_launcher.py` `test_concurrent_astra_launches_each_take_150_seconds`.
+  5. `mac_test/test_linux_runner.py` `test_probe_uses_linux_disk_units_and_reports_all_parity_fields` (5 s probe limit).
+  Remove each wall-clock race. A larger timeout is not a fix. Add no CPU cost.
+- **Workers:** 2 writers. impl5 has items 1-2 (production). impl6 has items 3-5.
+- **Acceptance gate:** each test passes alone and under `stress-ng` load; a green `--affected` queue run; behavior check clear.
