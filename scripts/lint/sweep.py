@@ -449,21 +449,43 @@ class DiscoveredTargetRoots(list[str]):
         self.discovered: tuple[str, ...] = tuple(discovered)
 
 
+@dataclass(frozen=True, slots=True)
+class CheckedCargoEntry:
+    """An entry read through the checked target directory."""
+
+    name: str
+    path: str
+    info: os.stat_result
+
+    def stat(self, *, follow_symlinks: Literal[False]) -> os.stat_result:
+        assert not follow_symlinks
+        return self.info
+
+    def is_dir(self, *, follow_symlinks: Literal[False]) -> bool:
+        return stat.S_ISDIR(self.stat(follow_symlinks=follow_symlinks).st_mode)
+
+    def is_file(self, *, follow_symlinks: Literal[False]) -> bool:
+        return stat.S_ISREG(self.stat(follow_symlinks=follow_symlinks).st_mode)
+
+
+CargoDirectoryEntry = os.DirEntry[str] | CheckedCargoEntry
+
+
 @dataclass
 class ScanDirectoryObservations:
     """Directory entries and their cached stats, shared only during one scan."""
 
-    directories: dict[str, list[os.DirEntry[str]]] = field(default_factory=dict)
+    directories: dict[str, list[CargoDirectoryEntry]] = field(default_factory=dict)
 
-    def entries(self, directory: str) -> list[os.DirEntry[str]]:
+    def entries(self, directory: str) -> list[CargoDirectoryEntry]:
         if directory not in self.directories:
             self.directories[directory] = listing(directory)
         return self.directories[directory]
 
-    def consume(self, directory: str) -> list[os.DirEntry[str]]:
-        if directory in self.directories:
-            return self.directories.pop(directory)
-        return listing(directory)
+    def consume(self, directory: str) -> list[CargoDirectoryEntry]:
+        entries = self.entries(directory)
+        _ = self.directories.pop(directory, None)
+        return entries
 
     def child_times(self, directory: str) -> tuple[float, float]:
         used, modified = 0.0, 0.0
@@ -475,6 +497,26 @@ class ScanDirectoryObservations:
             used = max(used, child.st_atime, child.st_mtime)
             modified = max(modified, child.st_mtime)
         return used, modified
+
+
+@dataclass
+class MacTrimInventory(ScanDirectoryObservations):
+    """The directories and allocated blocks from one guarded target walk."""
+
+    blocks: dict[InodeKey, int] = field(default_factory=dict)
+
+    @override
+    def entries(self, directory: str) -> list[CargoDirectoryEntry]:
+        return self.directories.get(directory, [])
+
+    def record(self, directory: Path, descriptor: int, names: Sequence[str]) -> list[CargoDirectoryEntry]:
+        entries: list[CargoDirectoryEntry] = []
+        for name in names:
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            entries.append(CheckedCargoEntry(name, str(directory / name), info))
+            self.blocks[info.st_dev, info.st_ino] = info.st_blocks * 512
+        self.directories[str(directory)] = entries
+        return entries
 
 
 @dataclass
@@ -973,16 +1015,18 @@ def cargo_roots(cwd: str) -> list[str]:
     return sorted(index.output_roots())
 
 
-def build_trees(root: str, *, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
+def build_trees(root: str, *, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                checked: MacTrimInventory | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
     """Directories under root that hold a .fingerprint/ dir."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    return _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings)
+    return _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings, checked=checked)
 
 
 def _build_trees(root: str, depth: int, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     profile_markers: tuple[str, ...] = (FINGERPRINT_DIR,),
+    checked: MacTrimInventory | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> list[str]:
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
@@ -992,10 +1036,14 @@ def _build_trees(root: str, depth: int, *,
         next_frontier: list[str] = []
         for directory in frontier:
             check_mac_floor_reader()
-            if directory != root and is_cargo_target(directory, lint_settings=lint_settings):
+            if directory != root and is_cargo_target(directory, lint_settings=lint_settings, checked=checked):
                 continue
             if any(os.path.isdir(os.path.join(directory, marker)) for marker in profile_markers):
                 trees.append(directory)
+                continue
+            if isinstance(checked, MacTrimInventory):
+                next_frontier.extend(entry.path for entry in checked.entries(directory)
+                                     if entry.is_dir(follow_symlinks=False))
                 continue
             try:
                 with os.scandir(directory) as entries:
@@ -1019,11 +1067,12 @@ def has_cargo_tag(directory: str) -> bool:
 
 def is_cargo_target(directory: str, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    checked: MacTrimInventory | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> bool:
     """Check whether Cargo built output in this directory."""
     return (os.path.isfile(os.path.join(directory, RUSTC_INFO))
             or (os.path.isfile(os.path.join(directory, CACHE_TAG)) and has_cargo_tag(directory)
-                and bool(build_trees(directory, lint_settings=lint_settings))))
+                and bool(build_trees(directory, lint_settings=lint_settings, checked=checked))))
 
 
 @dataclass(frozen=True)
@@ -1651,7 +1700,7 @@ def workspace_targets(argv: list[str], cwd: str, environ: str, targets: Sequence
                 and (cwd + os.sep).startswith(os.path.dirname(path) + os.sep))]
 
 
-def newest_times(directory: os.DirEntry[str], observations: ScanDirectoryObservations) -> tuple[float, float]:
+def newest_times(directory: CargoDirectoryEntry, observations: ScanDirectoryObservations) -> tuple[float, float]:
     """Use the directory mtime and immediate child times. Exclude the directory atime."""
     try:
         modified = directory.stat(follow_symlinks=False).st_mtime
@@ -1661,7 +1710,7 @@ def newest_times(directory: os.DirEntry[str], observations: ScanDirectoryObserva
     return max(modified, used), max(modified, children_modified)
 
 
-def listing(directory: str) -> list[os.DirEntry[str]]:
+def listing(directory: str) -> list[CargoDirectoryEntry]:
     check_mac_floor_reader()
     try:
         with os.scandir(directory) as entries:
@@ -1670,7 +1719,7 @@ def listing(directory: str) -> list[os.DirEntry[str]]:
         return []
 
 
-def copied_up(directory: str, observations: ScanDirectoryObservations) -> list[os.DirEntry[str]]:
+def copied_up(directory: str, observations: ScanDirectoryObservations) -> list[CargoDirectoryEntry]:
     """Regular files in directory without a unit hash: the copies and their dep-info."""
     return [
         entry
@@ -1706,7 +1755,7 @@ def _dep_info_output(path: str, directory: str, head_bytes: int) -> str | None:
     return name
 
 
-def twin(copy: os.stat_result, candidates: list[tuple[os.DirEntry[str], Group]]) -> Group | None:
+def twin(copy: os.stat_result, candidates: list[tuple[CargoDirectoryEntry, Group]]) -> Group | None:
     """The unit a copy came from: its file has the copy's inode, or the same size
     when cargo copied rather than linked."""
     same_size: Group | None = None
@@ -1729,8 +1778,8 @@ def attach(path: str, group: Group, roots: dict[str, Group]) -> None:
 
 def claim_copies(
     directory: str,
-    entries: list[os.DirEntry[str]],
-    candidates: dict[str, list[tuple[os.DirEntry[str], Group]]],
+    entries: list[CargoDirectoryEntry],
+    candidates: dict[str, list[tuple[CargoDirectoryEntry, Group]]],
     roots: dict[str, Group],
     orphans: Group,
     head_bytes: int,
@@ -1800,7 +1849,7 @@ def group_roots(trees: list[str], scan: Scan, *,
         copies = {source: [entry for directory in paths for entry in copied_up(directory, scan.observations)]
                   for source, paths in paired_directories.items()}
         # The hashed files each copy could have come from, by copied_name.
-        candidates: dict[str, dict[str, list[tuple[os.DirEntry[str], Group]]]] = {
+        candidates: dict[str, dict[str, list[tuple[CargoDirectoryEntry, Group]]]] = {
             source: {copied_name(entry.name): [] for entry in entries if not entry.name.endswith(DEP_INFO_SUFFIX)}
             for source, entries in copies.items()
         }
@@ -1812,7 +1861,7 @@ def group_roots(trees: list[str], scan: Scan, *,
             if matched is not None:
                 workspace, profile = str(mapping.workspace_root), str(tree_path.relative_to(matched))
                 break
-        hashed_entries: dict[str, os.DirEntry[str]] = {}
+        hashed_entries: dict[str, CargoDirectoryEntry] = {}
         for hashed in HASHED_DIRS:
             for entry in scan.observations.entries(os.path.join(tree, hashed)):
                 digest = unit_hash(entry.name)
@@ -1866,6 +1915,7 @@ def group_roots(trees: list[str], scan: Scan, *,
 def walk(directory: str, owner: FloorTake | None, roots: dict[str, Group], scan: Scan, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> None:
+    measured = isinstance(scan.observations, MacTrimInventory)
     discovered = scan.discovered_targets or tuple(target_dirs([directory], lint_settings=lint_settings))
     nested_targets = set(discovered) - {os.path.realpath(directory)}
     target_links = scan.target_links.setdefault(directory, {})
@@ -1892,9 +1942,11 @@ def walk(directory: str, owner: FloorTake | None, roots: dict[str, Group], scan:
                 group.observed[entry.path] = output_version(stat)
             if entry.is_dir(follow_symlinks=False):
                 visit(entry.path, group)
-                continue
+                if not measured:
+                    continue
             key = (stat.st_dev, stat.st_ino)
-            scan.blocks[key] = stat.st_blocks * 512
+            if not measured:
+                scan.blocks[key] = stat.st_blocks * 512
             scan.links[key] = stat.st_nlink
             target_links[key] = target_links.get(key, 0) + 1
             if group is not None:
@@ -4316,14 +4368,6 @@ class MacBuildOutput:
     root: Path
 
 
-class MacRunTrim(Enum):
-    LEASED_MIRROR = "trim the current run's mirror target"
-
-
-class WorkspaceReview(Enum):
-    ONLY = "list workspace output for review"
-
-
 class MacOutputRemoval(Enum):
     IN_USE = "a process uses an entry selected for removal"
     CHANGED = "the Cargo group changed after the scan"
@@ -4434,13 +4478,18 @@ def check_mac_output_entry(output: MacBuildOutput, path: Path) -> Generator[remo
                                          root, root_identity, tuple(ancestors), mount)
 
 
-def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
+def observe_mac_output(
+    output: MacBuildOutput, *, inventory: MacTrimInventory | UseConfiguredValue = UseConfiguredValue.CURRENT,
+) -> MacOutputObservation:
     """Read file atimes before the group scanner reads dep-info files."""
     path = output.path
     with check_mac_output_entry(output, path) as checked:
         if not stat.S_ISDIR(checked.info.st_mode) or not build_folders.may_remove_folder_tree(path):
             raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
-        if not is_cargo_target(str(path)):
+        if isinstance(inventory, MacTrimInventory):
+            key = (checked.info.st_dev, checked.info.st_ino)
+            inventory.blocks[key] = checked.info.st_blocks * 512
+        elif not is_cargo_target(str(path)):
             raise removal_guard.Refused(removal_guard.RefusalReason.UNVERIFIED_PATH, "missing Cargo output markers")
         locks: set[str] = set()
         accessed: dict[str, float] = {}
@@ -4461,25 +4510,56 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
             locks.update(str(observed_folder / name) for name in (*folders, *files)
                          if name in (*LOCK_NAMES, scratch.STYLE_LOCK_NAME)
                          or observed_folder / name == path / DOC_DIR / DOC_LOCK_NAME)
-            for name in files:
-                entry = str(observed_folder / name)
-                if entry in locks:
-                    continue
-                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                if stat.S_ISREG(info.st_mode):
+            if isinstance(inventory, MacTrimInventory):
+                entries = inventory.record(observed_folder, descriptor, (*folders, *files))
+                file_info = ((entry.name, entry.path, entry.stat(follow_symlinks=False)) for entry in entries)
+            else:
+                file_info = ((name, str(observed_folder / name), os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+                             for name in files if str(observed_folder / name) not in locks)
+            for name, entry, info in file_info:
+                if entry not in locks and stat.S_ISREG(info.st_mode):
                     last_use = max(last_use, info.st_mtime)
                     if name not in (CACHE_TAG, RUSTC_INFO, USE_STAMP):
                         accessed[entry] = info.st_atime
+        if isinstance(inventory, MacTrimInventory) and not is_cargo_target(str(path), checked=inventory):
+            raise removal_guard.Refused(removal_guard.RefusalReason.UNVERIFIED_PATH, "missing Cargo output markers")
         checked.recheck()
     if output.location is MacOutputLocation.MIRROR:
-        with suppress(FileNotFoundError):
-            record = cast(object, floor_claims.read_mirror_record(path.parent / floor_claims.MIRROR_RECORD))
+        recorded = mac_output_recorded_use(output)
+        if isinstance(recorded, float):
+            last_use = max(last_use, recorded)
+    return MacOutputObservation(removal_guard.identity(checked.info), accessed, last_use, tuple(sorted(locks)))
+
+
+class MissingMacUseRecord(Enum):
+    CURRENT = "no recorded use"
+
+
+def mac_output_recorded_use(output: MacBuildOutput) -> float | MissingMacUseRecord:
+    """Read the last use without walking the output."""
+    with suppress(FileNotFoundError):
+        if output.location is MacOutputLocation.MIRROR:
+            record = cast(object, floor_claims.read_mirror_record(output.path.parent / floor_claims.MIRROR_RECORD))
             if not isinstance(record, dict):
                 raise ValueError("invalid mirror record")
-            run = cast(Mapping[str, object], record).get("last_use")
-            if _finite_number(run):
-                last_use = max(last_use, run)
-    return MacOutputObservation(removal_guard.identity(checked.info), accessed, last_use, tuple(sorted(locks)))
+            last_use = cast(Mapping[str, object], record).get("last_use")
+            if _finite_number(last_use):
+                return float(last_use)
+        else:
+            stamp = (output.path / USE_STAMP).lstat()
+            if stat.S_ISREG(stamp.st_mode):
+                return stamp.st_mtime
+    return MissingMacUseRecord.CURRENT
+
+
+def mac_repository_recorded_use(outputs: Sequence[MacBuildOutput]) -> float | MissingMacUseRecord:
+    newest = 0.0
+    for output in outputs:
+        age = mac_output_recorded_use(output)
+        if isinstance(age, MissingMacUseRecord):
+            return age
+        newest = max(newest, age)
+    return newest
 
 
 @contextmanager
@@ -4533,37 +4613,65 @@ def mac_output_in_use(path: Path, *, entries: Sequence[Path] = ()) -> bool:
     return sys.platform == "darwin" and not isinstance(mac_build_process_use(path), NoBuildProcessUse)
 
 
+@dataclass(frozen=True, slots=True)
+class MacOutputEntryVersion:
+    """Save the checked entry and its directory identities without open descriptors."""
+
+    entry: OutputVersion
+    root: removal_guard.Identity
+    ancestors: tuple[removal_guard.Identity, ...]
+    mount: str
+
+    @classmethod
+    def from_checked(cls, checked: removal_guard.CheckedEntry) -> MacOutputEntryVersion:
+        return cls(output_version(checked.info), checked.root_identity,
+                   tuple(identity for _, _, identity in checked.ancestors), checked.mount)
+
+
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
                               paths: Sequence[Path], lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup,
                               ) -> ConfirmedDeletion | MacOutputRemoval:
     """Verify every entry in the group before the shared guard removes any entry."""
     removed = freed = failures = 0
-    with ExitStack() as opened:
-        target = opened.enter_context(check_mac_output_entry(output, output.path))
+    versions: list[tuple[Path, MacOutputEntryVersion]] = []
+    with check_mac_output_entry(output, output.path) as target:
         if removal_guard.identity(target.info) != observed.identity:
             raise removal_guard.ChangedEntry("the target changed after the scan")
-        checked = [opened.enter_context(check_mac_output_entry(output, path)) for path in paths]
-        for entry in checked:
-            _ = removal_guard.fingerprint(entry.path, entry)
+        for path in paths:
+            with check_mac_output_entry(output, path) as entry:
+                _ = removal_guard.fingerprint(path, entry)
+                versions.append((path, MacOutputEntryVersion.from_checked(entry)))
         target.recheck()
-        if mac_output_in_use(output.path, entries=paths):
-            return MacOutputRemoval.IN_USE
-        for entry in checked:
-            check_mac_floor_reader()
-            result = remove_checked_entry(entry, lease)
-            freed += result.bytes
-            removed += result.removed
-            failures += result.failures
-            if result.failures:
-                break
+    if mac_output_in_use(output.path, entries=paths):
+        return MacOutputRemoval.IN_USE
+    for path, version in versions:
+        check_mac_floor_reader()
+        try:
+            with check_mac_output_entry(output, path) as entry:
+                if MacOutputEntryVersion.from_checked(entry) != version:
+                    raise removal_guard.ChangedEntry(f"entry changed before removal: {path}")
+                result = remove_checked_entry(entry, lease)
+        except (OSError, removal_guard.Refused) as error:
+            print(display_field(f"{error} (kept {path})"))
+            failures += 1
+            break
+        freed += result.bytes
+        removed += result.removed
+        failures += result.failures
+        if result.failures:
+            break
     return ConfirmedDeletion(freed, failures, removed)
 
 
-def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf.ConfigRead) -> Scan:
+def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf.ConfigRead, *,
+                  inventory: MacTrimInventory | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Scan:
     """Give each loose file in a Cargo directory its own group."""
-    trees = _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings,
-                         profile_markers=MAC_LOOSE_CARGO_DIRS)
     scan = Scan(discovered_targets=(root,))
+    trees = _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings,
+                         profile_markers=MAC_LOOSE_CARGO_DIRS, checked=inventory)
+    if isinstance(inventory, MacTrimInventory):
+        scan.observations = inventory
+        scan.blocks = inventory.blocks
     owners = group_roots(trees, scan, lint_settings=lint_settings)
     loose_roots = {os.path.join(tree, name): tree for tree in trees for name in MAC_LOOSE_CARGO_DIRS}
     for path in observed.accessed:
@@ -4596,19 +4704,17 @@ def remove_mac_trim_group(output: MacBuildOutput, observed: MacOutputObservation
     return remove_mac_output_entries(output, observed, paths, LeasedCargoGroup.MAC_OUTPUT)
 
 
-def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
-                     *, lint_settings: conf.ConfigRead, stop: Callable[[], bool],
+def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], scans: Mapping[MacBuildOutput, Scan],
+                     budget: int, recent_minutes: float, *, stop: Callable[[], bool],
                      remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
     """Remove one Cargo group at a time until the outputs meet their budget."""
     left = 0
     recent = time.time() - recent_minutes * 60
     groups: list[tuple[MacBuildOutput, Group]] = []
-    scans: dict[MacBuildOutput, Scan] = {}
     remaining: dict[MacBuildOutput, dict[InodeKey, int]] = {}
     for output, observed in outputs.items():
         root = str(output.path)
-        scan = scan_mac_trim(root, observed, lint_settings)
-        scans[output] = scan
+        scan = scans[output]
         left += sum(scan.blocks.values())
         remaining[output] = dict(scan.target_links[root])
         for group in scan.groups:
@@ -4643,40 +4749,116 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
     return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
 
 
-def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
+class MacTrimSizeUnknown(Enum):
+    CURRENT = "the target size is unknown"
+
+
+@dataclass(frozen=True)
+class MacRunTrimResult:
+    status: int
+    removed_bytes: int = 0
+    size_bytes: int | MacTrimSizeUnknown = MacTrimSizeUnknown.CURRENT
+
+
+def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> MacRunTrimResult:
     """Trim only the registered mirror that the caller still leases."""
     try:
         mirror = MacMirrorRoot.read(conf.read("mac_test")).local_path()
         checkout = target.parent
         if target.name != "target" or checkout.parent != mirror:
-            return 2
+            return MacRunTrimResult(2)
         if not target.exists():
-            return 0
+            return MacRunTrimResult(0, size_bytes=0)
         marker = checkout / floor_claims.MIRROR_MARK
         if not marker.is_file() or marker.is_symlink():
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
-            return 1
+            return MacRunTrimResult(1)
         with ExitStack() as mirror_lease:
             try:
                 _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
-                return 1
+                return MacRunTrimResult(1)
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
-            outputs = {output: observe_mac_output(output)}
+            inventory = MacTrimInventory()
+            observed = observe_mac_output(output, inventory=inventory)
+            size = sum(inventory.blocks.values())
+            if size <= budget:
+                return MacRunTrimResult(0, size_bytes=size)
+            outputs = {output: observed}
             with mac_output_locks(outputs) as locks:
                 if isinstance(locks, MacOutputRemoval):
                     print(display_field(f"output locks are busy (kept {target})"))
-                    return 1
-                result = trim_mac_outputs(outputs, budget, recent_minutes, lint_settings=lint_settings,
-                                          stop=lambda: False)
-        return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
+                    return MacRunTrimResult(1, size_bytes=size)
+                scan = scan_mac_trim(str(target), observed, lint_settings, inventory=inventory)
+                result = trim_mac_outputs(outputs, {output: scan}, budget, recent_minutes, stop=lambda: False)
+        status = int(bool(result.deletion.failures) or result.remaining_bytes > budget)
+        remaining = MacTrimSizeUnknown.CURRENT if result.deletion.failures else result.remaining_bytes
+        return MacRunTrimResult(status, result.deletion.bytes, remaining)
     except conf.Unusable as error:
         print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))
-        return 1
+        return MacRunTrimResult(1)
     except (OSError, ValueError, removal_guard.Refused) as error:
         print(display_field(f"{error} (kept {target})"))
-        return 1
+        return MacRunTrimResult(1)
+
+
+def mac_trim_detail(messages: str, limit: int) -> str:
+    line = next((line.rstrip("\r") for line in reversed(messages.split("\n")) if line.strip()), "")
+    detail = re.sub(r"[^ -~]+", " ", line)
+    if len(detail) > limit:
+        start = limit // 2 - 1
+        return detail[:start] + "..." + detail[-(limit - start - 3):]
+    return detail
+
+
+def mac_trim_size(target: Path) -> int | MacTrimSizeUnknown:
+    try:
+        result = subprocess.run(["du", "-sk", str(target)], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=True)
+        return int(result.stdout.split(maxsplit=1)[0]) * 1024
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError):
+        return MacTrimSizeUnknown.CURRENT
+
+
+def mac_start_trim_marker(target: Path, budget_gib: str, repository: str) -> str:
+    """Report the trim of the current target and the cull of idle repositories."""
+    started = time.monotonic()
+    own_output, cull_output = io.StringIO(), io.StringIO()
+    trim = MacRunTrimResult(1)
+    cull_status = 0
+    config = conf.read("lint")
+    budget = size_bytes(budget_gib, GIB)
+    try:
+        recent = config.number(RECENT_KEY)
+    except conf.Unusable as error:
+        reason = str(error).removeprefix(f"{config.source}: ")
+        _ = own_output.write(f"cannot read Mac trim settings: {reason} ({config.source})")
+    else:
+        if budget is None:
+            _ = own_output.write("invalid Mac trim budget")
+        else:
+            with redirect_stdout(own_output):
+                trim = trim_mac_run(target, budget, recent, lint_settings=config)
+            with redirect_stdout(cull_output):
+                cull_status = cull_idle_mac_repositories(target, repository, lint_settings=config)
+
+    size = mac_trim_size(target) if isinstance(trim.size_bytes, MacTrimSizeUnknown) else trim.size_bytes
+    kib = (size + 1023) // 1024 if isinstance(size, int) else "unknown"
+    over = "unknown" if budget is None or isinstance(size, MacTrimSizeUnknown) else "yes" if size > budget else "no"
+    own_status = trim.status or int(over == "yes")
+    reports: list[str] = []
+    if own_status:
+        fallback = "output above budget after trim" if not trim.status else "own-target trim failed"
+        reports.append(own_output.getvalue().strip() or fallback)
+    if cull_status:
+        reports.append(cull_output.getvalue().strip() or "idle repository cull failed")
+    detail = " | ".join(mac_trim_detail(messages, 118 if len(reports) > 1 else 240) for messages in reports)
+    removed, half = divmod(trim.removed_bytes, 1024)
+    elapsed = int(max(0, time.monotonic() - started))
+    return (f"mac_trim=status={int(bool(own_status or cull_status))} elapsed_seconds={elapsed} over_budget={over} "
+            f"size_kib={kib} budget_gib={budget_gib} removed_kib={removed}{'.5' if half else ''} "
+            f"target_hex={os.fsencode(target).hex()} own_status={own_status} cull_status={cull_status} detail={detail}")
 
 
 class NatedevFloor(Enum):
@@ -4855,18 +5037,42 @@ class MacWholeFolderRemoved:
     deletion: ConfirmedDeletion
 
 
-def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free: int, home: str, dry_run: bool,
-                   *, lint_settings: conf.ConfigRead) -> FloorOutcome:
-    """Visit the least recently used repositories first while the disk is short."""
-    from scripts.lint import tmp_sweep
+class MacFloorRepositories(Enum):
+    CURRENT = "select repositories for the disk floor"
+
+
+@dataclass(frozen=True)
+class IdleMacRepositories:
+    current_names: frozenset[str]
+
+
+@dataclass(frozen=True)
+class MacRepositoryCull:
+    removed: int
+    failures: int
+    held_targets: tuple[str, ...]
+    targets: SearchedFloorTargets
+
+
+def cull_mac_repositories(
+    policy: MacFloor, settings: MacCullSettings, selection: MacFloorRepositories | IdleMacRepositories,
+    *, lint_settings: conf.ConfigRead, stop: Callable[[], bool], dry_run: bool = False,
+) -> MacRepositoryCull:
+    """Visit the least recently used repositories first."""
 
     aliases = {key.removeprefix("repo_word."): value
                for key, value in conf.read_or_repository("build_folders").values().items()
                if key.startswith("repo_word.")}
+    excluded = ({aliases.get(name, name) for name in selection.current_names}
+                if isinstance(selection, IdleMacRepositories) else set[str]())
+    idle_only = isinstance(selection, IdleMacRepositories)
+
     def collect(outputs: Sequence[MacBuildOutput]) -> dict[str, list[MacBuildOutput]]:
         repositories: dict[str, list[MacBuildOutput]] = {}
         for output in outputs:
-            repositories.setdefault(aliases.get(output.repository, output.repository), []).append(output)
+            repository = aliases.get(output.repository, output.repository)
+            if repository not in excluded:
+                repositories.setdefault(repository, []).append(output)
         return repositories
 
     def names(repository: str) -> frozenset[str]:
@@ -4876,47 +5082,58 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
     by_repository = collect(targets)
     cutoff = time.time() - settings.idle_seconds
     recent_minutes = lint_settings.number(RECENT_KEY)
-    before = free
     busy: set[str] = set()
     failures = removed = 0
 
     def ordered_repositories(repositories: Mapping[str, list[MacBuildOutput]]) -> list[tuple[float, str]]:
+        nonlocal failures
         idle: list[tuple[float, str]] = []
         for repository, outputs in repositories.items():
             if all(output.location is MacOutputLocation.NUMBERED_COPY for output in outputs):
                 continue
+            repository_names = names(repository)
             try:
-                if mac_repository_is_held(outputs, names(repository), policy.claims, policy):
-                    busy.update(str(output.path) for output in outputs)
-                    continue
-                last_use = max(observe_mac_output(output).last_use for output in outputs)
+                if idle_only:
+                    last_use = mac_repository_recorded_use(outputs)
+                    if isinstance(last_use, MissingMacUseRecord) or last_use >= cutoff:
+                        continue
+                else:
+                    if mac_repository_is_held(outputs, repository_names, policy.claims, policy):
+                        busy.update(str(output.path) for output in outputs)
+                        continue
+                    last_use = max(observe_mac_output(output).last_use for output in outputs)
                 idle.append((last_use, repository))
             except (OSError, ValueError, removal_guard.Refused) as error:
                 print(f"kept {repository}: {removal_guard.single_line(error)}")
+                failures += int(idle_only)
                 busy.update(str(output.path) for output in outputs)
         heapify(idle)
         return idle
 
-    def floor_reached() -> bool:
-        nonlocal free
-        free = free_bytes(home)
-        return free >= floor
-
     idle = ordered_repositories(by_repository)
+    if idle_only and idle:
+        claims = read_mac_cull_claims(settings)
+        policy = replace(policy, claims=claims)
     while idle:
         check_mac_floor_reader()
-        if floor_reached():
+        if stop():
             break
         last_use, repository = heappop(idle)
+        if idle_only and last_use >= cutoff:
+            break
         outputs = by_repository[repository]
+        repository_names = names(repository)
+        if idle_only and mac_repository_is_held(outputs, repository_names, policy.claims, policy):
+            busy.update(str(output.path) for output in outputs)
+            continue
         if dry_run:
             for output in outputs:
                 if output.location is not MacOutputLocation.NUMBERED_COPY:
                     print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}")
             continue
         try:
-            result = cull_mac_repository(repository, outputs, names(repository), policy, settings,
-                                         last_use, cutoff, recent_minutes, lint_settings, floor_reached, busy)
+            result = cull_mac_repository(repository, outputs, repository_names, policy, settings,
+                                         last_use, cutoff, recent_minutes, lint_settings, stop, busy, selection)
             if isinstance(result, RefreshedMacRepositoryAge):
                 heappush(idle, (result.last_use, repository))
                 continue
@@ -4924,7 +5141,7 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             removed += deletion.bytes
             failures += deletion.failures
             if isinstance(result, MacWholeFolderRemoved):
-                if floor_reached():
+                if stop():
                     break
                 pending = {repository, *(name for _, name in idle)}
                 by_repository = {name: paths for name, paths in collect(mac_build_outputs(policy.mirror)).items()
@@ -4933,17 +5150,50 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
         except (OSError, ValueError, removal_guard.Refused) as error:
             print(f"kept {repository}: {removal_guard.single_line(error)}")
             failures += 1
-    free = free_bytes(home)
-    return FloorOutcome(tmp_sweep.CompletedSweepAssessment(int(bool(failures) and free < floor)),
-                        removed, before, free, len(busy), held_targets=tuple(sorted(busy)),
-                        targets=SearchedFloorTargets(str(output.path) for output in targets
-                                                     if output.location is not MacOutputLocation.NUMBERED_COPY))
+    return MacRepositoryCull(removed, failures, tuple(sorted(busy)), SearchedFloorTargets(
+        str(output.path) for output in targets if output.location is not MacOutputLocation.NUMBERED_COPY))
+
+
+def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free: int, home: str, dry_run: bool,
+                   *, lint_settings: conf.ConfigRead) -> FloorOutcome:
+    """Remove output while the disk is below its floor."""
+    from scripts.lint import tmp_sweep
+
+    result = cull_mac_repositories(policy, settings, MacFloorRepositories.CURRENT,
+                                   lint_settings=lint_settings, stop=lambda: free_bytes(home) >= floor, dry_run=dry_run)
+    after = free_bytes(home)
+    return FloorOutcome(tmp_sweep.CompletedSweepAssessment(int(bool(result.failures) and after < floor)),
+                        result.removed, free, after, len(result.held_targets), held_targets=result.held_targets,
+                        targets=result.targets)
+
+
+def read_mac_cull_claims(settings: MacCullSettings) -> floor_claims.ClaimSnapshot:
+    claims = floor_claims.read_claims(settings.configuration.number("probe_timeout_s"))
+    if "*" in claims.repositories:
+        raise ValueError("Mac claim reader unavailable")
+    return claims
+
+
+def cull_idle_mac_repositories(target: Path, repository: str, *, lint_settings: conf.ConfigRead) -> int:
+    configuration = conf.read("mac_test")
+    try:
+        settings = MacCullSettings.read(configuration)
+        mirror = MacMirrorRoot.read(configuration).local_path()
+        if target.name != "target" or target.parent.parent != mirror:
+            return 2
+        policy = MacFloor((), floor_claims.ClaimSnapshot(frozenset()), mirror)
+        selection = IdleMacRepositories(frozenset({target.parent.name, repository}))
+        result = cull_mac_repositories(policy, settings, selection, lint_settings=lint_settings, stop=lambda: False)
+        return int(bool(result.failures))
+    except (conf.Unusable, OSError, ValueError, removal_guard.Refused) as error:
+        print(display_field(f"cannot cull idle Mac repositories: {error}"))
+        return 1
 
 
 def cull_mac_repository(
     repository: str, outputs: Sequence[MacBuildOutput], names: frozenset[str], policy: MacFloor, settings: MacCullSettings,
     last_use: float, cutoff: float, recent_minutes: float, lint_settings: conf.ConfigRead, floor_reached: Callable[[], bool],
-    busy: set[str],
+    busy: set[str], selection: MacFloorRepositories | IdleMacRepositories,
 ) -> ConfirmedDeletion | RefreshedMacRepositoryAge | MacWholeFolderRemoved:
     """Release the repository's lease after each removal."""
     mirrors = {policy.mirror / name for name in names if Path(name).name == name}
@@ -4951,8 +5201,16 @@ def cull_mac_repository(
     available = list(outputs)
     timeout = settings.configuration.number("probe_timeout_s")
 
+    idle_only = isinstance(selection, IdleMacRepositories)
+
+    def rechecked_age(outputs: Sequence[MacBuildOutput]) -> float:
+        if not idle_only:
+            return last_use
+        recorded = mac_repository_recorded_use(outputs)
+        return cutoff if isinstance(recorded, MissingMacUseRecord) else max(recorded, last_use)
+
     def repository_is_held() -> bool:
-        claims = floor_claims.read_claims(timeout)
+        claims = read_mac_cull_claims(settings) if idle_only else floor_claims.read_claims(timeout)
         held = mac_repository_is_held(available, names, claims, policy)
         if held:
             busy.update(str(output.path) for output in available)
@@ -4984,7 +5242,9 @@ def cull_mac_repository(
         keys = (f"mac_budget_gib.{name}" for name in (repository, *sorted(names)))
         key = next((key for key in keys if key in values), "mac_budget_gib")
         budget = int(configuration.number(key) * GIB)
-        return trim_mac_outputs(observations, budget, recent_minutes, lint_settings=lint_settings,
+        scans = {output: scan_mac_trim(str(output.path), observed, lint_settings)
+                 for output, observed in observations.items()}
+        return trim_mac_outputs(observations, scans, budget, recent_minutes,
                                 stop=floor_reached, remove_group=remove_group).deletion
 
     build = Path.home().resolve() / "build"
@@ -5007,8 +5267,12 @@ def cull_mac_repository(
         seen = repository_outputs()
         if output not in seen:
             continue
+        if (recorded := rechecked_age(seen)) != last_use:
+            return RefreshedMacRepositoryAge(recorded)
         observations = {item: observe_mac_output(item) for item in seen}
         seen_age = max(item.last_use for item in observations.values())
+        if idle_only:
+            seen_age = max(seen_age, last_use)
         if seen_age != last_use:
             return RefreshedMacRepositoryAge(seen_age)
         if seen_age >= cutoff:
@@ -5022,6 +5286,8 @@ def cull_mac_repository(
             current = repository_outputs()
             if output not in current:
                 continue
+            if (recorded := rechecked_age(current)) != last_use:
+                return RefreshedMacRepositoryAge(recorded)
             observed = {item: observe_mac_output(item) for item in current}
             with mac_output_locks(observed) as locked:
                 if isinstance(locked, MacOutputRemoval):
@@ -5033,6 +5299,8 @@ def cull_mac_repository(
                     busy.update(str(item.path) for item in current)
                     break
                 current_age = max(item.last_use for item in checked.values())
+                if idle_only:
+                    current_age = max(current_age, last_use)
                 if current_age != last_use:
                     return RefreshedMacRepositoryAge(current_age)
                 if current_age >= cutoff:
@@ -6251,18 +6519,8 @@ def assess_scope(run: Callable[[], tmp_sweep.SweepAssessment],
 def sweep_workspace(target_dir: str | None, budget_config: conf.ConfigRead, dry_run: bool,
                     recent_minutes: float, *,
                     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-                    proc: str = PROC_DIR,
-                    mac_trim: MacRunTrim | WorkspaceReview = WorkspaceReview.ONLY) -> int:
+                    proc: str = PROC_DIR) -> int:
     """Publish the workspace list when the caller has no list of its own."""
-    if isinstance(mac_trim, MacRunTrim):
-        if target_dir is None or dry_run:
-            return 2
-        budget, _ = budget_bytes(dict(os.environ), budget_config, None)
-        if budget is None:
-            return 2
-        if isinstance(lint_settings, UseConfiguredValue):
-            lint_settings = budget_config
-        return trim_mac_run(Path(target_dir), budget, recent_minutes, lint_settings=lint_settings)
     if dry_run or isinstance(BUILD_LIST.get(), removal_guard.RemovalList):
         return assess_workspace(target_dir, budget_config, dry_run, recent_minutes,
                                 lint_settings=lint_settings, proc=proc)

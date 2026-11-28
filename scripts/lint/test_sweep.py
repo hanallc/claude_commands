@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pty
+import resource
 import select
 import shlex
 import shutil
@@ -30,6 +31,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from types import MappingProxyType
 from typing import TYPE_CHECKING, BinaryIO, ClassVar, Literal, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -7710,6 +7712,68 @@ class MacCullTests(SweepCase):
         for path in (target, *target.rglob("*")):
             os.utime(path, (used, used), follow_symlinks=False)
 
+    def output_bytes(self, target: Path, *, excluding: Sequence[Path] = ()) -> int:
+        return sum(path.lstat().st_blocks * 512 for path in (target, *target.rglob("*"))
+                   if not any(path.is_relative_to(removed) for removed in excluding))
+
+    def budget_after_units(self, tree: Path, *units: Path) -> int:
+        excluding = [path for unit in units for path in (unit, tree / ".fingerprint" / unit.name)]
+        return self.output_bytes(tree.parent, excluding=excluding)
+
+    def test_a_large_mac_group_fits_the_descriptor_limit(self) -> None:
+        tree, first = self.output("sample", time.time() - DAY)
+        paths = (first, *(first.parent / f"part-{index}.o" for index in range(199)))
+        os.link(first, paths[1])
+        for path in paths[2:]:
+            _ = path.write_text("output")
+        output, = sweep.mac_mirror_output(tree.parents[1], self.mirror())
+        observed = sweep.observe_mac_output(output)
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, limits[1]))
+            try:
+                result = sweep.remove_mac_output_entries(output, observed, paths, sweep.LeasedCargoGroup.MAC_OUTPUT)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        self.assertIsInstance(result, sweep.ConfirmedDeletion)
+        assert isinstance(result, sweep.ConfirmedDeletion)
+        self.assertEqual(result.failures, 0)
+        self.assertEqual(result.removed, 200)
+        self.assertEqual(list(first.parent.iterdir()), [])
+
+    def test_a_mac_group_checks_every_entry_before_removal(self) -> None:
+        tree, first = self.output("sample", time.time() - DAY)
+        output, = sweep.mac_mirror_output(tree.parents[1], self.mirror())
+        observed = sweep.observe_mac_output(output)
+        later = tree / "build" / "selected"
+        (later / ".git").mkdir(parents=True)
+        with self.assertRaisesRegex(removal_guard.ChangedEntry, "contains Git metadata"):
+            _ = sweep.remove_mac_output_entries(output, observed, (first, later), sweep.LeasedCargoGroup.MAC_OUTPUT)
+        self.assertTrue(first.is_file())
+        self.assertTrue((later / ".git").is_dir())
+
+    def test_a_mac_group_keeps_an_entry_moved_to_a_new_parent_after_verification(self) -> None:
+        tree, first = self.output("sample", time.time() - DAY)
+        later = write(tree / "build" / "part.o")
+        output, = sweep.mac_mirror_output(tree.parents[1], self.mirror())
+        observed = sweep.observe_mac_output(output)
+
+        def move_entry(_path: Path, *, entries: Sequence[Path]) -> bool:
+            self.assertEqual(entries, (first, later))
+            held = later.parent.rename(tree / "old-build")
+            later.parent.mkdir()
+            _ = (held / later.name).rename(later)
+            return False
+
+        with mock.patch.object(sweep, "mac_output_in_use", side_effect=move_entry), redirect_stdout(io.StringIO()):
+            result = sweep.remove_mac_output_entries(output, observed, (first, later), sweep.LeasedCargoGroup.MAC_OUTPUT)
+        self.assertIsInstance(result, sweep.ConfirmedDeletion)
+        assert isinstance(result, sweep.ConfirmedDeletion)
+        self.assertEqual(result.failures, 1)
+        self.assertEqual(result.removed, 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(later.is_file())
+
     def cull(self, free: Callable[[str], int], *,
              claims: frozenset[str] | Callable[[], floor_claims.ClaimSnapshot] = NO_MAC_CLAIMS,
              busy: frozenset[Path] = NO_BUSY_MAC_MIRRORS,
@@ -7744,6 +7808,73 @@ class MacCullTests(SweepCase):
         self.assertTrue(fresh.parent.is_dir())
         self.assertTrue(later.parent.is_dir())
         self.assertTrue(used.parent.is_dir())
+
+    def test_run_start_culls_idle_other_repositories_in_order(self) -> None:
+        now = time.time()
+        current, _ = self.output("claude_commands", now - 8 * DAY)
+        current_alias, _ = self.output("claude", now - 8 * DAY)
+        held, _ = self.output("held", now - 7 * DAY)
+        locked, _ = self.output("locked", now - 6 * DAY)
+        oldest, _ = self.output("oldest", now - 5 * DAY)
+        newer, _ = self.output("newer", now - 4 * DAY)
+        recent, _ = self.output("recent", now - 9 * DAY)
+        recent_record = recent.parents[1] / floor_claims.MIRROR_RECORD
+        for tree, days in ((held, 7), (locked, 6), (oldest, 5), (newer, 4), (recent, 1)):
+            _ = (tree.parents[1] / floor_claims.MIRROR_RECORD).write_text(json.dumps({"last_use": now - days * DAY}))
+        unrecorded, _ = self.output("unrecorded", now - 8 * DAY)
+        claims = floor_claims.ClaimSnapshot(frozenset({"held"}))
+        with ((locked / ".cargo-lock").open("a+") as cargo_lock,
+              mock.patch.object(floor_claims, "read_claims", return_value=claims),
+              mock.patch.object(floor_claims, "read_mirror_record", wraps=floor_claims.read_mirror_record) as read_record,
+              mock.patch.object(sweep, "observe_mac_output", wraps=sweep.observe_mac_output) as observe,
+              mock.patch.object(sweep, "mac_output_in_use", return_value=False) as in_use,
+              mock.patch.object(sweep, "remove_checked_entry", wraps=sweep.remove_checked_entry) as remove,
+              mock.patch.object(sweep, "free_bytes", side_effect=AssertionError("The start trim needs no disk floor."))):
+            fcntl.flock(cargo_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = sweep.cull_idle_mac_repositories(current.parent, "claude", lint_settings=conf.read("lint"))
+        self.assertEqual(status, 0)
+        self.assertEqual([cast(removal_guard.CheckedEntry, call.args[0]).path for call in remove.call_args_list],
+                         [oldest.parent, newer.parent])
+        self.assertEqual(read_record.call_args_list.count(mock.call(recent_record)), 1)
+        for tree in (recent, unrecorded):
+            self.assertNotIn(tree.parent, [cast(sweep.MacBuildOutput, call.args[0]).path
+                                          for call in observe.call_args_list])
+            self.assertNotIn(tree.parent, [call.args[0] for call in in_use.call_args_list])
+        for kept in (current, current_alias, held, locked, recent, unrecorded):
+            self.assertTrue(kept.is_dir(), kept)
+        self.assertFalse(oldest.parent.exists())
+        self.assertFalse(newer.parent.exists())
+
+    def test_run_start_skips_claim_read_for_recent_and_unrecorded_repositories(self) -> None:
+        now = time.time()
+        current, _ = self.output("current", now - 7 * DAY)
+        recorded, _ = self.output("recorded", now - 7 * DAY)
+        record_path = recorded.parents[1] / floor_claims.MIRROR_RECORD
+        _ = record_path.write_text(json.dumps({"last_use": now - DAY}))
+        unrecorded, artifact = self.output("unrecorded", now - 7 * DAY)
+        os.utime(artifact, (now, now))
+        with (mock.patch.object(floor_claims, "read_claims") as claims,
+              mock.patch.object(sweep, "observe_mac_output") as observe,
+              mock.patch.object(sweep, "mac_output_in_use") as in_use):
+            self.assertEqual(sweep.cull_idle_mac_repositories(
+                current.parent, "current", lint_settings=conf.read("lint")), 0)
+        claims.assert_not_called()
+        observe.assert_not_called()
+        in_use.assert_not_called()
+        self.assertTrue(recorded.is_dir())
+        self.assertTrue(unrecorded.is_dir())
+
+    def test_floor_keeps_an_unreadable_repository_without_failing(self) -> None:
+        tree, payload = self.output("unreadable", time.time() - 7 * DAY)
+        _ = (tree.parents[1] / floor_claims.MIRROR_RECORD).write_text("invalid JSON")
+        output = io.StringIO()
+        with (mock.patch.object(floor_claims.ClaimSnapshot, "holds", return_value=False),
+              redirect_stdout(output)):
+            outcome = self.cull(lambda _: 0)
+        self.assertEqual((outcome.status, outcome.after, outcome.removed), (0, 0, 0))
+        self.assertEqual(outcome.held_targets, (str(tree.parent),))
+        self.assertIn("kept unreadable", output.getvalue())
+        self.assertTrue(payload.is_file())
 
     def test_floor_removes_kept_remote_claim_output_only_after_idle_release(self) -> None:
         from scripts.copies.remote_test_support import warm_claim_servers
@@ -8017,8 +8148,9 @@ class MacCullTests(SweepCase):
         self.date_output(tree.parent, now - 3 * DAY)
         os.utime(older, (now - 4 * DAY, now - 4 * DAY))
         self.date_output(tree / ".fingerprint" / f"sample-{APP}", now - 4 * DAY)
+        budget = self.budget_after_units(tree, older)
         with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
-            self.assertEqual(self.trim(tree, 84 * 1024), 0)
+            self.assertEqual(self.trim(tree, budget), 0)
         self.assertFalse(older.exists())
         self.assertTrue(remaining.is_file())
         self.assertGreater(tree.joinpath("deps").stat().st_mtime, now - DAY)
@@ -8047,7 +8179,7 @@ class MacCullTests(SweepCase):
         with lease.open("r") as probe:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_post_run_trim_skips_a_group_opened_after_the_first_removal(self) -> None:
+    def test_start_trim_skips_a_group_opened_after_the_first_removal(self) -> None:
         now = time.time()
         tree, older = self.output("sample", now - 4 * DAY)
         opened = unit(tree, "deps", "opened", DEMO, now - 3 * DAY)
@@ -8061,13 +8193,39 @@ class MacCullTests(SweepCase):
             paths = [] if older.exists() else [(str(opened), 1, "open for reading")]
             return tmp_sweep.ProcessUsesKnown(paths)
 
+        budget = self.budget_after_units(tree, older, later)
         with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=uses):
-            self.assertEqual(self.trim(tree, 84 * 1024), 0)
+            self.assertEqual(self.trim(tree, budget), 0)
         self.assertFalse(older.exists())
         self.assertTrue(opened.is_file())
         self.assertFalse(later.exists())
 
-    def test_post_run_trim_orders_loose_cargo_files_and_reports_remaining_bytes(self) -> None:
+    def test_start_trim_walks_the_target_once_with_or_without_removal(self) -> None:
+        tree, old = self.output("sample", time.time() - 3 * DAY)
+        target = tree.parent
+        size = self.output_bytes(target)
+        for budget in (size, size - 1):
+            with (self.subTest(budget=budget),
+                  mock.patch.object(os, "fwalk", wraps=os.fwalk) as walk_target,
+                  mock.patch.object(sweep, "listing", side_effect=AssertionError("a second walk")),
+                  mock.patch.object(sweep, "mac_output_in_use", return_value=False) as in_use):
+                self.assertEqual(self.trim(tree, budget), 0)
+                walk_target.assert_called_once()
+                if budget == size:
+                    in_use.assert_not_called()
+                self.assertEqual(old.is_file(), budget == size)
+
+    def test_start_trim_groups_reuse_measured_blocks(self) -> None:
+        tree, _ = self.output("sample", time.time() - DAY)
+        output, = sweep.mac_mirror_output(tree.parents[1], self.mirror())
+        inventory = sweep.MacTrimInventory()
+        observed = sweep.observe_mac_output(output, inventory=inventory)
+        inventory.blocks = cast(dict[sweep.InodeKey, int], cast(object, MappingProxyType(inventory.blocks)))
+        scan = sweep.scan_mac_trim(str(tree.parent), observed, conf.read("lint"), inventory=inventory)
+        self.assertIs(scan.blocks, inventory.blocks)
+        self.assertTrue(scan.groups[0].inodes)
+
+    def test_start_trim_orders_loose_cargo_files_and_reports_remaining_bytes(self) -> None:
         now = time.time()
         tree, grouped = self.output("sample", now - 2 * DAY)
         older = write(tree / "deps" / "loose.rmeta")
@@ -8078,7 +8236,8 @@ class MacCullTests(SweepCase):
                               (fingerprint, now - 3 * DAY), (incremental, now - 4 * DAY)):
             os.utime(payload, (used, used))
         outside = write(tree.parent / "notes")
-        budget = sum(path.stat().st_blocks * 512 for path in (newer, outside, grouped, fingerprint)) + 8 * 1024
+        target = tree.parent
+        budget = self.output_bytes(target, excluding=(older, incremental))
         with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
@@ -8093,8 +8252,7 @@ class MacCullTests(SweepCase):
         self.assertFalse(newer.exists())
         self.assertFalse(fingerprint.exists())
         self.assertTrue(outside.is_file())
-        marker = tree.parent / sweep.RUSTC_INFO
-        retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks) * 512
+        retained_bytes = self.output_bytes(target)
         self.assertIn(f"over budget: {retained_bytes} bytes, budget 0 bytes", output.getvalue())
 
     def trim(self, tree: Path, budget: int) -> int:
@@ -8102,15 +8260,13 @@ class MacCullTests(SweepCase):
         with (floor_claims.mirror_lock_path(checkout).open("a+") as owner,
               build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.SHARED) as descriptor):
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with mock.patch.dict(os.environ, {sweep.BUDGET_ENV: str(budget / GIB),
-                                              floor_claims.MIRROR_LEASE_FDS: f"{owner.fileno()},{descriptor}"}):
-                return sweep.sweep_workspace(str(tree.parent), conf.read("lint"), False, 60,
-                                             mac_trim=sweep.MacRunTrim.LEASED_MIRROR)
+            with mock.patch.dict(os.environ, {floor_claims.MIRROR_LEASE_FDS: f"{owner.fileno()},{descriptor}"}):
+                return sweep.trim_mac_run(tree.parent, budget, 60, lint_settings=conf.read("lint")).status
 
-    def test_queued_mirror_command_blocks_the_post_run_trim(self) -> None:
+    def test_queued_mirror_command_blocks_the_start_trim(self) -> None:
         tree, older = self.output("sample", time.time() - 3 * DAY)
         checkout = tree.parents[1]
-        budget = (tree.parent / sweep.RUSTC_INFO).stat().st_blocks * 512
+        budget = self.budget_after_units(tree, older)
         program = "import sys; print('ready', flush=True); sys.stdin.readline()"
         run = ("import sys; from scripts.mac_test.mac_queue_run import run_in_mac_cwd; "
                + "run_in_mac_cwd(sys.argv[1], sys.argv[2:])")
@@ -8134,7 +8290,7 @@ class MacCullTests(SweepCase):
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
 
-    def test_post_run_trim_reports_a_missing_mirror_mark(self) -> None:
+    def test_start_trim_reports_a_missing_mirror_mark(self) -> None:
         tree, payload = self.output("sample", time.time() - DAY)
         (tree.parents[1] / floor_claims.MIRROR_MARK).unlink()
         output = io.StringIO()
@@ -8143,7 +8299,7 @@ class MacCullTests(SweepCase):
         self.assertEqual(output.getvalue(), f"missing or invalid mirror mark (kept {tree.parent})\n")
         self.assertTrue(payload.is_file())
 
-    def test_post_run_trim_names_a_settings_error_before_its_path(self) -> None:
+    def test_start_trim_names_a_settings_error_before_its_path(self) -> None:
         tree, payload = self.output("sample", time.time() - DAY)
         settings = self.build_home / ("lint" * 55) / "lint.conf"
         error = conf.Unusable(f"{settings}: sweep_max_tree_depth: expected a whole number")
@@ -8153,22 +8309,25 @@ class MacCullTests(SweepCase):
         self.assertEqual(output.getvalue(), f"cannot read Mac trim settings: {error} (kept {tree.parent})\n")
         self.assertTrue(payload.is_file())
 
-    def test_post_run_trim_requires_the_exact_mirror_lease_and_uses_atime(self) -> None:
+    def test_start_trim_requires_the_exact_mirror_lease_and_uses_atime(self) -> None:
         now = time.time()
         tree, older = self.output("sample", now - 3 * DAY)
         newer = unit(tree, "deps", "new", DEMO, now - 4 * DAY)
         os.utime(newer, (now, now - 4 * DAY))
         marker = tree.parent / "unrelated"
         _ = marker.write_text("keep")
+        budget = self.budget_after_units(tree, older)
         with (build_folders.mac_mirror_hold(tree.parents[1], build_folders.MacMirrorHold.SHARED) as descriptor,
               mock.patch.object(sweep, "mac_output_in_use", return_value=False),
-              mock.patch.dict(os.environ, {sweep.BUDGET_ENV: str(84 * 1024 / GIB),
-                                           floor_claims.MIRROR_LEASE_FDS: ""})):
-            arguments = (str(tree.parent), conf.read("lint"), False, 60)
-            self.assertEqual(sweep.sweep_workspace(*arguments, mac_trim=sweep.MacRunTrim.LEASED_MIRROR), 1)
+              mock.patch.dict(os.environ, {floor_claims.MIRROR_LEASE_FDS: ""})):
+            settings = conf.read("lint")
+            refused = sweep.trim_mac_run(tree.parent, budget, 60, lint_settings=settings)
+            self.assertEqual(refused, sweep.MacRunTrimResult(1))
             self.assertTrue(older.is_file())
             os.environ[floor_claims.MIRROR_LEASE_FDS] = str(descriptor)
-            self.assertEqual(sweep.sweep_workspace(*arguments, mac_trim=sweep.MacRunTrim.LEASED_MIRROR), 0)
+            removed = sweep.trim_mac_run(tree.parent, budget, 60, lint_settings=settings)
+            self.assertEqual(removed.status, 0)
+            self.assertGreater(removed.removed_bytes, 0)
         self.assertFalse(older.exists())
         self.assertTrue(newer.is_file())
         self.assertEqual(marker.read_text(), "keep")

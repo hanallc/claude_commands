@@ -103,7 +103,8 @@ class MirrorScriptTests(unittest.TestCase):
                 owner="verify", holder_session="fixture-session",
             )
             mirror = offload.request_mirror(config, request, repository)
-            cleanup = offload.remote_cleanup_command(config, request, repository)
+            start_trim = offload.remote_start_trim_command(
+                mirror.path, config.default_target_budget_gib, repository.policy_name)
             observe = offload.leftover_check_script(repository, fence=fence, observe=True, mirror_root=self.root)
             fetch_size = offload.fetch_size_command(repository, "mac", 1, offload.FetchFolder("target/shots"))
             receiver = copies.remote_rsync(CONFIG, mirror, CONFIG / "exclude", offload.ssh_options(config.connection))
@@ -118,9 +119,9 @@ class MirrorScriptTests(unittest.TestCase):
                 "watched fence release": offload.start_fence_command(
                     identity, "mac", settle=True, report_holders=True, leftover_observation=(observe, 1.0, machine),
                 ),
-                "end cleanup": cleanup,
+                "start trim": start_trim,
                 "cleanup-only wrapper": offload.after_mac_floor_group(
-                    mirror.path, copies.remote_use_command(mirror, cleanup),
+                    mirror.path, copies.remote_use_command(mirror, "echo mac_cleanup=kept"),
                 ),
                 "fetch size": offload.after_mac_floor_group(mirror.path, shlex.join(["/bin/sh", "-c", fetch_size])),
                 "rsync receiver": receive_path,
