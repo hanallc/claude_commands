@@ -289,6 +289,8 @@ class NewItemTests(ServerFixture):
                     self.assertEqual([target for target, _ in notices], expected)
                     for notice_target, text in notices:
                         self.assertIn(f"item {number}: {instruction}", text, notice_target)
+                        asked = the_list.summary_title_request(f"L{number}") in text
+                        self.assertEqual(asked, notice_target == producer.id, notice_target)
                         self.assertNotIn(instruction + ".", text, notice_target)
                     zone = ("America/New_York" if owner is BOB else "America/Los_Angeles")
                     if not start_words.endswith("+02:00."):

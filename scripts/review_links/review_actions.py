@@ -12,7 +12,6 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
 from importlib import import_module
-from enum import Enum
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlencode
@@ -23,84 +22,11 @@ from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
 from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Production
-from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, list_draft, new_item_dialog, review_items, review_later, review_submissions
+from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import question_path, question_record, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
-
-
-class ReviewSaveBugListState(Enum):
-    AWAITING_PUBLICATION = "awaiting publication"
-    CLOSED = "closed"
-
-
-def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    destination = the_list.review_reservation(reservation)
-    if destination is the_list.NextNumber.AVAILABLE:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    keeper, number = destination.keeper, destination.number
-    path = the_list.folder(keeper) / f"L{number}.md"
-    try:
-        _ = path.stat()
-    except FileNotFoundError:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    item = the_list.load(keeper, f"L{number}")
-    if item.state is the_list.ItemState.CLOSED:
-        return ReviewSaveBugListState.CLOSED
-    return item
-
-
-def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
-                      reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    key = review_items.investigation_record_key(bug)
-    evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
-    _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
-                                 evidence=evidence, review_key=key, source="nate via Review", reservation=reservation)
-    return _save_bug_list_item(keeper, reservation)
-
-
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: staff.StaffId,
-                         members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
-    """Use an open Bug with an open List item or file a new Bug."""
-    request_id = f"r1-{failure.attempt}-bug-{keeper}"
-    attempt_log = f"Save {failure.attempt}: "
-    title = review_submissions.REVIEW_SAVE_BUG_TITLE
-    cause = failure.cause
-    matching: list[tuple[investigation.Investigation, Path]] = []
-    with investigation.recipient_locks(keeper):
-        for path in investigation.review_record_paths(keeper, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [title]:
-                continue
-            bug = investigation.read_review_record(path)
-            origin = bug.submission
-            if not isinstance(origin, new_item_dialog.ReviewSubmission) or not bug.question.startswith(f"{title}\n\nPage: "):
-                continue
-            reservation = review_submissions.list_filing_reservation(origin)
-            if origin.request_id == request_id or any(event.words.startswith(attempt_log) for event in bug.log):
-                item = _save_bug_list_item(keeper, reservation)
-                if item is ReviewSaveBugListState.CLOSED:
-                    return item
-                return _publish_save_bug(keeper, bug, reservation)
-            if bug.state is investigation.InvestigationState.OPEN and bug.question.startswith(cause):
-                matching.append((bug, reservation))
-        if matching:
-            with list_draft.list_records(keeper).locked():
-                for bug, reservation in matching:
-                    item = _save_bug_list_item(keeper, reservation)
-                    if isinstance(item, the_list.ListItem):
-                        atomic_file.sync_folder(the_list.folder(keeper))
-                        investigation.record_review_log(keeper, bug.id, failure.repeat_line())
-                        return item
-        # Keep the full draft even when it exceeds the New item length limit.
-        request = review_submissions._AutomaticSaveBugRequest(  # pyright: ignore[reportPrivateUsage]
-            request_id, new_item_dialog.SubmissionKind.BUG, keeper, failure.record_words(), new_item_dialog.NoEvidence(),
-            page="review", page_recipient=new_item_dialog.PageRecipient.SELECTED,
-        )
-        saved = review_submissions.submit(request, members=members)
-        assert isinstance(saved.record, investigation.Investigation)
-        return _publish_save_bug(keeper, saved.record, review_submissions.list_filing_reservation(saved))
 
 
 @dataclass(frozen=True)
@@ -728,17 +654,31 @@ def ensure_submission_list_item(address: review_submissions.SubmissionAddress) -
             _ensure_list_filing(filing.saved())
 
 
+def _filed_list_row(address: review_submissions.SubmissionAddress) -> the_list.ListItem | the_list.NoListReport:
+    """Read the List row that a New item filed, if it exists."""
+    with review_submissions.submission_for_delivery(address) as located:
+        if not isinstance(located, review_submissions.LocatedSubmission):
+            return the_list.NoListReport.ABSENT
+        saved = located.saved()
+        record = saved.record
+        if isinstance(record, investigation.Investigation) and record.belongs_on_list:
+            destination = record.list_destination
+            if isinstance(destination, investigation.ListDestination):
+                return the_list.load(destination.keeper, f"L{destination.number}")
+            return the_list.NoListReport.ABSENT
+        destination = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+        if isinstance(destination, investigation.ListDestination):
+            return the_list.load(destination.keeper, f"L{destination.number}")
+    return the_list.NoListReport.ABSENT
+
+
 def submission_report_row(saved: review_submissions.SavedSubmission) -> the_list.ListItem | the_list.NoListReport:
     """Read the published List row for a filed report."""
     if not isinstance(saved.record, investigation.Investigation) or not saved.record.belongs_on_list:
         return the_list.NoListReport.ABSENT
-    with review_submissions.submission_for_delivery(saved.address) as located:
-        if isinstance(located, review_submissions.LocatedSubmission):
-            record = located.record
-            if isinstance(record, investigation.Investigation) and isinstance(
-                    record.list_destination, investigation.ListDestination):
-                destination = record.list_destination
-                return the_list.load(destination.keeper, f"L{destination.number}")
+    row = _filed_list_row(saved.address)
+    if isinstance(row, the_list.ListItem):
+        return row
     raise OSError(f"Cannot read the List filing for {saved.id}.")
 
 
@@ -942,8 +882,11 @@ def _skip_submission_list_filing(
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
                                claims: ExitStack, *, words: str = "", evidence_page: str = ""
                                ) -> SubmissionDeliveries:
+    # Finish the List row under the recipient locks before taking the delivery lock.
+    filed: the_list.ListItem | the_list.NoListReport = the_list.NoListReport.ABSENT
     if address.kind is not new_item_dialog.SubmissionKind.QUESTION:
         ensure_submission_list_item(address)
+        filed = _filed_list_row(address)
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):
@@ -1006,7 +949,10 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 assignment_line = f"\n{name} is the assignee."
             elif (recipient := staff.by_id(saved.owner)) is not None and recipient.kind == "producer":
                 assignment_line = "\nYou assign it."
-            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}\n\n'
+            title = ""
+            if isinstance(filed, the_list.ListItem) and filed.producer == saved.owner:
+                title = "\n\n" + the_list.summary_title_request(filed.id)
+            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}{title}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,

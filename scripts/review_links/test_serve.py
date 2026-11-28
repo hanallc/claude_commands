@@ -57,6 +57,7 @@ from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
+from scripts.review_links.test_for_you import comparison_cache_details, manifest_record_path, write_comparison_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
@@ -667,6 +668,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     self.assertEqual(repeated, saved | {"version": repeated["version"]})
                     if assignee is None:
                         send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                        primary = send.call_args
                     else:
                         primary, copy = send.call_args_list
                         self.assertEqual(primary.args[0], f"session:{producer.current_session}")
@@ -675,6 +677,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                         message = cast(str, copy.args[2])
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
                         self.assertNotIn("Answer with", message)
+                    self.assertIn(the_list.summary_title_request(row.id), cast(str, primary.args[2]))
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
         case = self.review_fixture()
@@ -770,7 +773,9 @@ addEventListener('DOMContentLoaded', async () => {
   dialog.querySelector('[name="kind"][value="bug"]').click();
   dialog.querySelector('[name="recipient_id"][value=__MORTY__]').click();
   route.querySelector('[data-route-change]').click();
-  route.querySelector('[name="assignee_id"][value=""]').click();
+  const menu = route.querySelector('[data-assignees]');
+  if (menu.hidden) throw new Error('Change did not open the assignee menu.');
+  menu.querySelector('[name="assignee_id"][value=""]').click();
   const include = dialog.querySelector('[name="include_page"]');
   if (include.checked) include.click();
   const words = dialog.querySelector('textarea');
@@ -1577,6 +1582,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((saved["list_number"], saved["key"]), (row.number, row.report.evidence_key))
             notice, = read_new_item_notices(notices)
             self.assertEqual(notice["rows"], [row.id])
+            self.assertIn(the_list.summary_title_request(row.id), notice["words"])
 
             status, _, retry = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
             self.assertEqual(status, 200, retry)
@@ -1984,6 +1990,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
+        self.assertIn(the_list.summary_title_request(item.id), notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
         label = kind.value
         if kind == new_item.ItemType.FEEDBACK or new_item_dialog.is_prefixed_item_kind(label):
@@ -5622,6 +5629,10 @@ addEventListener('DOMContentLoaded', async () => {
             changed = json.dumps({**request, "assignee_id": None}).encode()
             self.assertEqual(self.new_item_http(changed, finished=True).status, 409)
             self.assertEqual(notify.call_count, 2)
+            titled = [call.args for call in notify.call_args_list
+                      if the_list.summary_title_request(item.id) in cast(str, call.args[2])]
+            self.assertEqual(len(titled), 1)
+            self.assertIn(f"You are the producer of item {item.number}:", cast(str, titled[0][2]))
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], f"session:{case.fixture.unit.current_session}")
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("\n\nNate's words:\n" + request["words"]))
@@ -10525,9 +10536,25 @@ addEventListener('DOMContentLoaded', async () => {
                 raise PermissionError('The fixture delivery record is unreadable.')
             return read_text(source, *args, **kwargs)
 
-        with patch.object(Path, 'read_text', read):
+        with (patch.object(Path, 'read_text', read),
+              self.assertLogs(review_items.__name__, level='WARNING') as log):
             snapshot = review_page.build_snapshot(case.root)
-        self.assertEqual(snapshot.records.keys(), before.records.keys()-{key})
+            repeated = review_page.build_snapshot(case.root)
+            legacy_page = change_browser.render(change_page.ReviewBrowser('fixture'), case.status)
+        self.assertIn(b'Unavailable sources', legacy_page)
+        morty = the_list.producer_id(staff.snapshot(), 'morty')
+        bug, = investigation.records(morty)
+        self.assertEqual(bug.kind, investigation.InvestigationKind.BUG)
+        self.assertIn('The fixture delivery record is unreadable.', bug.question)
+        report, = the_list.records(morty)
+        bug_key = review_items.investigation_record_key(bug)
+        self.assertEqual(report.reviews, (bug_key,))
+        self.assertEqual(log.output, [
+            f'WARNING:{review_items.__name__}:Review source: Could not load {path} (C1): '
+            + 'The fixture delivery record is unreadable.',
+        ])
+        self.assertEqual(snapshot.records.keys() - {bug_key}, before.records.keys() - {key})
+        self.assertEqual(repeated.records.keys(), snapshot.records.keys())
         self.assertTrue(any('C1' in notice for notice in snapshot.notices), snapshot.notices)
 
     def test_review_snapshot_keeps_a_reply_to_a_question_without_an_id(self) -> None:
@@ -11241,7 +11268,29 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(result['state'], 'Done')
             self.assertIs(result['words_saved'], False)
             self.assertEqual(store.get(action.key), completed)
-        self.assertNotIn(b'value="done"', cache.get().body(action.key))
+        with self.assertRaises(LookupError):
+            _ = cache.get().body(action.key)
+
+    def test_for_you_badge_keeps_open_actions_when_one_record_is_bad(self) -> None:
+        store = ActionStore()
+        action = store.add(title='Restore GitHub access', command='github-warmup', machine='natedev',
+                           cwd='/fixture', requested_by='fixture', reason='The login needs your browser.',
+                           waits='The release check', concerns='admin-console', dedupe_key='github-access')
+        _ = (store.folder / 'bad.json').write_text('{', encoding='utf-8')
+        _ = write_config_fixture(conf.path('statusline'))
+        expected = rebuild_row.ExpectedSystems('a' * 40, (), '/nix/store/linux', '/nix/store/mac')
+        current = rebuild_row.RebuildAnswer((), False, expected, needs=(),
+                                            probes=rebuild_row.RunningSystemProbes(natedev=True, mac=True))
+        with patch.object(rebuild_row, 'read', return_value=current):
+            response = self.request('/console/for-you.json')
+        self.assertEqual(response.status, 200)
+        payload = cast(console.ForYouPayload, json.loads(response.body))
+        self.assertIs(payload['available'], True)
+        assert payload['available'] is True
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload.get('unavailable'), ['action bad.json'])
+        entry, = payload['entries']
+        self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
         payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
@@ -11278,24 +11327,219 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(json.loads(body), {"available": False, "partial": True, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
 
+    def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
+        cache = self.root.parent / "rebuild-cache"
+        _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={cache}\n")
+        parent_inode = cache.parent.stat().st_ino
+        flock = fcntl.flock
+
+        def fail_cache_lock(descriptor: int | TextIO, operation: int) -> None:
+            if isinstance(descriptor, int) and os.fstat(descriptor).st_ino == parent_inode:
+                raise OSError(errno.EIO, "Fixture cache lock failed.")
+            flock(descriptor, operation)
+
+        reported = 0
+        for machine in rebuild_row.MACHINES:
+            with self.subTest(machine=machine):
+                with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root.parent / f"actions-{machine}")}):
+                    action = ActionStore().add(
+                        title="Restore access", command="github-warmup", machine=machine, cwd="/fixture",
+                        requested_by="staff-fixture", reason="Access is required.", waits="Release",
+                        concerns="console", dedupe_key="restore-access")
+                    with (patch.object(fcntl, "flock", side_effect=fail_cache_lock),
+                          patch.object(rebuild_row.CacheDirectory, "open_text") as read,
+                          redirect_stderr(StringIO()) as log):
+                        reply = self.request("/console/for-you.json")
+                        count = self.request("/console/for-you.json?view=count")
+                read.assert_not_called()
+                self.assertEqual((reply.status, count.status), (200, 200))
+                payload = cast(console.ForYouPayload, json.loads(reply.body))
+                self.assertIs(payload["available"], True)
+                assert payload["available"] is True
+                self.assertEqual((payload["count"], payload.get("partial")), (1, True))
+                self.assertEqual([entry["key"] for entry in payload["entries"]], [action.key])
+                self.assertEqual(json.loads(count.body),
+                                 {"available": True, "count": 1, "other_count": 1, "rebuild_machines": []})
+                reported += log.getvalue().count("Fixture cache lock failed.")
+        self.assertEqual(reported, 1)
+
+    def test_for_you_routes_keep_the_other_machines_count_when_a_lock_close_fails(self) -> None:
+        config = conf.path("statusline")
+        cache = self.root.parent / "rebuild-cache"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/expected-natedev", "/nix/store/expected-mac")
+        open_text = rebuild_row.CacheDirectory.open_text
+        for machine, other in (("mac", "natedev"), ("natedev", "mac")):
+            with self.subTest(machine=machine):
+                observed = {machine: expected.path_for(machine), other: f"/nix/store/older-{other}"}
+                details = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
+                write_comparison_fixture(cache, f"rebuild {other}", details, source=str(config))
+                lock_path = manifest_record_path(cache, machine)
+                closed = 0
+
+                def open_with_close_error(directory: rebuild_row.CacheDirectory, filename: str) -> TextIO:
+                    stream = open_text(directory, filename)
+                    if filename == lock_path.name:
+                        close = stream.close
+
+                        def fail_close() -> None:
+                            nonlocal closed
+                            close()
+                            closed += 1
+                            raise OSError(errno.EIO, "Fixture lock close failed.")
+
+                        setattr(stream, "close", fail_close)
+                    return stream
+
+                with (patch.object(rebuild_row.CacheDirectory, "open_text", autospec=True,
+                                   side_effect=open_with_close_error),
+                      redirect_stderr(StringIO()) as log):
+                    reply = self.request("/console/for-you.json")
+                    count = self.request("/console/for-you.json?view=count")
+                self.assertEqual(closed, 2)
+                self.assertEqual((reply.status, count.status), (200, 200))
+                payload = cast(console.ForYouPayload, json.loads(reply.body))
+                self.assertIs(payload["available"], True)
+                assert payload["available"] is True
+                self.assertEqual((payload["count"], payload.get("partial")), (1, True))
+                self.assertEqual([entry["key"] for entry in payload["entries"]], [f"rebuild/{other}"])
+                count_payload = cast(dict[str, object], json.loads(count.body))
+                self.assertEqual((count_payload["available"], count_payload["count"], count_payload["rebuild_machines"]),
+                                 (True, 1, [other]))
+                self.assertEqual(log.getvalue().count(f"{cache}: {machine}: [Errno 5] Fixture lock close failed."), 2)
+                self.assertNotIn(f"{cache}: {other}:", log.getvalue())
+
+    def test_for_you_route_reports_the_last_observed_mac_system(self) -> None:
+        config = conf.path("statusline")
+        cache = self.root.parent / "rebuild-cache"
+        counts = cache.with_name("counts")
+        _ = counts.write_text("Keep this file.\n", encoding="utf-8")
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\nrebuild.repo=/etc/nixos\nrebuild.ref=main\n"
+                                 + "rebuild.natedev=natedev\nrebuild.mac=MacBook-Pro\nrebuild.ssh=mac\n"
+                                 + "rebuild.interval=60\nrebuild.eval_timeout=120\nrebuild.eval_retry_seconds=600\n"
+                                 + f"rebuild.generations={cache.with_name('generations')}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev},
+                                           rebuild_row.RunningSystemProbes(True, False))
+        write_comparison_fixture(cache, "", details, source=str(config))
+        saved = cache.read_text(encoding="utf-8")
+        mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        mac_need = rebuild_row.observed_need_path(cache, "mac")
+
+        def skip_active_probes(command: list[str], *, timeout: int = 30) -> str:
+            _ = timeout
+            self.assertIn(command[0], ("sh", "ssh"))
+            return ""
+
+        with (patch.object(subprocess, "run", side_effect=AssertionError("The count route ran a command.")),
+              redirect_stderr(StringIO()) as log):
+            reply = self.request("/console/for-you.json")
+            self.assertEqual(self.request("/console/for-you.json").body, reply.body)
+            status, _, body = self.head("/console/for-you.json?view=count")
+        self.assertNotIn("rebuild comparison", log.getvalue())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
+                                           "rebuild_machines": ["mac"],
+                                           "rebuild_reasons": {"mac": rebuild_row.CHANGES_NOT_READ}})
+        self.assertEqual(cache.read_text(encoding="utf-8"), saved)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        self.assertEqual((payload.get("available"), payload.get("count"), payload.get("stale")), (True, 1, True))
+        entries = cast(list[dict[str, object]], payload["entries"])
+        self.assertEqual([entry["key"] for entry in entries], ["rebuild/mac"])
+        self.assertFalse(mac_need.exists())
+        rebuild_row.write_changes(config, skip_active_probes)
+        observed_need = manifest_record_path(cache, "mac")
+        self.assertIs(cast(object, json.loads(observed_need.read_text())), True)
+        self.assertEqual(self.request("/console/for-you.json").status, 200)
+        self.assertIs(cast(object, json.loads(observed_need.read_text())), True)
+
+        def matching_probes(command: list[str], *, timeout: int = 30) -> str:
+            _ = timeout
+            if command[0] == "git":
+                return expected.commit
+            self.assertIn(command[0], ("realpath", "ssh"))
+            return expected.mac if command[0] == "ssh" else expected.natedev
+
+        rebuild_row.write(config, matching_probes, clock=lambda: 10_000_000_000, report_failure=self.fail)
+        cleared = manifest_record_path(cache, "mac")
+        self.assertEqual(cleared.read_text(encoding="utf-8"), "false")
+        self.assertNotEqual(cleared, observed_need)
+        self.assertFalse(mac_need.exists())
+        self.assertEqual(counts.read_text(encoding="utf-8"), "Keep this file.\n")
+
+    def test_review_has_the_rebuild_card_named_by_the_stale_for_you_route(self) -> None:
+        case = self.review_fixture()
+        config = conf.path("statusline")
+        cache = case.root.parent / "rebuild-comparison"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev},
+                                           rebuild_row.RunningSystemProbes(True, False))
+        write_comparison_fixture(cache, "", details, source=str(config))
+        mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        with patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command.")):
+            reply = self.request("/console/for-you.json")
+            snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        entries = cast(list[dict[str, str]], payload["entries"])
+        key = entries[0]["key"]
+        self.assertEqual((key, payload["stale"]), ("rebuild/mac", True))
+        self.assertIn(key, snapshot.records)
+        self.assertIn(b"Rebuild mac", snapshot.body(key))
+
+    def test_review_and_notifier_keep_the_same_actions_when_staff_is_unreadable(self) -> None:
+        case = self.review_fixture()
+        config = conf.path("statusline")
+        cache = case.root.parent / "rebuild-comparison"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev, "mac": "/nix/store/older-mac"},
+                                           rebuild_row.RunningSystemProbes(True, True))
+        write_comparison_fixture(cache, "rebuild mac", details, source=str(config))
+        action = ActionStore().add(title="Restore access", command="github-warmup", machine="mac",
+                                   cwd="/fixture", requested_by="staff-fixture", reason="Access is required.",
+                                   waits="Release", concerns="console", dedupe_key="restore-access")
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")),
+              patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command."))):
+            reply = self.request("/console/for-you.json")
+            snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        entries = cast(list[dict[str, str]], payload["entries"])
+        keys = {entry["key"] for entry in entries}
+        self.assertEqual((payload["count"], keys), (2, {action.key, "rebuild/mac"}))
+        self.assertEqual({key for key, item in snapshot.records.items() if item.type == review_items.ReviewType.FOR_YOU},
+                         keys)
+        self.assertIn(b"Rebuild mac", snapshot.body("rebuild/mac"))
+        self.assertIn(b"Restore access", snapshot.body(action.key))
+        self.assertIn("staff: Fixture staff failure.", snapshot.action_notices)
+
     def test_mac_status_line_renders_the_cached_reason_from_the_count_route(self) -> None:
         configuration = conf.path("statusline")
         cache = self.root.parent / "rebuild-cache"
         _ = write_config_fixture(configuration, f"rebuild.cache={cache}\n")
         running = "/nix/store/running-mac"
         configured = "a" * 40
-        paths = {"natedev": "/nix/store/current-linux", "mac": "/nix/store/configured-mac"}
-        details = {"commit": configured, "source": ["/etc/nixos", "main", "natedev", "MacBook-Pro"], **paths,
-                   "running_system_probes": {"natedev": True, "mac": True},
-                   "running_system_paths": {**paths, "mac": running}}
-        _ = cache.write_text(f"rebuild mac\n9999999999\n{configuration}\n{json.dumps(details)}\n", encoding="utf-8")
+        systems = rebuild_row.ExpectedSystems(configured, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                              "/nix/store/current-linux", "/nix/store/configured-mac")
+        details = comparison_cache_details(systems, {"natedev": systems.natedev, "mac": running},
+                                           rebuild_row.RunningSystemProbes(True, True))
+        write_comparison_fixture(cache, "rebuild mac", details, source=str(configuration))
         at = "2026-11-21T12:00:00Z"
         subject = "Update the editor " + "x" * 65
         commits = (rebuild_row.Change(configured, at, subject, ""),
                    rebuild_row.Change("b" * 40, at, "Update the shell", ""),
                    rebuild_row.Change("c" * 40, at, "Update the terminal", ""))
         comparison = rebuild_row.ComparedChanges(running, "d" * 40, configured, commits)
-        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(comparison)}), encoding="utf-8")
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(comparison)}), encoding="utf-8")
         expected = "Update the editor " + "x" * 38 + "… +2"
         with (patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch.object(rebuild_row, "DEFAULT_CONFIG", configuration),
@@ -11492,6 +11736,46 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(question.words, detail)
         self.assertIn(answer, detail)
         self.assertEqual(path.read_bytes(), stored)
+
+    def test_studio_keeps_a_list_row_and_its_review_link_when_one_record_is_bad(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = the_list.producer_id(staff.snapshot(), 'morty')
+        open_item = the_list.add(keeper, 'Check the readable List item', owner=the_list.UnassignedOwner.NATE,
+                                 source='nate', changes={})
+        _ = the_list.link(keeper, open_item.id, ('page-owner/C1',), source='nate')
+        damaged = the_list.add(keeper, 'Check the unreadable List item', owner=the_list.UnassignedOwner.NATE,
+                               source='nate', changes={})
+        path = the_list.folder(keeper) / f'{damaged.id}.md'
+        original = path.read_bytes()
+        _ = path.write_bytes(b'---\n\xff\n')
+        with patch.object(self.server, 'root', case.root):
+            response = self.request(studio_page.PAGE_PATH)
+            updates = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
+            _ = path.write_bytes(original)
+            repaired = self.request(studio_page.PAGE_PATH)
+        self.assertEqual(response.status, 200)
+        self.assertIn(open_item.title.encode(), response.body)
+        self.assertNotIn(damaged.title.encode(), response.body)
+        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), response.body)
+        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
+        self.assertEqual(updates.status, 200)
+        self.assertIn(b'>page-owner/C1</a>', updates.body)
+        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), updates.body)
+        self.assertEqual(repaired.status, 200)
+        self.assertIn(damaged.title.encode(), repaired.body)
+        self.assertNotIn(b'<p data-list-source-failure', repaired.body)
+
+    def test_list_counts_keep_a_good_owner_when_another_change_list_is_bad(self) -> None:
+        case = self.review_fixture(changes=1)
+        bad = case.fixture.review_list.with_name('change-review - unreadable.md')
+        _ = bad.write_text('# Missing review table\n')
+        with patch.object(self.server, 'root', case.root):
+            response = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}')
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'<b>1</b> change', response.body)
+        self.assertIn(b'page-owner', response.body)
+        self.assertIn(bad.name.encode(), response.body)
+        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")

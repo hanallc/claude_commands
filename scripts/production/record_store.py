@@ -1236,6 +1236,18 @@ class NumberedRecords:
             try:
                 if not states or self.field(path.stem, "state") in states:
                     items.append(load(path.stem))
-            except self.error_type as error:
+            except (self.error_type, OSError, UnicodeError, RecursionError) as error:
+                if isinstance(sources, RecordReadFailures):
+                    sources.unavailable.add(path)
+                elif not isinstance(error, self.error_type):
+                    raise
                 print(f"{self.noun}: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         return items
+
+
+class RecordReadFailures(list[Path]):
+    """Track unavailable records during a page read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unavailable: set[Path] = set()

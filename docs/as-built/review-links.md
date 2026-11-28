@@ -542,10 +542,57 @@ It also reads on visibility, focus, panel opening, and a framed `for-you-complet
 A completion message during a read schedules a second read.
 A hidden tab stops the timer.
 A refresh preserves focused commands and text selections.
-A transport failure keeps the last complete count and marks it stale.
-The phone badge shows a dotted outline for a stale count in both navigation states.
-An explicit unavailable response shows `?`, including with HTTP 503.
-A known zero uses a quiet button and shows `No actions required.` in the panel.
+Review and the notifier use the same comparison results for rebuild cards.
+Each count reads the rebuild comparison from disk.
+The rebuild cache keeps each machine’s last successful running path and expected path, with a separate time for each.
+The cache records the revision for each expected path.
+Only an expected path for the current revision can update the comparison.
+A path from an older revision leaves the comparison unknown and keeps any saved rebuild need.
+A saved rebuild stays open until a successful probe matches that path.
+A legacy cache adds no rebuilds and becomes due for refresh.
+Each need marker has the form `rebuild <machine>`. Its second word identifies its machine.
+An invalid machine record or a malformed marker for that machine makes its comparison unknown.
+The cache becomes due for refresh.
+The reader logs and ignores a marker if its second word is missing or names an unknown machine.
+A failed probe or evaluation preserves the last successful value and time of that path.
+The cache evaluates each machine in a separate Nix command.
+A failed evaluation starts a retry delay. Running probes continue during that delay.
+The cache reuses successful evaluations for the same commit and source when it retries.
+If no confirmed probe exists, the reader can use the running path from the rebuild changes cache.
+The reader saves a need from that path in a separate file for each machine before the count uses it.
+If the save fails, the need still counts for that read.
+The reader holds the machine’s lock while it reads the changes cache, compares the paths, and saves the observation.
+Both cache writers take the same locks before publication.
+A read, write, or lock failure makes only that machine’s observation unknown.
+Lock failures include errors when the reader releases a lock.
+The reader logs the failure and keeps the count from the facts it can read.
+A refresh publishes the comparison cache before it reads or updates any observation file.
+A failed observation update leaves the published comparison available and the refresh continues with the other machine.
+Each card uses its machine’s current comparison and matching changes record for the running revision.
+A partial request read counts the readable requests and shows their cards.
+A folder read failure can use the request records from the last complete read.
+The reader keeps the last complete action count if the action read fails.
+The count includes each machine once, even when it has an open request and a comparison shows a rebuild.
+The server marks the count stale and identifies the affected parts in `kept_parts`.
+The server marks a count from an incomplete source read with `partial: true`.
+Each comparison says the machine needs a rebuild, needs no rebuild, or has an unknown result.
+An unknown comparison adds no count or card. Open rebuild requests still count.
+When only the rebuild comparison is stale or incomplete, the badge shows the count without a state word or outline.
+The panel shows the open entries without stale text.
+The cache distinguishes successful, failed, and skipped probes. A skipped probe keeps the last comparison facts.
+The background refresh writes one system log entry when a probe or evaluation fails.
+A cache path failure leaves the comparison unknown and logs one entry until the path can be read again.
+If the staff read fails, Review and the notifier still show the action rows.
+Review shows the staff failure in its action notices.
+The server sends no new count if the action or request store has no usable count.
+If the request fails or the response gives no count, the page shows its newest complete count as stale.
+A complete count can include earlier observations.
+A partial count stays visible only until the next read result.
+The browser saves only confirmed counts for this console origin.
+The button and panel show the first server count when the browser has no saved count.
+For a transport failure, the phone badge shows a dotted outline in both navigation states.
+An explicit incomplete response clears the panel entries.
+A confirmed or comparison-only zero uses a quiet button and shows `No actions required.` in the panel.
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -659,18 +706,20 @@ The log then keeps at least 8 rem of height.
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
-It defaults to Open and keeps the Show, Owner, and Search controls.
-All includes withdrawn actions and their reasons.
+It uses Open and keeps the Owner and Search controls.
+Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Done uses the signed Review form to complete an open manual action through the action store.
-The saved action leaves Open and appears in Done and All at once.
+The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
 The notifier opens the selected action in a live Review document and keeps its drafts.
 If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
+The console badge keeps the count and entries from readable sources.
+The panel names the unavailable sources and offers **Retry**.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
@@ -742,6 +791,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
+The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 These questions have the state Open and retain their previous count totals.
@@ -793,6 +844,7 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The Show row offers All, Open, and Done below the Type row.
+The For you Type hides the Done chip.
 Old Waiting and Validating links select Open.
 Review expands legacy filter names in the query and fragment before it combines them.
 The query wins for names in LIST_QUERY_FIELDS that both sources supply.
@@ -823,8 +875,20 @@ If the index changes during the request, the browser accepts only a body with th
 The refresh keeps the open form when its body has the same version as the new index.
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
-All includes active Review records and all For you actions.
-Done shows completed For you actions.
+All includes active Review records and open For you actions.
+Old completed Change and Investigation links open the saved result or history.
+The filters-hide notice clears when the current filters include the item.
+Older Changes and Questions pages clear save notices when the item leaves the pending set.
+The reply command reads the selected Review record directly.
+An answer to a valid Change row skips a malformed row in the same list and keeps that row.
+Review skips unreadable records and offers **Retry**.
+Each source failure logs once and uses the existing Review save path to file a Bug for morty.
+Every reader names a record by its file and row, so one failure files one Bug.
+If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
+That case can file a duplicate Bug.
+Images and Branches show readable records and name the unavailable source beside **Retry**.
+Branches refuses deletion when any row in the manifest is unreadable.
+The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
 **Send feedback** and **Does not work** file a Change on the List.
 Standalone change review links use the same filing path.
@@ -941,6 +1005,21 @@ The dialog shows Error lines and Script errors when the page has errors.
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
+Under **Where it goes**, **Change** opens the assignee menu at the end of the route.
+**None** is first, followed by the page role when there is one.
+Press **Enter** to apply the focused choice and close the assignee menu.
+**Other studio personnel** opens a chip list of the available studio personnel in alphabetical order.
+The page role chip starts selected when there is a page role.
+The chip list scrolls the selected chip into view when it opens.
+When the list changes size, it scrolls the focused chip into view.
+If no chip has focus, the list scrolls the selected chip into view.
+Select a chip to set the assignee and return to the route.
+The menu and the chip list close when focus leaves them.
+Press **Escape** or select **Change** again to close the open choices and return focus to **Change**.
+The open choices follow **Change** when the dialog moves.
+The choices check the available space again when the assignment row changes size.
+The choices open above **Change** if there is more room above and they cannot fit below.
+Scroll the menu or chip list to reach any choices that do not fit.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
 For a Bug, the route says **bob tracks this bug and assigns it.**
@@ -948,6 +1027,7 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 Changing the producer keeps **None** selected.
 The browser keeps the assignee choice in the submitted draft for recovery and Retry.
+**Undo** restores the assignee choice.
 **Send** closes the New item dialog at once.
 The user can work on the page while the **Undo** toast shows.
 The toast fades during the Undo time for every send.
@@ -1513,6 +1593,9 @@ The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.
 The title uses at most 120 characters from the first line with words.
+When the notice goes to the row's producer, it asks for a summary title of at most 60 characters.
+It names the `the_list.py update --id L<n> --title` command.
+The Scheduled producer notice carries the same request (`the_list.summary_title_request`).
 Latest status holds the words.
 Evidence links to the Review item.
 The server saves the row and its Review link in one write.

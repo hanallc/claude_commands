@@ -19,12 +19,39 @@ The PR script checks the range from the merge base to the PR head.
 It reads the head and base again before merge and supplies the checked head to GitHub.
 
 A clear record names the saved reviewer reply.
-The reviewer filters transcript files before parsing them and runs each command in one tool call without `write_stdin`.
+The prompt gives the checker's absolute code root and the path to the question record code.
+The reviewer starts isolated Python from the checker's code root to import the checker modules.
+It passes the imports to Python with `-c` so the shell needs no temporary file.
+The reviewer runs each command in one tool call without `write_stdin`.
+
+The reviewer searches Claude transcripts in one tool call.
+Run `scripts/lib/py scripts/production/nate_turns.py -- 'PATTERN'` from the repository.
+The command matches a case-insensitive regular expression against typed turns.
+Each JSON row gives the transcript path, line number, timestamp, and text.
+The search shares the gate's typed turn filter and checks the same Claude project roots.
+Before reviewer dispatch, `behavior_check.py` refreshes `nate-turns.json` in the showrunner state folder.
+The index stores the typed turns, size, modification time, device, and inode for each path.
+For a plain transcript, it also stores the byte offset and line count after the last complete line.
+A lock protects refreshes. The writer replaces the private index in one atomic write.
+The search reads a complete index without a lock.
+Both operations resume at the saved offset when a plain transcript grows on the same device and inode.
+They read new, shrunk, and replaced transcripts from the start. They also read changed archives from the start.
+They wait for a newline before they count or parse a partial line.
+If the index is missing, corrupt, or old, the search reads the transcripts into memory. It never writes the index.
+The refresh and search skip deleted transcripts and retry the compressed file if retention removed the plain file.
+
 For a `requested` finding, the reviewer quotes one source message.
 If several messages contain relevant words, the reviewer quotes the newest message that sets the behavior.
 The gate checks the finding for each changed test.
 Source verification applies only to `requested` findings.
-The check accepts typed Claude turns, sent List Tell feedback from Nate, and Nate's saved List or Question answers.
+The check accepts typed Claude turns, sent List Tell feedback, and saved List or Question answers from Nate.
+The check accepts a List question from Nate when its List page receipt matches a saved send receipt in state `sent`.
+The check counts only a signed Images Approved answer with a matching, completed server delivery to all recipients.
+For a List entry, the server record must match the List item, keeper, delivery key, and words.
+Only the approval line, `Image <id>: your image is approved.`, counts as Nate's words. Images feedback is not a source.
+The Images store keeps standalone answers in `.review-link-image-decisions/*.json` under the configured review links directory.
+The check reads an Approved `answer` as Nate's words when the archived decision matches the server delivery.
+The reviewer uses `image_text` for context.
 It matches consecutive full sentences or lines and treats each run of whitespace as one space.
 The check reports the date from the source. A `requested` finding needs a question if the source cannot prove the author or quote.
 Status fails if it cannot read or parse the saved proof for a clear record.
@@ -66,6 +93,9 @@ The command files one question per key with `blocks` urgency.
 Once the command files the question, later runs track the answer without the file.
 
 A retry starts a new review if the prior reviewer process ended before it saved a valid reply.
+The reviewer can report a blocked part as `[{"blocker":"what stopped the review"}]`.
+The blocker row may include a `source` field.
+The command prints the part number and blocker text. A retry starts a new review for that part.
 The collector reads the first word of the answer. It ignores letter case and punctuation at the end of that word.
 If the Console review holds the question, the command prints the review's questions and failed rules.
 Revise the JSON file and run the command again with `--question FILE`.

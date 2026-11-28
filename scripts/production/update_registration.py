@@ -1253,12 +1253,15 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         path = issue.path
         try:
             raw = cast(object, json.loads(issue.value("registration")))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         if not isinstance(raw, dict):
             raise RegistrationFailure("questions", f"{path}: invalid question registration")
         fields = cast(dict[str, object], raw)
-        parsed, = parse_outstanding_entries([fields], path)
+        try:
+            parsed, = parse_outstanding_entries([fields], path)
+        except (InputError, ValueError) as error:
+            raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         item = cast(OutstandingItem, cast(object, fields))
         asker = item.get("asked_by", "")
         if not asker or asker != issue.value("asked_by"):
@@ -1339,20 +1342,37 @@ def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False) 
                             existing_only=existing_only)
 
 
-def _seed_question_id(path: Path) -> str:
-    fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
-    return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+class UnreadableQuestionNumber(OSError):
+    """An unreadable record prevents a safe Question ID allocation."""
+
+
+def question_number_at(path: Path) -> str:
+    """Read the ID of a Question from its header."""
+    try:
+        fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
+        return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+    except (OSError, RecursionError) as error:
+        raise UnreadableQuestionNumber(str(error)) from error
 
 
 def question_numbers(*, existing_only: bool = False) -> AbstractContextManager[record_store.LockedRecordNumbers]:
-    return record_store.record_numbers(record_store.RecordKind.QUESTION, _seed_question_id,
+    return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
                                        existing_only=existing_only)
 
 
-def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None) -> str:
+def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
+                      allow_unnumbered_reply: bool = False) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
     with question_numbers() as numbers:
-        identity = _numbered_question_id(record) or numbers.next_id(record.path.parent)
+        identity = _numbered_question_id(record)
+        if not identity:
+            try:
+                identity = numbers.next_id(record.path.parent)
+            except UnreadableQuestionNumber:
+                if not allow_unnumbered_reply:
+                    raise
+                _write_question_text(record, _question_text(record))
+                return ""
         numbered = replace(record, item={**record.item, "review_id": identity})
         text = _question_text(numbered)
         if record_history is not None:
@@ -2043,7 +2063,7 @@ class QuestionFromReview:
 
 @dataclass(frozen=True)
 class QuestionFromStaff:
-    pass
+    title_change: review.QuestionTitleChange | Literal["keep title"] = "keep title"
 
 
 @dataclass(frozen=True)
@@ -2128,10 +2148,22 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     if not isinstance(outgoing, KeyedStaffQuestion) and any(
             entry["text"] == text for entry in open_entries(production, identities)):
         raise RegistrationFailure("ask", f"{text}: an item with this text is already open")
+    from scripts.notify import review
+
+    if isinstance(outgoing, KeyedStaffQuestion):
+        key = review.QuestionKey(production.name, f"{text} [{outgoing.request_key}]", request_key=outgoing.request_key)
+    else:
+        key = review.QuestionKey(production.name, text, title_change=outgoing.title_change)
     # The review can take a minute, so it runs before the lock: `questions` is not held up by it.
-    accepted = review_open_question(production.name, QuestionForReview(text, "", question, rank), outgoing=outgoing)
+    accepted = review_open_question(key, QuestionForReview(text, "", question, rank))
     if isinstance(accepted, HeldRegistrationQuestion):
-        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}")
+        retry = ""
+        if isinstance(outgoing, QuestionFromStaff):
+            quoted_title = shlex.quote(text)
+            if quoted_title == text:
+                quoted_title = f"'{text}'"
+            retry = f"\nTo change the title on a retry, pass --revise-title {quoted_title}."
+        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}{retry}")
     now = datetime.now(production.zone)
     entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
@@ -2634,7 +2666,15 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
 def _native_reply_target(record: QuestionRecord, text: str, question_id: str
                          ) -> tuple[QuestionRecord, delivery_state.NoQuestion | delivery_state.OpenQuestion |
                                     delivery_state.AnsweredQuestion]:
-    current = current_open_question(record, "reply")
+    identity = _numbered_question_id(record)
+    if identity:
+        current = read_question_record(record.path, record.owner)
+        if current.owner != record.owner or _numbered_question_id(current) != identity:
+            raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
+    else:
+        current = _current_legacy_question(record)
+    if current.status != "open":
+        raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)
     if "review_submission" in current.item:
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
@@ -2665,7 +2705,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
             record_followup_reply(current.item, text, who, review_unavailable=unavailable)
-            _ = _publish_question(current)
+            _ = _publish_question(current, allow_unnumbered_reply=True)
         _file_list_exchange(current, identities.record)
         report("reply", "ok", f"{scope.name}: {current.item['text']}: back on the open-questions list with the reply")
 
@@ -2822,17 +2862,11 @@ class ReviewUnavailableQuestion(NamedTuple):
 AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
-def review_open_question(name: str, item: QuestionForReview, *,
-                         outgoing: QuestionFromStaff | KeyedStaffQuestion = _QUESTION_FROM_STAFF
-                         ) -> AcceptedQuestion | HeldRegistrationQuestion:
+def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> AcceptedQuestion | HeldRegistrationQuestion:
     # Import the reviewer only when the command files a full question.
     from scripts.console_text import check as console_text
     from scripts.notify import review
 
-    if isinstance(outgoing, KeyedStaffQuestion):
-        key = review.QuestionKey(name, f"{item.text} [{outgoing.request_key}]", request_key=outgoing.request_key)
-    else:
-        key = review.QuestionKey(name, item.text)
     outcome = console_text.check(item.question, "question", key=key, title=item.text)
     if isinstance(outcome, review.QuestionAccepted):
         return ReviewedQuestion(item.text, outcome.question)
@@ -2922,7 +2956,9 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
             if item.text in stored:
                 keep_layout_fields(entry, stored[item.text])
         elif isinstance(item, QuestionForReview):
-            accepted = review_open_question(production.name, item)
+            from scripts.notify import review
+
+            accepted = review_open_question(review.QuestionKey(production.name, item.text), item)
             if isinstance(accepted, ReviewedQuestion):
                 entry["question"], entry["reviewed"] = item.question, accepted.reviewed
                 pending.append(accepted)
@@ -2980,6 +3016,7 @@ def main() -> int:
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
         elif action == "ask":
+            _ = subcommand.add_argument("--revise-title", default="", help="keep the review record from this former title")
             _ = subcommand.add_argument("--text", default="",
                                         help="the one-line item the count and lists name, at most question_title_max_chars characters (config/production.conf); the default is --ask")
             _ = subcommand.add_argument("--ask", required=True,
@@ -3033,8 +3070,13 @@ def main() -> int:
             asked = cast(str, args.ask)
             parts = QuestionParts(ask=asked, context=cast(str, args.context), items=cast(list[str], args.items),
                                   recommend=cast(str, args.recommend), choices=cast(list[str], args.choices))
+            outgoing = _QUESTION_FROM_STAFF
+            if former_title := cast(str, args.revise_title):
+                from scripts.notify import review
+
+                outgoing = QuestionFromStaff(review.QuestionTitleChange(former_title))
             ask(scope, cast(str, args.text) or asked, parts, cast(str, args.unit), Ranking(level),
-                identities=identities)
+                identities=identities, outgoing=outgoing)
             if isinstance(scope, Production):
                 for line in adopt_moved_state(scope, record=identities.record):
                     report("state-dir", "ok", line)

@@ -33,3 +33,7 @@ The command retains the native record and adds `moved to List item <n>` to its l
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
 Native replies appear with the List report and stay out of Review counts and `/next`.
+
+Studio shows readable List rows when a record fails to load.
+The page names the unavailable source and offers **Retry**.
+A refresh clears a failed action notice when the saved row changes or leaves the List.

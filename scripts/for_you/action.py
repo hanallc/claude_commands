@@ -137,7 +137,8 @@ class ActionStore:
 
     folder: Path = field(default_factory=actions_folder)
 
-    def list(self, *, watch: Callable[[Path], None] | None = None) -> tuple[UserAction, ...]:
+    def list(self, *, watch: Callable[[Path], None] | None = None,
+             skipped: Callable[[Path, Exception], None] | None = None) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
         if watch is not None:
             watch(self.folder)
@@ -156,8 +157,10 @@ class ActionStore:
                 if path.stem != action_id(record.key):
                     raise ActionStoreError("The filename does not match the action key.")
                 records.append(record)
-            except (OSError, ValueError, TypeError) as error:
-                raise ActionStoreError(f"{path.name}: {error}") from error
+            except (OSError, ValueError, TypeError, RecursionError) as error:
+                if skipped is None:
+                    raise ActionStoreError(f"{path.name}: {error}") from error
+                skipped(path, error)
         return tuple(sorted(records, key=lambda record: (record.created_at, record.key)))
 
     def _write(self, record: UserAction) -> UserAction:
@@ -191,11 +194,17 @@ class ActionStore:
 
     def get(self, key: str) -> UserAction:
         """Read the action with this key."""
-        canonical = f"action/{action_id(key)}"
-        for record in self.list():
-            if record.key == canonical:
-                return record
-        raise ActionStoreError(f"Unknown action: {canonical}")
+        identity = action_id(key)
+        canonical = f"action/{identity}"
+        try:
+            record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise ActionStoreError(f"Unknown action: {canonical}") from None
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            raise ActionStoreError(f"{identity}.json: {error}") from error
+        if record.key != canonical:
+            raise ActionStoreError("The filename does not match the action key.")
+        return record
 
     def withdraw(self, key: str, *, requested_by: str, reason: str,
                  requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:

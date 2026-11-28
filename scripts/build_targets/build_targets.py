@@ -27,13 +27,18 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
-from scripts.build_queue import execution_identity
+from scripts.aws_target import hana_placement, hana_placement_adapter
+from scripts.build_queue import execution_identity, placement
+from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_state, eligibility
+from scripts.build_targets import mac_linux, target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
-from scripts.lib import conf
+from scripts.buildlog import store
+from scripts.lib import build_folders, conf
+from scripts.lib.build_steps import gate_job_for_command
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
     MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
@@ -46,8 +51,7 @@ if TYPE_CHECKING:
     from scripts.mac_test import offload
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
-    from scripts.build_queue import placement
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import mac_test
     from scripts.message import roster
     from scripts.build_targets.targets import (
         Held, KeptClaim, RunningJob, TargetState,
@@ -415,10 +419,6 @@ def fixed_placement_constraints(
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
 ) -> placement.PlacementConstraints:
     """Keep dynamic host conditions out of the submitted candidate set."""
-    from scripts.build_queue import placement
-    from scripts.buildlog import store
-    from scripts.mac_test import eligibility
-
     rule = step_routing_rule(kind, routing, selection, writes_tree=writes_tree)
     if writes_tree:
         selection = ROUTED
@@ -449,11 +449,6 @@ def fixed_remote_candidates(
     *, selection: TargetSelection,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
-    from scripts.aws_target import hana_placement, hana_placement_adapter
-    from scripts.build_queue import placement
-    from scripts.build_targets import target_config
-    from scripts.mac_test import eligibility
-
     if target.name == eligibility.MAC_LINUX_TARGET:
         return (fixed_mac_linux_candidate(target, settings, repo_root, kind, command, rule),)
 
@@ -526,12 +521,6 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
                                command: tuple[str, ...], rule: AnyTarget | NatedevOnly
                                ) -> placement.PlacementCandidate:
     """Name the single guest slot for a supported gate or a hand made run (kind HAND_MADE_KIND)."""
-    from scripts.build_queue import placement
-    from scripts.build_queue.admission_jobs import StepJob
-    from scripts.build_targets import mac_linux
-    from scripts.lib import build_folders
-    from scripts.lib.build_steps import gate_job_for_command
-
     host = target.name
     policy: placement.AllowedHost | placement.FixedExclusion
     job = gate_job_for_command(command)

@@ -1,14 +1,10 @@
 """Admission socket client, with bounded queries and replay-safe acquisitions."""
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
 import argparse
 from collections import deque
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+from runpy import run_path
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE, SelectorKey
 import socket
 import shlex
@@ -27,6 +24,37 @@ import sys
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, Protocol, cast
 import uuid
+
+
+def _placement_startup_lock() -> int | None:
+    """Restart the place-step CLI with its read lock held."""
+    if __name__ != "__main__" or sys.argv[1:2] != ["place-step"]:
+        return None
+    marker = "DEVTOOLS_PLACEMENT_MOVE_LOCK_FD"
+    inherited = os.environ.pop(marker, "")
+    if inherited:
+        fd = int(inherited)
+        os.set_inheritable(fd, False)
+        return fd
+    root = Path(__file__).resolve().parents[2]
+    lock_file = root / "scripts/lib/checkout_move_lock.py"
+    shared = cast(Callable[[], AbstractContextManager[int]], run_path(str(lock_file))["shared"])
+    with shared() as fd:
+        os.set_inheritable(fd, True)
+        environment = {**os.environ, marker: str(fd)}
+        if __spec__ is not None:
+            inherited_path = environment.get("PYTHONPATH", "")
+            startup = str(root / "scripts/lib/python_startup")
+            environment["PYTHONPATH"] = os.pathsep.join(filter(None, (startup, inherited_path)))
+        os.execve(sys.executable, sys.orig_argv, environment)
+
+
+_PLACEMENT_STARTUP_LOCK = _placement_startup_lock()
+
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
@@ -47,6 +75,7 @@ from scripts.build_queue.system_clock import SystemClock
 
 from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
+from scripts.lib.user_zone import user_zone
 
 BUILDS_SESSION = "builds"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
@@ -1592,7 +1621,6 @@ def wait_for_launch(refresh: Callable[[], wire.LaunchRequest],
 
 
 def _silence_notice(last_valid: float) -> None:
-    from scripts.lib.user_zone import user_zone
     since = datetime.fromtimestamp(CLOCK.now() - (CLOCK.monotonic() - last_valid), user_zone()).strftime("%H:%M")
     print(f"admission service not answering since {since}", file=sys.stderr)
 
@@ -1737,8 +1765,6 @@ class WaitOutput:
                 self.announced_retries.add(retry.target)
 
     def provider_diagnostics(self, diagnostics: tuple[placement.BusyProviderDiagnostic, ...]) -> None:
-        from scripts.lib.user_zone import user_zone
-
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
@@ -1805,7 +1831,6 @@ class WaitOutput:
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
-        from scripts.lib.user_zone import user_zone
         if isinstance(self.last_resource, wire.PlacementResourceWait):
             self.on_event("done")
             self.held = False
@@ -2245,6 +2270,12 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             route=constrained_step_route(target_config.step_route(
                 local=args.local_only, mac_only=args.mac_only, target=args.target,
                 writes_tree=args.writes_tree, local_reason=args.local_reason), constraints))
+        if _PLACEMENT_STARTUP_LOCK is not None:
+            # Load the dependencies of cancellation, socket lookup, and estimate refresh.
+            for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
+                           "scripts.lint.tmp_sweep"):
+                _ = import_module(module)
+            os.close(_PLACEMENT_STARTUP_LOCK)
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
