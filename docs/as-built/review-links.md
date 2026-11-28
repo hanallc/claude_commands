@@ -153,6 +153,7 @@ The producer uses `the_list.py update --state Repaired --next-step "How to try t
 Needs me shows the repair instructions and the Works and Not fixed buttons.
 Works records Delivered after the Undo timer expires.
 Not fixed sends the user's words to the owner and producer through the same Undo control.
+The words are optional. With an empty draft, Not fixed sends the verdict to both recipients.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict returns the item to Working.
 The browser stores the signed Not fixed request and its hold ID before sending.

@@ -767,12 +767,14 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     producer_name = owner_name(members, entry.item.producer)
     producer_label = html.escape(producer_name, quote=True)
     words_label = html.escape(f"Your words for {producer_name} about this item", quote=True)
+    words_limit = ' maxlength="10000"'
     repair = ''
     repair_receiver = ''
     if isinstance(entry.item.report, the_list.ListReport):
         repaired = entry.item.state == the_list.ItemState.REPAIRED
         if repaired:
             words_label = "Your words about this repair"
+            words_limit = ''
         owner = owner_name(members, entry.item.owner)
         recipients = html.escape(" and ".join(dict.fromkeys((owner, producer_name))), quote=True)
         repair_receiver = f' data-repair-receiver="{recipients}"'
@@ -784,7 +786,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + '<div class="list-park">' + record_table.park_control(
                 picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
             + '</div></div></div>'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" '
+            + f'<textarea name="words" id="words-{key}" rows="4"{words_limit} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + repair + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
             + ('' if scheduled else '<button name="action" value="question" disabled>Ask question</button>')
@@ -1067,7 +1069,8 @@ def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedu
             event = entry.what
             if isinstance(event, the_list.PageFeedback) and event.action is the_list.ReportVerdict.NOT_FIXED:
                 if use_repair_status:
-                    latest_status, status_time = "Not fixed: " + event.words, entry.time
+                    latest_status = "Not fixed: " + event.words if event.words else "Not fixed"
+                    status_time = entry.time
                 if use_repair_step:
                     producer = owner_name(names.members, item.producer)
                     next_step = producer + " repairs it again"
@@ -4239,8 +4242,11 @@ function bindFeedbackForm(form){
    const canReject=Boolean(notFixed && (repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;
    if(works) works.hidden=!repaired || Boolean(retryRepair);
-   if(notFixed) notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key) ||
-    (!retryRepair && !normalizeRepairWords(words.value));
+   if(notFixed){
+    notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key);
+    if(canReject) words.removeAttribute('maxlength');
+    else words.maxLength=10000;
+   }
    if(!tell) return;
    const name=matching('tell')?.recipientName ?? signed.recipientName;
    const wordsLabel=canReject ? 'Your words about this repair' : 'Your words for '+name+' about this item';
@@ -4316,10 +4322,9 @@ function bindFeedbackForm(form){
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
-   const retryRepair=rejectsRepair && Boolean(repairRequests.get(key));
    if(rejectsRepair && repairRequests.sending(key)) return;
    const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
-   if(usesWords && !retryRepair && !submittedWords) return;
+   if(usesWords && !rejectsRepair && !submittedWords) return;
    if(parkForDelivery && scheduleEditor?.words()){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
    }

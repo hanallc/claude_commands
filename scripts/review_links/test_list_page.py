@@ -5301,7 +5301,7 @@ window.fetch=(url,options)=>{
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
                 self.assertIn('value="works">Works</button>', page)
-                self.assertIn('value="not works" disabled>Not fixed</button>', page)
+                self.assertIn('value="not works">Not fixed</button>', page)
                 self.assertEqual(repaired.state_entered, NOW + timedelta(minutes=2))
                 stale = self.fields(repaired, "works")
                 with self.assertRaisesRegex(question_record.AnswerRefused, "List token"):
@@ -5354,6 +5354,25 @@ window.fetch=(url,options)=>{
                 assert row is not None
                 self.assertIn(" hidden", row[0])
                 _ = the_list.close(MORTY.id, item.id, "Test finished.", source="nate")
+
+    def test_not_fixed_saves_empty_whitespace_only_and_long_words(self) -> None:
+        root = self.root / "reviews"
+        long_words = "x" * 10001
+        for submitted, expected in (("", ""), ("\x85\x1c\t\u2028\u3000", ""), (long_words, long_words)):
+            with self.subTest(length=len(submitted)):
+                item = self.file_repaired_report("Fix the menu")
+                fields = self.fields(item, "not works", words=submitted)
+                body = urlencode(fields)
+                delivery = list_page.submit(root, body)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(saved.state, the_list.ItemState.WORKING)
+                self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].words, expected)
+                with patch.object(change_page, "send_to_staff") as send:
+                    list_page.deliver(delivery)
+                    list_page.deliver(list_page.submit(root, body))
+                self.assertCountEqual([call.args[0] for call in send.call_args_list], [OWNER.id, DWIGHT.id])
+                self.assertEqual([call.args[2] for call in send.call_args_list],
+                                 [f"Studio: Not fixed for item {item.number}\n{expected}"] * 2)
 
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
@@ -10050,13 +10069,8 @@ window.fetch=async(_url,options)=>{
  show('needs-me');
  check(row.getClientRects().length && recordIsOpen(row),'Needs me contains the open Repaired item.');
  check(recordDetails(row).textContent.includes('Open the menu and count all six choices.'),'The panel shows how to try it.');
- check(reject.disabled,'Not fixed needs words.');
- for(const blank of ['\u0085','\u001c\t\u2028','\u00a0\n\u3000']){
-  words.value=blank;words.dispatchEvent(new Event('input'));
-  check(reject.disabled,'Not fixed rejects words with only server whitespace.');
-  form.requestSubmit(reject);
-  check(!requests.length,'A blank draft sends no request.');
- }
+ check(!reject.disabled,'Not fixed is available with an empty draft.');
+ check(!words.hasAttribute('maxlength'),'The repair draft has no words limit.');
  words.value=text;words.dispatchEvent(new Event('input'));
  const store=Storage.prototype.setItem;
  Storage.prototype.setItem=function(){throw new Error('Storage unavailable');};
@@ -10237,18 +10251,22 @@ window.fetch=async(_url,options)=>{
  const words=form.elements.words,button=form.querySelector('[value="not works"]');
  const edit=value=>{words.value=value;words.dispatchEvent(new Event('input'));};
  const storedKey=()=>Object.keys(sessionStorage).find(key=>key.includes('/list-not-fixed-v1/'));
- for(const [invalid,corrected] of [['The original words.','\u0085The corrected words.\u001c'],
-                                  ['\ufeff','\u00a0The final words.\u2029']]){
-  edit(invalid);
+ const longWords='x'.repeat(10001);
+ for(const [draft,expected,corrected] of [['','','\u0085The corrected words.\u001c'],
+                                          ['\u0085\t\u3000','','\u00a0The final words.\u2029'],
+                                          ['\ufeff','\ufeff','\u00a0The final words.\u2029'],
+                                          [longWords,longWords,'\u0085The corrected words.\u001c']]){
+  edit(draft);
   const first=submit('not works');
-  finishPost({reason:'The server refused these words.',not_fixed_receipt:{request:first.id,state:'refused'}});
+  check(requests.at(-1).get('words')===expected,'The browser sends the normalized repair draft.');
+  finishPost({reason:'The repair changed.',not_fixed_receipt:{request:first.id,state:'refused'}});
   await flush();
-  check(!storedKey() && words.value===invalid,'An exact refusal removes the request and keeps the draft.');
+  check(!storedKey() && words.value===draft,'An exact refusal removes the request and keeps the draft.');
   edit(corrected);
   const retry=submit('not works');
   check(retry.id!==first.id,'Corrected words start a new request.');
   check(requests.at(-1).get('words')===corrected.slice(1,-1),'The browser sends words without edge whitespace.');
-  finishPost({reason:'The server refused these words.',not_fixed_receipt:{request:retry.id,state:'refused'}});
+  finishPost({reason:'The repair changed.',not_fixed_receipt:{request:retry.id,state:'refused'}});
   await flush();
   check(!storedKey() && !button.disabled,'A refused correction can be edited again.');
  }

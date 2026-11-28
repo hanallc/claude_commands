@@ -9956,17 +9956,6 @@ addEventListener('DOMContentLoaded', async () => {
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
                     "action": "read", "words": "Explain this simply.", "until": "2026-12-03"}
-            for invalid_words in ("", "\x85", "\x1c\t\u2028\u3000", "x" * 10001):
-                with self.subTest(invalid_words=len(invalid_words), action="not works"):
-                    verdict = {**fields, "action": "not works", "words": invalid_words}
-                    code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
-                    self.assertEqual(code, 400)
-                    self.assertEqual(json.loads(body), {
-                        "reason": "Enter your words for the owner and the producer.",
-                        "not_fixed_receipt": {"request": request, "state": "refused"},
-                    })
-                    self.assertEqual(the_list.load(morty.id, item.id), item)
-                    delivery.assert_not_called()
             for action in ("read", "park", "tell", "remove"):
                 fields["action"] = action
                 fields["words"] = "" if action in ("read", "park") else "Explain this simply."
