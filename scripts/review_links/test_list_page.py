@@ -1760,22 +1760,76 @@ if(example.filterOn){
         self.check_studio_probe(markup, probe)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_ignores_an_older_priority_band(self) -> None:
+        top = self.add("Old priority", number=263)
+        item = self.add("Remove another item", number=264)
+        root = self.root / "reviews"
+        named = staff.set_producer_top_item(MORTY.id, staff.TopItem(top.number))
+        closed = replace(item, state=the_list.ItemState.CLOSED)
+        older = list_page.action_state(MORTY.id, closed, top_priority=list_page.TopPriority.SHOWN,
+                                       include_priority_bands=True)
+        assert isinstance(named.top_item, staff.TopItem)
+        _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
+        markup = list_page.render(root, include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],serverFetch=window.fetch.bind(window);
+ let refresh;
+ const refreshed=new Promise(resolve=>{refresh=resolve;});
+ window.fetch=(url,options)=>{
+  if(url==='/results') return serverFetch(url,options);
+  if(options?.method==='POST') return Promise.resolve(Response.json(OLDER));
+  refresh();return new Promise(()=>{});
+ };
+ try{
+  const row=document.querySelector('[data-number="264"]');
+  row.querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  recordDetails(row).querySelector('[value="remove"]').click();
+  await Promise.race([refreshed,new Promise(resolve=>setTimeout(resolve,3000))]);
+  if(row.dataset.state!=='Closed') failures.push('Studio confirms Remove.');
+  if(document.querySelector('.list-top-link, .list-top-mark'))
+   failures.push('A late Remove cannot restore the old priority.');
+ }catch(error){failures.push(String(error));}
+ await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("OLDER", json.dumps(older).replace("</", "<\\/"))
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_reloads_the_form_after_a_stale_clear(self) -> None:
+        self.check_stale_clear_form()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_refreshes_bands_after_a_reassigned_clear(self) -> None:
+        self.check_stale_clear_form(reassign=True)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_keeps_empty_words_actions_disabled_after_a_stale_clear(self) -> None:
+        self.check_stale_clear_form(empty_words=True)
+
+    def check_stale_clear_form(self, *, reassign: bool = False, empty_words: bool = False) -> None:
         item = self.add("Clear this priority", number=264)
         root = self.root / "reviews"
         named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         markup = list_page.render(root, include_counts=False).decode()
         assert isinstance(named.top_item, staff.TopItem)
-        _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
-        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        if reassign:
+            item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
+            _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
+        else:
+            _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
+            _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         current = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                          include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+        fresh = list_page.render(root, include_counts=False).decode() if reassign else ""
         probe = r'''<script>
 (async()=>{
  const failures=[],row=document.querySelector('[data-number="264"]');
  const originalFetch=window.fetch.bind(window);
  const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
- let postCount=0,readCount=0,retryToken;
+ const draft=DRAFT,reassigned=REASSIGNED;
+ let postCount=0,readCount=0,refreshCount=0,retryToken;
  window.fetch=(url,options)=>{
   if(url==='/results') return originalFetch(url,options);
   if(options?.method==='POST'){
@@ -1789,13 +1843,16 @@ if(example.filterOn){
   if(new URL(url,location.href).searchParams.has('item-state')){
    readCount++;return Promise.resolve(Response.json(CURRENT));
   }
+  refreshCount++;
+  if(reassigned) return Promise.resolve(new Response(FRESH_PAGE));
   return new Promise(()=>{});
  };
  try{
   row.querySelector('.list-toggle').click();
   await new Promise(requestAnimationFrame);
   const old=form(),token=old.elements.token.value;
-  old.elements.words.value='Keep my words.';
+  const originalProducer=row.dataset.producer;
+  old.elements.words.value=draft;
   old.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
   const reloaded=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{if(form()!==old) finish();});
@@ -1803,13 +1860,38 @@ if(example.filterOn){
    function finish(){observer.disconnect();clearTimeout(deadline);resolve();}
    observer.observe(recordDetails(row),{childList:true,subtree:true});
   });
+  const refreshed=reassigned && new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(document.querySelector('[data-number="264"]')!==row) finish();
+   });
+   const deadline=setTimeout(finish,3000);
+   function finish(){observer.disconnect();clearTimeout(deadline);resolve();}
+   observer.observe(document.body,{childList:true,subtree:true});
+  });
   old.querySelector('[value="clear-top"]').click();
   await reloaded;
   if(postCount!==1 || readCount!==1 || form().elements.token.value===token)
    failures.push('The refused Clear reads and installs a new signed form.');
-  if(!recordIsOpen(row) || form().elements.words.value!=='Keep my words.')
+  if(!recordIsOpen(row) || form().elements.words.value!==draft)
    failures.push('The open item keeps its words.');
-  if(form()!==old){
+  if(reassigned){
+   await refreshed;
+   const updated=document.querySelector('[data-number="264"]');
+   const top=id=>document.querySelector('[data-top-band="staff:'+id+'"] .list-top-link');
+   if(!refreshCount || top(originalProducer) || !top(updated.dataset.producer))
+    failures.push('A refused Clear after reassignment refreshes both bands.');
+   if(!recordIsOpen(updated) || recordDetails(updated).querySelector('[name="words"]').value!==draft)
+    failures.push('The refresh keeps the item open and keeps its words.');
+  }
+  if(!draft){
+   const actions=[...form().querySelectorAll('[value="tell"], [value="question"]')];
+   if(actions.length!==2 || actions.some(button=>!button.disabled))
+    failures.push('Tell and Ask require words in the new form.');
+   form().elements.words.value='New words.';
+   form().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+   if(actions.some(button=>button.disabled)) failures.push('New words enable Tell and Ask.');
+  }
+  if(!reassigned && form()!==old){
    const latest=form().elements.token.value;
    form().querySelector('[value="clear-top"]').click();
    if(retryToken!==latest) failures.push('The next Clear submits the new signature.');
@@ -1817,7 +1899,9 @@ if(example.filterOn){
  }catch(error){failures.push(String(error));}
  await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>'''.replace("CURRENT", json.dumps(current).replace("</", "<\\/"))
+</script>'''.replace("DRAFT", json.dumps("" if empty_words else "Keep my words.")).replace(
+            "REASSIGNED", json.dumps(reassign)).replace("CURRENT", json.dumps(current).replace("</", "<\\/")).replace(
+            "FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
         self.check_studio_probe(markup, probe)
 
     def check_studio_probe(self, markup: str, probe: str) -> None:

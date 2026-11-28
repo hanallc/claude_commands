@@ -2407,12 +2407,15 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
-After Remove, the server sends the current bands for the affected producers.
-The bands include the producer in the signed form if the item changed producers.
-An unreadable top item leaves its band unchanged. The server still confirms Remove.
-After Clear top priority, the server sends the current producer's band.
-Studio updates these bands before the refresh returns and keeps focus on the same link when it still exists.
-If a stale Clear fails, Studio reads the current signed form and keeps the draft.
+After Remove or a priority change, the server sends the bands for all affected producers.
+The bands include the signed producer and the current producer.
+The staff writer advances the producer's band revision when it sets or clears the priority.
+Studio ignores band replies with older revisions.
+Studio keeps focus on the same link when the link stays in the band.
+If any affected band is unavailable, Studio refreshes the page.
+If Remove has no receipt and the item is Closed, Studio refreshes the page.
+If a stale Clear fails, Studio reads the current signed form and refreshes the page.
+The new form keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.

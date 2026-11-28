@@ -888,11 +888,12 @@ class StaffTests(StaffCommandTestCase):
         legacy = staff.StaffRow.from_json({**producer.to_json(), "top_item": 240})
         self.assertEqual(legacy.top_item, staff.TopItem(240))
         self.assertNotIn("top_item_revision", legacy.to_json())
+        self.assertEqual(legacy.priority_generation, 0)
         named = staff.set_producer_top_item(producer.id, staff.TopItem(240))
         assert isinstance(named.top_item, staff.TopItem)
         self.assertEqual(named.top_item.number, 240)
         self.assertNotEqual(named.top_item.revision, staff.LegacyTopPriority.UNVERSIONED)
-        self.assertEqual(named, replace(producer, top_item=named.top_item))
+        self.assertEqual(named, replace(producer, top_item=named.top_item, priority_generation=staff.PriorityGeneration(2)))
         self.assertEqual(staff.StaffSnapshot.decode(staff.snapshot().encode()).by_id(producer.id), named)
         self.assertEqual(staff.StaffRow.from_json(named.to_json()), named)
         for row, value in ((producer, 0), (producer, -1), (producer, True), (producer, "233"), (runner, 1)):
@@ -931,15 +932,16 @@ class StaffTests(StaffCommandTestCase):
             with self.assertRaisesRegex(staff.StaffRefused, "planner has a different top priority item"):
                 _ = staff.clear_producer_top_item(producer.id, staff.TopItem(8))
             self.assertEqual(staff.by_id(producer.id), named)
-            self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), producer)
+            first_clear = replace(producer, priority_generation=staff.PriorityGeneration(2))
+            self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), first_clear)
             latest = staff.set_producer_top_item(producer.id, staff.TopItem(7))
             with self.assertRaisesRegex(staff.StaffRefused, "top priority changed"):
                 _ = staff.clear_producer_top_item(producer.id, top_item)
             assert isinstance(latest.top_item, staff.TopItem)
             cleared = staff.clear_producer_top_item(producer.id, latest.top_item)
-        self.assertEqual(cleared, producer)
-        self.assertEqual(staff.by_id(producer.id), producer)
-        self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), producer)
+        self.assertEqual(cleared, replace(producer, priority_generation=staff.PriorityGeneration(4)))
+        self.assertEqual(staff.by_id(producer.id), cleared)
+        self.assertEqual(staff.clear_producer_top_item(producer.id, top_item), cleared)
 
     def test_priority_request_proof_survives_later_priority_changes(self) -> None:
         producer = fixture_member("producer", name="planner")

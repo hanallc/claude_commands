@@ -10574,27 +10574,30 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_remove_confirms_the_close_with_an_unreadable_top_item(self) -> None:
         morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
         top = the_list.add(morty.id, "Damaged top item", owner=the_list.UnassignedOwner.NATE,
                            source="nate", changes={})
         item = the_list.add(morty.id, "Remove another item", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={})
-        _ = staff.set_producer_top_item(morty.id, staff.TopItem(top.number))
         _ = (the_list.folder(morty.id) / f"{top.id}.md").write_text("Invalid item\n", encoding="utf-8")
-        request = uuid4().hex
-        fields = {"keeper": morty.id, "id": item.id, "request": request,
-                  "token": list_page.request_token(self.root, morty.id, item.id, request),
-                  "action": "remove", "words": "", "until": ""}
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        fields = self.studio_clear_form(morty.id, item) | {"action": "remove"}
+        _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(top.number))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "deliver", return_value=None)):
             code, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(code, 200, body)
             saved = cast(list_page.SavedActionState, json.loads(body))
             self.assertEqual(saved.get("item_state"), "Closed")
-            query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": request})
+            self.assertIs(saved.get("priority_refresh"), True)
+            self.assertEqual(saved.get("priority_bands"), [])
+            query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": fields["request"]})
             recovered = self.request(f"{studio_page.PAGE_PATH}?{query}")
             self.assertEqual(recovered.status, 200, recovered.body)
             readback = cast(list_page.SavedActionState, json.loads(recovered.body))
             self.assertIs(readback.get("remove_request_saved"), True)
+            self.assertIs(readback.get("priority_refresh"), True)
             self.assertEqual(readback.get("priority_bands"), [])
 
     def test_studio_clear_replay_keeps_the_new_priority_on_the_same_item(self) -> None:
@@ -10608,6 +10611,24 @@ addEventListener('DOMContentLoaded', async () => {
             newer = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
             self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)
         self.assertEqual(staff.by_id(morty.id), newer)
+
+    def test_studio_remove_without_a_receipt_requires_a_full_band_refresh(self) -> None:
+        morty = self.configure_list_keeper()
+        dwight = fixture_member("producer", name="dwight")
+        item = the_list.add(morty.id, "Close the reassigned item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
+        fields = self.studio_clear_form(morty.id, item)
+        _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
+        _ = the_list.close(morty.id, item.id, "Done", source="nate")
+        query = urlencode({"item-state": item.id, "keeper": morty.id, "park-request": fields["request"]})
+        response = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(response.status, 200, response.body)
+        saved = cast(dict[str, object], json.loads(response.body))
+        self.assertEqual(saved["item_state"], "Closed")
+        self.assertIs(saved["remove_request_saved"], False)
+        self.assertFalse(saved.get("priority_bands"))
+        self.assertIs(saved.get("priority_refresh"), True)
 
     def test_studio_clear_refuses_an_item_reassigned_after_render(self) -> None:
         morty = self.configure_list_keeper()
@@ -10648,7 +10669,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn('value="top">Make top priority', cast(str, response["detail_html"]))
             (band,) = cast(list[list_page.SavedPriorityBand], response["priority_bands"])
             self.assertIn("No top priority item", band["html"])
-            self.assertEqual(staff.by_id(morty.id), morty)
+            self.assertEqual(staff.by_id(morty.id),
+                             replace(morty, priority_generation=staff.PriorityGeneration(2)))
             self.assertEqual(the_list.load(morty.id, item.id), item)
             latest = staff.set_producer_top_item(morty.id, staff.TopItem(newer.number))
             self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)

@@ -3539,6 +3539,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The List item cannot be read. Try again.", error)
         else:
+            if current.get("priority_refresh") or "priority_bands" in current:
+                server.clear_staff_snapshot()
             self.json_response(200, current)
 
     def list_post(self) -> None:
@@ -3592,6 +3594,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(409, {"priority_outcome": submission.value, "priority_request": fields["request"][0],
                                      "reason": "The priority request did not save."})
             return
+        action = fields["action"][0]
+        if action in ("top", "clear-top", "remove"):
+            server.clear_staff_snapshot()
         if isinstance(submission, list_page.PriorityWordsDelivery):
             with server.item_delivery(submission.send_pending) as check:
                 try:
@@ -3605,9 +3610,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         except OSError as error:
                             print(f"review-links priority words delivery: {error}", file=sys.stderr)
             return
-        action = fields["action"][0]
-        if action == "clear-top":
-            server.clear_staff_snapshot()
         original = submission.action if isinstance(submission, list_page.ListActionWithWords) else submission
         delivery = original.delivery if isinstance(original, list_page.ListUnparkSubmission) else original
         pending = not isinstance(delivery, change_page.NoMessageDelivery)
