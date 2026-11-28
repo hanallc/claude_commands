@@ -506,10 +506,11 @@ def read_question(path: Path, evidence: list[NateSpecified]) -> update_registrat
         any(re.match(re.escape(start) + r"\b", choice) for choice in choices) for start in (yes_start, no_start)
     ):
         raise behavior_check.BehaviorCheckError(f'{path}: start one choice with "{yes_start}" and one with "{no_start}".')
-    title_and_point = tuple(" ".join(parts[key].split()) for key in ("ask", "context"))
+    texts = (parts["ask"], parts["context"], *parts["items"])
     for finding in evidence:
-        if not any(re.search(rf"\b{finding.day.isoformat()}\b", text) for text in title_and_point):
-            raise behavior_check.BehaviorCheckError(f"{path}: the title and point omit {finding.day} for {finding.test}.")
+        if not any(re.search(rf"\b{finding.day.isoformat()}\b", text) for text in texts):
+            raise behavior_check.BehaviorCheckError(
+                f"{path}: the title, point and facts omit {finding.day} for {finding.test}.")
     return parts
 
 

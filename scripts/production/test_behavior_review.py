@@ -905,6 +905,20 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         ]
         self.assertEqual(behavior_review.read_question(draft, evidence), parts)
 
+    def test_a_date_in_a_fact_line_meets_the_date_rule(self) -> None:
+        parts: update_registration.QuestionParts = {
+            **MOVE_QUESTION, "ask": "Allow a wait before an account move?",
+            "items": [*MOVE_QUESTION["items"], "Your words on immediate moves are from 2026-11-23."],
+        }
+        evidence = [behavior_review.NateSpecified("test_fixture.py::test_move", MOVE_QUOTE, self.root / "decision.md",
+                                                  date(2026, 11, 23), "The move waits.",
+                                                  behavior_review.BehaviorVerdict.AGAINST,
+                                                  "The flow in scripts/direct/assign.py waits for the build.")]
+        self.assertEqual(behavior_review.read_question(self.question_file(parts), evidence), parts)
+        later = [replace(evidence[0], day=date(2026, 11, 24))]
+        with self.assertRaisesRegex(behavior_check.BehaviorCheckError, "title, point and facts omit 2026-11-24"):
+            _ = behavior_review.read_question(self.question_file(parts), later)
+
     def test_a_question_requires_both_choice_starts_and_the_date(self) -> None:
         args, key = self.changed_range()
         self.specified_move_reply()
