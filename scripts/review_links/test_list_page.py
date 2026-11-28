@@ -1023,9 +1023,10 @@ if(example.filterOn){
         studio = list_page.render(self.root / "reviews").decode()
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
-        self.assertIn('<div class="studio-tab-row"><div class="studio-tabs">' + row, studio)
-        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="record-filter-words">',
-                    '<div data-record-filters>', '<div class="list-top-bands">')
+        self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
+        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="list-top-bands">',
+                    '<div data-record-filters>', 'data-filter-row="owner"', '<div class="record-filter-words">',
+                    'data-filter-row="show"', 'id="list-unread"')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('<h1 class="page-title">The Studio</h1>', studio)
@@ -1036,7 +1037,7 @@ if(example.filterOn){
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the frozen Studio filters.")
-    def test_browser_studio_freezes_only_the_picture_tabs_and_search(self) -> None:
+    def test_browser_studio_freezes_only_the_picture_tabs(self) -> None:
         for number in range(1, 25):
             _ = self.add(f"Check Studio item {number}", number=number)
         markup = list_page.render(self.root / "reviews", include_counts=False)
@@ -1055,10 +1056,12 @@ if(example.filterOn){
   frameElement.style.height='800px';
   const top=find('.page-top'), title=find('.page-heading');
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
-  const controls=['.studio-tabs button','#list-search'].map(find);
-  const scrolling=['#filter-owner-all','#filter-show-all','#list-unread'].map(find);
-  check(controls.every(control=>top.contains(control)) && scrolling.every(control=>!top.contains(control)),
-   'The frozen top contains the picture tabs and Search.');
+  const tabs=[...top.querySelectorAll('.studio-tabs button')];
+  const band=find('.list-top-bands'),filters=find('[data-record-filters]');
+  const scrolling=['#filter-owner-all','#list-search','#filter-show-all','#list-unread'].map(find);
+  check(tabs.length>0 && band.matches('.page-top ~ .list-top-bands') && band.nextElementSibling===filters &&
+   scrolling.every(control=>filters.contains(control)),
+   'The picture tabs freeze. The Top priority card and the other filters follow.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
@@ -1070,9 +1073,9 @@ if(example.filterOn){
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
     check(Math.abs(box(heading).top-headerStart+scroll)<1 && scrolling.every(control=>box(control).bottom<0),
-     width+' px: the Owner chips, Show chips, Unread only switch, and table header scroll with the rows.');
-    check(width===1440 ? controls.every(hit) : controls.every(control=>box(control).bottom<0) && hit(title),
-     width+' px: the desktop filters stay visible and the phone keeps only the title.');
+     width+' px: the other filters and the table header scroll with the rows.');
+    check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
+     width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
    }
    row.scrollIntoView({block:'start',behavior:'instant'});
    await paint();
@@ -1110,18 +1113,20 @@ if(example.filterOn){
   await paint();
   const filters=document.querySelector('[data-page-top-controls]');
   const tabs=filters.querySelectorAll('.studio-tabs button');
-  const search=filters.querySelector('#list-search');
+  const search=document.querySelector('#list-search');
   const first=document.querySelector('.list-table .list-row');
-  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && box(search).top>=box(tabs[0]).bottom,
-   'Five Producer tabs put Search on its own line at 800 x 320 px.');
-  check(filters.scrollHeight>filters.clientHeight,'The filters have their own scroll area.');
+  const last=document.querySelector('[data-number="8"] .list-row');
+  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && !filters.contains(search),
+   'The five Producer tabs stay in the frozen top. Search stays in the page.');
+  check(filters.scrollHeight>filters.clientHeight,'The picture tabs have their own scroll area.');
   first.scrollIntoView({block:'start',behavior:'instant'});await paint();
   check(box(first).top>=box(filters.closest('.page-top')).bottom-1 && hit(first.querySelector('.list-toggle')),
    'The first row is reachable below the frozen top.');
+  last.scrollIntoView({block:'start',behavior:'instant'});await paint();
   const pageScroll=scrollY;
   search.focus();await paint();
-  check(document.activeElement===search && hit(search) && filters.scrollTop>0 && scrollY===pageScroll,
-   'Focus scrolls Search within the frozen top.');
+  check(document.activeElement===search && hit(search) && scrollY<pageScroll,
+   'Focus scrolls the page to Search.');
   for(const selector of ['#filter-owner-all','#filter-show-all','#list-unread']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
@@ -1625,7 +1630,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_studio_refresh_keeps_the_pictures_and_updates_the_tab_counts(self) -> None:
-        _ = self.add("Test List action retries", number=1)
+        _ = self.add("Test List item retries", number=1)
         avatars = self.studio_avatars(DWIGHT.id)
         for folder in ("all", DWIGHT.id):
             for size in studio_page.SIZES:
@@ -1657,6 +1662,9 @@ window.fetch=()=>new Promise(resolve=>{
  check(shown.includes('/01-128.webp') && !shown.includes('/02-'),'The first render shows picture 01.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='0' && tab('all').dataset.filterCount==='1',
   'The first render counts one item.');
+ const search=document.querySelector('#list-search');
+ search.focus();search.value='item';search.dispatchEvent(new Event('input'));
+ search.setSelectionRange(1,3);
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
@@ -1665,6 +1673,10 @@ window.fetch=()=>new Promise(resolve=>{
  check(frozen===document.querySelector('.page-top') && frozen.contains(status) && !renderTime.hidden &&
   renderTime.textContent==='render 0.76 s','The retained status displays the fresh render time.');
  check(pictures()===shown,'The refresh keeps each picture src and srcset on screen.');
+ const refreshedSearch=document.querySelector('#list-search');
+ check(document.activeElement===refreshedSearch && refreshedSearch.value==='item' &&
+  refreshedSearch.selectionStart===1 && refreshedSearch.selectionEnd===3,
+  'The refresh keeps the Search words, focus and selection.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='1' && tab('staff:'+DWIGHT).querySelector('b').textContent==='1'
   && tab('all').dataset.filterCount==='2','The refresh updates the tab counts.');
 '''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
@@ -15895,12 +15907,8 @@ const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.left>=producerBox.right || words.top>=producerBox.bottom,'The words box does not overlap the Producer tabs.');
-if(innerWidth===1440){
- check(words.top>=producerBox.top && words.top<producerBox.bottom,'The words box shares the picture row.');
- check(Math.abs(words.top+words.bottom-producerBox.top-producerBox.bottom)<=2,
-  'The words box is vertically centered with the pictures.');
-}
+check(words.top>=producerBox.bottom && words.top>=rows[0].getBoundingClientRect().bottom &&
+ words.bottom<=rows[2].getBoundingClientRect().top,'Search sits below Owner and above Show.');
 const allChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="all"]'));
 const staffChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="staff:all"]'));
 const chipText=chip=>chip?.querySelector('.studio-name') ? chip.querySelector('.studio-name').textContent+' '+chip.querySelector('b').textContent : chip?.textContent;
@@ -15912,12 +15920,9 @@ const matchesAllStaff=()=>[...document.querySelectorAll('[data-list-item]:not([h
 staffChips.forEach(chip=>chip.click());
 const band=document.querySelector('[data-top-band="none"]').getBoundingClientRect();
 const search=wordsBounds();
-check(band.height>0 && search.bottom<=band.top,'The words box stays above the visible Top priority band.');
+check(band.height>0 && band.top>=producerBounds().bottom && band.bottom<=rows[0].getBoundingClientRect().top,
+ 'The Top priority band sits below the picture tabs and above Owner.');
 check(Math.abs(search.right-band.right)<=1,'The words box and the Top priority band align at the right edge.');
-if(innerWidth===390){
- check(search.top>=producerBounds().bottom && Math.abs(search.left-band.left)<=1,
-  'The words box takes the full width below the tabs on a phone.');
-}
 const selectedPlace=new URLSearchParams(location.hash.slice(1));
 check(matchesAllStaff() && selectedPlace.get('owner')==='all' && selectedPlace.get('producer')==='all',
  'Selecting the staff ID all filters the items and stores the raw IDs.');
@@ -15936,7 +15941,7 @@ if(innerWidth===1440){
   return box.width===88 && box.left>=bounds.left && box.right<=bounds.right+1;
  }), 'Each tab keeps its full width when many tabs wrap.');
  check(wordsBounds().top>=bounds.bottom && document.documentElement.scrollWidth<=innerWidth,
-  'Many tabs move the words box to the next line without horizontal scrolling.');
+  'Many tabs keep Search below the picture tabs without horizontal scrolling.');
 }
 }catch(error){failures.push(String(error));}
 const result=document.createElement('p');result.id='probe-results';
