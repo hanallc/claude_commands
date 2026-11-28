@@ -69,7 +69,7 @@ from scripts.production import (
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import test_change_page, version_notice
+from scripts.review_links import save_attempts as saves, test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions,
@@ -8119,6 +8119,123 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
         self.assertEqual(investigation.records(morty.id), [bug])
 
+    def test_page_save_report_without_words_groups_one_bug_per_cause(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action = saves.PageId('example'), saves.ActionKind('read')
+        self.server.review_attempts.register(
+            page, action, lambda item, token: item == 'keeper/L1' and token == 'report-proof',
+            lambda _attempt: saves.SaveState.UNKNOWN,
+        )
+        fields = {'page': page, 'action': action, 'item': 'keeper/L1', 'token': 'report-proof', 'words_kind': 'no_words'}
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        origin = f'http://127.0.0.1:{self.port}'
+
+        def report(attempt: str, **extra: str) -> tuple[int, object]:
+            status, body = self.post(review_page.SAVE_FAILURE_PATH,
+                                     urlencode({**fields, 'failure_attempt': attempt, **extra}), origin=origin)
+            return status, cast(object, json.loads(body))
+
+        self.assertEqual(report(first, token='wrong')[0], 403)
+        self.assertEqual(report(first, words='Unexpected words')[0], 400)
+        self.assertEqual(investigation.records(morty.id), [])
+        status, result = report(first)
+        bug, = investigation.records(morty.id)
+        self.assertEqual((status, result), (200, {
+            'outcome': 'missing', 'reason': 'The server has no record of this save.',
+            'retry': 'save', 'bug': self.review_bug_link(bug),
+        }))
+        self.assertIn('Action: read\nItem: "keeper/L1"', bug.question)
+        self.assertNotIn('Your words', bug.question)
+        self.assertEqual(report(second), (status, result))
+        self.assertEqual(report(second), (status, result))
+        grouped, = investigation.records(morty.id)
+        self.assertEqual(len(grouped.log), 2)
+
+    def test_page_save_report_uses_the_recorded_words_and_refusal(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action = saves.PageId('example'), saves.ActionKind('read')
+        item = saves.ItemIdentity('keeper/L1')
+        attempts = self.server.review_attempts
+        refused = saves.Refused('The item was locked.', 'save')
+        attempts.register(page, action, lambda _item, token: token == 'report-proof', lambda _attempt: refused)
+        attempt = saves.SaveAttempt(
+            page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.SubmittedWords('Keep these words.\nSecond line.'),
+            saves.NativeReceipt('read-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
+        )
+        with attempts.processing(attempt) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+            attempts.finish(attempt, refused)
+        fields = {'page': page, 'action': action, 'item': item, 'token': 'report-proof',
+                  'failure_attempt': attempt.attempt, 'words_kind': 'words', 'words': 'Different words.'}
+        origin = f'http://127.0.0.1:{self.port}'
+        status, _ = self.post(review_page.SAVE_FAILURE_PATH, urlencode({**fields, 'item': 'keeper/L2'}), origin=origin)
+        self.assertEqual(status, 409)
+        self.assertEqual(investigation.records(morty.id), [])
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=origin)
+        bug, = investigation.records(morty.id)
+        self.assertEqual((status, json.loads(body)), (200, {
+            'outcome': 'refused', 'reason': refused.reason, 'retry': 'save', 'bug': self.review_bug_link(bug),
+        }))
+        self.assertTrue(bug.question.endswith('Keep these words.\nSecond line.'))
+
+    def test_page_save_report_identifies_a_failed_screenshot_for_the_new_item(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action = saves.PageId('studio'), saves.ActionKind('new-item')
+        item = saves.ItemIdentity('keeper/L123')
+        attempts = self.server.review_attempts
+        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof',
+                          lambda _attempt: saves.SaveState.UNKNOWN)
+        origin = f'http://127.0.0.1:{self.port}'
+        for retry in ('none', 'delivery'):
+            with self.subTest(retry=retry):
+                attempt = saves.SaveAttempt(
+                    page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.SubmittedWords('Keep these words.'),
+                    saves.NativeReceipt('new-item-1'), saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(),
+                    saves.SaveState.PENDING,
+                )
+                failure = saves.DeliveryFailed(True, 'The screenshot could not save.', retry, saves.SavedPart.SCREENSHOT)
+                with attempts.processing(attempt) as admission:
+                    self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+                    attempts.finish(attempt, failure)
+                fields = {'page': page, 'action': action, 'item': item, 'token': 'report-proof',
+                          'failure_attempt': attempt.attempt, 'words_kind': 'words', 'words': 'Other words.'}
+                status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=origin)
+                bug, = investigation.records(morty.id)
+                self.assertEqual((status, json.loads(body)), (200, {
+                    'outcome': 'delivery_failed', 'words_saved': True, 'part': 'screenshot',
+                    'reason': failure.reason, 'retry': retry, 'bug': self.review_bug_link(bug),
+                }))
+                self.assertIn('Action: new-item\nItem: "keeper/L123"', bug.question)
+                self.assertTrue(bug.question.endswith('Keep these words.'))
+
+    def test_page_save_report_refuses_a_partial_branch_delete_with_save_retry(self) -> None:
+        morty, _, _ = self.review_save_bug_fixture()
+        page, action, item = saves.PageId('branches'), saves.ActionKind('delete'), saves.ItemIdentity('all-branches')
+        attempts = self.server.review_attempts
+        refused = saves.Refused('Kept branches: topic/locked and topic/active.', 'save')
+        receipt = saves.NativeReceipt('branch-delete-1')
+
+        def read_receipt(attempt: saves.SaveAttempt) -> saves.SaveOutcome:
+            self.assertEqual(attempt.receipt, receipt)
+            return refused
+
+        attempts.register(page, action, lambda key, token: key == item and token == 'report-proof', read_receipt)
+        attempt = saves.SaveAttempt(
+            page, action, item, saves.AttemptId(secrets.token_hex(16)), saves.NoWords(), receipt,
+            saves.AdmittedPayloadDigest('a' * 64), saves.DirectSave(), saves.SaveState.PENDING,
+        )
+        with attempts.processing(attempt) as admission:
+            self.assertIs(admission, saves.SaveAdmission.ACCEPTED)
+        fields = {'page': page, 'action': action, 'item': item, 'token': 'report-proof',
+                  'failure_attempt': attempt.attempt, 'words_kind': 'no_words'}
+        status, body = self.post(review_page.SAVE_FAILURE_PATH, urlencode(fields), origin=f'http://127.0.0.1:{self.port}')
+        bug, = investigation.records(morty.id)
+        self.assertEqual((status, json.loads(body)), (200, {
+            'outcome': 'refused', 'reason': refused.reason, 'retry': 'save', 'bug': self.review_bug_link(bug),
+        }))
+        self.assertIn('Action: delete\nItem: "all-branches"', bug.question)
+        self.assertIn(refused.reason, bug.question)
+
     def test_a_refused_review_save_files_a_bug_for_morty(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = the_list.add(morty.id, 'An unrelated item', owner=morty.id, source='nate', changes={}, number=555)
@@ -8324,8 +8441,9 @@ addEventListener('DOMContentLoaded', async () => {
                 for form, attempt in ((first, first_attempt), (second, second_attempt)):
                     self.assertTrue(entered[form].wait(TEST_HANG_GUARD_SECS))
                     self.assertEqual(self.review_save_report(form, attempt, lost), (202, {'outcome': 'pending'}))
-                    reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-                    self.assertIs(reopened.outcome(attempt, self.server.delivery_status), serve.ReviewSaveAttemptState.PENDING)
+                    reopened = saves.SaveAttempts(self.server.review_attempts.folder)
+                    self.assertIs(reopened.review_outcome(attempt, self.server.delivery_status,
+                                                              review_page.read_response_feedback_delivery), saves.ReviewSaveAttemptState.PENDING)
                 self.assertEqual(investigation.records(morty.id), [])
                 release[first].set()
                 self.assertEqual(requests[0].result(TEST_HANG_GUARD_SECS)[0], 409)
@@ -8430,7 +8548,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(status, 200)
         folder = self.server.review_attempts.folder
         _ = serve.sweep_snapshots(self.root, time.time() + 30 * 86400)
-        reopened = serve.ReviewSaveAttempts(folder)
+        reopened = saves.SaveAttempts(folder)
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
                              (200, {'outcome': 'saved', 'words_saved': True}))
@@ -8448,7 +8566,7 @@ addEventListener('DOMContentLoaded', async () => {
         item = cache.get().records[key]
         self.assertFalse(item.unread_answer)
         self.assertNotIn(words, [event.words for event in item.log])
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
                              (200, {'outcome': 'saved', 'words_saved': False}))
@@ -8470,7 +8588,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(atomic_file, 'write_text_atomic', side_effect=fail_receipt),
               patch.object(cache, 'save', wraps=cache.save) as save):
             status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-        reopened = serve.ReviewSaveAttempts(attempts.folder)
+        reopened = saves.SaveAttempts(attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             _, report = self.review_save_report(form, attempt, 'The connection dropped.')
         self.assertEqual(status, 503)
@@ -8495,7 +8613,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
         self.assertEqual(status, 200)
         self.assertNotIn(key, cache.get().records)
-        reopened = serve.ReviewSaveAttempts(attempts.folder)
+        reopened = saves.SaveAttempts(attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
                              (202, {'outcome': 'pending'}))
@@ -8555,7 +8673,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(self.server.send_holds.stop_if_idle())
         restarted = send_hold.Holds(hold_folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
-        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
+        with (patch.object(self.server, 'review_attempts', saves.SaveAttempts(folder)),
               patch.object(self.server, 'send_holds', restarted), patch.object(change_page, 'send_to_staff')):
             restarted.recover()
             self.assertEqual(self.review_save_report(form, attempt, 'The admission reply was lost.'),
@@ -8603,7 +8721,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(status, 503)
         self.assertEqual(self.hold_states(), [])
         reason = 'The server could not release the hold.'
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
             self.assertEqual(status, 200)
@@ -8638,7 +8756,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
         self.assertEqual(status, 503)
         self.assertEqual(reply.get('failure_attempt'), attempt)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
         self.assertEqual((status, report['outcome']), (200, 'refused'))
@@ -8679,7 +8797,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(self.server.send_holds.stop_if_idle())
         restarted = send_hold.Holds(folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with (patch.object(self.server, 'send_holds', restarted),
               patch.object(self.server, 'review_attempts', reopened)):
             restarted.recover()
@@ -8716,7 +8834,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertTrue(self.server.send_holds.send_now(hold_id))
             status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
         self.assertEqual((status, reply), (503, {'reason': send_hold.MAY_HAVE_LEFT}))
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                              (200, {'outcome': 'unknown'}))
@@ -8740,7 +8858,7 @@ addEventListener('DOMContentLoaded', async () => {
         guard = send_hold.released_file(send_hold.failed(send_hold.MAY_HAVE_LEFT))
         atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(guard))
         attempts_folder = self.server.review_attempts.folder
-        recovered_attempts = serve.ReviewSaveAttempts(attempts_folder)
+        recovered_attempts = saves.SaveAttempts(attempts_folder)
         replay = Mock()
         restarted = send_hold.Holds(folder, replay, record_replay=recovered_attempts.record_hold_replay)
         self.addCleanup(restarted.stop_if_idle)
@@ -8751,7 +8869,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(send_hold, 'RESULT_KEEP_SECONDS', -1):
             restarted.expire()
         self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.MISSING)
-        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(attempts_folder)),
+        with (patch.object(self.server, 'review_attempts', saves.SaveAttempts(attempts_folder)),
               patch.object(self.server, 'send_holds', restarted)):
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                              (200, {'outcome': 'unknown'}))
@@ -8805,7 +8923,7 @@ addEventListener('DOMContentLoaded', async () => {
         status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertEqual(status, 202)
         self.assertEqual(self.held_http('POST', f"{send_hold.HOLD_PATH}/{held['hold']}/undo")[0], 200)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with (patch.object(self.server, 'review_attempts', reopened),
               patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING) as hold_result):
             self.assertEqual(self.review_save_report(form, attempt, 'The Undo reply was lost.'),
@@ -8850,10 +8968,12 @@ addEventListener('DOMContentLoaded', async () => {
         result = cast(dict[str, object], json.loads(reply))
         self.assertEqual(result['send_failure'], 'Delivery failed: The owner is offline.')
         self.assertIs(result['retry_delivery'], True)
+        self.assertNotIn('part', result)
         bug, = investigation.records(morty.id)
         self.assertTrue(bug.question.endswith(words))
         _, report = self.review_save_report(form, attempt, 'The reply was lost.')
         self.assertEqual(report['bug'], self.review_bug_link(bug))
+        self.assertNotIn('part', report)
         self.assertEqual(investigation.records(morty.id), [bug])
 
     def test_lost_held_response_reply_reports_the_delivery_failure_after_expiry(self) -> None:
@@ -8892,7 +9012,7 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(morty.id)
         self.assertIn('Thank you for the answer.', bug.question)
         self.assertIn('Delivery failed: The owner is offline.', bug.question)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with (patch.object(self.server, 'review_attempts', reopened),
               patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING)):
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
@@ -8997,7 +9117,7 @@ addEventListener('DOMContentLoaded', async () => {
         send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY)
         self.assertNotIn(key, cache.get().records)
         for _ in range(2):
-            reopened = serve.ReviewSaveAttempts(folder)
+            reopened = saves.SaveAttempts(folder)
             with patch.object(self.server, 'review_attempts', reopened):
                 self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'),
                                  (200, {'outcome': 'saved', 'words_saved': True}))
@@ -9042,7 +9162,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue({'words_saved', 'send_failure', 'retry_delivery', 'hold'}.isdisjoint(hold_payload))
         self.assertNotIn(key, cache.get().records)
         bug, = investigation.records(morty.id)
-        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
+        with (patch.object(self.server, 'review_attempts', saves.SaveAttempts(folder)),
               patch.object(self.server.send_holds, 'result', wraps=self.server.send_holds.result) as hold_result,
               patch.object(change_page, 'send_to_staff', return_value='sent') as send):
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
@@ -9100,7 +9220,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(latest.question.endswith(words))
         repeats = [event for event in latest.log if event.words.startswith('Save ')]
         self.assertEqual(len(repeats), 1)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        reopened = saves.SaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             for attempt in attempts:
                 _, report = self.review_save_report(form, attempt, 'The held reply was lost.')

@@ -790,6 +790,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   draw();
   try{
    const value=await load(supersede,()=>own===request);
+   void window.pageSaveReports?.flush();
    if(own===request && value) await present(value,began,own);
   }catch(error){failed(error,own);}
   finally{if(own===request){active=false;clearTimeout(delay);reading=false;draw();}}
@@ -1649,6 +1650,143 @@ window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceive
 })();
 '''
 
+PAGE_SAVE_ACTION_SCRIPT = r'''
+function createPageSaveReports(pending,requestSignal,accept,send=(...args)=>fetch(...args)){
+ let active=false,again=false;
+ async function flush(){
+  if(!pending.size) return;
+  if(active){again=true;return;}
+  active=true;
+  again=false;
+  try{
+   for(const [attempt,report] of pending){
+    const response=await send('/console/review-save-failure',{
+     method:'POST',body:report.body,signal:requestSignal()
+    });
+    if(response.status>=500) break;
+    if(!response.ok){pending.delete(attempt);continue;}
+    const result=await response.json();
+    if(pending.get(attempt)===report && accept(attempt,report,result)) pending.delete(attempt);
+   }
+  }catch{}finally{
+   active=false;
+   if(again) void flush();
+  }
+ }
+ return {flush,get active(){return active;},add(attempt,report){pending.set(attempt,report);void flush();}};
+}
+window.savePageAction ??= (()=>{
+ const header='X-Review-Save-Attempt';
+ const validPart=result=>result?.outcome!=='delivery_failed' || ['delivery','screenshot'].includes(result.part);
+ const complete=result=>validPart(result) && ['saved','refused','missing','undone','delivery_failed'].includes(result?.outcome);
+ const parse=async response=>{
+  if(!response.ok) return {outcome:'unknown'};
+  const result=await response.json();
+  return complete(result) || ['pending','unknown'].includes(result?.outcome) ? result : {outcome:'unknown'};
+ };
+ const signal=()=>AbortSignal.timeout(30000);
+ function reportBody(request,attempt){
+  const body=new URLSearchParams({page:request.page,action:request.action,item:request.item,token:request.token,
+   failure_attempt:attempt,words_kind:request.words.kind});
+  if(request.words.kind==='words') body.set('words',request.words.text);
+  return body;
+ }
+ function queue(){
+  let owner=window;
+  try{if(window.top?.location.origin===location.origin) owner=window.top;}catch{}
+  if(!owner.pageSaveReports){
+   const reports=createPageSaveReports(new Map(),()=>owner.AbortSignal.timeout(30000),(_id,report,result)=>{
+    if(!complete(result)) return false;
+    report.publish(result);
+    return !('bug' in result) || Boolean(result.bug);
+   },(...args)=>owner.fetch(...args));
+   owner.pageSaveReports=reports;
+   for(const event of ['online','pageshow','focus']) owner.addEventListener(event,()=>void reports.flush());
+  }
+  return window.pageSaveReports=owner.pageSaveReports;
+ }
+ function openBug(event,link){
+  const doc=link.ownerDocument;
+  if(!doc.defaultView.HTMLDialogElement || event.defaultPrevented || event.button!==0 ||
+     event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const dialog=doc.createElement('dialog'),frame=doc.createElement('iframe'),close=doc.createElement('button');
+  dialog.setAttribute('aria-label','List item');
+  close.type='button';close.textContent='Close';
+  close.addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('close',()=>{dialog.remove();link.focus({preventScroll:true});});
+  frame.title='List item';frame.src=link.href;
+  frame.style.cssText='display:block;border:0;width:min(980px,calc(100vw - 72px));height:72dvh';
+  dialog.append(close,frame);doc.body.append(dialog);dialog.showModal();
+  event.preventDefault();
+ }
+ return async function savePageAction(request,view){
+  const attempt=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+  const notice=view.notice,noticeKey=Symbol();
+  if(notice) notice.pageSaveNotice=noticeKey;
+  let outcome,transportError;
+  try{outcome=await request.readReply(await request.post(request.url,{[header]:attempt}));}
+  catch(error){
+   transportError=error;
+   outcome={outcome:error?.name==='SendUndone' || (typeof SendUndone==='function' && error instanceof SendUndone)
+    ? 'undone' : 'unknown'};
+  }
+  if(outcome?.kind==='check_receipt' || !outcome || !validPart(outcome)) outcome={outcome:'unknown'};
+  if(view.reviewTransport){view.reviewTransport(transportError);return outcome;}
+  const body=reportBody(request,attempt);
+  const reports=queue();
+  let previous;
+  function publish(result){
+   const signature=JSON.stringify(result);
+   if(signature===previous) return;
+   previous=signature;
+   view.onOutcome(result);
+   if(notice.pageSaveNotice!==noticeKey) return;
+   const failed=result.outcome==='refused' || result.outcome==='missing',delivery=result.outcome==='delivery_failed';
+   const uncertain=result.outcome==='unknown' || result.outcome==='pending';
+   notice.replaceChildren();
+   notice.hidden=!failed && !delivery && !uncertain;
+   if(notice.hidden) return;
+   notice.setAttribute('role','status');
+   if(failed) notice.textContent='Not saved.';
+   else if(delivery) notice.textContent=result.part==='screenshot' ? 'Saved. Screenshot failed.' : 'Saved. Delivery failed.';
+   else notice.textContent='Not saved: The save outcome is not known yet.';
+   notice.title=result.reason || '';
+   if(typeof result.bug?.label==='string' && typeof result.bug?.href==='string'){
+    const url=new URL(result.bug.href,location.href);
+    if(url.origin===location.origin){
+     const link=notice.ownerDocument.createElement('a');
+     link.textContent=result.bug.label;link.href=url.href;
+     link.addEventListener('click',event=>openBug(event,link));
+     notice.append(' ',link,' is filed.');
+    }
+   }
+   if(result.retry!=='save' && result.retry!=='delivery') return;
+   const button=notice.ownerDocument.createElement('button');
+   button.type='button';button.textContent='Retry';
+   button.addEventListener('click',async()=>{
+    button.disabled=true;
+    let checked;
+    try{checked=await parse(await fetch('/console/review-save-failure',{method:'POST',body,signal:signal()}));}
+    catch{checked={outcome:'unknown'};}
+    if(notice.pageSaveNotice!==noticeKey) return;
+    if(checked.retry==='save' || checked.retry==='delivery'){
+     try{await request.retry(checked.retry,attempt);}finally{button.disabled=false;}
+    }else{
+     publish(checked);
+     if(!complete(checked)) reports.add(attempt,{body,publish});
+    }
+   });
+   notice.append(' ',button);
+  }
+  publish(outcome);
+  if(outcome.outcome!=='saved' && outcome.outcome!=='undone') reports.add(attempt,{body,publish});
+  else void reports.flush();
+  return outcome;
+ };
+})();
+'''
+
+
 CARD_SUBMIT_SCRIPT = r'''function cardSubmitBlocked(form,fading=false){
  return !form.isConnected || Boolean(form.dataset.sending) || fading;
 }
@@ -1676,7 +1814,7 @@ function holdCard(card,changed){
   restore:()=>setHeld(false),
  };
 }
-''' + HELD_SEND_SCRIPT
+''' + HELD_SEND_SCRIPT + PAGE_SAVE_ACTION_SCRIPT
 
 
 @dataclass(frozen=True)

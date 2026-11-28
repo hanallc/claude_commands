@@ -34,12 +34,72 @@ from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
+from scripts.review_links.save_attempts import ResponseFeedbackDeliveryTarget, ReviewSaveAttemptState
 from scripts.statusline import rebuild_row
+
+def read_response_feedback_delivery(target: ResponseFeedbackDeliveryTarget, status: change_page.DeliveryStatus, attempt: str
+                   ) -> change_page.DeliveryOutcome | Literal[ReviewSaveAttemptState.PENDING]:
+    row = target.source.stem
+    page_ref = change_page.ReviewPage(target.source, target.source.parent, (row,), '')
+    with status.locked():
+        page = status.metadata_page(page_ref)
+        if not isinstance(page, change_page.UserQuestionPage) or page.saved.get('kind') != 'feedback':
+            return ReviewSaveAttemptState.PENDING
+        if status.owns_live_claim(page, row, attempt):
+            return ReviewSaveAttemptState.PENDING
+        closeout = status.closeout_fields(page, row)
+        dispatch = closeout.get('review_dispatch')
+        if dispatch is not None and dispatch['attempt'] == attempt and dispatch['state'] == 'finished':
+            failed = closeout.get('failed_delivery')
+            if failed is None:
+                return change_page.DeliveryConfirmed()
+            if failed['attempt'] == attempt:
+                return change_page.FailedDelivery(attempt, target.source, row, failed['last_error'])
+        intent = status.slots(page, row).verdict
+        if (not status.startup_recovery_pending.is_set() and isinstance(intent, change_page.DeliveryIntent)
+                and intent.attempt == attempt and (page.saved['saved'] or status.has_review_save_receipt(page, row, intent))):
+            return change_page.DeliveryUnconfirmed()
+        return ReviewSaveAttemptState.PENDING
+
+def claim_response_feedback_delivery(target: ResponseFeedbackDeliveryTarget, status: change_page.DeliveryStatus, attempt: str
+          ) -> change_page.MessageDelivery | change_page.DeliveryConfirmed | Literal[ReviewSaveAttemptState.PENDING]:
+    """Claim the original delivery ID without changing the closed Response."""
+    row = target.source.stem
+    page_ref = change_page.ReviewPage(target.source, target.source.parent, (row,), '')
+    with status.locked():
+        page = status.metadata_page(page_ref)
+        if (not isinstance(page, change_page.UserQuestionPage) or page.saved.get('kind') != 'feedback'
+                or not page.saved['saved']):
+            raise ValueError('The saved Response delivery is unavailable.')
+        slots = status.slots(page, row)
+        closeout = status.closeout_fields(page, row)
+        dispatch = closeout.get('review_dispatch')
+        failed = closeout.get('failed_delivery')
+        if attempt in status.request_attempts:
+            return ReviewSaveAttemptState.PENDING
+        if isinstance(slots.verdict, change_page.DeliveryIntent) and slots.verdict.attempt != attempt:
+            raise ValueError('The saved Response delivery changed.')
+        if dispatch is not None and dispatch['attempt'] == attempt and dispatch['state'] == 'finished':
+            if failed is None:
+                return change_page.DeliveryConfirmed()
+            if failed['attempt'] != attempt:
+                raise ValueError('The saved Response delivery changed.')
+        elif not isinstance(slots.verdict, change_page.DeliveryIntent):
+            raise ValueError('The saved Response delivery is unavailable.')
+        owner = staff.StaffId(page.saved['owner'])
+        intent = change_page.DeliveryIntent(attempt, 'verdict', recipients=(owner,))
+        status.write_slots(page, row, slots.updated('verdict', intent))
+        started: change_page.StoredDeliveryCloseout = {**closeout, 'review_dispatch': {
+            'attempt': attempt, 'state': 'started', 'keyed': True}}
+        status.save_dispatch_start(page, row, closeout, started)
+        status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, row), 'claimed')
+        return change_page.MessageDelivery(page, row, (owner,), page.saved['message'], attempt, (owner,))
+
 
 PAGE_PATH = REVIEW_PATH
 SAVE_FAILURE_PATH = '/console/review-save-failure'
 DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
-SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
+SAVE_ATTEMPT_HEADER = send_hold.SAVE_ATTEMPT_HEADER
 NEW_ITEM_PATH = '/console/review/new-item'
 ATTACHMENT_PATH = '/console/review/attachment'
 HEADERS = ('Id', 'Type', 'Owner', 'Item', 'State', 'Age')
@@ -1855,7 +1915,6 @@ function rememberReviewDeliveryRetry(draft,body){
 }
 function createReviewSaveReports(drafts,requestSignal,changed){
  const pending=drafts.pendingSaveReports ??= new Map();
- let active=false,retry=false;
  function presentOutcome(key,draft,result){
   if(reviewReceiptSavedWords(result)){
    draft.notice?.remove();
@@ -1892,44 +1951,30 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    void flush();
   }
  }
- async function flush(){
-  if(!pending.size) return;
-  if(active){retry=true;return;}
-  active=true;
-  retry=false;
-  try{
-   for(const [attempt,report] of pending){
-    const response=await fetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal()});
-    if(response.status>=500) break;
-    if(!response.ok) continue;
-    const result=await response.json();
-    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) continue;
-    const bug=result.bug;
-    const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-    const needsBug=Boolean(reviewReplyDeliveryFailure(result)) && !filedBug;
-    if(!needsBug) pending.delete(attempt);
-    const key=report.body.get('row'),draft=drafts.get(key);
-    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) continue;
-    if(!reviewReceiptSavedWords(result)){
-     draft.filedBug=filedBug;
-     if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
-     if(result.outcome==='undone') draft.message='This send was undone.';
-     if(result.outcome==='saved'){
-      const failure=reviewReplyDeliveryFailure(result);
-      draft.message=failure || reviewWordsUnsent;
-      if(!failure) delete draft.retry;
-      if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-      if(!needsBug) delete draft.failureAttempt;
-     }
-    }
-    presentOutcome(key,draft,result);
+ const reports=createPageSaveReports(pending,requestSignal,(attempt,report,result)=>{
+  if(!['saved','refused','missing','undone'].includes(result?.outcome)) return false;
+  const bug=result.bug;
+  const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
+  const needsBug=Boolean(reviewReplyDeliveryFailure(result)) && !filedBug;
+  const key=report.body.get('row'),draft=drafts.get(key);
+  if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return !needsBug;
+  if(!reviewReceiptSavedWords(result)){
+   draft.filedBug=filedBug;
+   if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
+   if(result.outcome==='undone') draft.message='This send was undone.';
+   if(result.outcome==='saved'){
+    const failure=reviewReplyDeliveryFailure(result);
+    draft.message=failure || reviewWordsUnsent;
+    if(!failure) delete draft.retry;
+    if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
+    if(!needsBug) delete draft.failureAttempt;
    }
-  }catch{}finally{
-   active=false;
-   if(retry) void flush();
   }
- }
- return {flush,retryDelivery,get active(){return active;},add(attempt,report){pending.set(attempt,report);void flush();}};
+  presentOutcome(key,draft,result);
+  return !needsBug;
+ });
+ const flush=reports.flush;
+ return {flush,retryDelivery,get active(){return reports.active;},add:reports.add};
 }
 '''
 
@@ -2215,8 +2260,8 @@ async function recoverReviewRevision(reason,{form,notice,reload,current=()=>true
 function confirmedReviewWords(data,result){
  return result.words_saved===true ? data.get('feedback') : '';
 }
-const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
 const reviewSaveUnconfirmed=''' + json.dumps(send_hold.MAY_HAVE_LEFT) + r''';
+const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
 const reviewHeldUndone=''' + json.dumps(send_hold.HoldState.UNDONE.value) + r''';
 const reviewHeldMissing=''' + json.dumps(send_hold.HoldState.MISSING.value) + r''';
 const reviewSaveUnknown='Not saved: The save outcome is not known yet.';
@@ -2258,8 +2303,7 @@ async function saveReviewAction(data,{
   if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry=new URLSearchParams(data);
   form.showFeedbackRetry(data);
  };
- const attempt=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
- let conflict=false,confirmed=false,response,result;
+ let attempt,transportError,conflict=false,confirmed=false,response,result;
  const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
   const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
    reason,failure_attempt:failedAttempt});
@@ -2274,12 +2318,23 @@ async function saveReviewAction(data,{
  try{
   const saveAction=['later','validate'].includes(data.get('outcome'));
   sending?.();
-   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
-   response=retrying ? await fetch(location.pathname,options) :
-    await hold.post(location.pathname,options,saveAction ? null : receiver);
+  await savePageAction({
+   page:'review',action,item:key,token:data.get('token'),url:location.pathname,
+   words:data.get('feedback') ? {kind:'words',text:data.get('feedback')} : {kind:'no_words'},
+   post:(url,headers)=>{
+    attempt=headers[reviewSaveAttemptHeader];
+    const options={method:'POST',body:data,headers};
+    return retrying ? fetch(url,options) : hold.post(url,options,saveAction ? null : receiver);
+   },
+   readReply:async reply=>{
+    response=reply;
+    result=await reply.json().catch(()=>null);
+    return {kind:'check_receipt'};
+   }
+  },{reviewTransport:error=>transportError=error});
+  if(transportError) throw transportError;
   void flushReviewSaveReports();
   conflict=response.status===409;
-  result=await response.json().catch(()=>null);
   if(response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
   if(!response.ok) throw new Error(result?.reason || 'HTTP '+response.status);
   const sendFailure=reviewReplyDeliveryFailure(result);
