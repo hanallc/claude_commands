@@ -52,13 +52,15 @@ NO_OPEN_QUESTIONS: Mapping[str, QuestionSendState] = MappingProxyType({})
 
 @dataclass(frozen=True)
 class ImageReview:
-    record: image_store.ImageRecord
+    round_answered: bool
     open_questions: Mapping[str, QuestionSendState] = NO_OPEN_QUESTIONS
 
     def visible(self) -> bool:
+        if self.round_answered:
+            return False
         if self.open_questions:
             return any(not delivery.waits for delivery in self.open_questions.values())
-        return "feedback_at" not in self.record
+        return True
 
     def refresh(self) -> bool:
         return any(delivery.waits for delivery in self.open_questions.values())
@@ -260,11 +262,12 @@ def question_delivery(status: change_page.DeliveryStatus, saved: change_page.Sav
 
 def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRecord) -> ImageReview:
     open_questions = [question_record.read(saved) for saved in record.get('questions', []) if saved['answer'] is None]
+    answered = _image_round_answered(images_root(status.root), record)
     if not open_questions:
-        return ImageReview(record)
+        return ImageReview(answered)
     target = change_page.image_question_target(images_root(status.root) / record['id'] / image_store.RECORD, record)
     with status.locked():
-        return ImageReview(record, {
+        return ImageReview(answered, {
             question.question_id: question_delivery(status, target.saved(question))
             for question in open_questions
         })
@@ -325,6 +328,10 @@ def delete(root: Path, identity: str) -> None:
         record = image_store.read_record(folder)
         saved = _image_answers(directory, record)
         saved["deleted_feedback_round"] = feedback_round(answered_question_ids(record))
+        if "feedback_at" in record:
+            saved["feedback_at_deletion"] = record["feedback_at"]
+        else:
+            _ = saved.pop("feedback_at_deletion", None)
         if "list_item" in saved and "list_keeper" not in saved:
             saved["list_keeper"] = the_list.image_list_keeper(saved["list_item"])
         image_store.write_answers(directory, saved)
@@ -337,6 +344,11 @@ def console_token(root: Path) -> str:
 
 def request_token(token: str, identity: str) -> str:
     return hmac.new(token.encode(), ("image:" + identity).encode(), hashlib.sha256).hexdigest()
+
+
+def draft_key(token: str, identity: str) -> str:
+    """Match an answered image to the browser draft without exposing its ID or request token."""
+    return hmac.new(token.encode(), ("image-draft:" + identity).encode(), hashlib.sha256).hexdigest()
 
 
 def owner_names(record: staff.StaffSnapshot, identity: str) -> tuple[str, str]:
@@ -366,7 +378,8 @@ def question_html(question: question_record.Question, open_questions: Mapping[st
     return page_question.open_question_html(question, failed=failed)
 
 
-def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *, question: bool = True) -> str:
+def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *,
+                 draft_reference: str = "", question: bool = True) -> str:
     closing_buttons = ('<button type="submit" name="action" value="approved">Approved</button>'
                        '<button type="submit" name="action" value="feedback">Send Feedback</button>')
     returning_buttons = '<button type="submit" name="action" value="question">Ask question</button>' if question else ""
@@ -375,7 +388,8 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
-            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off"></textarea>'
+            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off"'
+            + (f' data-draft-key="{draft_reference}"' if draft_reference else '') + '></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + '<span role="status" data-image-status hidden></span></form>')
 
@@ -412,7 +426,8 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + f'{shown_time(added)}</time></dd></dl>'
             + (f'<div class="image-pair" data-image-zoom-group>{pictures}</div>' if pair else pictures)
             + ''.join(question_html(question, open_questions) for question in questions)
-            + _answer_form(record["id"], request_token(token, record["id"]), round_id, feedback_rows)
+            + _answer_form(record["id"], request_token(token, record["id"]), round_id, feedback_rows,
+                           draft_reference=draft_key(token, record["id"]))
             + '</article>')
 
 
@@ -420,16 +435,58 @@ def _answer_delivered(answer: image_store.ImageAnswer) -> bool:
     return bool(answer["recipients"]) and set(answer["recipients"]) <= set(answer["confirmed"])
 
 
-def _removed_image_reviews(root: Path, token: str) -> list[str]:
-    """Return the pending cards for removed images."""
+def _round_delivered(saved: image_store.ImageAnswers, round_id: str) -> bool:
+    for attempt in saved["attempts"].values():
+        if not _answer_delivered(attempt):
+            continue
+        proof = attempt.get("signed_answer")
+        attempt_round = proof["round_id"] if proof is not None else feedback_round(set(attempt["answered"]))
+        if attempt_round == round_id:
+            return True
+    return False
+
+
+def _image_round_answered(directory: Path, record: image_store.ImageRecord) -> bool:
+    if "feedback_at" in record:
+        return True
+    saved = image_store.find_answers(directory, record["id"])
+    return (
+        not isinstance(saved, image_store.ImageAnswersUnavailable)
+        and saved["registered_at"] == record["registered_at"] and saved["owner"] == record["owner"]
+        and _round_delivered(saved, feedback_round(answered_question_ids(record)))
+    )
+
+
+def _removed_round_answered(saved: image_store.ImageAnswers) -> bool:
+    if "feedback_at_deletion" in saved:
+        return True
+    if "deleted_feedback_round" in saved:
+        return _round_delivered(saved, saved["deleted_feedback_round"])
+    return any(_answer_delivered(attempt) for attempt in saved["attempts"].values())
+
+
+@dataclass(frozen=True)
+class _RemovedImageReviews:
+    retry_cards: list[str]
+    restorable_drafts: dict[str, str]
+    answered_drafts: list[str]
+
+
+def _removed_image_reviews(root: Path, token: str) -> _RemovedImageReviews:
+    """Read the Retry cards and draft states for removed images."""
     directory = images_root(root)
-    cards: list[str] = []
+    reviews = _RemovedImageReviews([], {}, [])
     for identity in image_store.deleted_answer_ids(directory):
         try:
             saved = image_store.read_answers(directory, identity)
         except (OSError, ValueError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
             continue
+        key_for_draft = draft_key(token, identity)
+        if _removed_round_answered(saved):
+            reviews.answered_drafts.append(key_for_draft)
+            continue
+        reviews.restorable_drafts[identity] = key_for_draft
         removed = f"Removed picture {identity}"
         heading = saved.get("heading")
         details = (_card_heading(heading) + f'<p>{removed}</p>' if heading is not None
@@ -438,7 +495,7 @@ def _removed_image_reviews(root: Path, token: str) -> list[str]:
             if _answer_delivered(answer):
                 continue
             words = html.escape(answer.get("words", answer["message"]))
-            cards.append(f'<article>{details}'
+            reviews.retry_cards.append(f'<article>{details}'
                          + f'<p class="image-answer-words">{words}</p>'
                          + '<form method="post" data-image-form>'
                          + f'<input type="hidden" name="image" value="{identity}">'
@@ -447,7 +504,7 @@ def _removed_image_reviews(root: Path, token: str) -> list[str]:
                          + '<span role="status" data-image-status>Not sent yet</span>'
                          + '<div><button type="submit" name="action" value="retry">Retry</button></div>'
                          + '</form></article>')
-    return cards
+    return reviews
 
 
 def render(status: change_page.DeliveryStatus) -> bytes:
@@ -461,15 +518,21 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     card_motion = page_frame.CardMotion.read(settings)
     waiting: list[str] = []
     cards: list[str] = []
+    answered_drafts: list[str] = []
     refresh_needed = False
     for record in records(root):
         review = image_review(status, record)
         if review.visible():
             cards.append(card(record, token, members, rows, names, open_questions=review.open_questions))
+        elif review.round_answered:
+            answered_drafts.append(draft_key(token, record["id"]))
         elif review.open_questions:
             waiting.append(record["id"])
         refresh_needed |= review.refresh()
-    cards.extend(_removed_image_reviews(root, token))
+    removed = _removed_image_reviews(root, token)
+    cards.extend(removed.retry_cards)
+    answered_drafts.extend(removed.answered_drafts)
+    restorable_drafts = html.escape(json.dumps(removed.restorable_drafts, separators=(",", ":")), quote=True)
     answer_refresh_seconds = settings.number("page_refresh_seconds")
     refresh_seconds = answer_refresh_seconds if refresh_needed else 0
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
@@ -481,7 +544,8 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-script="{SCRIPT_VERSION}" data-refresh-seconds="{refresh_seconds}"'
                + f' {card_motion.attributes()}'
-               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}">'
+               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}"'
+               + f' data-answered-drafts="{" ".join(answered_drafts)}" data-removed-drafts="{restorable_drafts}">'
                + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-stale-draft><section><p data-draft-reason role="status"></p>'
                + '<p class="image-answer-words" data-draft-words></p><div class="answer-actions">'
@@ -738,18 +802,6 @@ def _existing_answer_attempt(folder: Path, saved: image_store.ImageAnswers, draf
     return _AnswerAttemptLookup.NEW
 
 
-def _stale_answer_reason(saved: image_store.ImageAnswers, record: image_store.ImageRecord | None) -> str:
-    if record is not None:
-        return STALE_ANSWERED_ROUND if "feedback_at" in record else STALE_ANSWER
-    for attempt in saved["attempts"].values():
-        if _answer_delivered(attempt):
-            proof = attempt.get("signed_answer")
-            round_id = proof["round_id"] if proof is not None else feedback_round(set(attempt["answered"]))
-            if round_id == saved.get("deleted_feedback_round"):
-                return STALE_ANSWERED_ROUND
-    return STALE_ANSWER
-
-
 def _picture_answer(directory: Path, identity: str, draft: _AnswerDraft, retry_key: str | None,
                     origin: _ImageAnswerOrigin) -> tuple[str, image_store.ImageAnswers]:
     """Save the words, proof, and List recipient before the first send."""
@@ -776,17 +828,21 @@ def _picture_answer(directory: Path, identity: str, draft: _AnswerDraft, retry_k
     existing = _existing_answer_attempt(folder, saved, draft, round_id, retry_key=retry_key)
     if retry_key is not None and (record is not None or existing is _AnswerAttemptLookup.REFUSED):
         raise question_record.AnswerRefused("no saved answer for this removed picture")
-    if existing is _AnswerAttemptLookup.REFUSED:
-        raise question_record.AnswerRefused(_stale_answer_reason(saved, record))
+    stale_round = (existing is _AnswerAttemptLookup.NEW and signed_form
+                   and current_round is not None and round_id != current_round)
+    if stale_round or existing is _AnswerAttemptLookup.REFUSED:
+        if stale_round and form_key:
+            saved.setdefault("stale_form_request_keys", []).append(form_key)
+            image_store.write_answers(directory, saved)
+        round_answered = (_removed_round_answered(saved) if record is None
+                          else "feedback_at" in record or _round_delivered(saved, current_round or ""))
+        if round_answered:
+            raise question_record.AnswerRefused(STALE_ANSWERED_ROUND)
+        raise question_record.AnswerRefused(STALE_ANSWER)
     if isinstance(existing, str):
         key = existing
         attempt = attempts[key]
     else:
-        if signed_form and current_round is not None and round_id != current_round:
-            if form_key:
-                saved.setdefault("stale_form_request_keys", []).append(form_key)
-                image_store.write_answers(directory, saved)
-            raise question_record.AnswerRefused(_stale_answer_reason(saved, record))
         key = form_key or draft.new_decision_key(folder, saved, round_id, len(attempts))
         previous = answered
         if record is None:
@@ -1084,7 +1140,8 @@ function readEdit(form, state, edited = false) {
   const changed = feedback.value !== (state.draft?.words ?? '');
   if (edited || changed) state.revision++;
   const prior = changed ? {needsCurrentForm: state.draft?.needsCurrentForm} : state.draft;
-  state.draft = {...prior, words: feedback.value, token: token.value, round: round.value};
+  state.draft = {...prior, words: feedback.value, token: token.value, round: round.value,
+    draftKey: feedback.dataset.draftKey};
 }
 async function copyStaleDraft(words, status) {
   try {
@@ -1122,6 +1179,8 @@ function showStaleNotice(state, reason) {
 }
 function restoreForms(root, previous = []) {
   const editable = new Map(), attempts = new Set(), previousEdits = new Map();
+  const answered = new Set(root.dataset.answeredDrafts.split(' '));
+  const removed = new Map(Object.entries(JSON.parse(root.dataset.removedDrafts)));
   staleDrafts.replaceChildren();
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
@@ -1136,7 +1195,7 @@ function restoreForms(root, previous = []) {
   for (const form of previous) {
     const image = imageId(form), key = attemptKey(form);
     if (!key) previousEdits.set(image, form);
-    else if (!attempts.has(key) && pictureState(image).attempts.get(key)?.replay) {
+    else if (removed.has(image) && !attempts.has(key) && pictureState(image).attempts.get(key)?.replay) {
       // Keep Retry available until the server confirms delivery.
       root.append(form.closest('article').cloneNode(true));
       attempts.add(key);
@@ -1148,7 +1207,8 @@ function restoreForms(root, previous = []) {
     }
     const draft = state.draft;
     let form = editable.get(image);
-    if (draft && !draft.needsCurrentForm && !form && (draft.words || draft.retryAction || state.draftError)) {
+    const keepDraft = draft && (draft.words || draft.retryAction || draft.needsCurrentForm || state.draftError);
+    if (!form && keepDraft && !draft.needsCurrentForm && removed.has(image)) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const original = previousEdits.get(image)?.closest('article') ?? template.firstElementChild;
       const card = original.cloneNode(true);
@@ -1159,14 +1219,16 @@ function restoreForms(root, previous = []) {
       form.elements.token.value = draft.token;
       form.elements.feedback_round.value = draft.round;
       form.elements.feedback.id = 'feedback-' + image;
+      draft.draftKey = form.elements.feedback.dataset.draftKey = removed.get(image);
       form.querySelector('label').htmlFor = form.elements.feedback.id;
       root.append(card);
     }
     if (form) {
       if (draft) form.elements.feedback.value = draft.words;
       showActionFailure(formStatus(form), draft?.needsCurrentForm ? 'Not sent: ' + staleAnswerReason : state.draftError);
-    } else if (draft?.needsCurrentForm) {
-      showStaleNotice(state, draft.roundAlreadyAnswered ? answeredRoundNotice : 'This image has no feedback form.');
+    } else if (keepDraft) {
+      const roundAnswered = answered.has(draft.draftKey) || draft.roundAlreadyAnswered;
+      showStaleNotice(state, roundAnswered ? answeredRoundNotice : 'This image has no feedback form.');
     } else if (!state.attempts.size) {
       pictureStates.delete(image);
     }
@@ -1287,7 +1349,8 @@ async function submit(event) {
     const undone = error instanceof SendUndone;
     const message = undone ? error.message : 'Not sent: ' + error.message;
     if (staleAnswer && !request.key) {
-      state.draft = {words: field.value, needsCurrentForm: true, roundAlreadyAnswered: staleAnswer === staleAnsweredRound};
+      state.draft = {words: field.value, draftKey: field.dataset.draftKey,
+        needsCurrentForm: true, roundAlreadyAnswered: staleAnswer === staleAnsweredRound};
       saveDrafts();
       card.remove();
       showStaleNotice(state, state.draft.roundAlreadyAnswered ? answeredRoundNotice : 'This page is stale.');
