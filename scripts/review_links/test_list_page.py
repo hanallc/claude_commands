@@ -1585,7 +1585,7 @@ if(example.filterOn){
         closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
         result = list_page.action_state(MORTY.id, closed, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
-                                        include_priority_band=True)
+                                        include_priority_bands=True)
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -1628,7 +1628,7 @@ if(example.filterOn){
         closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
         result = list_page.action_state(MORTY.id, closed, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
-                                        include_priority_band=True)
+                                        include_priority_bands=True)
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -1672,7 +1672,7 @@ if(example.filterOn){
         _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
-                                        include_priority_band=True)
+                                        include_priority_bands=True)
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -1718,6 +1718,106 @@ if(example.filterOn){
  await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>'''.replace("SAVED_STATE", json.dumps(result).replace("</", "<\\/"))
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_keeps_focus_on_the_same_priority_link(self) -> None:
+        top = self.add("Keep this top item", number=263)
+        item = self.add("Remove another item", number=264)
+        root = self.root / "reviews"
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(top.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        result = list_page.action_state(MORTY.id, closed, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN,
+                                        include_priority_bands=True)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],row=document.querySelector('[data-number="264"]');
+ const originalFetch=window.fetch.bind(window);
+ let started;
+ const refresh=new Promise(resolve=>{started=resolve;});
+ window.fetch=(url,options)=>{
+  if(url==='/results') return originalFetch(url,options);
+  if(options?.method==='POST') return Promise.resolve(Response.json(RESULT));
+  started();return new Promise(()=>{});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  row.querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  const link=document.querySelector('.list-top-link');
+  link.focus();
+  recordDetails(row).querySelector('[value="remove"]').click();
+  await Promise.race([refresh,new Promise(resolve=>setTimeout(resolve,3000))]);
+  if(row.dataset.state!=='Closed') failures.push('Studio confirms Remove.');
+  if(document.activeElement!==document.querySelector('.list-top-link'))
+   failures.push('The same top priority link keeps focus.');
+ }catch(error){failures.push(String(error));}
+ await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("RESULT", json.dumps(result).replace("</", "<\\/"))
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_reloads_the_form_after_a_stale_clear(self) -> None:
+        item = self.add("Clear this priority", number=264)
+        root = self.root / "reviews"
+        named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        assert isinstance(named.top_item, staff.TopItem)
+        _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        current = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
+                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],row=document.querySelector('[data-number="264"]');
+ const originalFetch=window.fetch.bind(window);
+ const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
+ let postCount=0,readCount=0,retryToken;
+ window.fetch=(url,options)=>{
+  if(url==='/results') return originalFetch(url,options);
+  if(options?.method==='POST'){
+   postCount++;
+   if(postCount>1){
+    retryToken=options.body.get('token');
+    return Promise.resolve(Response.json(CURRENT));
+   }
+   return Promise.resolve(Response.json({reason:'The top priority changed.'},{status:400}));
+  }
+  if(new URL(url,location.href).searchParams.has('item-state')){
+   readCount++;return Promise.resolve(Response.json(CURRENT));
+  }
+  return new Promise(()=>{});
+ };
+ try{
+  row.querySelector('.list-toggle').click();
+  await new Promise(requestAnimationFrame);
+  const old=form(),token=old.elements.token.value;
+  old.elements.words.value='Keep my words.';
+  old.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  const reloaded=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{if(form()!==old) finish();});
+   const deadline=setTimeout(finish,1000);
+   function finish(){observer.disconnect();clearTimeout(deadline);resolve();}
+   observer.observe(recordDetails(row),{childList:true,subtree:true});
+  });
+  old.querySelector('[value="clear-top"]').click();
+  await reloaded;
+  if(postCount!==1 || readCount!==1 || form().elements.token.value===token)
+   failures.push('The refused Clear reads and installs a new signed form.');
+  if(!recordIsOpen(row) || form().elements.words.value!=='Keep my words.')
+   failures.push('The open item keeps its words.');
+  if(form()!==old){
+   const latest=form().elements.token.value;
+   form().querySelector('[value="clear-top"]').click();
+   if(retryToken!==latest) failures.push('The next Clear submits the new signature.');
+  }
+ }catch(error){failures.push(String(error));}
+ await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("CURRENT", json.dumps(current).replace("</", "<\\/"))
         self.check_studio_probe(markup, probe)
 
     def check_studio_probe(self, markup: str, probe: str) -> None:

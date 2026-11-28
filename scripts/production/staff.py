@@ -3127,7 +3127,7 @@ class _Arguments:
     marker: str = ""
     profile: str = ""
     number: str = ""
-    clear: str = ""
+    clear: str | None = None
     producer: str = ""
     hold_record: str = ""
     resume_key: str = ""
@@ -3248,7 +3248,7 @@ def _parser() -> argparse.ArgumentParser:
     producer_top_item = verbs.add_parser("set-producer-top-item", help=argparse.SUPPRESS)
     _ = producer_top_item.add_argument("target")
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
-    _ = producer_top_item.add_argument("--clear", default="", metavar="REVISION")
+    _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
@@ -3377,7 +3377,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
             raise StaffRefused("--number takes a List item number")
         identity = StaffId(arguments.target)
         number = int(arguments.number)
-        if arguments.clear:
+        if arguments.clear is not None:
             return clear_producer_top_item(identity, TopItem(number, read_priority_revision(arguments.clear)))
         return set_producer_top_item(identity, TopItem(number))
     if arguments.verb == "transfer-producer":

@@ -3570,6 +3570,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(400, str(error), error)
             return
         except ValueError as error:
+            if fields.get("action") == ["clear-top"]:
+                server.clear_staff_snapshot()
             self.browser_failure(400, str(error), error)
             return
         except OSError as error:

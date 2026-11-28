@@ -906,6 +906,13 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("claude:sonnet:high"))
         self.assert_refused(lambda: staff.set_producer_top_item(producer.id, staff.TopItem(1)))
 
+    def test_owner_refuses_an_empty_top_priority_revision(self) -> None:
+        producer = fixture_member("producer", name="planner")
+        before = self.staff_file.read_bytes()
+        refused = self.cli("set-producer-top-item", producer.id, "--number=7", "--clear=", code=2)
+        self.assertIn("invalid top priority revision", refused.stderr)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_remote_top_item_setter_uses_one_owner_write(self) -> None:
         producer = fixture_member("producer", name="planner")
         with self.machine("mac"):
