@@ -414,10 +414,14 @@ class MergeGateFixture(unittest.TestCase):
         return config_environment(directory)
 
     @classmethod
+    def fixture_runs_parent(cls, _configuration: Path) -> Path:
+        return gate.gate_suite_parent(SCRIPT.parents[2], gate.CHECKOUT_TEST_RUNS)
+
+    @classmethod
     @override
     def setUpClass(cls) -> None:
-        test_runs = gate.gate_suite_parent(SCRIPT.parents[2], gate.CHECKOUT_TEST_RUNS)
         configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-", dir="/tmp")))
+        test_runs = cls.fixture_runs_parent(configuration)
         environment = fixture_git_environment(configuration)
         # A test run inside copies.py run or a queue placement inherits that run's gate targets,
         # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
