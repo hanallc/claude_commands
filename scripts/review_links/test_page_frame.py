@@ -329,6 +329,76 @@ class PageStatusTests(unittest.TestCase):
   'The earlier result keeps the newer edit.');
 ''')
 
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check Discard during Retry.')
+    def test_discard_clears_both_ends_of_an_unresolved_save_retry(self) -> None:
+        self.assert_save_report_probe(r'''
+ const refusal={outcome:'refused',reason:'The item was locked.',retry:'save',
+  bug:{label:'Bug 12',href:'/console/studio.html#item=keeper%2FL12'}};
+ const checks=[];
+ let result={outcome:'unknown'};
+ const send=async(_url,options)=>{
+  checks.push(options.body.get('failure_attempt'));
+  return Response.json(result);
+ };
+ for(const end of ['original','retry']){
+  const original=(end==='original' ? 'a' : 'c').repeat(32),retry=(end==='original' ? 'b' : 'd').repeat(32);
+  const scope='discard-'+end,prefix='review-save-report:'+scope+':',pending=new Map(),cleared=[];
+  const options={scope,send,discardDraft:report=>cleared.push(report.attempt)};
+  const queue=createPageSaveReports(pending,()=>AbortSignal.timeout(500),()=>{},options);
+  const makeReport=(attempt,words,retryOf)=>({...pageSaveReport(new URLSearchParams({
+   page:'studio',action:'read',item:'keeper/L1',token:'proof',failure_attempt:attempt,words_kind:'words',words
+  })),retryOf});
+  const newer='e'.repeat(32),originalReport=makeReport(original,'The old words.');
+  queue.add(original,originalReport,refusal);
+  queue.stage(makeReport(retry,'The old words.',original),true);
+  queue.add(newer,makeReport(newer,'The newer words.'),refusal);
+  queue.discard(pending.get(end==='original' ? original : retry));
+  check(cleared.includes(original) && cleared.includes(retry),'Discard clears drafts at both ends of the retry.');
+  check(JSON.parse(localStorage.getItem(prefix+retry))?.discarded,'Discard records the unresolved retry.');
+  const afterReload=new Map(),visible=[];
+  const restored=createPageSaveReports(afterReload,()=>AbortSignal.timeout(500),()=>{},
+   {...options,restore:report=>visible.push(report.attempt)});
+  checks.length=0;
+  result={outcome:'unknown'};
+  await restored.flush();
+  check(visible.join(',')===newer && checks.includes(retry),'Reload hides the old words and checks the retry.');
+  queue.add(retry,makeReport(retry,'The old words.',original),{outcome:'refused',reason:'The item is still locked.'});
+  check(JSON.parse(localStorage.getItem(prefix+retry))?.discarded,'A late refusal keeps the Discard marker.');
+  result=refusal;
+  await queue.flush();
+  await queue.flush();
+  check(!localStorage.getItem(prefix+retry) && localStorage.getItem(prefix+newer),
+   'The filed refusal removes the discarded report and keeps the newer edit.');
+ }
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restored queue ownership.')
+    def test_register_restore_keeps_the_report_queue_and_display_adapter(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),reason='The item was locked.';
+ const saved={outcome:'refused',reason,bug:{label:'Bug 14',href:'/console/studio.html#item=keeper%2FL14'}};
+ const body=new URLSearchParams({row:request.item,token:'proof',feedback:request.words.text,
+  failure_attempt:attempt,reason});
+ localStorage.setItem('review-save-report:legacy-review:'+attempt,
+  JSON.stringify({body:body.toString(),action:'read',result:saved,reviewDraft:{}}));
+ let checks=0;
+ window.fetch=async(url,options)=>{
+  if(url!==reviewSaveFailurePath) return realFetch(url,options);
+  checks++;
+  return Response.json({outcome:'saved',words_saved:true});
+ };
+ document.body.append(Object.assign(document.createElement('dialog'),{ariaLabel:'Review card'}));
+ document.querySelector('dialog').dataset.listReviewDialog='';
+ const reports=createReviewSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{});
+ await reports.flush();
+ const row=()=>owner.document.querySelector('[data-restored-save-attempt]');
+ savePageAction.registerRestore('review','read',()=>{throw new Error('The generic queue must not retry Review.');});
+ const button=row()?.querySelector('p button');
+ check(button,'The legacy adapter keeps Retry after generic hook registration.');
+ button?.click();
+ check(await until(()=>!row()) && checks===1,'Retry uses the receipt from the owning queue.');
+''', script=review_page.REVIEW_SAVE_REPORTS_SCRIPT)
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restored legacy reports.')
     def test_restored_legacy_delivery_checks_the_receipt_and_keeps_the_closed_bug(self) -> None:
         steps = r'''

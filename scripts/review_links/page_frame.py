@@ -1483,9 +1483,9 @@ function samePageSaveDraft(first,second){
   first.words.kind===second.words.kind && first.words.text===second.words.text;
 }
 function createPageSaveReports(pending,requestSignal,publish,{
- scope,send=(...args)=>fetch(...args),restore=()=>{},forget=()=>{},clock=window,isCurrent=()=>true
+ scope,send=(...args)=>fetch(...args),restore=()=>{},forget=()=>{},discardDraft=()=>{},clock=window,isCurrent=()=>true
 }){
- const checks=new Map();
+ const checks=new Map(),discarded=new Set(),retrying=new Set();
  const prefix='review-save-report:'+scope+':';
  try{
   for(let index=0;index<localStorage.length;index++){
@@ -1502,6 +1502,7 @@ function createPageSaveReports(pending,requestSignal,publish,{
     const result=finalPageSaveResult(stored.result) ? stored.result : undefined;
     pending.set(attempt,{...report,result,restored:true,discarded:stored.discarded===true,
      retryOf:stored.retryOf,recheck:stored.recheck===true,reviewDraft:stored.reviewDraft});
+    if(stored.discarded===true) discarded.add(attempt);
    }catch{}
   }
  }catch{}
@@ -1527,14 +1528,29 @@ function createPageSaveReports(pending,requestSignal,publish,{
   const prior=report.retryOf && pending.get(report.retryOf);
   if(prior && samePageSaveDraft(prior,report) && finalPageSaveResult(report.result)){
    if(!durable || !remove(prior.attempt,true)) return;
-   delete report.retryOf;
   }
   if(complete(report) && !keepsPageSaveDraft(report,report.result)) remove(report.attempt);
  }
  function discard(report){
-  report.discarded=true;
-  forget(report.attempt);
-  settle(report);
+  const chain=new Set([report.attempt]);
+  for(let size;size!==chain.size;){
+   size=chain.size;
+   for(const {attempt,retryOf} of pending.values()){
+    if(!retryOf || (!chain.has(attempt) && !chain.has(retryOf))) continue;
+    chain.add(attempt);chain.add(retryOf);
+   }
+  }
+  const drafts=[...chain].map(attempt=>pending.get(attempt)).filter(Boolean);
+  for(const attempt of chain) discarded.add(attempt);
+  for(const draft of drafts){
+   draft.discarded=true;
+   persist(draft);
+   discardDraft(draft);
+   forget(draft.attempt);
+  }
+  for(const draft of drafts){
+   if(complete(draft)) remove(draft.attempt,true);
+  }
  }
  function accept(report,result){
   if(!finalPageSaveResult(result)) return;
@@ -1595,6 +1611,10 @@ function createPageSaveReports(pending,requestSignal,publish,{
  function stage(report,requireStorage=false){
   const prior=report.retryOf && pending.get(report.retryOf);
   if(prior && !samePageSaveDraft(prior,report)) return false;
+  if(discarded.has(report.attempt) || discarded.has(report.retryOf)){
+   report.discarded=true;
+   discarded.add(report.attempt);
+  }
   const durable=persist(report);
   if(requireStorage && !durable) return false;
   pending.set(report.attempt,report);
@@ -1604,14 +1624,43 @@ function createPageSaveReports(pending,requestSignal,publish,{
   report.recheck=true;
   persist(report);
  }
- function add(attempt,report){
+ function add(attempt,report,result){
   const prior=pending.get(attempt);
   if(prior && prior!==report){
    report.result=prior.result;
-   report.recheck=true;
+   report.recheck=prior.recheck;
+   report.restored=prior.restored;
   }
-  stage(report);
+  if(!stage(report)) return;
+  if(finalPageSaveResult(result)) accept(report,result);
   void check(attempt,report);
+ }
+ const successor=attempt=>[...pending.values()].find(report=>report.retryOf===attempt);
+ function retryDecision(report,result){
+  if(result?.retry!==undefined) return ['save','delivery'].includes(result.retry) ? result.retry : 'none';
+  if(report.body.has('page')) return 'none';
+  if(pageSaveDeliveryFailure(result)){
+   if(report.reviewDraft?.feedbackRetry) return 'feedback';
+   if(result.retry_delivery===true) return 'delivery';
+  }
+  if(['refused','missing'].includes(result?.outcome)){
+   const fields=new URLSearchParams(report.reviewDraft?.feedbackRetry);
+   return fields.get('feedback_retry')==='1' ? 'feedback' : 'save';
+  }
+  return 'none';
+ }
+ async function retry(attempt,current,run){
+  const report=pending.get(attempt);
+  if(!report || report.discarded || retrying.has(attempt) || !current()) return;
+  retrying.add(attempt);
+  try{
+   const next=successor(attempt);
+   if(next){await check(next.attempt,next,true);return;}
+   const result=await check(attempt,report,true);
+   const valid=()=>!report.discarded && pending.get(attempt)===report && !successor(attempt) && current();
+   const kind=retryDecision(report,result);
+   if(kind!=='none' && valid()) return await run(kind,report,valid);
+  }finally{retrying.delete(attempt);}
  }
  for(const report of [...pending.values()]){
   if(pending.get(report.attempt)!==report) continue;
@@ -1622,9 +1671,9 @@ function createPageSaveReports(pending,requestSignal,publish,{
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',flush,{once:true});
   else queueMicrotask(flush);
  }
- const successor=attempt=>[...pending.values()].find(report=>report.retryOf===attempt);
- return {flush,add,stage,confirm,discard,successor,needCheck,remove,
-  check:report=>check(report.attempt,report,true),get active(){return [...checks.values()].some(job=>job.running);}};
+ return {flush,add,stage,confirm,discard,successor,needCheck,remove,retry,retryDecision,
+  isDiscarded:attempt=>discarded.has(attempt),
+  check:report=>check(report.attempt,report),get active(){return [...checks.values()].some(job=>job.running);}};
 }
 window.savePageAction ??= (()=>{
  const header='X-Review-Save-Attempt';
@@ -1639,11 +1688,11 @@ window.savePageAction ??= (()=>{
  function queue(onLoad=false){
   if(!owner.pageSaveReports?.attached()){
    const reports=createPageSaveReports(new Map(),()=>owner.AbortSignal.timeout(30000),(report,result)=>{
-    if(report.restored || report.attached?.()===false) showRestoredReport(report,result);
+    if(report.restored || report.attached?.()===false) showRestoredReport(report,result,reports);
     else report.publish(result);
    },{
     scope:'page',send:(...args)=>owner.fetch(...args),clock:owner,isCurrent:()=>owner.pageSaveReports===reports,
-    restore:report=>showRestoredReport(report,report.result ?? {outcome:'unknown'}),forget:forgetRestoredReport
+    restore:report=>showRestoredReport(report,report.result ?? {outcome:'unknown'},reports),forget:forgetRestoredReport
    });
    reports.attached=attached;
    owner.pageSaveReports=reports;
@@ -1710,17 +1759,12 @@ window.savePageAction ??= (()=>{
   });
   notice.append(' ',button);
  }
- async function checkBeforeRetry(report,retry,current,reports=queue()){
-  const next=reports.successor(report.attempt);
-  if(next){await reports.check(next);return;}
-  const checked=await reports.check(report);
-  if(!checked || !current() || !retryKind(checked)) return;
-  const retrySave=(request,view)=>{
-   if(!current() || checked.retry!=='save' || reports.successor(report.attempt) ||
-      !samePageSaveDraft(request,report)) return false;
-   return savePageAction(request,view,report.attempt);
-  };
-  await retry(checked.retry,report.attempt,retrySave);
+ function checkBeforeRetry(report,retry,current,reports){
+  return reports.retry(report.attempt,current,(kind,source,valid)=>{
+   const retrySave=(request,view)=>kind==='save' && valid() && samePageSaveDraft(request,source)
+    ? savePageAction(request,view,source.attempt) : false;
+   return retry(kind,source.attempt,retrySave);
+  });
  }
  function restoredReports(){
   return owner.restoredPageSaveReports ??= {rows:new Map(),hooks:new Map()};
@@ -1731,7 +1775,7 @@ window.savePageAction ??= (()=>{
   rows.get(attempt)?.row.remove();
   rows.delete(attempt);
  }
- function showRestoredReport(report,result,reports=queue(),fallbackRetry=null){
+ function showRestoredReport(report,result,reports,adapter=null){
   const {rows,hooks}=restoredReports(),{attempt,words}=report;
   let entry=rows.get(attempt);
   const hasWords=words.kind==='words';
@@ -1760,7 +1804,10 @@ window.savePageAction ??= (()=>{
    }
    const discard=doc.createElement('button');
    discard.type='button';discard.textContent='Discard';
-   discard.addEventListener('click',()=>reports.discard(rows.get(attempt).report));
+   discard.addEventListener('click',()=>{
+    const entry=rows.get(attempt);
+    if(entry) entry.reports.discard(entry.report);
+   });
    row.append(discard);
    list.append(row);
    entry={row,notice,report};
@@ -1768,24 +1815,28 @@ window.savePageAction ??= (()=>{
   }
   entry.report=report;
   entry.result=result;
+  entry.reports=reports;
+  entry.adapter=adapter;
+  const display=adapter?.display(report,result) ?? result;
   const label=entry.row.querySelector('label');
   if(label) label.hidden=result.words_saved===true && !pageSaveDeliveryFailure(report.result);
   const hook=hooks.get(restoreKey(report.page,report.action)),{row,notice}=entry;
-  const retry=hook?.current() ? ()=>checkBeforeRetry(report,(kind,_attempt,retrySave)=>
+  const retry=adapter ? ()=>reports.retry(attempt,()=>row.isConnected,adapter.retry)
+   : hook?.current() ? ()=>checkBeforeRetry(report,(kind,_attempt,retrySave)=>
    hook.retry({...report,body:new URLSearchParams(report.body)},kind,retrySave),
-   ()=>row.isConnected && hook.current(),reports) : fallbackRetry;
-  renderSaveNotice(notice,result,retry);
-  if(result.outcome==='saved' || result.outcome==='undone'){
+   ()=>row.isConnected && hook.current(),reports) : null;
+  renderSaveNotice(notice,display,retry);
+  if(display.outcome==='saved' || display.outcome==='undone'){
    notice.hidden=false;
    notice.setAttribute('role','status');
-   notice.textContent=result.outcome==='saved' ? 'Saved. Your words are still unsent.' : 'This send was undone.';
+   notice.textContent=display.outcome==='saved' ? 'Saved. Your words are still unsent.' : 'This send was undone.';
   }
  }
  function registerRestore(page,action,retry){
   const {hooks,rows}=restoredReports();
   hooks.set(restoreKey(page,action),{retry,current:attached});
-  for(const {report,result} of rows.values()){
-   if(report.page===page && report.action===action) showRestoredReport(report,result);
+  for(const {report,result,reports,adapter} of rows.values()){
+   if(report.page===page && report.action===action) showRestoredReport(report,result,reports,adapter);
   }
  }
  const doc=document,frame=window.frameElement;
@@ -1810,7 +1861,7 @@ window.savePageAction ??= (()=>{
   function publish(result){
    view.onOutcome(result);
    const current=()=>notice?.pageSaveNotice===noticeKey;
-   if(current()) renderSaveNotice(notice,result,request.retry ? ()=>checkBeforeRetry(report,request.retry,current) : null);
+   if(current()) renderSaveNotice(notice,result,request.retry ? ()=>checkBeforeRetry(report,request.retry,current,reports) : null);
   }
   if(finalPageSaveResult(outcome)) reports.confirm(attempt,outcome);
   else publish(outcome);

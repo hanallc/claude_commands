@@ -1905,8 +1905,8 @@ column-gap:24px;row-gap:0;border:0;padding:0}
 REVIEW_SAVE_REPORTS_SCRIPT = r'''
 const reviewSaveFailurePath=''' + json.dumps(SAVE_FAILURE_PATH) + r''';
 const reviewDeliveryRetryPath=''' + json.dumps(DELIVERY_RETRY_PATH) + r''';
+const reviewRetryCardPath=''' + json.dumps(PAGE_PATH) + r''';
 const reviewWordsUnsent='Saved. Your words are still unsent.';
-let retryRestoredReviewDraft;
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewReceiptClearsDraft=(result,draft)=>reviewReceiptSavedWords(result) || (result.outcome==='saved' &&
@@ -1918,6 +1918,8 @@ function rememberReviewDeliveryRetry(draft,body){
 }
 function createReviewSaveReports(drafts,requestSignal,changed){
  const pending=drafts.pendingSaveReports ??= new Map();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ let retryCard=dialog ? retryLinkedCard : null;
  function presentOutcome(key,draft,result){
   if(reviewReceiptClearsDraft(result,draft)){
    draft.notice?.remove();
@@ -1928,64 +1930,57 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   }
   changed(key,draft,result);
  }
- async function retryDelivery(key,draft){
-  const body=draft.deliveryRetry,edit=draft.edit,attempt=body.get('failure_attempt');
-  let result;
+ async function retryDelivery(report){
+  const fields=['row','token','failure_attempt'];
+  const body=new URLSearchParams(fields.map(field=>[field,report.body.get(field)]));
+  report.inFlight=true;
+  reports.needCheck(report);
   try{
    const response=await fetch(reviewDeliveryRetryPath,{method:'POST',body,signal:requestSignal()});
-   result=await response.json();
-   if(!response.ok || (result?.outcome!=='pending' && (result?.outcome!=='saved' || typeof result.words_saved!=='boolean')))
-    throw new Error(result?.reason || 'The saved delivery could not retry.');
-  }catch(error){result={send_failure:error.message};}
-  if(drafts.get(key)!==draft || draft.edit!==edit || draft.deliveryRetry!==body) return;
-  const failure=reviewReplyDeliveryFailure(result);
-  if(failure){
-   draft.message=failure;
-   delete draft.filedBug;
-  }
-  presentOutcome(key,draft,result);
-  if(result.outcome==='pending' || failure){
-   const report=new URLSearchParams(body);
-   report.set('feedback',edit.draft.feedback);
-   report.set('reason',failure || 'The sender has not confirmed delivery.');
-   draft.failureAttempt=attempt;
-   reports.add(attempt,{...pageSaveReport(report,'delivery'),edit});
-  }else reports.confirm(attempt,result);
+   if(response.ok) reports.confirm(report.attempt,await response.json());
+  }catch{}finally{report.inFlight=false;}
+  void reports.check(report);
  }
- function showRestoredReport(report,result){
-  const failure=reviewReplyDeliveryFailure(result);
-  async function retry(){
-   const next=reports.successor(report.attempt);
-   if(next){await reports.check(next);return;}
-   const confirmed=await reports.check(report);
-   if(!confirmed || report.discarded) return;
-   if(['refused','missing'].includes(confirmed.outcome)){
-    await retryRestoredReviewDraft?.(report);
-    return;
+ async function retryLinkedCard(report,valid,kind){
+  const frame=document.createElement('iframe'),signal=requestSignal();
+  frame.hidden=true;
+  frame.linkedReviewDrafts=drafts;
+  frame.linkedReviewSaveReports=api;
+  frame.src=reviewRetryCardPath+'?'+new URLSearchParams({body:report.item,view:'card'});
+  frame.addEventListener('review-card-saved',()=>document.dispatchEvent(new Event('review-item-saved')));
+  const loaded=new Promise(resolve=>{
+   if(signal.aborted){resolve();return;}
+   function ready(){
+    signal.removeEventListener('abort',ready);
+    resolve();
    }
-   if(!reviewReplyDeliveryFailure(confirmed) || confirmed.retry_delivery!==true) return;
-   const fields=['row','token','failure_attempt'];
-   const body=new URLSearchParams(fields.map(field=>[field,report.body.get(field)]));
-   report.inFlight=true;
-   reports.needCheck(report);
-   try{
-    const response=await fetch(reviewDeliveryRetryPath,{method:'POST',body,signal:requestSignal()});
-    const reply=await response.json();
-    if(response.ok && reply?.outcome==='saved' && !reviewReplyDeliveryFailure(reply))
-     reports.confirm(report.attempt,reply);
-   }catch{}finally{report.inFlight=false;}
-   void reports.check(report);
-  }
-  const display=failure ? {
-   ...result,outcome:'delivery_failed',part:'delivery',reason:failure,retry:result.retry_delivery ? 'delivery' : 'none'
-  } : {...result,retry:retryRestoredReviewDraft && report.reviewDraft && ['refused','missing'].includes(result.outcome)
-   ? 'save' : 'none'};
-  savePageAction.showRestoredReport(report,display,reports,retry);
+   frame.addEventListener('load',ready,{once:true,signal});
+   signal.addEventListener('abort',ready,{once:true});
+  });
+  document.body.append(frame);
+  try{
+   await loaded;
+   if(valid()) await frame.retryReviewDraft?.(report,valid,kind);
+  }finally{frame.remove();}
+ }
+ const adapter={
+  display(report,result){
+   const decision=reports.retryDecision(report,result);
+   const retry=decision==='delivery' ? 'delivery' : retryCard && report.reviewDraft &&
+    (decision==='save' || decision==='feedback') ? 'save' : 'none';
+   const failure=reviewReplyDeliveryFailure(result);
+   return failure ? {...result,outcome:'delivery_failed',part:'delivery',reason:failure,retry} : {...result,retry};
+  },
+  retry:(kind,report,valid)=>kind==='delivery' ? retryDelivery(report) : retryCard?.(report,valid,kind)
+ };
+ function showRestoredReport(report,result){
+  if(!report.discarded) savePageAction.showRestoredReport(report,result,reports,adapter);
  }
  const reports=createPageSaveReports(pending,requestSignal,(report,result)=>{
   const key=report.item,draft=drafts.get(key);
   if(draft?.failureAttempt!==report.attempt || draft.edit!==report.edit){
-   if(report.restored) showRestoredReport(report,result);
+   if((report.restored || !draft || draft.edit!==report.edit) && keepsPageSaveDraft(report,result))
+    showRestoredReport(report,result);
    return;
   }
   if(!reviewReceiptClearsDraft(result,draft)){
@@ -1997,22 +1992,31 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     draft.message=failure || reviewWordsUnsent;
     if(!failure) delete draft.retry;
     if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-    if(completePageSaveReport(result)) delete draft.failureAttempt;
+    if(!failure) delete draft.failureAttempt;
    }
+   if(result.outcome==='undone') delete draft.failureAttempt;
   }
   presentOutcome(key,draft,result);
  },{scope:'legacy-review',restore:report=>showRestoredReport(report,report.result ?? {outcome:'unknown'}),
-  forget:attempt=>savePageAction.forgetRestoredReport(attempt)});
- const flush=reports.flush;
- function retain(report,result){
-  reports.stage(report);
-  reports.confirm(report.attempt,result);
- }
+  forget:attempt=>savePageAction.forgetRestoredReport(attempt),
+  discardDraft:report=>{
+   const key=report.item,draft=drafts.get(key);
+   if(!draft || (draft.failureAttempt!==report.attempt &&
+      !(report.retryOf && report.retryOf===draft.failureAttempt && report.edit===draft.edit)) ||
+      draft.edit.draft.feedback!==(report.words.text ?? '') ||
+      (report.edit && draft.edit!==report.edit)) return;
+   draft.notice?.remove();
+   drafts.delete(key);
+   changed(key,draft,{outcome:'discarded'});
+  }});
  function beginRetry(report){
-  return !reports.successor(report.retryOf) && reports.stage({...report,inFlight:true},true);
+  return !reports.isDiscarded(report.retryOf) && !reports.successor(report.retryOf) &&
+   reports.stage({...report,inFlight:true},true);
  }
- return {flush,retryDelivery,retain,beginRetry,cancelRetry:reports.remove,
-  get active(){return reports.active;},add:reports.add};
+ const api={flush:reports.flush,beginRetry,cancelRetry:reports.remove,add:reports.add,isDiscarded:reports.isDiscarded,
+  retry:reports.retry,retryDelivery,registerRetry:handler=>{retryCard=handler;},
+  get active(){return reports.active;}};
+ return api;
 }
 '''
 
@@ -2131,12 +2135,19 @@ function reviewRetryIntent(form,data,label){
  const {reviewType:cardType,reviewState:cardState}=form.dataset;
  return {cardType,cardState,label,action:reviewActionIntent(form,data),refusedRevision:''};
 }
+function sendReviewFeedback(submit,body,attempt,valid){
+ const data=new URLSearchParams(body);
+ data.set('feedback_retry','1');
+ data.reviewRetryAttempt=attempt;
+ data.reviewRetryValid=valid;
+ return submit(data.get('outcome'),data,'Retry');
+}
 function bindReviewForm(form,{zone,settings,send}){
  const remember=event=>rememberReviewDraft(form,event?.detail?.edited!==false);
  const words=form.elements.feedback,later=form.elements.later,assignee=form.elements.assignee;
  const row=recordFromDetail(form);
  const stored=reviewDrafts.get(row.dataset.key);
- const showFeedbackRetry=data=>{
+ const showFeedbackRetry=(data,attempt)=>{
   let button=form.querySelector('[data-review-feedback-retry]');
   if(!button){
    button=document.createElement('button');
@@ -2145,12 +2156,16 @@ function bindReviewForm(form,{zone,settings,send}){
    button.textContent='Retry';
    form.append(button);
   }
-  const retry=new URLSearchParams(data);
-  retry.set('feedback_retry','1');
-  button.onclick=()=>void send(retry.get('outcome'),retry,'Retry');
+  button.onclick=async()=>{
+   button.disabled=true;
+   try{
+    await reviewSaveReports.retry(attempt,()=>form.isConnected && button.isConnected,(kind,source,valid)=>
+     kind==='feedback' ? sendReviewFeedback(send,data,source.attempt,valid) : undefined);
+   }finally{button.disabled=false;}
+  };
  };
  form.showFeedbackRetry=showFeedbackRetry;
- if(stored?.feedbackRetry) showFeedbackRetry(stored.feedbackRetry);
+ if(stored?.feedbackRetry) showFeedbackRetry(stored.feedbackRetry.data,stored.feedbackRetry.attempt);
  if(stored) restoreReviewDraft(form,stored.edit.draft);
  reviewFormEdits.set(form,stored?.edit);
  const choices=recordDetails(row).querySelectorAll('input[name=choice]');
@@ -2339,8 +2354,9 @@ function reviewSaveOutcomeChanged(key,draft,result){
  presentReviewSaveOutcome(key,draft,result);
  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
  const form=row?.querySelector('[data-review-form]');
- if(reviewReceiptSavedWords(result) && reviewFormEdits.get(form)===draft.edit){
+ if((reviewReceiptSavedWords(result) || result.outcome==='discarded') && reviewFormEdits.get(form)===draft.edit){
   form.elements.feedback.value='';
+  form.querySelector('[data-review-feedback-retry]')?.remove();
   reviewFormEdits.delete(form);
  }
  reviewDraftsChanged();
@@ -2363,27 +2379,43 @@ async function saveReviewAction(data,{
  const carriesOptionalWords=(action==='later' || action==='decline' ||
   (action==='read' && form.dataset.reviewType!=='response')) && routes[action+'-with-words']?.length &&
   !blankReviewWords.test(data.get('feedback') ?? '');
+ let feedbackRetry=retrying ? new URLSearchParams(data) : undefined;
  const offerFeedbackRetry=()=>{
-  if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry=new URLSearchParams(data);
-  form.showFeedbackRetry(data);
+  if(reviewSaveReports.isDiscarded(attempt)) return;
+  feedbackRetry=new URLSearchParams(data);
+  if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry={data:feedbackRetry,attempt};
+  form.showFeedbackRetry(feedbackRetry,attempt);
  };
  let attempt,transportError,conflict=false,confirmed=false,response,result,retryCouldNotStart=false;
  const retryOf=data.reviewRetryAttempt;
- const reviewDraft=draft?.retry && edit ? {retry:draft.retry,fields:edit.draft,cardId:draft.cardId,title:draft.title} : undefined;
- function saveReport(reason,failedAttempt){
-  const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
-   reason,failure_attempt:failedAttempt});
-  return {...pageSaveReport(body,action),retryOf,reviewDraft,edit};
+ const feedback=data.get('feedback') ?? '';
+ const submittedWords=blankReviewWords.test(feedback) ? '' : feedback;
+ const submittedEdit=edit?.draft.feedback===submittedWords ? edit : undefined;
+ function finishDraftAttempt(undone){
+  if(!submittedEdit || reviewDrafts.get(key)!==draft || draft.edit!==submittedEdit) return;
+  delete draft.failureAttempt;
+  delete draft.deliveryRetry;
+  delete draft.filedBug;
+  if(!undone) delete draft.retry;
  }
- const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
+ function saveReport(reason,failedAttempt){
+  const body=new URLSearchParams({row:key,token:data.get('token'),feedback:submittedWords,
+   reason,failure_attempt:failedAttempt});
+  const retry=retrying ? reviewRetryIntent(form,data,'Retry') : draft?.retry;
+  const reviewDraft=retry && edit ? {retry,fields:{...edit.draft,feedback:submittedWords},
+   cardId:draft.cardId,title:draft.title,feedbackRetry:feedbackRetry?.toString()} : undefined;
+  return {...pageSaveReport(body,action),retryOf,reviewDraft,edit:submittedEdit};
+ }
+ const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,receipt)=>{
   const report=saveReport(reason,failedAttempt);
-  if(draft && reviewDrafts.get(key)===draft && draft.edit===edit){
+  if(submittedEdit && reviewDrafts.get(key)===draft && draft.edit===submittedEdit &&
+     !reviewSaveReports.isDiscarded(failedAttempt)){
    draft.failureAttempt=failedAttempt;
    delete draft.filedBug;
-   if(retryDelivery) rememberReviewDeliveryRetry(draft,report.body);
+   if(receipt?.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{...report,outcomeUnknown});
+  reviewSaveReports.add(failedAttempt,{...report,outcomeUnknown},receipt);
  };
  try{
   const saveAction=['later','validate'].includes(data.get('outcome'));
@@ -2414,11 +2446,12 @@ async function saveReviewAction(data,{
   const sendFailure=reviewReplyDeliveryFailure(result);
   if(sendFailure){
    hold.restore();
-    if(result.action_feedback===true) offerFeedbackRetry();
+   if(result.action_feedback===true) offerFeedbackRetry();
    deliveryFailed(sendFailure);
-    if(result.action_feedback!==true || typeof result.words_saved==='boolean')
-     noteFailure(sendFailure,false,attempt,result.retry_delivery===true);
-    else if(retryOf) reviewSaveReports.cancelRetry(attempt);
+   const wordsSaved=typeof result.words_saved==='boolean' ? result.words_saved :
+    result.action_feedback===true && result.words_receipt===true ? true : undefined;
+   noteFailure(sendFailure,false,attempt,{outcome:'saved',words_saved:wordsSaved,
+    send_failure:sendFailure,retry_delivery:result.retry_delivery});
    return;
   }
    if(result?.action_feedback===true && typeof result.words_saved!=='boolean') result.words_saved=true;
@@ -2430,8 +2463,9 @@ async function saveReviewAction(data,{
    return;
   }
   confirmed=true;
+  if(!result.words_saved) finishDraftAttempt(false);
   if(retryOf || (data.get('feedback') && !result.words_saved))
-   reviewSaveReports.retain(saveReport('The words are unsent.',attempt),
+   reviewSaveReports.add(attempt,saveReport('The words are unsent.',attempt),
     {outcome:'saved',words_saved:result.words_saved});
   confirmedSave?.(result);
    if(retrying){
@@ -2449,8 +2483,9 @@ async function saveReviewAction(data,{
   const wasHeld=hold.restore();
   if(retryCouldNotStart) failed(error.message);
   else if(error instanceof SendUndone){
+   finishDraftAttempt(true);
    if(retryOf || data.get('feedback'))
-    reviewSaveReports.retain(saveReport(error.message,attempt),{outcome:'undone'});
+    reviewSaveReports.add(attempt,saveReport(error.message,attempt),{outcome:'undone'});
    await undone(error.message);
   }
   else if(confirmed) displayFailed(wasHeld);
@@ -2465,7 +2500,10 @@ async function saveReviewAction(data,{
     noteFailure(error.message,true);
     return;
    }
-   if(refusedAttempt) noteFailure(error.message,false,refusedAttempt);
+   if(refusedAttempt){
+    if(retrying) offerFeedbackRetry();
+    noteFailure(error.message,false,refusedAttempt,{outcome:'refused',reason:error.message});
+   }
    else if(retryOf) reviewSaveReports.cancelRetry(attempt);
    if(conflict) await recover(error.message);
    else failed(error.message);
@@ -2551,14 +2589,17 @@ function mountCard(page,replaceCard=false){
 }
 function bindCard(row,zone,settings,requestTimeoutSeconds){
  const form=row.querySelector('[data-review-form]'),key=row.dataset.key;
+ if(frame) delete frame.retryReviewDraft;
+ if(!frame?.linkedReviewSaveReports) reviewSaveReports.registerRetry(null);
  const settled=(settledKey,draft,result)=>{
   if(settledKey!==key || reviewFormEdits.get(form)!==draft.edit) return;
   const wordsSaved=reviewReceiptSavedWords(result);
-  if(wordsSaved){
+  if(wordsSaved || result.outcome==='discarded'){
    form.elements.feedback.value='';
+   form.querySelector('[data-review-feedback-retry]')?.remove();
    reviewFormEdits.delete(form);
   }
-  report(wordsSaved ? '' : draft.message);
+  report(wordsSaved || result.outcome==='discarded' ? '' : draft.message);
  };
  presentReviewSaveOutcome=settled;
  const revealDraft=()=>{
@@ -2628,10 +2669,12 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   }});
  };
  const send=async(outcome,data,label)=>{
-  if(cardSubmitBlocked(form) || form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
+  if(data.reviewRetryValid?.()===false || cardSubmitBlocked(form) ||
+     form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
   const submitted=rememberReviewDraft(form,true,true);
   const draft=reviewDrafts.get(key);
-  if(submitted && draft) draft.retry=reviewRetryIntent(form,data,label);
+  if(submitted && draft && (!data.has('feedback_retry') || submitted.draft.feedback===data.get('feedback')))
+   draft.retry=reviewRetryIntent(form,data,label);
   busy(true);
   if(conflict){
    await recover(conflict);
@@ -2679,9 +2722,11 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   });
  };
  bindReviewForm(form,{zone:()=>zone,settings:()=>settings,send});
- retryRestoredReviewDraft=async restored=>{
+ async function retryDraft(restored,valid,kind){
   const stored=restored.reviewDraft,draft=reviewDrafts.get(key);
-  if(restored.item!==key || !stored || !form.isConnected || (draft && draft.failureAttempt!==restored.attempt)) return;
+  if(restored.item!==key || !stored || !form.isConnected || !valid()) return;
+  if(kind==='feedback') return sendReviewFeedback(send,stored.feedbackRetry,restored.attempt,valid);
+  if(draft && draft.failureAttempt!==restored.attempt) return;
   const retry=stored.retry,{outcome,until}=retry.action;
   const button=form.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
   if(!button || (outcome!=='later' && button.disabled) || form.dataset.reviewType!==retry.cardType ||
@@ -2697,8 +2742,11 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   }
   data.set('retry_recipients',JSON.stringify(retry.action.recipients));
   data.reviewRetryAttempt=restored.attempt;
+  data.reviewRetryValid=valid;
   await send(outcome,data,retry.label);
- };
+ }
+ if(frame) frame.retryReviewDraft=retryDraft;
+ if(!frame?.linkedReviewSaveReports) reviewSaveReports.registerRetry(retryDraft);
  return row;
 }
 mountCard(document);
@@ -3150,7 +3198,8 @@ function bindForm(row){
    const retrying=data.has('feedback_retry');
    if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
-   if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
+   if(data.reviewRetryValid?.()===false || !view.canSubmit(form,data.get('row')) ||
+    view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
     !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
@@ -3159,7 +3208,7 @@ function bindForm(row){
    const draftAtSubmit=rememberReviewDraft(form,true,true);
    const draft=reviewDrafts.get(key);
    const retry=reviewRetryIntent(form,data,label);
-   if(draftAtSubmit && draft) draft.retry=retry;
+   if(draftAtSubmit && draft && (!retrying || draftAtSubmit.draft.feedback===data.get('feedback'))) draft.retry=retry;
    const notice=reviewNotice();
    showActionFailure(notice);
    const validationQuestion=row.dataset.state==='Validating' && outcome==='question';
@@ -3573,74 +3622,100 @@ function requireReviewDraftChoice(key,record){
  delete record.retry;
  setReviewDraftMessage(key,'Not saved: '+reviewDraftChoiceChanged);
 }
-async function sendReviewDraft(key,retryAttempt){
- const record=reviewDrafts.get(key),retry=record?.retry;
+function finishOpeningDraft(key){
+ if(openingDraftKey!==key) return;
+ openingDraftKey='';
+ renderReviewDrafts();
+}
+async function sendReviewDraft(key){
+ const record=reviewDrafts.get(key);
  if(!record || !listsReviewDraft(record) || (!record.deliveryRetry && !index.has(key)) || openingDraftKey ||
   pendingSaves.has(key) || recovering.has(key)) return;
  openingDraftKey=key;
  renderReviewDrafts();
  try{
-  if(record.deliveryRetry){await reviewSaveReports.retryDelivery(key,record);return;}
-  const session=view.openSession;
-  await afterRowAnimations(()=>{
-   if(view.openItem?.dataset.key!==key){view.openCard(key);view.apply();}
-  },()=>view.openSession===session);
-  const openedSession=view.openSession;
-  const current=()=>view.openSession===openedSession && view.openItem?.dataset.key===key &&
-   reviewDrafts.get(key)===record && record.retry===retry;
-  const openForm=()=>recordDetails(view.openItem)?.querySelector('[data-review-form]');
-  const needsRevision=()=>retry?.refusedRevision && openForm()?.elements.revision?.value===retry.refusedRevision;
-  while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
-  if(current() && needsRevision()){
-   loadBodies(key);
-   while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
-  }
-  await afterRowAnimations(()=>{
-   const form=openForm();
-   if(!retry){
-    setDraftListOpen(false);
-    const words=form?.querySelector('textarea[name="feedback"]');
-    (words ?? view.openItem.querySelector('.list-toggle'))?.focus();
-    return;
-   }
-   if(view.openItem.dataset.bodyLoaded!=='true'){
-    setReviewDraftMessage(key,'Not saved: The card is unavailable.');
-    return;
-   }
-   const {outcome,until}=retry.action;
-   const button=form?.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
-   const feedbackType=form?.elements.feedback?.type;
-   const canRestoreWords=feedbackType==='textarea' || (feedbackType==='hidden' && !record.edit.draft.feedback);
-   if(!button || !retry.cardType || !retry.cardState ||
-    form.dataset.reviewType!==retry.cardType || form.dataset.reviewState!==retry.cardState ||
-    !canRestoreWords){
-    requireReviewDraftChoice(key,record);
-    return;
-   }
-   const data=reviewActionData(form,outcome,until);
-   data.set('feedback',record.edit.draft.feedback);
-   if(!sameReviewAction(retry.action,reviewActionIntent(form,data))){
-    requireReviewDraftChoice(key,record);
-    return;
-   }
-   if(needsRevision()) return;
-   const submit=reviewFormSubmissions.get(form);
-   if(!submit || !view.canSubmit(form,key)){
-    setReviewDraftMessage(key,'Not saved: The card is unavailable.');
-    return;
-   }
-   if(outcome!=='later' && button.disabled) return;
-   data.set('retry_recipients',JSON.stringify(retry.action.recipients));
-   data.reviewRetryAttempt=retryAttempt ?? record.failureAttempt;
-   form.elements.feedback.value=data.get('feedback');
-   void submit(outcome,data,retry.label);
-  },current);
- }finally{
-  openingDraftKey='';
-  renderReviewDrafts();
- }
+  const edit=record.edit,retry=record.retry;
+  if(record.failureAttempt && (retry || record.deliveryRetry)){
+   await reviewSaveReports.retry(record.failureAttempt,()=>reviewDrafts.get(key)===record && record.edit===edit,
+    (kind,source,valid)=>kind==='delivery' ? reviewSaveReports.retryDelivery(source) :
+     kind==='save' ? submitReviewDraft(key,record,retry,source.attempt,valid) : retryReviewFeedback(source,valid));
+  }else await submitReviewDraft(key,record,retry);
+ }finally{finishOpeningDraft(key);}
 }
-retryRestoredReviewDraft=async report=>{
+async function submitReviewDraft(key,record,retry,retryAttempt,valid=()=>true,feedbackRetry){
+ const session=view.openSession;
+ await afterRowAnimations(()=>{
+  if(view.openItem?.dataset.key!==key){view.openCard(key);view.apply();}
+ },()=>view.openSession===session);
+ const openedSession=view.openSession;
+ const current=()=>view.openSession===openedSession && view.openItem?.dataset.key===key &&
+  valid() && (feedbackRetry || (reviewDrafts.get(key)===record && record.retry===retry));
+ const openForm=()=>recordDetails(view.openItem)?.querySelector('[data-review-form]');
+ const needsRevision=()=>retry?.refusedRevision && openForm()?.elements.revision?.value===retry.refusedRevision;
+ while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
+ if(current() && needsRevision()){
+  loadBodies(key);
+  while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
+ }
+ await afterRowAnimations(()=>{
+  const form=openForm();
+  const startSend=send=>{
+   const sending=send();
+   finishOpeningDraft(key);
+   return sending;
+  };
+  if(feedbackRetry){
+   const submit=reviewFormSubmissions.get(form);
+   if(submit) return startSend(()=>sendReviewFeedback(submit,feedbackRetry,retryAttempt,valid));
+   return;
+  }
+  if(!retry){
+   setDraftListOpen(false);
+   const words=form?.querySelector('textarea[name="feedback"]');
+   (words ?? view.openItem.querySelector('.list-toggle'))?.focus();
+   return;
+  }
+  if(view.openItem.dataset.bodyLoaded!=='true'){
+   setReviewDraftMessage(key,'Not saved: The card is unavailable.');
+   return;
+  }
+  const {outcome,until}=retry.action;
+  const button=form?.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
+  const feedbackType=form?.elements.feedback?.type;
+  const canRestoreWords=feedbackType==='textarea' || (feedbackType==='hidden' && !record.edit.draft.feedback);
+  if(!button || !retry.cardType || !retry.cardState ||
+   form.dataset.reviewType!==retry.cardType || form.dataset.reviewState!==retry.cardState ||
+   !canRestoreWords){
+   requireReviewDraftChoice(key,record);
+   return;
+  }
+  const data=reviewActionData(form,outcome,until);
+  data.set('feedback',record.edit.draft.feedback);
+  if(!sameReviewAction(retry.action,reviewActionIntent(form,data))){
+   requireReviewDraftChoice(key,record);
+   return;
+  }
+  if(needsRevision()) return;
+  const submit=reviewFormSubmissions.get(form);
+  if(!submit || !view.canSubmit(form,key)){
+   setReviewDraftMessage(key,'Not saved: The card is unavailable.');
+   return;
+  }
+  if(outcome!=='later' && button.disabled) return;
+  data.set('retry_recipients',JSON.stringify(retry.action.recipients));
+  data.reviewRetryAttempt=retryAttempt;
+  data.reviewRetryValid=valid;
+  form.elements.feedback.value=data.get('feedback');
+  return startSend(()=>submit(outcome,data,retry.label));
+ },current);
+}
+function retryReviewFeedback(report,valid){
+ const {item,attempt,reviewDraft}=report;
+ if(index.has(item) && reviewDraft?.feedbackRetry)
+  return submitReviewDraft(item,null,null,attempt,valid,reviewDraft.feedbackRetry);
+}
+reviewSaveReports.registerRetry(async (report,valid,kind)=>{
+ if(kind==='feedback'){await retryReviewFeedback(report,valid);return;}
  const key=report.item,stored=report.reviewDraft,current=reviewDrafts.get(key);
  if(!stored || !index.has(key) || openingDraftKey || (current && current.failureAttempt!==report.attempt)) return;
  if(!current){
@@ -3648,8 +3723,12 @@ retryRestoredReviewDraft=async report=>{
    failureAttempt:report.attempt,message:report.result.reason,notice:null});
   reviewDraftsChanged();
  }
- await sendReviewDraft(key,report.attempt);
-};
+ const draft=reviewDrafts.get(key);
+ openingDraftKey=key;
+ renderReviewDrafts();
+ try{await submitReviewDraft(key,draft,stored.retry,report.attempt,valid);}
+ finally{finishOpeningDraft(key);}
+});
 reviewDraftsChanged=renderReviewDrafts;
 draftToggle.addEventListener('click',()=>{
  const open=draftList.hidden;

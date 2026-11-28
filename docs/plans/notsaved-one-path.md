@@ -72,11 +72,18 @@ Restore the action and its Retry after reload. Include actions without words. Ke
 Register a restored Retry with `savePageAction.registerRestore(page, action, retry)`.
 The handler receives `retry({page, action, item, attempt, words, body}, kind, retrySave)` after a receipt check.
 Use a valid form and the retained words. Return `false` to keep the restored line if Retry cannot start.
-Use the same result acceptance for automatic and manual checks. Keep the last confirmed result during a failed or inconclusive receipt check.
+Keep the owning queue and display handler when the restored line changes.
+Studio loads the linked Review card before it retries the action. A missing or changed card keeps the draft.
+Accept confirmed native results before the next receipt check. Use the same acceptance for native replies and receipt checks.
+Keep the last confirmed result during a failed or inconclusive receipt check.
 Keep Retry available in that state. Run the native retry only when the current check permits it.
+Use this check for the live Review draft list, the Review words Retry, and restored Review drafts.
+Open an unsent draft in its card. Send again after Undo as a new attempt.
 Keep the earlier draft while the new attempt is unknown. Check the new attempt before another native send.
 Store the new attempt and its confirmed result before it takes the draft. A callback return does not confirm a save.
 Delete the draft only after a receipt confirms its words for that attempt and edit, or the user discards it.
+Discard clears the original draft and every retry that shares it. Keep the Discard mark when a late reply arrives.
+Continue receipt checks and Bug reporting for discarded drafts.
 Keep words after Undo and after a save with `words_saved=false`. Keep newer edits independent of earlier attempts.
 
 Use one status line at the action or in its draft entry when the action closes. Include actions without words.
