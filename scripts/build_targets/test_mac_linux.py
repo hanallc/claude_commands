@@ -38,6 +38,7 @@ from scripts.build_targets.mac_linux import send_guest_execution
 from scripts.buildlog import machine_facts, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
+from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
@@ -544,7 +545,7 @@ import sys
 
 repo = Path.cwd()
 state = Path(os.environ['GATE_STATE_DIR'])
-assert state.parent == Path(os.environ['TMPDIR']).parent
+assert state.parent == Path(os.environ['FIXTURE_ATTEMPT_TMP']).parent
 assert state.is_relative_to(repo / 'target')
 state.mkdir()
 paths = [str(Path(path).relative_to(repo)) for path in sys.argv[1:]]
@@ -1299,6 +1300,8 @@ class MacLinuxRouteTests(unittest.TestCase):
         guest_config = self.repo / 'config/build_folders.conf'
         _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
         write_private_build_roots(guest_config, Path('~/build'))
+        build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
+                                                            conf.local_host_key_name())
         _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
         for module in ('test_first.py', 'test_second.py'):
             (self.repo / 'scripts/fixture' / module).touch()
