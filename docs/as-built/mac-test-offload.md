@@ -1071,6 +1071,9 @@ Every claim and command still checks AWS spending rules.
 ### Queue claim handoff
 
 Converted callers request placement before they claim a provider scope.
+`admission_client.py place-step` takes the checkout move lock in shared mode.
+It restarts Python with the lock held before it imports the placement code.
+It releases the lock before it requests placement from the service.
 `place-step --once` writes an `Assignment` or `LocalPlacementGranted` file.
 A wait retains the episode, original queue time, run place, and priority.
 Token readiness reports remain separate from fixed placement constraints.
