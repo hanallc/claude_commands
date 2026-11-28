@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 
+import hashlib
 import io
 import fcntl
 import json
@@ -12,6 +13,7 @@ import re
 import select
 import shlex
 import signal
+import stat
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import subprocess
@@ -189,7 +191,7 @@ class DispatchAgent:
         self.questions: dict[str, str | herdr_types.HerdrFailure] = {}
         self.answers: list[tuple[str, str]] = []
         self.answer_inputs: dict[str, str] = {}
-        self.answer_enters: dict[str, int] = {}
+        self.question_calls: dict[str, str] = {}
         self.waited: list[str] = []
         self.defer_prompt_transcript = False
         self.finish_after = 0
@@ -255,9 +257,16 @@ class DispatchAgent:
         self.after_complete(pane)
 
     def question_record(self, pane: str, call: str) -> None:
+        self.question_calls[pane] = call
         self.append_codex_record(pane, {"type": "response_item", "payload": {
             "type": "function_call", "call_id": call, "name": "request_user_input",
             "arguments": json.dumps({"questions": [{"id": "format", "header": "Format", "question": "Which format?"}]}),
+        }})
+
+    def question_output(self, pane: str, call: str, text: str, *, question_id: str = "format") -> None:
+        self.append_codex_record(pane, {"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": call,
+            "output": json.dumps({"answers": {question_id: {"answers": [f"user_note: {text}"]}}}),
         }})
 
     def append_codex_record(self, pane: str, record: dict[str, object]) -> None:
@@ -286,9 +295,11 @@ class DispatchAgent:
         def accept(pane: str, text: str) -> None:
             del self.questions[pane]
             _ = self.answer_inputs.pop(pane, None)
-            _ = self.answer_enters.pop(pane, None)
             self.answers.append((pane, text))
-            self.append(pane, "user", text)
+            if call := self.question_calls.pop(pane, ""):
+                self.question_output(pane, call, text)
+            else:
+                self.append(pane, "user", text)
             self.error = ""
             self.fixture.world.locations[pane]["agent_status"] = "working"
 
@@ -303,23 +314,21 @@ class DispatchAgent:
                     raise herdr.AgentBlocked(f"agent {pane} is blocked and requires interactive input", "agent_blocked")
             result = run(*arguments, deadline=deadline)
             if arguments[:2] == ("pane", "read"):
-                question = self.questions.get(arguments[2], result)
+                pane = arguments[2]
+                question = self.questions.get(pane, result)
                 if isinstance(question, herdr_types.HerdrFailure):
                     raise question
+                if arguments[3:] == ("--source", "visible", "--format", "ansi") and pane in self.question_calls:
+                    draft = self.answer_inputs.get(pane, "") or "\x1b[2mType your answer (optional)\x1b[0m"
+                    return f"  Question 1/1 (1 unanswered)\n  {question}\n\n  › {draft}\n\n  enter to submit answer | esc to interrupt\n"
                 return question
             if arguments[:2] == ("agent", "prompt") and arguments[2] in self.questions:
                 accept(*arguments[2:4])
             elif arguments[:2] == ("pane", "send-text") and arguments[2] in self.questions:
                 self.answer_inputs[arguments[2]] = arguments[3]
-            elif arguments[:2] == ("pane", "send-keys") and arguments[2] in self.questions:
-                pane, key = arguments[2:4]
-                if key == "shift+left":
-                    self.answer_inputs[pane] = ""
-                    self.answer_enters[pane] = 0
-                elif key == "enter":
-                    self.answer_enters[pane] += 1
-                    if self.answer_enters[pane] == 2:
-                        accept(pane, self.answer_inputs[pane])
+            elif arguments[:2] == ("pane", "send-keys") and arguments[2] in self.questions and arguments[3:] == ("enter",):
+                pane = arguments[2]
+                accept(pane, self.answer_inputs[pane])
             return result
 
         _ = case.enterContext(patch.object(self.fixture.world, "run", side_effect=command))
@@ -4561,7 +4570,8 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(reported=reported):
                 if index == 2:
                     self.agent.append(opened.pane, "assistant", "Which output format must I use?")
-                self.agent.question_record(opened.pane, f"question-{index}")
+                call = f"question-{index}"
+                self.agent.question_record(opened.pane, call)
                 self.agent.questions[opened.pane] = "Which output format must I use?"
                 self.fixture.world.locations[opened.pane]["agent_status"] = "blocked"
                 if not reported:
@@ -4569,16 +4579,16 @@ class WorkerCommandTests(unittest.TestCase):
                     pid = self.fixture.world.foreground[opened.pane][0]
                     process = self.fixture.world.processes[pid]
                     self.fixture.world.processes[pid] = replace(process, identity=herdr.UnreportedResume(opened.row.current_session))
-                self.assertEqual(self.command("answer", "impl", "--text", answer_text), (0, "done\n", ""))
+                request = ("--request-id", call) if index == 2 else ()
+                self.assertEqual(self.command("answer", "impl", "--text", answer_text, *request), (0, "done\n", ""))
                 self.assertEqual(len(self.agent.answers), index)
                 self.assertEqual(self.agent.answers[-1][0], opened.pane)
                 self.assertIn(answer_text, self.agent.answers[-1][1])
                 self.assertEqual(self.fixture.world.locations[opened.pane]["agent_status"], "working")
         answer_commands = [command for command in self.fixture.world.commands
                            if command[:2] in (("pane", "send-keys"), ("pane", "send-text"))]
-        self.assertEqual(answer_commands, [("pane", "send-keys", opened.pane, "shift+left"),
-            ("pane", "send-text", opened.pane, answer_text), ("pane", "send-keys", opened.pane, "enter"),
-            ("pane", "send-keys", opened.pane, "enter")] * 2)
+        self.assertEqual(answer_commands, [("pane", "send-text", opened.pane, answer_text),
+                                           ("pane", "send-keys", opened.pane, "enter")] * 2)
         self.assertEqual(self.dispatch(), worker.ExitCode.OK)
         self.assertEqual(len(self.agent.submitted), 1)
         self.assertEqual(self.agent.waited, [])
@@ -4897,6 +4907,21 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.without_done = False
         self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
 
+    def test_box_answer_to_an_ended_pass_keeps_the_run_ids(self) -> None:
+        row, pane, _, _ = self.ended_pass_with_result("interrupted", "already delivered: late-result")
+        self.agent.append(pane, "user", "Detached run: late-result\nRun finished: private verification")
+        self.agent.question_record(pane, "format")
+        self.agent.questions[pane] = "Which format must I use?"
+        self.fixture.world.locations[pane]["agent_status"] = "blocked"
+        with patch.object(self.fixture.world, "prompt") as prompt:
+            self.assertEqual(self.command("answer", row.name, "--text", "Report the result."), (0, "done\n", ""))
+        prompt.assert_not_called()
+        ((target, text),) = self.agent.answers
+        self.assertEqual(target, pane)
+        self.assertTrue(text.startswith("Report the result.\n"))
+        self.assertIn("Include each run ID in your reply.\nlate-result", text)
+        self.assertNotIn("DONE ", text)
+
     def test_result_reply_clears_only_the_run_ids_it_names(self) -> None:
         row, pane, _, assign_next = self.ended_pass_with_result("interrupted", "already delivered: late-result")
         instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
@@ -5097,9 +5122,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertFalse(any(command[:2] == ("agent", "prompt") for command in commands))
         self.assertEqual([command for command in commands
                           if command[:2] in (("pane", "send-keys"), ("pane", "send-text"))],
-                         [("pane", "send-keys", opened.pane, "shift+left"),
-                          ("pane", "send-text", opened.pane, "Use JSON."),
-                          ("pane", "send-keys", opened.pane, "enter"),
+                         [("pane", "send-text", opened.pane, "Use JSON."),
                           ("pane", "send-keys", opened.pane, "enter")])
         (pending,) = self.run_dir.glob(".*.pending-answer.json")
         self.assertEqual(worker_lifecycle.read_json_object(pending)["question_call"], "new-format")
@@ -5190,17 +5213,205 @@ class WorkerCommandTests(unittest.TestCase):
         prompt.assert_not_called()
         box.assert_not_called()
 
-    def test_answer_uses_a_normal_prompt_for_an_idle_open_call(self) -> None:
+    def test_answer_does_not_send_a_prompt_after_a_manual_box_answer(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        world = self.fixture.world
+        self.agent.question_record(opened.pane, "first-format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = pending.read_bytes()
+
+        self.agent.question_record(opened.pane, "second-format")
+        self.agent.question_output(opened.pane, "second-format", "Use Markdown.")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        world.locations[opened.pane]["agent_status"] = "idle"
+        with (patch.object(world, "prompt", wraps=world.prompt) as prompt,
+              patch.object(world, "answer_question", wraps=world.answer_question) as box):
+            for _ in range(2):
+                code, output, error = self.command(*answer)
+                self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+                self.assertIn("box answer request is closed", error)
+            prompt.assert_not_called()
+            box.assert_not_called()
+        self.assertEqual(pending.read_bytes(), saved)
+        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+
+    def test_answer_requires_the_current_request_id_for_a_follow_up_box(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        world = self.fixture.world
+        self.agent.question_record(opened.pane, "first-format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = pending.read_bytes()
+
+        self.agent.question_record(opened.pane, "second-format")
+        self.agent.questions[opened.pane] = "Which format must I use next?"
+        world.locations[opened.pane]["agent_status"] = "blocked"
+        with (patch.object(world, "prompt", wraps=world.prompt) as prompt,
+              patch.object(world, "answer_question", wraps=world.answer_question) as box):
+            code, _, error = self.command(*answer)
+            self.assertEqual(code, worker.ExitCode.BUSY)
+            self.assertIn("--request-id second-format", error)
+            code, _, error = self.command(*answer, "--request-id", "first-format")
+            self.assertEqual(code, worker.ExitCode.BUSY)
+            self.assertIn("the requested question box is not open", error)
+            box.assert_not_called()
+            prompt.assert_not_called()
+        self.assertEqual(pending.read_bytes(), saved)
+
+        with patch.object(world, "answer_question", return_value=herdr.AnswerDidNotSubmit("not started")) as send:
+            self.assertEqual(self.command(*answer, "--request-id", "second-format")[0], worker.ExitCode.REFUSED)
+        send.assert_called_once()
+        self.assertEqual(pending.read_bytes(), saved)
+
+    def test_answer_waits_for_a_queued_box_behind_the_visible_one(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "first-format")
+        self.agent.append_codex_record(opened.pane, {"type": "response_item", "payload": {
+            "type": "function_call", "call_id": "second-format", "name": "request_user_input",
+            "arguments": json.dumps({"questions": [{"id": "indent", "header": "Indent", "question": "Which indent?"}]}),
+        }})
+        world = self.fixture.world
+        with patch.object(world, "answer_question", wraps=world.answer_question) as box:
+            code, _, error = self.command("answer", "impl", "--text", "Use JSON.", "--request-id", "second-format")
+            self.assertEqual(code, worker.ExitCode.BUSY)
+            self.assertIn("the requested question box is not open", error)
+            box.assert_not_called()
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON.", "--request-id", "first-format"),
+                             (0, "done\n", ""))
+        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+
+    def test_answer_sends_a_prompt_after_a_confirmed_box_answer_and_turn_end(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        self.agent.append(opened.pane, "assistant", "Which indent must I use?")
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        self.agent.questions[opened.pane] = "Which indent must I use?"
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        self.assertEqual(self.command("answer", "impl", "--text", "Use two spaces."), (0, "done\n", ""))
+        (_, first), (pane, second) = self.agent.answers
+        self.assertEqual((first, pane), ("Use JSON.", opened.pane))
+        self.assertIn("Use two spaces.", second)
+
+    def test_answer_waits_for_a_box_result_that_codex_records_after_enter(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        record = self.agent.question_output
+
+        def later(pane: str, call: str, text: str, *, question_id: str = "format") -> None:
+            timer = Timer(0.5, record, (pane, call, text), {"question_id": question_id})
+            timer.start()
+            self.addCleanup(timer.join)
+
+        with patch.object(self.agent, "question_output", side_effect=later):
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+
+    def test_answer_accepts_a_box_attempt_saved_before_the_box_port(self) -> None:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        saved = worker_lifecycle.read_json_object(pending)
+        legacy = {key: saved[key] for key in ("session", "record_number", "request_digest", "question_call")}
+        legacy["answer_digest"] = hashlib.sha256(script_prompt("Use JSON.").strip().encode()).hexdigest()
+        atomic_file.write_text_atomic(pending, json.dumps(legacy))
+        self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        self.agent.questions[opened.pane] = "Which indent must I use?"
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        self.assertEqual(self.command("answer", "impl", "--text", "Use two spaces."), (0, "done\n", ""))
+        self.assertIn("Use two spaces.", self.agent.answers[-1][1])
+
+    def test_answer_uses_the_box_for_an_idle_open_call(self) -> None:
         opened = self.answerable_worker()
         self.agent.question_record(opened.pane, "format")
-        with patch.object(self.fixture.world, "answer_question", wraps=self.fixture.world.answer_question) as box:
-            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
-        box.assert_not_called()
+        answer = "Use JSON.\nIndent with two spaces."
+        with patch.object(self.fixture.world, "prompt") as prompt:
+            self.assertEqual(self.command("answer", "impl", "--text", answer), (0, "done\n", ""))
+        prompt.assert_not_called()
         (pane, text), = self.agent.answers
         self.assertEqual(pane, opened.pane)
-        self.assertIn("DONE ", text)
+        self.assertEqual(text, answer)
         (pending,) = self.run_dir.glob(".*.pending-answer.json")
-        self.assertEqual(worker_lifecycle.read_json_object(pending)["question_call"], "")
+        saved = worker_lifecycle.read_json_object(pending)
+        self.assertEqual(saved["question_call"], "format")
+        self.assertEqual(saved["answer_text"], answer)
+        self.assertEqual(stat.S_IMODE(pending.stat().st_mode), 0o600)
+
+    def uncertain_box_answer(self, text: str) -> tuple[worker_panes.OpenWorker, Path]:
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        world = self.fixture.world
+
+        def lose_reply(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:2] == ("pane", "send-text"):
+                self.assertEqual(arguments[2:], (opened.pane, text.strip()))
+                (pending,) = self.run_dir.glob(".*.pending-answer.json")
+                saved = worker_lifecycle.read_json_object(pending)
+                self.assertEqual(saved["answer_text"], text.strip())
+                self.assertEqual(saved["session"], opened.row.current_session)
+                self.assertTrue(saved["attempt_id"])
+                raise herdr_types.HerdrFailure("send reply lost")
+            return run(*arguments, deadline=deadline)
+
+        run = world.run
+        with patch.object(world, "run", side_effect=lose_reply):
+            code, output, error = self.command("answer", "impl", "--text", text)
+        self.assertEqual((code, output), (worker.ExitCode.UNCERTAIN, ""))
+        self.assertIn("send reply lost", error)
+        (pending,) = self.run_dir.glob(".*.pending-answer.json")
+        return opened, pending
+
+    def test_answer_keeps_an_uncertain_box_attempt_after_different_words_and_turn_end(self) -> None:
+        opened, pending = self.uncertain_box_answer("Use JSON.")
+        saved = pending.read_bytes()
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = "idle"
+
+        with (patch.object(world, "prompt") as prompt, patch.object(world, "answer_question") as box):
+            self.agent.append(opened.pane, "assistant", "I will proceed.")
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON.")[0], worker.ExitCode.UNCERTAIN)
+            self.agent.question_output(opened.pane, "format", "Use Markdown.")
+            self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON.")[0], worker.ExitCode.UNCERTAIN)
+            self.agent.append_codex_record(opened.pane, {"type": "event_msg", "payload": {"type": "task_started"}})
+            self.agent.question_record(opened.pane, "format")
+            self.agent.question_output(opened.pane, "format", "Use JSON.")
+            self.agent.question_record(opened.pane, "next-format")
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON.", "--request-id", "next-format")[0],
+                             worker.ExitCode.UNCERTAIN)
+        prompt.assert_not_called()
+        box.assert_not_called()
+        self.assertEqual(pending.read_bytes(), saved)
+
+    def test_answer_sends_trimmed_box_words_and_compares_them_without_the_prompt_envelope(self) -> None:
+        opened, pending = self.uncertain_box_answer("Use JSON.\n")
+        text = "Use JSON."
+        saved = pending.read_bytes()
+        backend = staff.backend(opened.row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(opened.row, backend)
+        open_call = source.read_bytes()
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = "idle"
+        with (patch.object(world, "prompt") as prompt, patch.object(world, "answer_question") as box):
+            for question_id, receipt in (("format", script_prompt(text)), ("format", "Use JSON"),
+                                         ("other-question", text), ("format", text)):
+                with self.subTest(receipt=receipt, question=question_id):
+                    atomic_file.write_bytes_atomic(source, open_call)
+                    self.agent.question_output(opened.pane, "format", receipt, question_id=question_id)
+                    code, _, error = self.command("answer", "impl", "--text", text)
+                    if receipt == text and question_id == "format":
+                        self.assertEqual(code, worker.ExitCode.BUSY)
+                        self.assertIn("box answer request is closed", error)
+                    else:
+                        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+                        self.assertIn("does not confirm the saved box answer", error)
+                    self.assertEqual(pending.read_bytes(), saved)
+        prompt.assert_not_called()
+        box.assert_not_called()
 
     def test_answer_sends_no_input_with_a_torn_transcript_tail(self) -> None:
         opened = self.answerable_worker(status="blocked")
