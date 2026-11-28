@@ -291,11 +291,10 @@ if real := os.environ.get('FIXTURE_REAL_BWRAP'):
         assert int(lock.read().split()[0]) == os.getpgrp()
     os.environ['FIXTURE_HOST_PID_NAMESPACE'] = str(os.stat('/proc/self/ns/pid').st_ino)
     setup = []
-    # Restore the fixture paths that the real /tmp mount hides.
+    # Keep the fixture paths visible after the sandbox mounts temporary storage.
     for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
         path = Path(os.environ[name])
-        if path.is_relative_to('/tmp'):
-            setup.extend(['--bind', str(path), str(path)])
+        setup.extend(['--bind', str(path), str(path)])
     os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
 command = sys.argv[offset:]
 os.execvp(command[0], command)
