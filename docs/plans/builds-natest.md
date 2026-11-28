@@ -478,7 +478,7 @@ Ordered after the red main repair and the guard repair (builds). It does not mov
 
 **Acceptance gate:** basedpyright zero errors and zero warnings on each changed file; git diff --check. After the test hold lifts: each changed module 20 times under load, then the full merge gate.
 
-### Phase 394 — the review page test halves its AWS CPU  · status: todo
+### Phase 394 — the review page test halves its AWS CPU  · status: done (main 2249fd1b98, tip 5e4ebf02c9)
 **Depends on:** none
 
 #### Work Order
