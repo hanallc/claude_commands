@@ -1541,12 +1541,15 @@ def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfig
     return root / resolved.relative_to(root).parts[0]
 
 
-def has_mac_mirror_mark(checkout: Path) -> bool:
+def has_mac_mirror_mark(checkout: Path | int) -> bool:
     """Check for a regular mirror registration mark."""
     from scripts.mac_test import floor_claims
 
     try:
-        return stat.S_ISREG((checkout / floor_claims.MIRROR_MARK).lstat().st_mode)
+        marker = floor_claims.MIRROR_MARK
+        info = (os.stat(marker, dir_fd=checkout, follow_symlinks=False) if isinstance(checkout, int)
+                else (checkout / marker).lstat())
+        return stat.S_ISREG(info.st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return False
 
