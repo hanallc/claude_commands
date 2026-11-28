@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Literal, NotRequired, TypedDict, cast, final
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, final
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
@@ -35,6 +35,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import staff
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 
 PATH = "/console/build-kill"
@@ -467,6 +470,7 @@ class DeliveryState(StrEnum):
 
 class KillOffer(TypedDict):
     handle: str
+    report_token: NotRequired[str]
     kill_number: int
     pid: int
     started_by: str
@@ -514,6 +518,41 @@ class SavedKillAction:
     message: str
     stage: StopRequested | SendingNotice | FinishedStop
     route: DetachedCommand | OutsideCommandTree | OutsideProcessTree
+    save_attempt: str = ""
+
+
+def kill_save_attempt(attempt: str, reference: str, words: str, body: bytes) -> save_attempts.SaveAttempt:
+    from scripts.review_links import save_attempts
+
+    text = save_attempts.SubmittedWords(words) if words else save_attempts.NoWords()
+    return save_attempts.SaveAttempt(
+        save_attempts.PageId("builds"), save_attempts.ActionKind("kill"), save_attempts.ItemIdentity(reference),
+        save_attempts.AttemptId(attempt), text, save_attempts.NativeReceipt(attempt),
+        save_attempts.AdmittedPayloadDigest(sha256(body).hexdigest()), save_attempts.DirectSave(),
+        save_attempts.SaveState.PENDING)
+
+
+def kill_save_outcome(result: KillResult | NoStopRoute, words_saved: bool) -> save_attempts.SaveOutcome:
+    from scripts.review_links import save_attempts
+
+    if isinstance(result, NoStopRoute):
+        return save_attempts.Refused("The run or its stop route changed.", "none")
+    match result["stop"]:
+        case StopState.STOPPING:
+            return save_attempts.SaveState.PENDING
+        case StopState.UNCONFIRMED:
+            return save_attempts.SaveState.UNKNOWN
+        case StopState.ALREADY_ENDED:
+            return save_attempts.Refused("The run already ended.", "none")
+        case StopState.STOPPED:
+            match result["delivery"]:
+                case DeliveryState.PENDING:
+                    return save_attempts.SaveState.PENDING
+                case DeliveryState.FAILED:
+                    return save_attempts.DeliveryFailed(words_saved, "The stop notice could not be delivered.", "none",
+                                                        save_attempts.SavedPart.DELIVERY)
+                case DeliveryState.SENT | DeliveryState.QUEUED:
+                    return save_attempts.Saved(words_saved)
 
 
 def notification(run: KillCandidate | OutsideKillCandidate, at: datetime) -> str:
@@ -618,6 +657,7 @@ class KillActions:
 
     def __init__(self, root: Path,
                  outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = None) -> None:
+        self._root: Path = root
         self._outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = outside_targets
         self._folder: Path = root / ".review-link-build-kill"
         self._key: bytes = secrets.token_bytes(32)
@@ -631,17 +671,68 @@ class KillActions:
         data = repr((target.candidate.reference, target.route, target.recipient, kill_number)).encode()
         return hmac.new(self._key, data, sha256).hexdigest()
 
+    def register_save(self, attempts: save_attempts.SaveAttempts) -> None:
+        from scripts.review_links import save_attempts
+
+        attempts.register(save_attempts.PageId("builds"), save_attempts.ActionKind("kill"),
+                          self.authorize_report, self.read_save_receipt)
+
+    def report_token(self, reference: str) -> str:
+        from scripts.review_links import change_browser, change_page
+
+        browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(self._root)))
+        return change_browser.row_token(browser, f"builds/kill/{reference}")
+
+    def authorize_report(self, reference: str, token: str) -> bool:
+        if re.fullmatch(r"[0-9a-f]{64}", reference) is None or not token.isascii():
+            return False
+        try:
+            return hmac.compare_digest(token, self.report_token(reference))
+        except (OSError, ValueError):
+            return False
+
+    def read_save_receipt(self, attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
+        from scripts.review_links import save_attempts
+
+        if not isinstance(attempt.receipt, save_attempts.NativeReceipt) or attempt.receipt.request_key != attempt.attempt:
+            return save_attempts.SaveState.UNKNOWN
+        try:
+            result = self.read_stop_receipt(attempt.item, attempt.attempt)
+        except FileNotFoundError:
+            return save_attempts.SaveState.UNKNOWN
+        return kill_save_outcome(result, isinstance(attempt.words, save_attempts.SubmittedWords))
+
+    def read_stop_receipt(self, reference: str, attempt: str) -> KillResult:
+        if not re.fullmatch(r"[0-9a-f]{64}", reference) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+            raise ValueError("Invalid Builds stop receipt.")
+        try:
+            current = self._read(reference)
+        except FileNotFoundError:
+            pass
+        else:
+            if current.save_attempt == attempt:
+                return current.result
+        action = self._read(reference, self._receipt_path(reference, attempt))
+        if action.save_attempt != attempt:
+            raise ValueError("The Builds stop receipt has a different attempt.")
+        return action.result
+
+    def _receipt_path(self, reference: str, attempt: str) -> Path:
+        return self._folder / "receipts" / f"{reference}.{attempt}.json"
+
     def _cache(self, action: SavedKillAction) -> None:
         with self._lock:
             self._actions[action.run.reference] = action
 
-    def _read(self, reference: str) -> SavedKillAction:
-        text = (self._folder / f"{reference}.json").read_text()
+    def _read(self, reference: str, path: Path | None = None) -> SavedKillAction:
+        text = (path if path is not None else self._folder / f"{reference}.json").read_text()
         action = admission_wire.parse_record(text, SavedKillAction)
         if action.result["reference"] != reference or action.run.reference != reference:
             raise ValueError("the Builds stop record has a different run")
         if re.fullmatch(r"[0-9a-f]{32}", action.id) is None:
             raise ValueError("the Builds stop record has an invalid notice ID")
+        if action.save_attempt and not re.fullmatch(r"[0-9a-f]{32}", action.save_attempt):
+            raise ValueError("the Builds stop record has an invalid save attempt")
         _ = action.result.setdefault("kill_number", 0)
         return action
 
@@ -735,6 +826,10 @@ class KillActions:
                                  "pid": target.candidate.row_pid, "started_by": target.starter,
                                  "recipient_name": target.recipient_name, "step": target.candidate.step,
                                  "message": notification(target.candidate, now_in_zone)}
+            try:
+                offers[reference]["report_token"] = self.report_token(reference)
+            except (OSError, ValueError):
+                pass
         if offers:
             deadline = now + 2 * refresh_seconds
             with self._lock:
@@ -877,8 +972,9 @@ class KillActions:
                 continue
         self.retry_pending()
 
-    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0) -> KillResult | NoStopRoute:
-        if re.fullmatch(r"[0-9a-f]{64}", reference) is None:
+    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0, *,
+             attempt: str = "") -> KillResult | NoStopRoute:
+        if re.fullmatch(r"[0-9a-f]{64}", reference) is None or attempt and not re.fullmatch(r"[0-9a-f]{32}", attempt):
             return NoStopRoute()
         with self._lock:
             offered = self._offers.get(reference)
@@ -889,9 +985,11 @@ class KillActions:
             return NoStopRoute()
         run = target.candidate
         with self._record_lock(reference):
+            previous: SavedKillAction | NoStopRoute
             try:
                 previous = self._read(reference)
             except FileNotFoundError:
+                previous = NoStopRoute()
                 current_number = 0
             else:
                 if previous.result["stop"] != StopState.UNCONFIRMED or not isinstance(previous.stage, FinishedStop):
@@ -922,7 +1020,12 @@ class KillActions:
                                   "recipient_role": target.recipient_role}
             body = f"{message}\n{words}" if words else message
             action = SavedKillAction(secrets.token_hex(16), run, result, target.recipient, body, StopRequested(),
-                                     route)
+                                     route, attempt)
+            if isinstance(previous, SavedKillAction) and previous.save_attempt:
+                receipt = self._receipt_path(reference, previous.save_attempt)
+                receipt.parent.mkdir(mode=0o700, exist_ok=True)
+                atomic_file.sync_folder(self._folder)
+                atomic_file.write_text_atomic(receipt, admission_wire.encode_record(previous), new_file_mode=0o600)
             if isinstance(state, EndedDetachedRun):
                 return self._finish(action, {**result, "stop": StopState.ALREADY_ENDED}).result
             self._save(action)

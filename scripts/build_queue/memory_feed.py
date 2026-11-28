@@ -341,11 +341,32 @@ def page_document(interval_seconds: float) -> str:
     page = (page_frame.template(source, "Builds", "builds")
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
+            .replace("__PAGE_SAVE_ACTION_SCRIPT__", cast(str, getattr(page_frame, "PAGE_SAVE_ACTION_SCRIPT", "")))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     return page.replace('</head>', staff_names.script({}) + '</head>', 1)
 
 
 page_html = page_document
+
+
+class QueueMoveReceiptAbsent(Enum):
+    UNRECORDED = "queue move receipt is unrecorded"
+
+
+def read_queue_move_receipt(request_id: str) -> wire.QueueMoved | wire.QueueMoveConflict | QueueMoveReceiptAbsent:
+    """Read the request result from the admission ledger."""
+    from scripts.build_queue.admission_service import read_state
+
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise ValueError("Invalid queue move request ID.")
+    try:
+        state = read_state(root() / "admission")
+    except FileNotFoundError:
+        return QueueMoveReceiptAbsent.UNRECORDED
+    entry = state.ledger.get("queue-move:" + request_id)
+    if entry is not None and isinstance(entry.reply, (wire.QueueMoved, wire.QueueMoveConflict)):
+        return entry.reply
+    return QueueMoveReceiptAbsent.UNRECORDED
 
 
 def publish_page(configuration: FeedConfiguration) -> None:

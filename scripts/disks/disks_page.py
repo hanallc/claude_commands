@@ -3,21 +3,27 @@ from __future__ import annotations
 
 import argparse
 import enum
+from hashlib import sha256
+import hmac
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.build_queue import memory_files
 from scripts.lib import conf, file_lock, session_folder
-from scripts.lib.atomic_file import write_text_atomic
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.review_links import change_browser, change_page, console_theme, page_frame, review_link
 from scripts.review_links import staff_names
+
+if TYPE_CHECKING:
+    from scripts.review_links import save_attempts
 
 PAGE_NAME = "disks.html"
 DATA_FILE = "disks.json"
@@ -26,6 +32,8 @@ ACTIVE_FILE = "disks.active"
 COORD_FILE = "disks.coord"
 # The page posts to this name beside it to ask for a measure.
 MEASURE_NAME = "measure"
+MEASURE_RECEIPTS = ".review-link-measure-receipts"
+MEASURE_REPORT_SCOPE = "disks/measure/measure"
 NAME_KEY = "name."
 # The Builds page marks its step tooltip rules and code with these words; the Disks page uses both as they are.
 STEP_TIP_START = "shared:step-tip:start"
@@ -44,6 +52,29 @@ class MeasureRequest(NamedTuple):
     target: int
 
 
+class MeasureCacheState(enum.Enum):
+    CURRENT = "current"
+    STALE = "stale"
+
+
+class MeasureCacheCheck(NamedTuple):
+    state: MeasureCacheState
+    target: int
+
+
+
+class NoMeasureReceipt(enum.Enum):
+    UNRECORDED = "measure request is unrecorded"
+
+
+class MeasureWithoutAttempt(enum.Enum):
+    LEGACY_REQUEST = "measure request has no save attempt"
+
+
+class MeasureLaunchRefused(OSError):
+    """The launcher could not start the measure process."""
+
+
 class PageSettings(TypedDict):
     slider_min_gib: float
     slider_default_gib: float
@@ -51,6 +82,7 @@ class PageSettings(TypedDict):
     poll_seconds: int
     wait_seconds: int
     names: dict[str, str]
+    measure_report_token: NotRequired[str]
 
 
 class StepTip(NamedTuple):
@@ -71,6 +103,42 @@ def page_settings() -> PageSettings:
             "cache_seconds": settings.whole("cache_seconds"), "poll_seconds": settings.whole("page.poll_seconds"),
             "wait_seconds": settings.whole("measure.timeout_seconds") * len(drives),
             "names": names}
+
+
+def measure_report_token(root: Path) -> str:
+    browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
+    return change_browser.row_token(browser, MEASURE_REPORT_SCOPE)
+
+
+def register_measure_save(attempts: save_attempts.SaveAttempts, root: Path) -> None:
+    from scripts.review_links import save_attempts
+
+    def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
+        if item != MEASURE_NAME or not token.isascii():
+            return False
+        try:
+            return hmac.compare_digest(token, measure_report_token(root))
+        except (OSError, ValueError):
+            return False
+
+    def read_receipt(attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
+        if (isinstance(attempt.receipt, save_attempts.NativeReceipt)
+                and attempt.receipt.request_key == attempt.attempt
+                and isinstance(read_measure_receipt(output_folder(), attempt.attempt), MeasureRequest)):
+            return save_attempts.Saved(False)
+        return save_attempts.SaveState.UNKNOWN
+
+    attempts.register(save_attempts.PageId("disks"), save_attempts.ActionKind(MEASURE_NAME), authorize, read_receipt)
+
+
+def measure_save_attempt(attempt: str, body: bytes) -> save_attempts.SaveAttempt:
+    from scripts.review_links import save_attempts
+
+    return save_attempts.SaveAttempt(
+        save_attempts.PageId("disks"), save_attempts.ActionKind(MEASURE_NAME), save_attempts.ItemIdentity(MEASURE_NAME),
+        save_attempts.AttemptId(attempt), save_attempts.NoWords(), save_attempts.NativeReceipt(attempt),
+        save_attempts.AdmittedPayloadDigest(sha256(body).hexdigest()), save_attempts.DirectSave(),
+        save_attempts.SaveState.PENDING)
 
 
 def shared_step_tip(source: str) -> StepTip:
@@ -123,6 +191,7 @@ def publish(folder: Path, settings: PageSettings) -> Path:
     page = (page_frame.template(source, "Disks", "disks")
             .replace("__STEP_TIP_STYLE__", tip.style).replace("__STEP_TIP_SCRIPT__", tip.script)
             .replace("__DISKS_SETTINGS__", json.dumps(settings).replace("</", "<\\/")))
+    page = page.replace("__PAGE_SAVE_ACTION_SCRIPT__", cast(str, getattr(page_frame, "PAGE_SAVE_ACTION_SCRIPT", "")))
     page = page.replace('</head>', staff_names.script(session_name_registry(current_session_folders())) + '</head>', 1)
     folder.mkdir(parents=True, exist_ok=True)
     page_path = folder / PAGE_NAME
@@ -138,8 +207,14 @@ def publish(folder: Path, settings: PageSettings) -> Path:
 
 def page_url() -> str:
     """Publish the page with the current config, and return its URL for config/console.conf."""
-    page = publish(output_folder(), page_settings())
-    return review_link.snapshot_url(review_link.review_root().resolve(), page.resolve())
+    root = review_link.review_root().resolve()
+    settings = page_settings()
+    try:
+        settings["measure_report_token"] = measure_report_token(root)
+    except (OSError, ValueError) as error:
+        print(f"disks: measure report token: {error}", file=sys.stderr)
+    page = publish(output_folder(), settings)
+    return review_link.snapshot_url(root, page.resolve())
 
 
 def measure_path(root: Path) -> str:
@@ -182,25 +257,81 @@ def published_generation(folder: Path) -> int:
     return cast(int, cast(dict[str, object], data).get("generation", 0)) if isinstance(data, dict) else 0
 
 
+def measure_is_current(folder: Path, now: float) -> bool:
+    last = measured_at(folder)
+    return last is not None and now - last < conf.read("disks").whole("cache_seconds")
+
+
+def check_measure(now: float) -> MeasureCacheCheck:
+    folder = output_folder()
+    state = MeasureCacheState.CURRENT if measure_is_current(folder, now) else MeasureCacheState.STALE
+    return MeasureCacheCheck(state, published_generation(folder))
+
+
+def measure_receipt_path(folder: Path, attempt: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+        raise ValueError("Invalid Disks measure attempt.")
+    return folder / MEASURE_RECEIPTS / f"{attempt}.json"
+
+
+def read_measure_receipt(folder: Path, attempt: str) -> MeasureRequest | NoMeasureReceipt:
+    path = measure_receipt_path(folder, attempt)
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return NoMeasureReceipt.UNRECORDED
+    match value:
+        case {"attempt": str(recorded), "state": str(state), "target": int(target)} if (
+                recorded == attempt and type(target) is int and target >= 0):
+            return MeasureRequest(MeasureStart(state), target)
+        case _:
+            raise ValueError("Invalid Disks measure receipt.")
+
+
+def write_measure_receipt(path: Path, attempt: str, accepted: MeasureRequest) -> None:
+    write_text_atomic(path, json.dumps({"attempt": attempt, "state": accepted.state.value, "target": accepted.target}),
+                      new_file_mode=0o600)
+
+
 def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], None] = launch_measure,
-                  *, force: bool = False) -> MeasureRequest:
+                  *, force: bool = False,
+                  attempt: str | MeasureWithoutAttempt = MeasureWithoutAttempt.LEGACY_REQUEST) -> MeasureRequest:
     """Start a measure without waiting. Force skips the cache check; a running measure still prevents a launch."""
     folder = output_folder()
-    last = measured_at(folder)
-    if not force and last is not None and now - last < conf.read("disks").whole("cache_seconds"):
+    if isinstance(attempt, MeasureWithoutAttempt) and not force and measure_is_current(folder, now):
         return MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
     folder.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(folder / COORD_FILE):
-        lock = file_lock.take_exclusive(folder / LOCK_FILE)
-        if lock is file_lock.LockResult.BUSY:
-            target = int((folder / ACTIVE_FILE).read_text(encoding="utf-8"))
-            return MeasureRequest(MeasureStart.RUNNING, target)
+        if isinstance(attempt, MeasureWithoutAttempt):
+            return reserve_measure(folder, launch)
+        path = measure_receipt_path(folder, attempt)
+        previous = read_measure_receipt(folder, attempt)
+        if isinstance(previous, MeasureRequest):
+            return previous
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        sync_folder(folder)
+        if not force and measure_is_current(folder, now):
+            accepted = MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
+        else:
+            accepted = reserve_measure(folder, launch)
+        write_measure_receipt(path, attempt, accepted)
+        return accepted
+
+
+def reserve_measure(folder: Path, launch: Callable[[int, file_lock.ExclusiveLock], None]) -> MeasureRequest:
+    lock = file_lock.take_exclusive(folder / LOCK_FILE)
+    if lock is file_lock.LockResult.BUSY:
+        target = int((folder / ACTIVE_FILE).read_text(encoding="utf-8"))
+        return MeasureRequest(MeasureStart.RUNNING, target)
+    try:
+        target = published_generation(folder) + 1
+        write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
         try:
-            target = published_generation(folder) + 1
-            write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
             launch(target, lock)
-        finally:
-            lock.close()
+        except (OSError, subprocess.SubprocessError) as error:
+            raise MeasureLaunchRefused("The measure could not start.") from error
+    finally:
+        lock.close()
     return MeasureRequest(MeasureStart.STARTED, target)
 
 

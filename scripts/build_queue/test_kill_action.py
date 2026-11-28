@@ -471,6 +471,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
             first = stop(actions, run.reference)
             legacy = worker_lifecycle.read_json_object(record)
+            _ = legacy.pop("save_attempt", None)
             legacy_result = cast(dict[str, object], legacy["result"])
             _ = legacy_result.pop("kill_number", None)
             _ = record.write_text(json.dumps(legacy))
@@ -483,6 +484,65 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         saved = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
         self.assertEqual((first, old_result.get("kill_number"), after_legacy, other_first,
                           retry, saved.result.get("kill_number")), (1, 0, 1, 1, 2, 2))
+
+    def test_stop_receipt_keeps_its_attempt_when_a_newer_stop_replaces_the_result(self) -> None:
+        first, second, missing = ("a" * 32, "b" * 32, "c" * 32)
+        run = kill_action.OutsideKillCandidate(17, "123", "check")
+        target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
+                                               "fixture, worker", "fixture", "worker")
+        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "stop_outside_tree", side_effect=(kill_action.OutsideProcessSurvived(17),
+                                                                         kill_action.OutsideTreeEmpty())) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.FAILED) as deliver):
+            for attempt in (first, second):
+                offers, _ = actions.options(15)
+                offer = offers[run.reference]
+                _ = actions.stop(run.reference, offer["handle"], "Keep these words.", offer["kill_number"], attempt=attempt)
+            restarted = kill_action.KillActions(self.root)
+            self.assertEqual(restarted.read_stop_receipt(run.reference, first)["stop"], kill_action.StopState.UNCONFIRMED)
+            self.assertEqual(restarted.read_stop_receipt(run.reference, second)["delivery"], kill_action.DeliveryState.FAILED)
+            with self.assertRaises(FileNotFoundError):
+                _ = restarted.read_stop_receipt(run.reference, missing)
+            self.assertEqual(stop.call_count, 2)
+            deliver.assert_called_once()
+
+    def test_kill_save_report_recovers_failed_delivery_without_repeating_the_stop(self) -> None:
+        from scripts.review_links import change_browser, save_attempts
+
+        identity = "a" * 32
+        run = kill_action.OutsideKillCandidate(17, "123", "check")
+        target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
+                                               "fixture, worker", "fixture", "worker")
+        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        attempts = save_attempts.SaveAttempts(self.root / "attempts")
+        actions.register_save(attempts)
+        words = "Keep these words.\nUse the next slot."
+        saved = kill_action.kill_save_attempt(identity, run.reference, words, b"accepted request body")
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.FAILED) as deliver,
+              patch.object(change_browser, "browser_manifest", return_value=("fixture-key", ""))):
+            offers, _ = actions.options(15)
+            offer = offers[run.reference]
+            assert "report_token" in offer
+            self.assertTrue(attempts.authorize(*saved.target(), offer["report_token"]))
+            self.assertFalse(attempts.authorize(saved.page, saved.action, save_attempts.ItemIdentity("f" * 64),
+                                                offer["report_token"]))
+            with attempts.processing(saved) as admitted:
+                self.assertIs(admitted, save_attempts.SaveAdmission.ACCEPTED)
+                result = actions.stop(run.reference, offer["handle"], words, offer["kill_number"], attempt=identity)
+                self.assertNotIsInstance(result, kill_action.NoStopRoute)
+            restarted = kill_action.KillActions(self.root)
+            reopened = save_attempts.SaveAttempts(attempts.folder)
+            restarted.register_save(reopened)
+            expected = save_attempts.DeliveryFailed(True, "The stop notice could not be delivered.", "none",
+                                                    save_attempts.SavedPart.DELIVERY)
+            for _ in range(2):
+                self.assertEqual(reopened.outcome(*saved.target(), saved.attempt, saved.words), expected)
+                self.assertEqual(reopened.failure_words(saved.attempt), save_attempts.SubmittedWords(words))
+            stop.assert_called_once()
+            deliver.assert_called_once()
 
     def test_outside_kill_waits_for_a_late_child_in_the_run_slice(self) -> None:
         queued, _, scope = self.scoped_target()

@@ -2323,7 +2323,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         server = cast(ReviewLinksServer, self.server)
         try:
-            outcome = server.kill_actions.stop(reference, handle, words, kill_number)
+            attempt = self.native_save_attempt_id()
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        try:
+            if attempt:
+                from scripts.review_links import save_attempts
+
+                save = kill_action.kill_save_attempt(attempt, reference, words, body)
+                attempts = server.review_attempts
+                with attempts.processing(save) as admitted:
+                    if admitted is not save_attempts.SaveAdmission.ACCEPTED:
+                        self.json_response(409, {"reason": "Check the saved stop request."})
+                        return
+                    outcome = server.kill_actions.stop(reference, handle, words, kill_number, attempt=attempt)
+                    attempts.finish(save, kill_action.kill_save_outcome(outcome, bool(words)))
+            else:
+                outcome = server.kill_actions.stop(reference, handle, words, kill_number)
         except (OSError, ValueError, admission.AdmissionUnavailable) as error:
             print(f"review-links build kill: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The current run is unavailable."})
@@ -3862,9 +3879,39 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Start a measure and return its state, the current sessions and the staff names."""
         now = time.time()
         try:
+            attempt = self.native_save_attempt_id()
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        try:
             length = int(self.headers.get("Content-Length", "0"))
-            fields = parse_qs(self.rfile.read(length).decode("utf-8"))
-            started = disks_page.start_measure(now, force=fields.get("force") == ["1"])
+            body = self.rfile.read(length)
+            fields = parse_qs(body.decode("utf-8"))
+            force = fields.get("force") == ["1"]
+            if attempt:
+                from scripts.review_links import save_attempts
+
+                server = cast(ReviewLinksServer, self.server)
+                save = disks_page.measure_save_attempt(attempt, body)
+                attempts = server.review_attempts
+                with attempts.processing(save) as admitted:
+                    if admitted is not save_attempts.SaveAdmission.ACCEPTED:
+                        receipt = disks_page.read_measure_receipt(disks_page.output_folder(), attempt)
+                        if not isinstance(receipt, disks_page.MeasureRequest):
+                            self.json_response(409, {"reason": "Check the saved measure request."})
+                            return
+                        started = receipt
+                    else:
+                        try:
+                            started = disks_page.start_measure(now, force=force, attempt=attempt)
+                        except disks_page.MeasureLaunchRefused:
+                            attempts.finish(save, save_attempts.Refused("The measure could not start.", "save"))
+                            raise
+                        attempts.finish(save, save_attempts.Saved(False))
+            elif fields == {"check": ["1"]}:
+                started = disks_page.check_measure(now)
+            else:
+                started = disks_page.start_measure(now, force=force)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.browser_failure(503, "The measure could not start.", error)
             return
@@ -3884,6 +3931,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             names = None
         self.json_response(200, {"state": started.state.value, "target": started.target, "sessions": folders,
                                  "staff_names": names})
+
+    def native_save_attempt_id(self) -> str:
+        values = self.headers.get_all(review_page.SAVE_ATTEMPT_HEADER, [])
+        if not values:
+            return ""
+        if len(values) != 1 or re.fullmatch(r"[0-9a-f]{32}", values[0]) is None:
+            raise ValueError("Invalid save attempt ID.")
+        return values[0]
 
     def browser_failure(self, status: int, reason: str, error: Exception) -> None:
         print(f"review-links browser answer: {error}", file=sys.stderr)
@@ -4131,6 +4186,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay)
+        if hasattr(self.review_attempts, "register"):
+            self.kill_actions.register_save(self.review_attempts)
+            disks_page.register_measure_save(self.review_attempts, self.root)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return

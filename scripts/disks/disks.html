@@ -125,6 +125,7 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
+  <p class="action-failure" id="measure-save-notice" role="status" hidden></p>
   <div class="grid" id="drives"></div>
   <div class="grid" id="cards">
     <section class="card" id="sessions" hidden></section>
@@ -695,12 +696,7 @@ function finishMeasure(next) {
 }
 
 // Request a measure and the current sessions. Keep the old sizes until the data file changes.
-async function askMeasure(current,force=false) {
-  const response=await fetch(MEASURE,{method:"POST",body:force ? "force=1" : "",
-    headers:{"Content-Type":"application/x-www-form-urlencoded"}});
-  const answer=await response.json();
-  if(!current()) return;
-  if(!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
+function showMeasureAnswer(answer,force) {
   showActionFailure(measureFailure);
   if(answer.staff_names) globalThis.staffNames?.set(answer.staff_names);
   sessionReport=answer.sessions || null;renderCards();
@@ -708,6 +704,63 @@ async function askMeasure(current,force=false) {
   else if(answer.state!=="current" && !measuring)
     setMeasuring({since:Date.now()/1000,target:answer.target});
   finishMeasure(data);
+}
+let measureSave;
+async function askMeasure(current,force=false) {
+  const token=settings.measure_report_token;
+  const tracked=token && typeof globalThis.savePageAction==="function";
+  const post=(url,headers,body)=>fetch(url,{method:"POST",body,
+    headers:{"Content-Type":"application/x-www-form-urlencoded",...headers}});
+  const body=force ? "force=1" : "";
+  if(!tracked || !force) {
+    const response=await post(MEASURE,{},tracked ? "check=1" : body);
+    const answer=await response.json();
+    if(!current()) return;
+    if(!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
+    if(!tracked || answer.state!=="stale" || measureSave || measuring) {
+      showMeasureAnswer(answer.state==="stale" ? {...answer,state:"current"} : answer,force);
+      return;
+    }
+  }
+  const save={};
+  measureSave=save;
+  const notice=document.getElementById("measure-save-notice");
+  let reply, postedHeaders;
+  async function accept() {
+    if(!reply) {
+      try {
+        const replay=await post(MEASURE,postedHeaders,body);
+        if(replay.ok) reply=await replay.json();
+      } catch {}
+    }
+    if(measureSave!==save) return;
+    measureSave=null;
+    if(reply && (!force || measuring && current())) showMeasureAnswer(reply,force);
+  }
+  await globalThis.savePageAction({page:"disks",action:"measure",item:"measure",token,words:{kind:"no_words"},
+    url:MEASURE,post:(url,headers)=>{
+      postedHeaders=headers;
+      return post(url,headers,body);
+    },readReply:async(response)=>{
+      if(!response.ok) return {kind:"check_receipt"};
+      const result=await response.json();
+      if(!["current","started","running"].includes(result?.state) || !Number.isSafeInteger(result.target)
+          || result.target<0) return {kind:"check_receipt"};
+      reply=result;
+      return {outcome:"saved",words_saved:false};
+    },retry:async(kind)=>{
+      if(kind!=="save" || measureSave!==save) return;
+      measureSave=null;
+      if(force) await pressMeasure();
+      else await askMeasure(()=>true);
+    }},{notice,onOutcome:(result)=>{
+      if(measureSave!==save) return;
+      if(result.outcome==="saved") void accept();
+      else if(["refused","missing","undone"].includes(result.outcome)) {
+        save.resolved=true;
+        if(force && current()) setMeasuring(null);
+      }
+    }});
 }
 async function loadDisks(supersede=false,current=()=>true){
   await readData(current);
@@ -726,10 +779,11 @@ const updateSessions = sessionsView(document.getElementById("sessions"));
 stepTip.hoverTips(document.getElementById("tip"), tipFor, fitSessionTip);
 __PAGE_REFRESH_SCRIPT__
 __ACTION_STATUS_SCRIPT__
+__PAGE_SAVE_ACTION_SCRIPT__
 const pageRefresh=createPageRefresh(loadDisks,()=>settings.poll_seconds);
 const measureFailure=document.getElementById("measure-failure");
-document.getElementById("measure-now").addEventListener("click",async()=>{
- if(measuring) return;
+async function pressMeasure(){
+ if(measuring || measureSave && !measureSave.resolved) return;
  showActionFailure(measureFailure);
  pageRefresh.abandon();
  const press={since:Date.now()/1000,target:null};
@@ -744,7 +798,8 @@ document.getElementById("measure-now").addEventListener("click",async()=>{
    showActionFailure(measureFailure,error.message);
   }
  }
-});
+}
+document.getElementById("measure-now").addEventListener("click",pressMeasure);
 void pageRefresh.refresh();
 </script>
 </body>

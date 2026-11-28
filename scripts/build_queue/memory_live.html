@@ -755,6 +755,7 @@ small .aws-point { cursor: help; }
   </section>
 
   <section class="card">
+    <div id="kill-save-notices"></div>
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><span class="walk-sum num" id="walk-sum" data-tip="walksum"></span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
@@ -2534,6 +2535,7 @@ document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
+__PAGE_SAVE_ACTION_SCRIPT__
 const $ = (id) => document.getElementById(id);
 $("bump-key").innerHTML = bumpMark("bump");
 document.addEventListener("focusin", ({target}) => {
@@ -3492,6 +3494,7 @@ let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
 const killItems = new Map();
+const killDrafts = new Map();
 
 function killStatusCell(cell) {
   return cell.closest(".outside-queue-row")?.querySelector(".outside-command") ?? cell;
@@ -3643,7 +3646,7 @@ document.addEventListener("click", event => {
   $("kill-starter").textContent = offer.started_by;
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
-  $("kill-words").value = "";
+  $("kill-words").value = killDrafts.get(reference)?.text ?? "";
   killConfirmation = {reference, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
@@ -3658,6 +3661,10 @@ document.addEventListener("click", event => {
   }
 });
 $("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
+$("kill-words").addEventListener("input", event => {
+  if (killConfirmation?.offer.report_token && typeof globalThis.savePageAction === "function")
+    killDrafts.set(killConfirmation.reference, {text:event.target.value});
+});
 $("kill-dialog").addEventListener("close", () => {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
@@ -3669,13 +3676,58 @@ $("kill-dialog").addEventListener("close", () => {
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!killConfirmation) return;
-  const {reference, offer, token} = killConfirmation;
+  const confirmation = killConfirmation;
+  const draft = {text:$("kill-words").value};
+  $("kill-dialog").close();
+  await submitKill(confirmation, draft);
+});
+
+async function submitKill({reference, offer, token}, draft) {
   const item = {number: offer.kill_number, error: ""};
-  const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
+  const submitted = draft.text;
+  const body = new URLSearchParams({reference, token, handle: offer.handle, words: submitted,
     kill_number: String(item.number)});
   killItems.set(reference, item);
-  $("kill-dialog").close();
   showKillResults();
+  if (offer.report_token && typeof globalThis.savePageAction === "function") {
+    killDrafts.set(reference, draft);
+    const noticeId = `kill-save-notice-${reference}`;
+    let notice = $(noticeId);
+    if (!notice) {
+      notice = document.createElement("p");
+      notice.id = noticeId;
+      notice.hidden = true;
+      $("kill-save-notices").append(notice);
+    }
+    await globalThis.savePageAction({page:"builds", action:"kill", item:reference, token:offer.report_token,
+      words:submitted ? {kind:"words",text:submitted} : {kind:"no_words"}, url:KILL_PATH,
+      post:(url,headers) => {
+        const reply = fetch(url, {method:"POST", headers, body});
+        void refreshKill();
+        return reply;
+      },readReply:async response => {
+        if (!response.ok) return {kind:"check_receipt"};
+        const {result} = await response.json();
+        if (result?.reference !== reference || result.kill_number !== item.number + 1) return {kind:"check_receipt"};
+        if (result.stop === "Stopped" && ["Message sent","Message queued"].includes(result.delivery))
+          return {outcome:"saved",words_saved:Boolean(submitted)};
+        return {kind:"check_receipt"};
+      },retry:async kind => {
+        if (kind !== "save" || killDrafts.get(reference) !== draft) return;
+        await refreshKill();
+        const current = killInfo?.offers[reference];
+        if (current?.report_token && current.kill_number === offer.kill_number && killDrafts.get(reference) === draft)
+          await submitKill({reference, offer:current, token:killInfo.token}, draft);
+      }},{notice,onOutcome:result => {
+        if (result.outcome === "saved") {
+          if (killDrafts.get(reference) === draft && (!submitted || result.words_saved)) killDrafts.delete(reference);
+        }
+        if (killItems.get(reference) !== item) return;
+        if (["refused","missing","undone"].includes(result.outcome)) killItems.delete(reference);
+        void refreshKill();
+      }});
+    return;
+  }
   let reason = "";
   try {
     const reply = fetch(KILL_PATH, {method: "POST", body});
@@ -3692,7 +3744,7 @@ $("kill-form").addEventListener("submit", async event => {
     showKillResults();
   }
   await refreshKill();
-});
+}
 
 function renderWalk(d) {
   const scale = d.total;

@@ -390,6 +390,45 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+class DisksSavePostTests(unittest.TestCase):
+    def test_measure_post_replays_its_receipt_without_starting_a_second_measure(self) -> None:
+        from scripts.disks import disks_page
+        from scripts.review_links import save_attempts
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempts = save_attempts.SaveAttempts(root / "attempts")
+            disks_page.register_measure_save(attempts, root)
+            attempt = "a" * 32
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            server.review_attempts = attempts
+            handler.server = server
+            handler.headers = parse_headers(BytesIO(
+                f"Content-Length: 7\r\n{review_page.SAVE_ATTEMPT_HEADER}: {attempt}\r\n\r\n".encode()))
+            launch = Mock()
+
+            def submit(now: float, *, force: bool, attempt: str) -> disks_page.MeasureRequest:
+                return start(now, launch, force=force, attempt=attempt)
+
+            start = disks_page.start_measure
+            with (patch.object(disks_page, "output_folder", return_value=root / "disks"),
+                  patch.object(disks_page, "start_measure", side_effect=submit) as start_measure,
+                  patch.object(disks_page, "session_name_registry", return_value={}),
+                  patch.object(session_folder, "session_root", return_value=None),
+                  patch.object(handler, "json_response") as reply):
+                for _ in range(2):
+                    handler.rfile = BytesIO(b"force=1")
+                    handler.disks_measure_post()
+                    reply.assert_called_with(200, {"state": "started", "target": 1, "sessions": None, "staff_names": {}})
+                handler.headers = parse_headers(BytesIO(b"Content-Length: 7\r\n\r\n"))
+                handler.rfile = BytesIO(b"check=1")
+                handler.disks_measure_post()
+                reply.assert_called_with(200, {"state": "stale", "target": 0, "sessions": None, "staff_names": {}})
+                start_measure.assert_called_once()
+                launch.assert_called_once()
+
+
 class ReviewLinksServerTests(unittest.TestCase):
     root: Path = Path()
     outside: Path = Path()

@@ -929,6 +929,62 @@ async function checkSessionLayout() {
                                  disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
             launch.assert_not_called()
 
+    def test_measure_receipts_distinguish_requests_that_share_a_generation(self) -> None:
+        first, second, failed = ("a" * 32, "b" * 32, "c" * 32)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            launch = mock.Mock()
+            launch.side_effect = OSError("Start failed.")
+            with self.assertRaises(disks_page.MeasureLaunchRefused):
+                _ = disks_page.start_measure(1000, launch, force=True, attempt=failed)
+            launch.side_effect = None
+            started = disks_page.start_measure(1000, launch, force=True, attempt=first)
+            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
+                running = disks_page.start_measure(1001, launch, force=True, attempt=second)
+            _ = (folder / disks_page.DATA_FILE).write_text('{"generation":2}')
+            self.assertEqual(disks_page.read_measure_receipt(folder, first), started)
+            self.assertEqual(disks_page.read_measure_receipt(folder, second), running)
+            self.assertIs(disks_page.read_measure_receipt(folder, failed), disks_page.NoMeasureReceipt.UNRECORDED)
+            self.assertEqual(disks_page.start_measure(5000, launch, force=True, attempt=first), started)
+            self.assertEqual((started.state, running.state), (disks_page.MeasureStart.STARTED, disks_page.MeasureStart.RUNNING))
+            self.assertEqual((started.target, running.target, launch.call_count), (1, 1, 2))
+
+    def test_measure_save_report_distinguishes_missing_refused_and_saved_after_restart(self) -> None:
+        from scripts.review_links import change_browser, save_attempts
+
+        missing, refused, saved = ("a" * 32, "b" * 32, "c" * 32)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "disks"
+            attempts = save_attempts.SaveAttempts(root / "attempts")
+            with (mock.patch.object(disks_page, "output_folder", return_value=folder),
+                  mock.patch.object(change_browser, "browser_manifest", return_value=("fixture-key", ""))):
+                disks_page.register_measure_save(attempts, root)
+                mark = disks_page.measure_save_attempt(missing, b"force=1")
+                token = disks_page.measure_report_token(root)
+                self.assertTrue(attempts.authorize(*mark.target(), token))
+                self.assertFalse(attempts.authorize(mark.page, mark.action, save_attempts.ItemIdentity("other"), token))
+                self.assertIs(attempts.outcome(*mark.target(), mark.attempt, mark.words), save_attempts.SaveState.MISSING)
+                with attempts.processing(mark) as admitted:
+                    self.assertIs(admitted, save_attempts.SaveState.MISSING)
+                refusal = disks_page.measure_save_attempt(refused, b"force=1")
+                with attempts.processing(refusal) as admitted:
+                    self.assertIs(admitted, save_attempts.SaveAdmission.ACCEPTED)
+                    attempts.finish(refusal, save_attempts.Refused("The measure could not start.", "save"))
+                accepted = disks_page.measure_save_attempt(saved, b"force=1")
+                launch = mock.Mock()
+                with attempts.processing(accepted) as admitted:
+                    self.assertIs(admitted, save_attempts.SaveAdmission.ACCEPTED)
+                    _ = disks_page.start_measure(1000, launch, attempt=saved, force=True)
+                reopened = save_attempts.SaveAttempts(attempts.folder)
+                disks_page.register_measure_save(reopened, root)
+                for attempt, expected in ((mark, save_attempts.SaveState.MISSING),
+                                          (refusal, save_attempts.Refused("The measure could not start.", "save")),
+                                          (accepted, save_attempts.Saved(False))):
+                    self.assertEqual(reopened.outcome(*attempt.target(), attempt.attempt, attempt.words), expected)
+                    self.assertEqual(reopened.outcome(*attempt.target(), attempt.attempt, attempt.words), expected)
+                launch.assert_called_once()
+
     def test_a_started_request_passes_its_lock_and_target_to_the_child(self) -> None:
         child_code = """
 import json

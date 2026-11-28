@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
+from scripts.build_queue import admission_records as records, execution_identity, head_stall, memory_feed, placement, queue_snapshot
 from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
 from scripts.build_queue.test_placement import (
@@ -62,6 +62,32 @@ class QueueMoveTests(unittest.TestCase):
     def setUp(self) -> None:
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(patch.object(store, "host_name", return_value="natedev"))
+
+    def test_move_and_undo_receipts_read_exact_results_after_restart(self) -> None:
+        move_id, undo_id, refused_id, missing_id = ("a" * 32, "b" * 32, "c" * 32, "d" * 32)
+        with AdmissionFixture() as fixture, patch.object(memory_feed, "root", return_value=fixture.state_dir.parent):
+            fixture.free(0)
+            fixture.hold_starts()
+            for offset in (1, 2):
+                request = fixture.request(since=fixture.clock.now() + offset)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            available = move_line(fixture)
+            first, second = ids(available)
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                move_id, second, available.revision, wire.QueueDrop(first, "before")))
+            assert isinstance(moved, wire.QueueMoved)
+            refused, = fixture.server.handle_request(wire.QueueUndoRequest(refused_id, second, "0" * 32, move_id))
+            self.assertIsInstance(refused, wire.QueueMoveConflict)
+            undone, = fixture.server.handle_request(wire.QueueUndoRequest(undo_id, second, moved.line.revision, move_id))
+            self.assertIsInstance(undone, wire.QueueMoved)
+            fixture.restart()
+            state = fixture.state_text()
+            for request_id, expected in ((move_id, moved), (refused_id, refused), (undo_id, undone),
+                                        (missing_id, memory_feed.QueueMoveReceiptAbsent.UNRECORDED)):
+                with self.subTest(request_id=request_id):
+                    self.assertEqual(memory_feed.read_queue_move_receipt(request_id), expected)
+                    self.assertEqual(memory_feed.read_queue_move_receipt(request_id), expected)
+            self.assertEqual(fixture.state_text(), state)
 
     def test_release_skips_remote_waiters_with_local_admission_context(self) -> None:
         for mac_only in (False, True):
