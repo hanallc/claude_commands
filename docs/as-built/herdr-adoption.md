@@ -186,9 +186,19 @@ Exit 6 means busy before submission.
 2. Run `worker.py answer <name> --text "<answer>"` from the director's session.
 3. End the director turn until the completion hook sends its next message.
 
-A blocked Codex worker receives `shift+left`, the answer through `pane send-text`, and two `enter` keys.
-Herdr checks the target before each key.
-Idle workers and blocked Claude workers use `agent prompt`.
+An idle or blocked Codex worker can receive an answer in an open box with one free-text question.
+The command verifies the session, terminal, and open request before it reads the live box.
+The command requires the Codex empty-draft placeholder and the Enter submit hint.
+It sends the exact answer through `pane send-text` and checks the target again before one Enter key.
+The command saves a private attempt before the first send.
+Only a native result for the saved turn, call, and question confirms the exact answer.
+An uncertain attempt prevents another send.
+After confirmation, use `--request-id` to select a new open box.
+A person can type between the draft read and the send.
+The box can combine and submit the two texts.
+An atomic Herdr check and send would close this race.
+Herdr 0.9.5 has no such call.
+Workers without an open box use `agent prompt` if the pass permits it.
 For an active pass, that prompt includes the saved DONE instruction without changing the pass or saved delivery.
 Use `answer` to resubmit work when compaction consumed the assignment prompt.
 A turn without an assistant reply reports `no DONE` when the transcript records compaction after the accepted dispatch prompt.

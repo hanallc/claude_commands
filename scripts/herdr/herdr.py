@@ -250,6 +250,23 @@ class TrackedPromptSubmission:
         self.check()
 
 
+class AnswerTransportCompleted(Enum):
+    SENT = "the transport sent the answer"
+
+
+@dataclass(frozen=True)
+class AnswerDidNotSubmit:
+    reason: str
+
+
+@dataclass(frozen=True)
+class AnswerDeliveryUnknown:
+    reason: str
+
+
+AnswerTransport = AnswerTransportCompleted | AnswerDidNotSubmit | AnswerDeliveryUnknown
+
+
 class _WrongNativeTarget(HerdrFailure):
     def __init__(self, reason: str, sessions: frozenset[str]) -> None:
         super().__init__(reason, "wrong_target")
@@ -807,6 +824,23 @@ def _composer_input(screen: str) -> ComposerInput | NoComposer:
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
 
 
+def _empty_codex_answer_box(screen: str) -> bool:
+    # Herdr pane read --source visible --format ansi shows the Codex request_user_input overlay.
+    # Codex renders the dim placeholder only when the entire draft is empty.
+    lines = _prompt_screen(screen).rstrip().splitlines()
+    if not lines or lines[-1].strip() != "enter to submit answer | esc to interrupt":
+        return False
+    typed = _typed_text(screen).splitlines()
+    for index in range(len(lines) - 2, -1, -1):
+        line = lines[index].strip()
+        if line.startswith("›"):
+            return (line == "› Type your answer (optional)" and index < len(typed)
+                    and typed[index].strip() == "›"
+                    and not any(row.strip() for row in lines[index + 1:-1])
+                    and any(line.strip() == "Question 1/1 (1 unanswered)" for line in lines[:index]))
+    return False
+
+
 def _command_history(recent: str, *, codex: bool) -> tuple[str, ...]:
     region = _composer_region(recent, codex=codex)
     lines = recent.splitlines()
@@ -1311,6 +1345,7 @@ PROGRAM_TIMEOUT_SECONDS = 10.0
 def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
                 environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     prompt_transport = argv[3:5] == ["agent", "prompt"]
+    input_transport = prompt_transport or argv[3:5] == ["pane", "send-text"]
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     try:
         remaining = operation_deadline.remaining(timeout)
@@ -1318,14 +1353,14 @@ def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
         raise HerdrLaunchRefused(f"{argv[0]}: {error}") from error
     try:
         env = unmarked_environment() if environment is None else child_environment(environment)
-        if not prompt_transport:
+        if not input_transport:
             try:
                 return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=remaining, env=env)
             except UnicodeDecodeError as error:
                 raise HerdrFailure("the Herdr reply cannot be decoded") from error
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     except Exception as error:
-        if prompt_transport or isinstance(error, OSError):
+        if input_transport or isinstance(error, OSError):
             raise HerdrCommandNotStarted(f"{argv[0]}: {error}") from error
         raise
     with process:
@@ -1334,7 +1369,8 @@ def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
         except BaseException as error:
             process.kill()
             if isinstance(error, UnicodeDecodeError):
-                raise HerdrFailure("the Herdr prompt reply cannot be decoded") from error
+                command = "prompt" if prompt_transport else "send-text"
+                raise HerdrFailure(f"the Herdr {command} reply cannot be decoded") from error
             raise
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
@@ -3579,27 +3615,39 @@ class Herdr:
             script_prompts.mark_keys(pane)
         self._send_keys(pane, *keys)
 
-    def answer_question(self, pane: str, text: str, *, target: str) -> None:
-        """Answer a Codex question through the selected session's input box."""
-        if not target:
-            raise HerdrFailure(f"{pane}: would send keys without a named target session")
-        for index, key in enumerate(("shift+left", "enter", "enter")):
-            expected = "" if index == 0 else text
-            if not check_target(target, action="keys", place=HerdrPlace(self.session, pane), text=expected,
+    def answer_question(self, pane: str, text: str, *, target: str, terminal: str,
+                        require_open: Callable[[], None]) -> AnswerTransport:
+        """Send text to an empty Codex question box."""
+        if not target or not terminal:
+            return AnswerDidNotSubmit(f"{pane}: the target session or terminal is unknown")
+
+        def require_target() -> None:
+            if not check_target(target, action="answer", place=HerdrPlace(self.session, pane), terminal=terminal,
                                 pane_info=self.pane_row(pane), client=self):
-                raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
-            try:
-                self._send_keys(pane, key)
-            except HerdrCommandNotStarted as error:
-                if index == 0:
-                    raise
-                raise HerdrFailure(f"{pane}: the answer may be partly typed: {error}") from error
-            if index == 0:
-                script_prompts.record(pane, text)
-                try:
-                    _ = self.run("pane", "send-text", pane, text)
-                except HerdrCommandNotStarted as error:
-                    raise HerdrFailure(f"{pane}: the answer selection key was sent: {error}") from error
+                raise HerdrFailure(f"{pane}: cannot verify the target for session {target}")
+
+        try:
+            script_prompts.record(pane, text)
+            require_open()
+            require_target()
+            if not _empty_codex_answer_box(self._visible_screen(pane)):
+                return AnswerDidNotSubmit(f"{pane}: the Codex box draft is not empty or cannot be read")
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return AnswerDidNotSubmit(str(error))
+
+        try:
+            _ = self.run("pane", "send-text", pane, text)
+        except HerdrCommandNotStarted as error:
+            return AnswerDidNotSubmit(str(error))
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return AnswerDeliveryUnknown(str(error))
+        try:
+            require_target()
+            require_open()
+            self._send_keys(pane, "enter")
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return AnswerDeliveryUnknown(str(error))
+        return AnswerTransportCompleted.SENT
 
     def _send_keys(self, pane: str, *keys: str) -> None:
         _ = self.run("pane", "send-keys", pane, *keys)
@@ -4278,7 +4326,8 @@ _TARGET_PANE_UNKNOWN = NoPane("")
 _TARGET_RECIPIENT_UNKNOWN = PromptRecipientUnavailable("recipient was not recorded")
 
 
-def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal", "keys", "close"] | _OpeningComposer,
+def check_target(target: str | AgentProcessIdentity, *,
+                 action: Literal["signal", "keys", "answer", "close"] | _OpeningComposer,
                  place: HerdrPlace | NotInHerdr = _TARGET_PLACE_UNKNOWN,
                  shell: PaneShell | PaneShellUnknown = _TARGET_SHELL_UNKNOWN,
                  terminal: str = "", text: str = "",
@@ -4290,7 +4339,7 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
     Unknown evidence preserves the resource without stopping independent actions.
     """
     opening = isinstance(action, _OpeningComposer)
-    keys = opening or action == "keys"
+    keys = opening or action in ("keys", "answer")
     verb = "send keys to" if keys else action
     name = f"pid {target.pid}" if isinstance(target, AgentProcessIdentity) else target or "shell"
 
@@ -4368,6 +4417,8 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
                     raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}", "wrong_target")
             if isinstance(observed, CodexPaneSession) and isinstance(observed.terminal_input, CodexTerminalInputUnavailable):
                 raise observed.terminal_input
+            if action == "answer":
+                return isinstance(observed, CodexPaneSession)
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
