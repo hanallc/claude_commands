@@ -253,6 +253,7 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(report.read_text().strip(), self.fixture.agent.final)
 
     def test_an_unpinned_staff_review_uses_the_configured_reviewer_family(self) -> None:
+        self.assertFalse(astra_review.configured_reviewer_is_claude())
         _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
             "assignments": {"design_roles": "claude"},
             "design_roles.claude": {"designer": "sonnet:high", "reviewer": "opus:high"},
@@ -272,6 +273,7 @@ class AstraReviewTests(StaffTestCase):
             command = commands[pinned]
             self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra", pinned)
         self.assertEqual(assign.pane_policy("astra-reviewer").settings[:3], ("claude", "opus", "high"))
+        self.assertTrue(astra_review.configured_reviewer_is_claude())
 
     def test_consultation_waits_after_idle_until_the_question_and_reply_reach_the_transcript(self) -> None:
         self.fixture.agent.consultation_delivery = "second wait"

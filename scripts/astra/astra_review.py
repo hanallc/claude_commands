@@ -30,7 +30,7 @@ from typing import cast
 
 from scripts.astra import astra_work, design_roles  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
-from scripts.lib import file_lock, unit_runs
+from scripts.lib import file_lock, models_registry, unit_runs
 from scripts.production import staff, worker
 from scripts.direct import progress_history, recorder_state
 from scripts.lib.atomic_file import write_text_atomic
@@ -135,6 +135,15 @@ def _managed_review(review: Path, log: Path, target: str, cwd: Path,
     if result.returncode == 0 and log.read_text(encoding="utf-8").splitlines()[-1:] == ["submitted"]:
         return worker.DispatchSubmission.SUBMITTED
     return result.returncode
+
+
+def configured_reviewer_is_claude() -> bool:
+    """Report if models.conf assigns the design reviewer to Claude; an unreadable file keeps Codex."""
+    try:
+        assignments = models_registry.parse_registry(models_registry.registry_text()).get("assignments", {})
+    except (OSError, ValueError):
+        return False
+    return assignments.get("design_roles.reviewer", assignments.get("design_roles")) == "claude"
 
 
 def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,

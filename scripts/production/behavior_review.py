@@ -417,7 +417,8 @@ def reviewer_reply(change: behavior_check.GitRange, key: str, part: ReviewPart,
     log = folder / "codex.log"
     write_text_atomic(pointer, str(folder) + "\n", new_file_mode=0o600)
     result = astra_review.run_review(reply, prompt, log, cwd=change.repo, dispatch_lock=lock,
-                                    staff_open_lock=staff_open_lock, pinned=False)
+                                    staff_open_lock=staff_open_lock,
+                                    pinned=not astra_review.configured_reviewer_is_claude())
     if result is worker.DispatchSubmission.SUBMITTED:
         return ReviewPending(folder)
     if result != 0:

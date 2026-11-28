@@ -42,7 +42,7 @@ Run `behavior_check.py run` with the same range before a land. Use the repositor
 
 1. If the range has no changed test, the command exits 0.
 2. If the range has changed tests, the command starts an independent read-only review. Run the same command after the reviewer replies.
-   A unit or showrunner caller gets a staff reviewer with the `design_roles.reviewer` model in `config/models.conf`. Other callers get gpt-6-astra.
+   The reviewer is gpt-6-astra xhigh. When `design_roles.reviewer` in `config/models.conf` resolves to Claude, a unit or showrunner caller gets that Claude model.
 3. The command saves a clear record when no test needs a question. It lists each verified request with its test, quote, date, and source.
 4. The command prints the evidence for findings that need a question. It includes requests with unverified quotes.
 5. Send the finding to the unit named in `Ask UNIT (phase PHASE)`.
