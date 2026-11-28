@@ -1033,6 +1033,36 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
+## GitHub unlock
+
+The GitHub unlock table appears above the Accounts table.
+The GitHub unlock, Moves, and Logins cards have the same width.
+It shows the machine, end time in the user's time zone, days left, and state.
+The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
+The file name uses the configured workstation name.
+If another timer holds the publish lock, the timer skips this publish without waiting.
+It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
+It checks the SSH cache without starting the GPG agent.
+A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
+
+The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
+The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
+The default is five minutes.
+If a peer read fails, the timer keeps the last saved observation and reports one line.
+The page reads the local workstation first and the peer second.
+The page ignores files for other names.
+The page treats an observation as stale after three intervals.
+The page accepts a check time up to 60 seconds after its own time.
+It adds the cache lifetime to the unlock time to calculate the end.
+
+The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
+The default is seven days.
+The page shows a warning when the unlock has one day or less.
+Locked and unknown states always appear.
+A missing, unreadable, or stale observation shows **No recent reading**.
+If no machine has a row to show, the page hides the table.
+For a locked row, run `github-warmup` in a terminal on the named machine.
+
 ## Token end dates
 
 The Tokens table appears below Models on the Accounts page.
@@ -1058,8 +1088,9 @@ The `mac_token.account` key in `config/showrunners.conf` sets the Claude account
 A blank or invalid label prompts the user to set the account.
 The relay and timer use no account probe.
 The note stores the token file's modification time and the times of relay results.
-The timer records a fresh observation at most once in 12 hours for the same file: half the 24-hour stale limit (`OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2`).
-The page marks data stale when the observation is more than one day old, missing, or in the future.
+The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
+The default is 24 hours. For the same token file, the write interval is half this value.
+The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
 Replacing the file starts a new record.
 The page estimates expiry as 365 days after the modification time.
 Copying the file or changing its timestamp can change this estimate.

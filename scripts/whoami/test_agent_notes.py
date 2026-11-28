@@ -32,6 +32,7 @@ from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
+from scripts.whoami import github_unlock
 from scripts.whoami import quota_alert
 from scripts.whoami import usage_store
 from scripts.whoami import whoami
@@ -111,6 +112,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = os.environ.pop("CODEX_HOME", None)
         _ = self.enterContext(patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(private_notes_state(self.root))
+        _ = self.enterContext(patch.object(github_unlock, "publish"))
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         self.rows = cast(MagicMock, self.enterContext(patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset()))))
         _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=[]))
@@ -131,6 +133,7 @@ class AgentNotesTests(unittest.TestCase):
             quotas=[Quota("Weekly", 25, self.future)],
             usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
         with (patch.object(sys, "argv", ["agent_notes.py", "usage-only"]),
+              patch.object(github_unlock, "publish") as publish,
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=home),
               patch.object(agent_notes, "live_reports", return_value=[report]) as reads,
@@ -141,6 +144,7 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(codex_pacer, "tick", side_effect=AssertionError("pacer")),
               patch.object(refusal_watch, "run", side_effect=AssertionError("routing"))):
             _ = agent_notes.main()
+        publish.assert_called_once_with()
         _ = reads.assert_awaited_once()
         self.assertEqual(reads.call_args.args, (selection, home))
         self.assertIsInstance(cast(object, reads.call_args.kwargs["schedule"]), agent_accounts.ScheduledUsageReads)
@@ -154,6 +158,34 @@ class AgentNotesTests(unittest.TestCase):
         self.assertFalse(usage_store.timer_file().exists())
         self.assertFalse((self.root / "readings.jsonl").exists())
         self.rows.assert_not_called()
+
+    def test_notes_timer_reports_a_github_unlock_publish_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", side_effect=OSError("fixture")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not publish status", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
+
+    def test_notes_timer_reports_one_github_unlock_peer_read_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", return_value=github_unlock.PeerReadFailed("mac")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not read status from mac", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
 
     @contextmanager
     def usage_only_renewal_read(self, outcome: agent_accounts.UsageReadOutcome) -> Generator[list[Report]]:
