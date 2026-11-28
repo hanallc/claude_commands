@@ -6561,7 +6561,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertIn("!words.value.trim()", list_page.SCRIPT)
         self.assertIn("const edit=()=>{draftStamp++;retain();persistDraft();};", list_page.SCRIPT)
         self.assertIn("words.addEventListener('input',edit)", list_page.SCRIPT)
-        self.assertIn("setCardSubmitting(form,false,stale ? form : recordDetails(item));syncTell()", list_page.SCRIPT)
+        self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
     def test_record_fields_share_the_markdown_formatter(self) -> None:
@@ -7374,7 +7374,7 @@ window.fetch=(url,options)=>{
                                 "attempt": "recorded", "state": "pending", "feedback": "Check it"}}))
                         forms = BrowserForms()
                         forms.feed(change_browser.render(change_page.ReviewBrowser("fixture"), status).decode())
-                        totals = list_page.change_counts()
+                        totals = list_page.change_counts(review_items.ReviewSourceStamps(None))
                         self.assertEqual(totals, forms.counts)
                         self.assertEqual(totals, {"sdlc": 2 if validation else 3, "builds": 2})
                         chips = list_page.counts_strip(members, staff_names.StaffNames(members))
@@ -10501,7 +10501,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                              + r' style="color:#90fe42">Producer</span> answering</small>')
             self.assertIn('Question Q1 — waiting for an answer</h3>' + asked_time, opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
-            self.assertNotIn('name="action" value="question"', opened)
+            self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
             self.assertNotIn('aria-label="Unread update"', opened)
             with patch.object(change_page, "send_question", return_value=question_outcome()):
                 list_page.deliver(delivery)
@@ -11390,11 +11390,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  check(!status.hidden && status.textContent==='Item #1 unparked.','Parked shows the Unpark confirmation.');
  location.hash=new URLSearchParams({show:'parked',item:row.dataset.key}).toString();
  await flush();
+ const detail=recordDetails(row);
  check(!row.hidden && recordIsOpen(row) &&
-  recordDetails(row).querySelector('[data-waiting-note]').textContent==='morty will answer.' &&
-  !recordDetails(row).querySelector('form'),'The direct link opens the item with only the waiting line.');
- check(chip.dataset.filterCount==='0' && !status.hidden,
-  'The direct link leaves the item out of the count and keeps the Unpark confirmation.');
+  detail.querySelector('[data-waiting-note]').textContent==='morty will answer.' &&
+  detail.querySelector('[value="question"]'),'The direct link shows the waiting line and Ask.');
+ check(chip.dataset.filterCount==='0' && status.hidden &&
+  detail.querySelector('[data-send-status]').textContent==='Unparked',
+  'The direct link leaves the item out of the count and shows the Unpark confirmation on the item.');
  show('producer-answering');
  check(!row.hidden && !status.hidden,'Producer answering keeps the Unpark confirmation.');
 '''

@@ -5306,7 +5306,10 @@ function bindFeedbackForm(form,view=tableView){
       const closed=closedKeys.has(key) && item.dataset.questionItem===undefined;
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
       const controls=stale && !closed ? form : recordDetails(active);
-      setCardSubmitting(form,closed,controls);
+      if(closed){
+       delete form.dataset.sending;
+       controls.querySelectorAll('button').forEach(button=>button.disabled=true);
+      }else setCardSubmitting(form,false,controls);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
@@ -5353,7 +5356,8 @@ function bindFeedbackForm(form,view=tableView){
      document.removeEventListener('focusin',trackFocus);
      if(!stale && listOwnsFocus()){
       if(item.hidden && (!focusChoice || recordDetails(item).contains(focusChoice))) focusAfterQuestion(item);
-      else if(!focusChoice?.isConnected && !item.hidden && document.activeElement===document.body){
+      else if(!item.hidden && (!focusChoice?.isConnected || focusChoice===submitter) &&
+       (document.activeElement===document.body || document.activeElement===submitter)){
        const target=!saved && submitter?.matches(':enabled') ? submitter : item.querySelector('.list-toggle');
        target.focus({preventScroll:true});
       }
