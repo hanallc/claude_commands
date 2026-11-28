@@ -271,15 +271,15 @@ Images uses the page notice if the image is deleted and the list cannot refresh.
 The shared frame freezes the title, the action area, and the status line at the top of the page.
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
-The Studio also freezes the Producer picture tabs and Search on desktop.
-The Owner and Show chips, Unread only switch, and Top priority card scroll with the table.
+On a desktop, only the Producer picture tabs freeze among the Studio filters.
+Search, the Owner and Show chips, the Unread only switch, and the Top priority card scroll with the table.
 The frozen top has an opaque page background.
 The content scrolls under it.
 At widths of 640 px or less, only the title stays in view.
 The action area and status line scroll with the content at these widths.
 Review Search also scrolls with the content at these widths.
-The Studio picture tabs and Search scroll with the content at these widths.
-In short desktop viewports, the Studio lets the picture tabs and Search scroll inside the frozen top.
+The Studio picture tabs scroll with the content at these widths.
+In short desktop viewports, the Studio lets the picture tabs scroll inside the frozen top.
 The Studio table header scrolls with the rows.
 When a refresh increases the frozen top height, the Studio keeps a visible open row below the frozen top.
 The action area holds the owner name and the New item button.
@@ -2462,10 +2462,9 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Studio puts the Producer picture tabs on the left and centers the words box vertically on the right.
-When space is limited, the words box moves below the tabs and stays on the right.
-On a phone, the words box uses the full width.
-The Top priority band follows the Producer picture tabs, Search, the Owner and Show chips, and the Unread only switch.
+The Top priority band follows the Producer picture tabs and scrolls with the page.
+The Tag and Owner chips follow the band.
+Search sits on the right after the Owner chips and before the Show chips and the Unread only switch.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
