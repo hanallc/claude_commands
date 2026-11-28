@@ -3273,6 +3273,44 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_stale_drop_survives_a_kept_place_before_an_earlier_pin(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(8):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, second, neighbor, fourth, moving, last, pinned = [row.row_id for row in line.members]
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-after-head", pinned, line.revision, wire.QueueDrop(head, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            before_ids = [head, pinned, first, second, neighbor, fourth, moving, last]
+            self.assertEqual([row.row_id for row in before.line.members], before_ids)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 3.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=2),))
+            current_line = current.reading.view.move_line
+            assert isinstance(current_line, records.QueueMoveLine)
+            self.assertNotEqual(current_line.revision, before.line.revision)
+            self.assertEqual([row.row_id for row in current_line.members], before_ids)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-before-neighbor", moving, before.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(moved, wire.QueueMoved), "The kept place stays before the span."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, pinned, first, second, moving, neighbor, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=2),))
+
     def test_a_stale_drop_refuses_a_kept_place_that_would_enter_the_gap(self) -> None:
         from scripts.build_queue.test_queue_order import move_line
 

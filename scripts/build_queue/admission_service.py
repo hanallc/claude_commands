@@ -925,7 +925,6 @@ class QueueMoveRevision:
 class QueueDropSpan:
     members: tuple[records.QueueMoveMember, ...]
     kept_runs: tuple[str, ...]
-    kept_before: int
     pins: frozenset[QueuePin]
     at_head: bool
     at_tail: bool
@@ -947,16 +946,15 @@ def queue_drop_span(revision: QueueMoveRevision, row_id: str, drop: wire.QueueDr
     at_head, at_tail = first < 0, last == len(line.members)
     start = max(first, 0)
     members = line.members[start:last + 1]
-    # A pinned row can place a kept place before the span. Its rank can put it in the gap after the move.
-    lower = 0 if at_head else min(member.kept_before for member in members)
-    upper = len(line.kept_runs) if at_tail else max(member.kept_before for member in members)
+    # Rows before the span keep their order. Kept places before those rows cannot enter the span.
     prefix = max((member.kept_before for member in line.members[:start]), default=0)
-    kept_before = max(0, min(prefix, upper) - lower)
+    lower = 0 if at_head else max(prefix, min(member.kept_before for member in members))
+    upper = len(line.kept_runs) if at_tail else max(member.kept_before for member in members)
     row_ids = {member.row_id for member in members}
     pins = frozenset(pin for pin in revision.pins if pin.row_id in row_ids
                      or (isinstance(pin.anchor, QueueRowAnchor) and pin.anchor.row_id in row_ids))
-    ranked = tuple(replace(member, kept_before=member.kept_before - lower) for member in members)
-    return QueueDropSpan(ranked, line.kept_runs[lower:upper], kept_before, pins, at_head, at_tail)
+    ranked = tuple(replace(member, kept_before=max(0, member.kept_before - lower)) for member in members)
+    return QueueDropSpan(ranked, line.kept_runs[lower:upper], pins, at_head, at_tail)
 
 
 def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
