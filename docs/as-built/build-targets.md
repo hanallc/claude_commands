@@ -571,7 +571,7 @@ Explicit task copy removal rechecks the task under the removal lock. A hold on a
 - While a holder file exists, a local compiling step checks the hold before and after its memory gate. With an empty holder directory, the shell check answers without starting Python.
 - On a machine that never held, the holder directory is missing, so steps keep starting Python until the first hold creates it.
 - The launch hook always starts `check-local`; it has no shell shortcut.
-- `build_targets.py` loads project modules inside their users. Local-only commands do not load `mac_test` or `offload`.
+- `build_targets.py` loads the fixed placement policy at startup. Local-only commands leave `mac_test` and `offload` unloaded.
 - `targets.py` separates local hold state from SSH state. An import of `build_targets` alone does not load `mac_test`.
 - `step_selection.py` defines `Routed`, `Pinned`, `TargetSelection`, and `ROUTED`, and imports only `dataclasses`.
 - `step_record.py` re-exports these selection types for existing AWS callers. Each type has one definition.
