@@ -1144,15 +1144,7 @@ document.addEventListener('click',event=>{
 # Undo throws SendUndone. After the hold, heldFetch returns the response of the real send.
 # New item and linked Review callers close their dialogs before the hold and reopen them on Undo or failure.
 # The card and dialog scripts share one definition of heldFetch and SendUndone in each frame.
-HELD_SEND_STYLE = '''
-[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
-[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
-display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
-max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
-max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
-calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
-@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
-@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
+UNDO_TOAST_STYLE = '''
 [data-send-undo]{position:relative;display:flex;align-items:center;gap:16px;padding:10px 10px 12px 16px;
 border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#141b28);color:var(--text,#e4eaf4);
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
@@ -1161,6 +1153,17 @@ box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hid
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
+'''
+
+HELD_SEND_STYLE = UNDO_TOAST_STYLE + '''
+[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
+[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
+display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
+max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
+max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
+calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
+@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
+@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
 [data-send-undo-bar]{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--accent,#c2d4ff);
 transform-origin:left}
 '''

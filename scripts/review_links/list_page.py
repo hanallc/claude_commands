@@ -1038,7 +1038,10 @@ def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: sta
                             + body + '<p role="status" data-send-status hidden></p></section>')
             continue
         identity = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
+        answer_key = ''
         if isinstance(answer, list_exchange.ExchangeAnswer) and (native or identity not in returned):
+            key = html.escape(json.dumps((identity.source_key, identity.exchange_id)), quote=True)
+            answer_key = f' data-filed-answer="{key}"'
             actor = exchange.answerer
             answerer = html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer) else names.html(actor, owner_name(names.members, staff.StaffId(actor)))
             answered = time_html(answer.time, today) if isinstance(answer.time, datetime) else ""
@@ -1047,7 +1050,7 @@ def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: sta
                       and (identity in unread_answers if native else answer.read is list_exchange.AnswerRead.UNREAD)
                       else "")
             body += f'<h3>Answer from {answerer}{unread}</h3>{answered}<p>{item_text_html(answer.text)}</p>'
-        sections.append('<section class="page-question">' + body + '</section>')
+        sections.append(f'<section class="page-question"{answer_key}>' + body + '</section>')
     return ''.join(sections)
 
 
@@ -1345,11 +1348,13 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     report = review_page.list_report_details(item.report) if isinstance(item.report, the_list.ListReport) else ''
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers)
+    update = the_list.unread_update(item) if question else the_list.NoUnreadUpdate.ABSENT
+    fingerprint = f' data-question-update="{update.fingerprint}"' if isinstance(update, the_list.UnreadUpdate) else ''
     question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
     return ('<div class="list-panel"><div>' + report + asks + (exchanges if question_first else '')
             + '<div class="list-item-fields">' + fields + '</div>' + linked_items + links
             + ('' if question_first else exchanges)
-            + '<div data-list-item-content>' + sections + '</div>'
+            + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + '</div>' + record_table.log_panel(log_id, log.markup) + '</div>')
 
 
@@ -3175,7 +3180,7 @@ overflow-wrap:anywhere;pointer-events:auto}
 """
 
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + TAG_STYLE + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -3352,6 +3357,13 @@ font-weight:600;cursor:pointer}
 [data-words-retry]>div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
 [data-words-retry-text]{white-space:pre-wrap}
 [data-words-retry]>button{min-height:32px}
+[data-question-read] textarea{margin-bottom:20px}
+[data-studio-question-update]{
+ --nav:light-dark(#f8f9fc,#141b28);--text:light-dark(#192339,#e4eaf4);
+ --border:light-dark(#e1e5ed,#2d3748);--accent:light-dark(#2849a3,#c2d4ff);--active:light-dark(#e8edfd,#253758);
+ box-sizing:border-box;height:44px;margin-inline-end:auto;white-space:nowrap
+}
+[data-studio-question-update] button{min-height:0;margin:0;background:var(--active)}
 .list-log dl{display:grid;grid-template-columns:min(7rem,42%) minmax(0,1fr);gap:2px 12px;margin:4px 0 0}
 .list-log dt{color:var(--ink-3)}.list-log dd{margin:0;overflow-wrap:anywhere}
 .list-log dd>:last-child{margin-bottom:0}
@@ -3808,6 +3820,8 @@ const chipFor=data=>{
   parked,data.unreadDelivery==='true',data.openQuestion==='true')];
 };
 let content=document.querySelector('[data-list]');
+/** @type {{item: HTMLTableSectionElement, latest: HTMLTableSectionElement, session: number, revision: string} | undefined} */
+let pendingStudioQuestionUpdate;
 const listAliases=new WeakMap();
 function resolveListKey(list,key){return listAliases.get(list)?.get(key) ?? key;}
 function decodeListKeys(list){
@@ -4084,6 +4098,97 @@ function installListDetail(item,view=tableView){
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
 }
+function isActiveStudioQuestion(item){
+ return item?.hasAttribute('data-question-item') && item.dataset.state!=='Closed';
+}
+function hasStudioQuestionUpdate(item,next){
+ if(!isActiveStudioQuestion(item) || !isActiveStudioQuestion(next)) return false;
+ const fingerprint=row=>recordDetails(row)?.querySelector('[data-list-item-content]')?.dataset.questionUpdate;
+ const update=fingerprint(next);
+ return Boolean(update && update!==fingerprint(item));
+}
+function studioQuestionUpdateIsPending(item){
+ const pending=pendingStudioQuestionUpdate;
+ return pending?.item===item && tableView.openItem===item && pending.session===tableView.openSession &&
+  pending.revision===item.dataset.detailRevision;
+}
+function clearStudioQuestionUpdate(item){
+ if(pendingStudioQuestionUpdate?.item!==item) return;
+ pendingStudioQuestionUpdate=undefined;
+ const detail=recordDetails(item);
+ const toast=detail?.querySelector('[data-studio-question-update]');
+ if(toast?.parentElement.hasAttribute('data-question-update-actions')) toast.parentElement.remove();
+ else toast?.remove();
+ const read=detail?.querySelector('[data-feedback-form] [value="read"]');
+ if(read) read.disabled=Boolean(read.form.dataset.sending);
+}
+function offerStudioQuestionUpdate(item,latest){
+ const detail=recordDetails(item);
+ pendingStudioQuestionUpdate={item,latest,session:tableView.openSession,revision:item.dataset.detailRevision};
+ if(!detail.querySelector('[data-studio-question-update]')){
+  let actions=detail.querySelector('[data-feedback-form] .list-tell,[data-waiting-actions] .list-actions');
+  if(!actions){
+   actions=document.createElement('div');
+   actions.className='list-tell';actions.dataset.questionUpdateActions='';
+   detail.querySelector('[data-list-item-content]').append(actions);
+  }
+  const toast=document.createElement('div');
+  toast.dataset.sendUndo='';toast.dataset.studioQuestionUpdate='';
+  toast.innerHTML='<span role="status">New updates</span><button type="button">Show</button>';
+  const show=toast.querySelector('button');
+  show.addEventListener('click',()=>showStudioQuestionUpdate(item,show));
+  actions.prepend(toast);
+ }
+ const read=detail.querySelector('[data-feedback-form] [value="read"]');
+ if(read) read.disabled=true;
+}
+function markNewQuestionAnswers(shown,latest){
+ const answerKey=marker=>{
+  const section=marker.closest('[data-question],[data-filed-answer]');
+  const answer=marker.parentElement.nextElementSibling;
+  const words=answer?.matches('time') ? answer.nextElementSibling : answer;
+  return JSON.stringify([section.dataset.question,section.dataset.filedAnswer,answer?.dateTime,words?.textContent]);
+ };
+ const selector='[data-question] .question-unread,[data-filed-answer] .question-unread';
+ const previous=new Map([...shown.querySelectorAll(selector)].map(marker=>[answerKey(marker),marker.textContent]));
+ for(const marker of latest.querySelectorAll(selector)){
+  marker.textContent=previous.get(answerKey(marker)) ?? 'New';
+ }
+}
+function showStudioQuestionUpdate(item,show){
+ if(saving || !studioQuestionUpdateIsPending(item)) return;
+ const latest=pendingStudioQuestionUpdate.latest;
+ const shown=recordDetails(item),incoming=recordDetails(latest);
+ const focus=show===document.activeElement;
+ markNewQuestionAnswers(shown,incoming);
+ keepRowBelowHeader(()=>{
+  shown.querySelector('[data-feedback-form]')?.retainDraft?.();
+  clearStudioQuestionUpdate(item);
+  for(const {name} of [...item.attributes]) if(name!=='hidden' && !latest.hasAttribute(name)) item.removeAttribute(name);
+  for(const {name,value} of latest.attributes) if(name!=='hidden') item.setAttribute(name,value);
+  item.querySelector('.list-row').replaceWith(latest.querySelector('.list-row'));
+  const revision=item.dataset.detailRevision;
+  tableView.presentItemRevision(item,revision,renderListDetail(revision,incoming.innerHTML));
+  if(!tableView.followItemLink({inheritFilters:true})) tableView.apply();
+  if(focus && listOwnsFocus()){
+   const target=tableView.openItem===item && shown.querySelector('[value="read"]:enabled');
+   (target || item.querySelector('.list-toggle')).focus({preventScroll:true});
+  }
+ });
+ void loadListCounts();
+}
+function releaseClosedQuestionUpdate(){
+ const pending=pendingStudioQuestionUpdate;
+ if(!pending || studioQuestionUpdateIsPending(pending.item)) return;
+ const {item,latest,revision}=pending;
+ clearStudioQuestionUpdate(item);
+ if(!item.isConnected || tableView.openItem===item || item.dataset.detailRevision!==revision) return;
+ const focused=item.contains(document.activeElement);
+ latest.hidden=item.hidden;
+ item.replaceWith(latest);
+ if(focused) latest.querySelector('.list-toggle').focus({preventScroll:true});
+ queueMicrotask(()=>{if(latest.isConnected) tableView.apply();});
+}
 async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
@@ -4256,6 +4361,7 @@ const tableView=createRecordTable({content:()=>content,
  itemRevision:item=>item.dataset.detailRevision,
  retainedDetailSlot:'[data-list-review-links]',
  detailInstalled:installListDetail,
+ applied:releaseClosedQuestionUpdate,
  resolveStoredItem:key=>resolveListKey(content,key),
  hasKey:raw=>{
   const key=resolveListKey(content,raw);
@@ -4775,6 +4881,10 @@ function bindFeedbackForm(form,view=tableView){
   const works=form.querySelector('[value="works"]'),repairActions=form.querySelector('.list-repair-actions');
   const syncTell=()=>{
    const closed=closedKeys.has(key);
+   if(view===tableView && studioQuestionUpdateIsPending(item)){
+    const read=form.querySelector('[value="read"]');
+    if(read) read.disabled=true;
+   }
    const repaired=item.dataset.state==='Repaired';
    const retryRepair=repairRequests.get(key);
    const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
@@ -4887,21 +4997,28 @@ function bindFeedbackForm(form,view=tableView){
    bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'Parks until ',
     formatSummary:formatParkingTime,retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
   }
-  form.addEventListener('submit',async event=>{
-   event.preventDefault();
+  const submit=async submitter=>{
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
    const closedRead=closedKeys.has(key) && event.submitter?.value==='read' && current?.dataset.questionItem!==undefined;
    if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || cardSubmitBlocked(form,view.rowFading(key))) return;
    if(item!==current){item=current;confirmed=confirmation();}
-   const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
+   const buttonAction=submitter?.value || 'tell';
    const parkForDelivery=buttonAction==='park-until-delivered',preset=Boolean(submitter?.dataset.laterPreset);
    const parks=buttonAction==='park' || parkForDelivery || preset;
    const action=buttonAction==='park' && scheduleEditor?.words() ? 'schedule'
     : buttonAction==='unpark' && scheduleEditor?.scheduled ? 'unschedule' : preset ? 'park' : buttonAction;
    const questionRead=action==='read' && current.dataset.questionItem!==undefined;
    const saveAttempt=questionRead ? newSaveAttempt() : '';
+   if(questionRead && view===tableView && studioQuestionUpdateIsPending(current)) return;
+   if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
+    if(!words.value.trim()) return;
+    showStudioQuestionUpdate(current);
+    const nextForm=recordDetails(current).querySelector('[data-question-read]');
+    if(nextForm!==form) nextForm?.submitFollowupAfterUpdate();
+    return;
+   }
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
@@ -5008,6 +5125,7 @@ function bindFeedbackForm(form,view=tableView){
    if(hadFocus) document.addEventListener('focusin',trackFocus);
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let removeConfirmedClosed=false;
+   let refreshQuestionUpdate=false;
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
@@ -5124,7 +5242,12 @@ function bindFeedbackForm(form,view=tableView){
      if(response.status!==200 || !matches || result.priority_outcome!=='saved' || result.words_receipt!==true)
       throw new Error(result?.reason || 'The server has not confirmed the priority save.');
     }
-    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+    if(!response.ok){
+     refreshQuestionUpdate=questionRead && !stale && view===tableView && isActiveStudioQuestion(item) &&
+      (result.reason==='The question changed. Check it again before marking it read.' ||
+       result.reason==='A new answer arrived. Read it, then press Mark read again.');
+     throw new Error(result.reason || 'HTTP '+response.status);
+    }
     return result;
    };
    try{
@@ -5150,6 +5273,7 @@ function bindFeedbackForm(form,view=tableView){
      retainDraft();persistDraft();
      return;
     }
+    clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
     if(stale){
@@ -5293,16 +5417,18 @@ function bindFeedbackForm(form,view=tableView){
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
-      const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
-       ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
-      const label='Item '+item.dataset.number;
-      if(unknownRead){
-       // Keep the message with the item so a save receipt can clear it.
-       view.showActionResult(item,undefined,label,
-        {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
-      }else{
-       const message=undone ? error.message : prefix+error.message;
-       view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
+      if(!refreshQuestionUpdate){
+       const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
+        ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
+       const label='Item '+item.dataset.number;
+       if(unknownRead){
+        // Keep the message with the item so a save receipt can clear it.
+        view.showActionResult(item,undefined,label,
+         {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
+       }else{
+        const message=undone ? error.message : prefix+error.message;
+        view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
+       }
       }
      }
      // The return animation uses the confirmed sort keys.
@@ -5377,10 +5503,17 @@ function bindFeedbackForm(form,view=tableView){
       }
      }
     }
-    refreshAfterListSave(latestRequest() && (changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+    refreshAfterListSave(latestRequest() && (refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
+  };
+  form.submitFollowupAfterUpdate=()=>{
+   if(ask && !ask.disabled) void submit(ask);
+  };
+  form.addEventListener('submit',event=>{
+   event.preventDefault();
+   void submit(event.submitter);
   });
 }
 // A words retry uses the saved delivery identity and never submits the action again.
@@ -5686,9 +5819,21 @@ function keepRowBelowHeader(update){
   measurePageActions();
  },{topInset:stuckPageActionsBottom});
 }
+function retainOpenStudioQuestion(item,next){
+ if(!hasStudioQuestionUpdate(item,next)){
+  if(item) clearStudioQuestionUpdate(item);
+  return false;
+ }
+ const latest=next.cloneNode(true);
+ for(const {name} of [...next.attributes]) if(!item.hasAttribute(name)) next.removeAttribute(name);
+ for(const {name,value} of item.attributes) next.setAttribute(name,value);
+ next.querySelector('.list-row').replaceWith(item.querySelector('.list-row').cloneNode(true));
+ recordDetails(next).replaceChildren();
+ offerStudioQuestionUpdate(item,latest);
+ return true;
+}
 async function refresh(_supersede=false,current=()=>true){
  if(listOverlayBlocksRefresh()) return;
- if(!_supersede && document.activeElement?.closest('[data-studio-question-card]')) return;
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
@@ -5707,6 +5852,9 @@ async function refresh(_supersede=false,current=()=>true){
  decodeListKeys(fresh);
  await tableView.settled();
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || !current()) return;
+ const item=tableView.openItem;
+ if(!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
+  !hasStudioQuestionUpdate(item,item && rowIn(fresh,item.dataset.key))) return;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  reviewRefreshError.textContent='';
@@ -5740,7 +5888,8 @@ function applyListSnapshot(fresh){
  const nextItem=key && rowIn(fresh,key);
  if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
- const links=nextItem && !nextItem.dataset.listReviewVersion &&
+ const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
+ const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
  // Keep the title, status, and actions that the page frame observes.
  const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');

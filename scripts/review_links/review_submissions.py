@@ -1793,11 +1793,6 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
             continue
 
 
-def has_recipient_choice(members: staff.StaffSnapshot) -> bool:
-    """Check whether the dialog has a recipient without reading Proposal folders."""
-    return any(_recipient_choices(members))
-
-
 def recipient_options(members: staff.StaffSnapshot, *,
                       owner: staff.StaffRow | PageOwnerUnavailable = _NO_PAGE_OWNER
                       ) -> list[RecipientOption]:
@@ -2506,10 +2501,14 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
-    kind = SubmissionKind.INVESTIGATION if request.kind == "enhancement" else read_kind(request.kind)
+    requires_producer = request.kind == "job" or isinstance(initial_delivery, InitialDelivery)
     notice = request.notice
-    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and request.kind == "enhancement":
-        notice = new_item_dialog.SubmissionNotice("enhancement")
+    if new_item_dialog.is_prefixed_item_kind(request.kind):
+        kind = SubmissionKind.INVESTIGATION
+        if isinstance(notice, new_item_dialog.DefaultSubmissionNotice):
+            notice = new_item_dialog.SubmissionNotice(request.kind)
+    else:
+        kind = read_kind(request.kind)
     if request.page and request.page not in page_frame.OWNER_PAGES:
         raise SubmissionError("Open the New item dialog from a page owner.")
     if not request.page and request.page_recipient != new_item_dialog.PageRecipient.PAGE_OWNER:
@@ -2647,9 +2646,10 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
             assert current is not None
             recipient = lookup.recipient
             assert recipient is not None
-            if isinstance(initial_delivery, InitialDelivery) and recipient.kind != "producer":
-                # A pending record can resume with its original recipient and payload.
-                if (not isinstance(hint, (PendingFiling, NativeSubmissionDestination))
+            if requires_producer and recipient.kind != "producer":
+                # Initial delivery can resume with the original recipient and payload.
+                if (not isinstance(initial_delivery, InitialDelivery)
+                        or not isinstance(hint, (PendingFiling, NativeSubmissionDestination))
                         or not (folder / "pending.json").is_file()
                         or isinstance(hint, NativeSubmissionDestination) and hint.owner != recipient.id):
                     raise SubmissionError("Pick a producer.")

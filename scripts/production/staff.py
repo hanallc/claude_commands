@@ -22,6 +22,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from functools import cached_property
 from importlib import import_module
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
 from uuid import UUID, uuid4
@@ -764,6 +765,11 @@ def declares_merge_checkout(lines: Sequence[str]) -> bool:
     return any(line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**") for line in lines)
 
 
+class UnresolvedStaffName(Enum):
+    UNLISTED = "unlisted"
+    AMBIGUOUS = "ambiguous"
+
+
 @dataclass(frozen=True)
 class StaffSnapshot:
     rows: tuple[StaffRow, ...]
@@ -844,6 +850,18 @@ class StaffSnapshot:
     def by_member_reference(self, reference: str) -> StaffRow | None:
         """Resolve a persisted fixed member id or its current conversation."""
         return self.rows_by_id.get(StaffId(reference)) or self.by_current_session(reference)
+
+    def resolve_member_reference(self, reference: str) -> StaffRow | UnresolvedStaffName:
+        """Resolve a staff ID, current session ID, or unique exact name."""
+        if not reference:
+            return UnresolvedStaffName.UNLISTED
+        member = self.by_id(StaffId(reference)) or self.by_current_session(reference)
+        if member is not None:
+            return member
+        matches = [row for row in chain(self.rows, self.retired_producers) if row.name == reference]
+        if len(matches) == 1:
+            return matches[0]
+        return UnresolvedStaffName.AMBIGUOUS if matches else UnresolvedStaffName.UNLISTED
 
     def by_path(self, names: str) -> StaffRow | None:
         return _row_by_path(self.rows, names)
