@@ -50,7 +50,7 @@ from typing import IO, TYPE_CHECKING, Literal, Protocol, cast, override
 
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
-    CONFIRMED_STOP_SUFFIX, RunRecord as RunRecord,
+    CONFIRMED_STOP_SUFFIX, InvalidDetachedRunRecord, RunRecord as RunRecord,
     is_detached_run_record as _is_run_record, read_detached_record as _read_record,
     read_detached_record_if_present as _read_record_if_present, read_detached_stop_fields as _read_stop_fields,
     with_confirmed_detached_stop as _with_confirmed_stop,
@@ -749,6 +749,10 @@ class CompletionPaneWait(StrEnum):
     READY_NOW = "submit only when the pane can accept input now"
 
 
+run_finished_pane_wait: ContextVar[CompletionPaneWait] = ContextVar(
+    "run_finished_pane_wait", default=CompletionPaneWait.ALLOW)
+
+
 @dataclass
 class OrphanReapResult:
     """Keep reaped run IDs and the completion events that must follow the admission lock."""
@@ -889,6 +893,11 @@ class CompletionReplay(StrEnum):
     HANDLED = "the completion event needs no replay"
     RETRY = "the completion event needs another read"
     CLOSE_PENDING = "the result is saved and the pane still needs to close"
+    STOP_CLEANUP_PENDING = "the Stop is saved and its cleanup needs another event"
+
+    @property
+    def needs_retry(self) -> bool:
+        return self in (CompletionReplay.RETRY, CompletionReplay.STOP_CLEANUP_PENDING)
 
 
 def _finish_record(path: Path, record: RunRecord) -> CompletionReplay:
@@ -930,7 +939,9 @@ def _replay_completion(path: Path, record: RunRecord, *,
             if pane_wait == CompletionPaneWait.READY_NOW:
                 return CompletionReplay.RETRY
             delivery = _complete_stopped_run(path, record)
-            if delivery is CompletionReplay.RETRY or _worker_result_pending(delivery):
+            if isinstance(delivery, CompletionReplay):
+                return delivery
+            if _worker_result_pending(delivery):
                 return CompletionReplay.RETRY
             if (_stop_fallback_delivered(record, delivery)
                     and _complete_worker_dispatch(record, pane_wait) == CompletionReplay.RETRY):
@@ -964,16 +975,21 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 current.get("completion_pending") is True
                 and current.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT)):
             return CompletionReplay.RETRY
-        if pane_wait == CompletionPaneWait.READY_NOW and current.get("pane_dispatch_id") != "":
-            return CompletionReplay.RETRY
-        return _settle_completion_diagnostics(path, current)
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
         print(f"anomaly: {record['run_id']}: completion event failed: {detail}", file=sys.stderr)
         return CompletionReplay.RETRY
+    return _settle_completion_diagnostics(path, current, pane_wait=pane_wait)
 
 
-def _settle_completion_diagnostics(path: Path, record: RunRecord) -> CompletionReplay:
+def _settle_completion_diagnostics(path: Path, record: RunRecord, *,
+                                   pane_wait: CompletionPaneWait = CompletionPaneWait.ALLOW) -> CompletionReplay:
+    if pane_wait == CompletionPaneWait.READY_NOW:
+        if record.get("pane_dispatch_id", "") != "" or (
+                "pane_dispatch_id" not in record and _cancels_pass(record)):
+            return CompletionReplay.RETRY
+        _clear_completion_pending(path)
+        return CompletionReplay.HANDLED
     if record.get("pane_dispatch_id") != "":
         from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 
@@ -985,7 +1001,7 @@ def _settle_completion_diagnostics(path: Path, record: RunRecord) -> CompletionR
     return CompletionReplay.HANDLED
 
 
-def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[CompletionReplay.RETRY]:
+def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[CompletionReplay.STOP_CLEANUP_PENDING]:
     """End the proved pane pass or deliver the ordinary stopped result."""
     from scripts.herdr import worker_panes
 
@@ -1022,7 +1038,7 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[Comple
     result = stop_pass(run, record, guard_ended)
     if isinstance(result, worker_panes.StoppedRunPassCompletion):
         if result.send_notice() is worker_panes.StoppedPassCleanup.RETRY:
-            return CompletionReplay.RETRY
+            return CompletionReplay.STOP_CLEANUP_PENDING
         return _save_delivery(path, f"finished: the pane pass {result.outcome}")
     if isinstance(result, worker_panes.Kept):
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
@@ -1117,12 +1133,13 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     if isinstance(member, staff.StaffRow) and member.kind == "worker":
         module = import_module("scripts.herdr.turn_end")
         link = record.get("pane_dispatch_id", "")
-        if pane_wait == CompletionPaneWait.READY_NOW:
-            return cast(Callable[[staff.StaffId, str, CompletionPaneWait], CompletionReplay],
-                        module.run_finished)(member.id, link if isinstance(link, str) else "", pane_wait)
-        if isinstance(link, str) and link:
-            return cast(Callable[[staff.StaffId, str], CompletionReplay], module.run_finished)(member.id, link)
-        return cast(Callable[[staff.StaffId], CompletionReplay], module.run_finished)(member.id)
+        token = run_finished_pane_wait.set(pane_wait)
+        try:
+            if isinstance(link, str) and link:
+                return cast(Callable[[staff.StaffId, str], CompletionReplay], module.run_finished)(member.id, link)
+            return cast(Callable[[staff.StaffId], CompletionReplay], module.run_finished)(member.id)
+        finally:
+            run_finished_pane_wait.reset(token)
     return CompletionReplay.HANDLED
 
 
@@ -3347,7 +3364,8 @@ def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
             elif (_needs_stopped_result_completion(current) or _needs_pane_input_retry(current)
                   or (relay_retry and _needs_push_retry(current))):
                 if _needs_stopped_result_completion(current):
-                    _ = _finish_record(path, current)
+                    if _finish_record(path, current) is CompletionReplay.STOP_CLEANUP_PENDING:
+                        return _read_record(path)
                 else:
                     delivery = deliver(current, command_result(current))
                     if delivery == PARKED_WORKER_RESULT:
@@ -3393,13 +3411,13 @@ def command_deliver(args: argparse.Namespace) -> int:
             print(f"detached_runs: {record['run_id']}: the command group has no confirmed end", file=sys.stderr)
             return 1
     if _cancels_pass(record) and not _result_push_failed(record.get("delivery", "")):
-        return int(_finish_record(record_path, record) == CompletionReplay.RETRY)
+        return int(_finish_record(record_path, record).needs_retry)
     delivery = _record_finished_delivery(record_path, record, deliver(record, command_result(record)))
     if _result_push_failed(delivery):
         print(f"detached_runs: {record['run_id']}: {delivery}", file=sys.stderr)
         return 1
     if _cancels_pass(record):
-        return int(_finish_record(record_path, record) == CompletionReplay.RETRY)
+        return int(_finish_record(record_path, record).needs_retry)
     current = _read_record_if_present(record_path)
     return int(current is not None and not current.get("delivery"))
 
@@ -3425,7 +3443,8 @@ def _continue_orphan_result(path: Path, *, replay_completion: bool) -> None:
         if record is None:
             return
         if replay_completion and _needs_completion(record):
-            _ = _finish_record(path, record)
+            if _finish_record(path, record) is CompletionReplay.STOP_CLEANUP_PENDING:
+                return
             record = _read_record_if_present(path)
             if record is None:
                 return
@@ -3720,9 +3739,11 @@ def command_supervise(args: argparse.Namespace) -> int:
                     _ = _save_delivery(record_path, _result_send_not_started(record, detail), if_current="")
                 completion = _finish_record(record_path, record)
                 break
-            except (OSError, ValueError, SystemExit) as error:
+            except (OSError, ValueError, InvalidDetachedRunRecord) as error:
                 print(f"detached_runs: {record_path.stem}: result completion read failed: {error}", file=sys.stderr)
                 _wait_for_result_retry(retry_settings)
+        if completion is CompletionReplay.STOP_CLEANUP_PENDING:
+            return 1
         _ = _retry_result_delivery(record_path)
         saved = _read_record_if_present(record_path)
         if saved is None:
@@ -3734,7 +3755,7 @@ def command_supervise(args: argparse.Namespace) -> int:
             return 1
         if saved.get("scope_error"):
             return 1
-        if cancelled and completion == CompletionReplay.RETRY:
+        if cancelled and completion.needs_retry:
             return 1
     return 0
 

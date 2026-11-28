@@ -1913,11 +1913,10 @@ def completion_close_pending(owner: staff.StaffId, run: Path | worker_panes.Hold
     return not (completion.pane_closed if completion.outcome == TurnOutcome.STOPPED else completion.finished)
 
 
-def run_finished(owner: staff.StaffId, result_pass: str = "",
-                 pane_wait: detached_runs.CompletionPaneWait = detached_runs.CompletionPaneWait.ALLOW,
-                 ) -> detached_runs.CompletionReplay:
+def run_finished(owner: staff.StaffId, result_pass: str = "") -> detached_runs.CompletionReplay:
     """Keep the run completion available when the transcript is unavailable."""
-    outcome = _handle_event(WorkerEvent("", EventKind.RUN_FINISHED), owner, result_pass=result_pass, pane_wait=pane_wait)
+    outcome = _handle_event(WorkerEvent("", EventKind.RUN_FINISHED), owner, result_pass=result_pass,
+                            pane_wait=detached_runs.run_finished_pane_wait.get())
     if outcome in (TurnOutcome.UNCERTAIN, TurnOutcome.RETRY_EVIDENCE, TurnOutcome.SUBMITTED,
                    TurnOutcome.WAITING_ON_RUNS, TurnOutcome.WAITING_ON_REPLY, TurnOutcome.WAITING_ON_REAP):
         return detached_runs.CompletionReplay.RETRY

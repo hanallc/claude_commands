@@ -6863,7 +6863,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                             if name == "local-relay-failed" and owner == "worker":
                                 targets.append(director.id)
                             if name == "pane-unconfirmed" and owner != "director":
-                                self.assertEqual(receipt_checks, [] if retired_after_input else [row.id])
+                                self.assertEqual(receipt_checks, [director.id] if retired_after_input else [row.id, row.id])
                             else:
                                 self.assertEqual(receipt_checks, targets * 3)
                             self.assertIn("The result may have arrived.", alerts[0])
@@ -7374,12 +7374,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record = self.record(self.fixture.parent, "remote-staff-lookup")
         path = Path(record["log"]).with_suffix(".json")
         error = f"{staff.OWNER_MACHINE} not reached"
+        local_membership = staff.snapshot()
+
         def fail_lookup(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertIn("show --snapshot", command[-1])
             self.assertNotIn("delivery", worker_lifecycle.read_json_object(path))
             return subprocess.CompletedProcess(command, 255, stdout="", stderr="connection lost")
 
         with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "local_snapshot", return_value=local_membership),
               patch.object(subprocess, "run", side_effect=fail_lookup) as remote,
               patch.object(send, "send") as push):
             self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(7)),
@@ -7800,7 +7803,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
               patch.object(treekey, "tree_key", return_value="private-tree"),
-              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)) as spawn,
               patch.object(send, "send", return_value=send.Result("sent", "director received the message")) as push):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "true"]), 0)
             push.assert_not_called()
@@ -8037,6 +8040,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(target, pane)
             return {"agent_status": herdr.AgentStatus.DONE, "interactive_ready": ready}
 
+        def wait_for_input(target: str, _milliseconds: int) -> herdr.PromptInputTimedOut:
+            self.assertEqual(target, pane)
+            self.assertFalse(ready)
+            with worker_panes.worker_id_lock(row.id):
+                self.assertEqual(self.inputs, [])
+            return herdr.PromptInputTimedOut()
+
         def advance_readiness(seconds: float) -> None:
             nonlocal ready
             delays.append(seconds)
@@ -8052,10 +8062,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
             ready = len(delays) == attempts
 
         with (patch.object(self.fixture.world, "readiness", side_effect=readiness),
-              patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
+              patch.object(self.fixture.world, "wait_for_prompt_input", new=wait_for_input),
               patch.object(time, "sleep", side_effect=advance_readiness)):
             self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        wait.assert_called_once()
         self.assertEqual(delays, [5] * attempts)
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual(saved.get("delivery"), f"sent: worker {row.name} at {pane}")
@@ -8810,7 +8819,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
               patch.object(treekey, "tree_key", return_value="private-tree"),
-              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)),
               patch.object(self.fixture.world, "readiness", side_effect=readiness),
               patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
               contextlib.redirect_stdout(output)):

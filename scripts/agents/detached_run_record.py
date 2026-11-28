@@ -143,14 +143,18 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
     return fields
 
 
+class InvalidDetachedRunRecord(SystemExit):
+    """The file does not contain the expected run record."""
+
+
 def read_detached_record_if_present(path: Path) -> RunRecord | None:
     raw = worker_lifecycle.read_json_object(path)
     if not raw and not path.exists():
         return None
     if not is_detached_run_record(raw):
-        raise SystemExit(f"detached_runs: {path} is not a run record")
+        raise InvalidDetachedRunRecord(f"detached_runs: {path} is not a run record")
     if path.name != f"{raw['run_id']}.json":
-        raise SystemExit(f"detached_runs: {path} does not match run ID {raw['run_id']}")
+        raise InvalidDetachedRunRecord(f"detached_runs: {path} does not match run ID {raw['run_id']}")
     return with_confirmed_detached_stop(path, raw)
 
 
@@ -174,5 +178,5 @@ def confirms_hold_stop(path: Path, run_id: str, request_id: str) -> bool:
 def read_detached_record(path: Path) -> RunRecord:
     record = read_detached_record_if_present(path)
     if record is None:
-        raise SystemExit(f"detached_runs: {path} is not a run record")
+        raise InvalidDetachedRunRecord(f"detached_runs: {path} is not a run record")
     return record
