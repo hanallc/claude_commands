@@ -2902,28 +2902,50 @@ def make_top_priority(keeper: staff.StaffId, identity: str, *,
                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
                       page_request: str | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
     """Make an open item the top priority item of its producer. A producer names only its own items."""
-    return _change_top_priority(keeper, identity, assigned_to, page_request, clear=False)
-
-
-def clear_top_priority(keeper: staff.StaffId, identity: str, *,
-                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
-    """Clear the item's priority. A producer can clear only its own items."""
-    return _change_top_priority(keeper, identity, assigned_to, NoPageRequest.ABSENT, clear=True)
-
-
-def _change_top_priority(keeper: staff.StaffId, identity: str, assigned_to: staff.StaffId | AllItems,
-                         page_request: str | NoPageRequest, *, clear: bool) -> ListItem:
-    with _store(keeper).locked() if clear or page_request is not NoPageRequest.ABSENT else nullcontext():
+    with _store(keeper).locked() if page_request is not NoPageRequest.ABSENT else nullcontext():
         item = load(keeper, identity)
         if page_request is not NoPageRequest.ABSENT and isinstance(action_words_notice(item, page_request), PageFeedback):
             raise ListError("this request already has different words")
-        if not clear and item.state == ItemState.CLOSED:
+        if item.state == ItemState.CLOSED:
             raise ListError(f"{item.id} is Closed. Only an open item can be the top priority item.")
         if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
             raise ListError(f"{item.id} is assigned to another producer")
         try:
-            write_top_item = staff.clear_producer_top_item if clear else staff.set_producer_top_item
-            _ = write_top_item(item.producer, staff.TopItem(item.number))
+            _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
+        except (staff.StaffRefused, staff.StaffNotFound) as error:
+            raise ListError(f"{item.id}: {error}") from error
+        return item
+
+
+@dataclass(frozen=True)
+class ObservedTopPriority:
+    producer: staff.StaffId
+    revision: staff.PriorityRevision | staff.LegacyTopPriority
+
+
+class ReadCurrentPriority(Enum):
+    AT_COMMAND = "read the current priority for a List command"
+
+
+def clear_top_priority(keeper: staff.StaffId, identity: str, *,
+                       assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND) -> ListItem:
+    """Clear the observed priority while the List assignment stays locked."""
+    with _store(keeper).locked():
+        item = load(keeper, identity)
+        if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
+            raise ListError(f"{item.id} is assigned to another producer")
+        if isinstance(observed, ObservedTopPriority):
+            if observed.producer != item.producer:
+                raise ListError(f"{item.id}: The producer changed. Open the item again.")
+            expected = staff.TopItem(item.number, observed.revision)
+        else:
+            producer = staff.authority_snapshot().by_id(item.producer)
+            current = producer.top_item if producer is not None else staff.NoTopItem()
+            revision = current.revision if isinstance(current, staff.TopItem) else staff.LegacyTopPriority.UNVERSIONED
+            expected = staff.TopItem(item.number, revision)
+        try:
+            _ = staff.clear_producer_top_item(item.producer, expected)
         except (staff.StaffRefused, staff.StaffNotFound) as error:
             raise ListError(f"{item.id}: {error}") from error
         return item

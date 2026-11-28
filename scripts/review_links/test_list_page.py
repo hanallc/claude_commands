@@ -1121,12 +1121,12 @@ if(example.filterOn){
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
-        self.assertIn(f':not([data-filter-value="all"],[data-filter-value="staff:{DWIGHT.id}"])) '
-                      + '[data-top-band="none"]{display:flex}', bands)
+        self.assertIn(':not([data-filter-value="all"])) [data-top-band="none"]{display:flex}', bands)
+        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) [data-top-band="none"]' + '{display:none}', dwight)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = list_page.render(self.root / "reviews").decode()
-        self.assertNotIn('class="list-top-mark"', retired)
+        self.assertNotRegex(retired, r'<tr class="list-row">[^\n]*?class="list-top-mark"')
 
     def test_studio_waiting_item_has_the_make_top_priority_button(self) -> None:
         _ = self.studio_avatars(MORTY.id)
@@ -1579,8 +1579,13 @@ if(example.filterOn){
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_remove_clears_the_top_band_before_refresh(self) -> None:
         item = self.add("Remove the top item", number=264)
+        root = self.root / "reviews"
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = list_page.render(root, include_counts=False).decode()
+        closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        result = list_page.action_state(MORTY.id, closed, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN,
+                                        include_priority_band=True)
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -1591,7 +1596,7 @@ if(example.filterOn){
  const fetchFromServer=window.fetch.bind(window);
  window.fetch=(url,options)=>{
   if(url==='/results') return fetchFromServer(url,options);
-  if(options?.method==='POST') return Promise.resolve(Response.json({item_state:'Closed',detail_closed:true}));
+  if(options?.method==='POST') return Promise.resolve(Response.json(SAVED_STATE));
   refreshing();
   return new Promise(()=>{});
  };
@@ -1609,14 +1614,65 @@ if(example.filterOn){
  }catch(error){failures.push(String(error));}
  await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>'''
+</script>'''.replace("SAVED_STATE", json.dumps(result).replace("</", "<\\/"))
+        self.check_studio_probe(markup, probe)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_remove_shows_the_current_priority_before_refresh(self) -> None:
+        item = self.add("Remove the old top item", number=264)
+        replacement = self.add("The current top item", number=265)
+        root = self.root / "reviews"
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(replacement.number))
+        closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        result = list_page.action_state(MORTY.id, closed, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN,
+                                        include_priority_band=True)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=document.querySelector('[data-number="264"]');
+ const band=()=>[...document.querySelectorAll('[data-top-band]')].find(node=>node.getClientRects().length);
+ let refreshing;
+ const refreshStarted=new Promise(resolve=>{refreshing=resolve;});
+ const fetchFromServer=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if(url==='/results') return fetchFromServer(url,options);
+  if(options?.method==='POST') return Promise.resolve(Response.json(SAVED_STATE));
+  refreshing();
+  return new Promise(()=>{});
+ };
+ try{
+  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+row.dataset.producer+'"]').click();
+  check(band()?.textContent.includes('#264 Remove the old top item'),'The old band shows item 264.');
+  row.querySelector('.list-toggle').click();
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!form.retainDraft) throw new Error('The item form did not open.');
+  form.querySelector('[value="remove"]').click();
+  await Promise.race([refreshStarted,new Promise(resolve=>setTimeout(resolve,3000))]);
+  check(row.dataset.state==='Closed','Studio confirms the Remove.');
+  check(band()?.textContent.includes('#265 The current top item'),'The band shows the current priority before refresh.');
+  check(!row.querySelector('.list-top-mark') && document.querySelector('[data-number="265"] .list-top-mark'),
+   'The flag marks the current priority.');
+ }catch(error){failures.push(String(error));}
+ await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("SAVED_STATE", json.dumps(result).replace("</", "<\\/"))
         self.check_studio_probe(markup, probe)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_clear_priority_empties_the_top_band_before_refresh(self) -> None:
         item = self.add("Check the top item", number=264)
-        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        root = self.root / "reviews"
+        named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        markup = list_page.render(root, include_counts=False).decode()
+        assert isinstance(named.top_item, staff.TopItem)
+        _ = staff.clear_producer_top_item(MORTY.id, named.top_item)
+        result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN,
+                                        include_priority_band=True)
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -1629,7 +1685,7 @@ if(example.filterOn){
   if(url==='/results') return fetchFromServer(url,options);
   if(options?.method==='POST'){
    posted=options.body;
-   return Promise.resolve(Response.json({state:'saved'}));
+   return Promise.resolve(Response.json(SAVED_STATE));
   }
   refreshing();
   return new Promise(()=>{});
@@ -1650,7 +1706,10 @@ if(example.filterOn){
    clear.click();
    await Promise.race([refreshStarted,new Promise(resolve=>setTimeout(resolve,3000))]);
    check(posted?.get('action')==='clear-top' && posted.get('id')==='L264','Clear posts the item ID.');
-   check(posted?.get('words')==='' && words.value==='Keep these words.','Clear keeps the unsent words.');
+   const updated=recordDetails(row).querySelector('[data-feedback-form]');
+   check(updated!==form && updated.querySelector('[value="top"]'),'Studio installs the saved form.');
+   check(posted?.get('words')==='' && updated.elements.words.value==='Keep these words.',
+    'The saved form keeps the unsent words.');
    check(!row.querySelector('.list-top-mark') && band()?.textContent.includes('No top priority item'),
     'The flag and band change before the refresh returns.');
    check(recordIsOpen(row),'The item stays open.');
@@ -1658,7 +1717,7 @@ if(example.filterOn){
  }catch(error){failures.push(String(error));}
  await fetchFromServer('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>'''
+</script>'''.replace("SAVED_STATE", json.dumps(result).replace("</", "<\\/"))
         self.check_studio_probe(markup, probe)
 
     def check_studio_probe(self, markup: str, probe: str) -> None:
@@ -12154,7 +12213,8 @@ async function until(condition,message){
             self.assertTrue(send.call_args_list[0] == send.call_args_list[1])
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number if mode == "reload" else item.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number if mode == "reload" else item.number)
 
     def test_replaying_top_priority_preserves_the_newer_item(self) -> None:
         root = self.root / "reviews"
@@ -12180,7 +12240,8 @@ async function until(condition,message){
         send.assert_called_once()
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_recover_after_the_priority_write_and_preserve_the_newer_item(self) -> None:
         root = self.root / "reviews"
@@ -12200,7 +12261,8 @@ async function until(condition,message){
                 _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(first.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, first.number)
         prepared = the_list.action_words_notice(the_list.load(MORTY.id, first.id), fields["request"])
         assert isinstance(prepared, the_list.PageFeedback)
         assert isinstance(prepared.priority, the_list.PriorityWordsRequest)
@@ -12219,7 +12281,8 @@ async function until(condition,message){
         self.assertTrue(fields["words"] in send.call_args.args[2])
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_retry_cannot_apply_a_refused_priority_write(self) -> None:
         root = self.root / "reviews"
@@ -12255,7 +12318,8 @@ async function until(condition,message){
         self.assertIsInstance(retry, change_page.NoMessageDelivery)
         producer = staff.snapshot().by_id(MORTY.id)
         assert producer is not None
-        self.assertEqual(producer.top_item, staff.TopItem(second.number))
+        assert isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, second.number)
 
     def test_priority_words_resolve_a_lost_remote_writer_response(self) -> None:
         root = self.root / "reviews"

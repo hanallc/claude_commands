@@ -2382,6 +2382,8 @@ Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
 Each producer can name one top priority item with the `top_item` List number in its staff row.
+`top_item_revision` identifies the current assignment.
+A tool call that sets the current item keeps its revision.
 `list_page.top_priority_mark` reads the mark at render time.
 An item is the top item when it is open, its producer is an active producer row, and that row names its number.
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
@@ -2394,8 +2396,9 @@ An item of a retired or unknown producer has no priority button or flag.
 The refresh after the save moves the flag and the band.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
-The staff writer checks the current priority under its record lock.
-It refuses the clear if the producer has a different top item.
+The Studio form signs the producer and the priority revision it displays.
+The List writer checks the signed producer while the item is locked.
+The staff writer checks the item number and revision under its record lock.
 
 The band appears on a producer tab and stays hidden on All.
 It shows the Top priority label with the flag, a link with the item number and title, the next step, the state, and the ETA.
@@ -2404,7 +2407,8 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
-After Studio confirms Remove or Clear top priority, the band shows the empty state before the refresh returns.
+After Remove or Clear top priority, the server sends the current priority band.
+Studio displays that band before the refresh returns.
 The page renders one band for each top item and one band for no top item.
 A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.

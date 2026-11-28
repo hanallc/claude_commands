@@ -3527,7 +3527,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 (request,) = fields["tag-removal-request"]
                 (tag,) = fields.get("tag-removal", [])
                 tag_removal = list_page.TagRemoval(request, the_list.Tag(tag))
-            with server.list_store_access(), server.staff_read_scope():
+            staff_scope = nullcontext() if park_request else server.staff_read_scope()
+            with server.list_store_access(), staff_scope:
                 current = list_page.saved_action_state(keeper, identity, status=server.delivery_status,
                                                        park_request=park_request, include_detail=True,
                                                        not_fixed_request=not_fixed_request,

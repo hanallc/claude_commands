@@ -27,7 +27,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, delivery_state, footer_counts, record_store, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame
+from scripts.review_links import change_browser, change_page, console, go_ledger, list_draft, new_item_dialog, page_frame
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -232,7 +232,7 @@ class ListRecord(NamedTuple):
 class TopPriority(Enum):
     """Whether a List view shows each producer's top priority item."""
 
-    SHOWN = "the band, the row flag and the Make top priority button"
+    SHOWN = "the band, the row flag and the priority button"
     HIDDEN = "no top priority marks"
 
 
@@ -250,6 +250,8 @@ STATE_TONES = {the_list.ItemState.WAITING_FOR_NATE: "warning", the_list.ItemStat
                the_list.ItemState.DONE: "room", the_list.ItemState.SCHEDULED: "scheduled"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
+TOP_ITEM_MARK = ('<span class="list-top-mark" role="img" aria-label="Top priority" title="Top priority">'
+                 + TOP_FLAG + '</span>')
 
 
 def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: the_list.ListItem) -> TopPriorityMark:
@@ -261,7 +263,8 @@ def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: th
     if (item.state == the_list.ItemState.CLOSED or producer is None or producer.kind != "producer"
             or isinstance(producer.retirement, staff.RetiredProducer)):
         return TopPriorityMark.HIDDEN
-    return TopPriorityMark.TOP_ITEM if producer.top_item == staff.TopItem(item.number) else TopPriorityMark.MAKE_TOP
+    top = producer.top_item
+    return TopPriorityMark.TOP_ITEM if isinstance(top, staff.TopItem) and top.number == item.number else TopPriorityMark.MAKE_TOP
 
 
 def records(*, include_closed: bool = False) -> list[ListRecord]:
@@ -581,20 +584,29 @@ def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) ->
     return page_frame.list_item_fragment(keeper, number, only_item=only_item)
 
 
+class NoSignedPriority(Enum):
+    ABSENT = "the form has no observed top priority"
+
+
+type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSignedPriority
+
+
 @dataclass(frozen=True)
 class ListFormRequestPrefix:
-    """Identify the form, its unread update, and its feedback recipient."""
+    """Identify the form and the item state it signs."""
 
     nonce: str
     seen_update: the_list.UnreadUpdate | the_list.NoUnreadUpdate
     recipient: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
     repair: the_list.RepairRevision | the_list.NoRepairRevision = the_list.NoRepairRevision.ABSENT
+    priority: SignedPriority = NoSignedPriority.ABSENT
 
     @classmethod
     def parse(cls, request: str) -> tuple[ListFormRequestPrefix, str]:
         """Read the signed prefix and its optional retry suffix."""
         match = re.fullmatch(r"(?P<nonce>[a-f0-9]{32})(?P<update>[a-f0-9]{64})?" +
-                             r"(?:!(?P<repair>[a-f0-9]{64}))?(?:~(?P<escaped>\.)?(?P<recipient>[^.\s]+))?" +
+                             r"(?:!(?P<repair>[a-f0-9]{64}))?(?:\^(?P<priority>[a-f0-9]{32}|legacy))?" +
+                             r"(?:~(?P<escaped>\.)?(?P<recipient>[^.\s]+))?" +
                              r"(?P<retry>\.[a-f0-9]{32})?", request)
         if match is None:
             raise question_record.AnswerRefused("the List request does not match this page")
@@ -607,13 +619,15 @@ class ListFormRequestPrefix:
                 raise question_record.AnswerRefused("the List request does not match this page") from error
         update = the_list.UnreadUpdate(fingerprint) if fingerprint else the_list.NoUnreadUpdate.ABSENT
         repair = the_list.RepairRevision(match["repair"]) if match["repair"] else the_list.NoRepairRevision.ABSENT
-        return cls(match["nonce"], update, recipient, repair), match["retry"] or ""
+        priority = staff.read_priority_revision(match["priority"]) if match["priority"] else NoSignedPriority.ABSENT
+        return cls(match["nonce"], update, recipient, repair, priority), match["retry"] or ""
 
     def format(self) -> str:
         update = self.seen_update
         unread = update.fingerprint if isinstance(update, the_list.UnreadUpdate) else ""
         repair = "!" + self.repair.digest if isinstance(self.repair, the_list.RepairRevision) else ""
-        prefix = self.nonce + unread + repair
+        priority = "" if self.priority is NoSignedPriority.ABSENT else f"^{self.priority}"
+        prefix = self.nonce + unread + repair + priority
         if self.recipient is the_list.LegacyFeedbackRecipient.KEEPER:
             return prefix
         recipient = self.recipient
@@ -645,9 +659,10 @@ def request_token(root: Path, keeper: str, identity: str, prefix: str) -> str:
     return signed_token(secret, keeper, identity, prefix)
 
 
-def signed_item_request(entry: ListRecord, secret: str) -> tuple[str, str]:
+def signed_item_request(entry: ListRecord, secret: str,
+                        priority: SignedPriority = NoSignedPriority.ABSENT) -> tuple[str, str]:
     request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
-                                    entry.item.producer, entry.item.repair_revision).format()
+                                    entry.item.producer, entry.item.repair_revision, priority).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
 
@@ -664,8 +679,8 @@ def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> Sign
     return {"request": request, "token": token}
 
 
-def signed_form_fields(entry: ListRecord, secret: str) -> str:
-    request, token = signed_item_request(entry, secret)
+def signed_form_fields(entry: ListRecord, secret: str, priority: SignedPriority = NoSignedPriority.ABSENT) -> str:
+    request, token = signed_item_request(entry, secret, priority)
     fields = {"keeper": entry.keeper, "id": entry.item.id, "request": request, "token": token}
     return ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
                    for name, value in fields.items())
@@ -753,7 +768,9 @@ def repair_buttons(*, repaired: bool) -> str:
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, mark: TopPriorityMark = TopPriorityMark.HIDDEN) -> str:
-    hidden = signed_form_fields(entry, secret)
+    producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
+    top = producer.top_item if producer is not None else staff.NoTopItem()
+    hidden = signed_form_fields(entry, secret, top.revision if isinstance(top, staff.TopItem) else NoSignedPriority.ABSENT)
     read = '<button name="action" value="read">Mark read</button>' if isinstance(entry.item.unread_since, datetime) else ''
     top = top_button(mark)
     key = html.escape(entry.key.replace('/', '-'), quote=True)
@@ -1301,8 +1318,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
     title = '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
-        title = ('<span class="list-top-mark" role="img" aria-label="Top priority" title="Top priority">'
-                 + TOP_FLAG + '</span>' + title)
+        title = TOP_ITEM_MARK + title
     if item.unit:
         title += '<small>' + field_html("unit", item.unit, today, names) + '</small>'
     if item.tags:
@@ -1467,6 +1483,12 @@ class NoTagRemoval(Enum):
 
 
 
+class SavedPriorityBand(TypedDict):
+    producer: str
+    item_key: str
+    html: str
+
+
 class SavedActionState(TypedDict):
     unread: str
     unread_sort: float
@@ -1486,6 +1508,7 @@ class SavedActionState(TypedDict):
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
+    priority_band: NotRequired[SavedPriorityBand]
     state_time_html: NotRequired[str]
     remove_request_saved: NotRequired[bool]
     scheduled_note: NotRequired[str]
@@ -1518,7 +1541,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                  status: change_page.DeliveryStatus | None = None, park_request: str = "",
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                 include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN) -> SavedActionState:
+                 include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
+                 include_priority_band: bool = False) -> SavedActionState:
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
@@ -1571,6 +1595,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     report = isinstance(item.report, the_list.ListReport)
     if include_detail and item.state == the_list.ItemState.CLOSED:
         saved["detail_closed"] = True
+    if top_priority is TopPriority.SHOWN and (include_priority_band or park_request and item.state == the_list.ItemState.CLOSED):
+        saved["priority_band"] = saved_priority_band(item.producer, local_today, staff_names.StaffNames(members))
     if not (report or has_detail or include_detail):
         return saved
     names = staff_names.StaffNames(members)
@@ -1906,8 +1932,10 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         return delivery, None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
+        updates_band = action == "clear-top" or (action == "remove" and item.state == the_list.ItemState.CLOSED)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             include_detail=not edits_tags, top_priority=top_priority)
+                             include_detail=not edits_tags, top_priority=top_priority,
+                             include_priority_band=updates_band)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -1929,7 +1957,9 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         return _with_action_words(keeper, edit.item, request, change_page.NoMessageDelivery(),
                                   words if operation is the_list.ScheduleOperation.REMOVE else "")
     if action == "clear-top":
-        _ = the_list.clear_top_priority(keeper, identity)
+        if prefix.priority is NoSignedPriority.ABSENT or prefix.recipient is the_list.LegacyFeedbackRecipient.KEEPER:
+            raise question_record.AnswerRefused("Open the item again to clear its top priority.")
+        _ = the_list.clear_top_priority(keeper, identity, observed=the_list.ObservedTopPriority(prefix.recipient, prefix.priority))
         return change_page.NoMessageDelivery()
     item = the_list.load(keeper, identity)
     if action in (the_list.ReportVerdict.WORKS, the_list.ReportVerdict.NOT_FIXED):
@@ -2502,11 +2532,17 @@ class ListQuery:
 TOP_LABEL = '<span class="list-top-label">' + TOP_FLAG + 'Top priority</span>'
 NO_TOP_ITEM = ('<div class="list-top-what"><b>No top priority item</b>'
                + '<div class="list-top-next">Open an item and click "Make top priority".</div></div>')
+SELECTED_PRODUCER = '[data-list]:has([data-filter-row="producer"] [aria-pressed="true"]'
 
 
 def top_band(value: str, content: str) -> str:
+    rules = ''
+    if value != "none":
+        selected = f'{SELECTED_PRODUCER}[data-filter-value={css_string(value)}])'
+        rules = (f'<style>{selected} [data-top-band={css_string(value)}]{{display:flex}}'
+                 + f'{selected} [data-top-band="none"]{{display:none}}</style>')
     return (f'<section class="list-top-band" data-top-band="{html.escape(value, quote=True)}" aria-label="Top priority">'
-            + TOP_LABEL + content + '</section>')
+            + rules + TOP_LABEL + content + '</section>')
 
 
 def css_string(value: str) -> str:
@@ -2515,32 +2551,41 @@ def css_string(value: str) -> str:
                          for char in value) + '"'
 
 
-def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames) -> str:
-    """Render each producer's top item band and one band for a producer without one.
+def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames) -> str:
+    item = entry.item
+    link = html.escape(item_link(entry.keeper, item.number))
+    return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
+                    + f'<a class="list-top-link" data-record-jump href="{link}">'
+                    + f'#{item.number} {html.escape(item.title)}</a>'
+                    + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
+                    + '</div></div>'
+                    + f'<div class="list-top-meta"><span class="list-state {STATE_TONES.get(item.state, "muted")}">'
+                    + html.escape(item.state.value) + '</span>'
+                    + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
-    The style shows only the band of the pressed Producer chip, so a chip click makes no request.
-    """
-    bands: list[str] = []
-    values: list[str] = []
-    for entry in sorted(top_items, key=lambda entry: entry.item.producer):
-        item = entry.item
-        value = f"staff:{item.producer}"
-        values.append(css_string(value))
-        link = html.escape(item_link(entry.keeper, item.number))
-        bands.append(top_band(value, '<div class="list-top-what">'
-                              + f'<a class="list-top-link" data-record-jump href="{link}">'
-                              + f'#{item.number} {html.escape(item.title)}</a>'
-                              + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
-                              + '</div></div>'
-                              + f'<div class="list-top-meta"><span class="list-state {STATE_TONES.get(item.state, "muted")}">'
-                              + html.escape(item.state.value) + '</span>'
-                              + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>'))
-    chip = '[data-list]:has([data-filter-row="producer"] [aria-pressed="true"]'
-    rules = ['.list-top-band{display:none}',
-             chip + ':not([data-filter-value="all"]' + ''.join(f',[data-filter-value={value}]' for value in values)
-             + ')) [data-top-band="none"]{display:flex}',
-             *(f'{chip}[data-filter-value={value}]) [data-top-band={value}]{{display:flex}}' for value in values)]
-    return ('<div class="list-top-bands"><style>' + '\n'.join(rules) + '</style>'
+
+def saved_priority_band(producer_id: staff.StaffId, today: datetime, names: staff_names.StaffNames) -> SavedPriorityBand:
+    producer = names.members.by_id(producer_id)
+    if producer is not None and isinstance(producer.top_item, staff.TopItem):
+        identity = f"L{producer.top_item.number}"
+        for owner in record_store.state_root().iterdir():
+            keeper = staff.StaffId(owner.name)
+            if owner.is_symlink() or not owner.is_dir() or not list_draft.list_records(keeper).path(identity).is_file():
+                continue
+            item = the_list.load(keeper, identity)
+            if item.producer == producer_id and top_priority_mark(TopPriority.SHOWN, names.members, item) is TopPriorityMark.TOP_ITEM:
+                entry = ListRecord(keeper, item)
+                return {"producer": producer_id, "item_key": entry.key, "html": top_item_band(entry, today, names)}
+    return {"producer": producer_id, "item_key": "", "html": top_band(f"staff:{producer_id}", NO_TOP_ITEM)}
+
+
+def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames) -> str:
+    """Show the band of the selected Producer tab."""
+    bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
+    rules = ('.list-top-band{display:none}' +
+             f'{SELECTED_PRODUCER}:not([data-filter-value="all"])) [data-top-band="none"]{{display:flex}}')
+    return ('<div class="list-top-bands"><style>' + rules + '</style>'
+            + '<template data-top-item-mark>' + TOP_ITEM_MARK + '</template>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
@@ -3439,13 +3484,18 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
-function clearTopBand(item){
- const band=content.querySelector('[data-top-band="staff:'+CSS.escape(item.dataset.producer)+'"]');
- const link=band?.querySelector('.list-top-link');
- if(!link || new URLSearchParams(link.hash.slice(1)).get('item')!==item.dataset.key) return;
- const empty=content.querySelector('[data-top-band="none"]');
- band.replaceChildren(...[...empty.children].map(child=>child.cloneNode(true)));
- item.querySelector('.list-top-mark')?.remove();
+function applyPriorityBand(saved){
+ if(!saved) return;
+ const bands=content.querySelector('.list-top-bands');
+ const producer=CSS.escape(saved.producer);
+ const band=bands.querySelector('[data-top-band="staff:'+producer+'"]');
+ if(band) band.outerHTML=saved.html;
+ else bands.insertAdjacentHTML('beforeend',saved.html);
+ for(const row of content.querySelectorAll('[data-list-item][data-producer="'+producer+'"]')){
+  const mark=row.querySelector('.list-top-mark');
+  if(row.dataset.key!==saved.item_key) mark?.remove();
+  else if(!mark) row.querySelector('.list-row strong')?.before(bands.querySelector('[data-top-item-mark]').content.cloneNode(true));
+ }
 }
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
@@ -4142,7 +4192,7 @@ function bindFeedbackForm(form){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(confirmed.state==='Closed'){
-    clearTopBand(item);
+    applyPriorityBand(result.priority_band);
     closedKeys.add(key);
     if(!metadataOnly) tableView.closeCard(key);
    }
@@ -4475,7 +4525,7 @@ function bindFeedbackForm(form){
     }
     if(item.listRequest!==request) return;
     saved=true;
-    if(clearsPriority) tableView.preserveRecordRowTop(()=>clearTopBand(item));
+    if(clearsPriority) tableView.preserveRecordRowTop(()=>applyPriorityBand(result.priority_band));
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
