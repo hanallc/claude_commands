@@ -34,7 +34,7 @@ import unittest
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -56,7 +56,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page, machines_page
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
+from scripts.build_queue import admission_client, admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
@@ -391,6 +391,32 @@ class HandlerCalls:
 
 
 class BuildsSavePostTests(unittest.TestCase):
+    def test_kill_report_with_words_checks_the_native_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            actions = kill_action.KillActions(root)
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            handler.server = server
+            attempts = server.review_attempts = saves.SaveAttempts(root / "attempts")
+            words = "Keep these words.\nUse the next slot."
+            reference, identity = "b" * 64, "a" * 32
+            attempt = kill_action.kill_save_attempt(identity, reference, words, b"Kill request")
+            receipt: kill_action.KillResult = {
+                "reference": reference, "kill_number": 1, "step": "check", "pid": 17,
+                "stop": kill_action.StopState.STOPPED, "delivery": kill_action.DeliveryState.SENT,
+                "time": "12:30 UTC", "recipient_name": "fixture", "recipient_role": "worker"}
+            with (patch.object(actions, "read_stop_receipt", return_value=receipt) as read,
+                  patch.object(handler, "json_response") as reply):
+                actions.register_save(attempts)
+                with attempts.processing(attempt) as admitted:
+                    self.assertIs(admitted, saves.SaveAdmission.ACCEPTED)
+                handler.page_save_report({"page": "builds", "action": "kill", "item": reference,
+                                          "token": actions.report_token(reference), "failure_attempt": identity,
+                                          "words_kind": "words", "words": words})
+                reply.assert_called_once_with(200, {"outcome": "saved", "words_saved": True})
+                read.assert_called_once_with(reference, attempt.attempt)
+
     def test_move_post_requires_operator_access_and_the_matching_attempt_id(self) -> None:
         request = admission_wire.QueueMoveRequest("a" * 32, "b" * 32, "c" * 32, admission_wire.QueueHeadDrop())
         body = cast(dict[str, object], json.loads(admission_wire.encode_record(request)))
@@ -471,7 +497,7 @@ class BuildsSavePostTests(unittest.TestCase):
                                                      tokens["move"][row]))
 
     def test_move_and_undo_recover_lost_replies_without_writing_twice(self) -> None:
-        from scripts.build_queue import admission_client, admission_records
+        from scripts.build_queue import admission_records
 
         row, revision = "a" * 32, "b" * 32
         move_id, undo_id, missing_id, conflict_id = ("c" * 32, "d" * 32, "e" * 32, "f" * 32)
@@ -483,14 +509,17 @@ class BuildsSavePostTests(unittest.TestCase):
         moved = admission_wire.QueueMoved(row, line, 2, 1)
         undone = admission_wire.QueueMoved(row, line, 1, 2)
         refused = admission_wire.QueueMoveConflict(line, "The queue changed.")
+        native_move = replace(move, request_id=f"move:{row}:{move_id}")
+        native_undo = replace(undo, request_id=f"undo:{row}:{undo_id}", move_request_id=native_move.request_id)
+        native_conflict = replace(native_undo, request_id=f"undo:{row}:{conflict_id}")
         ledger: dict[str, admission_wire.QueueMoved | admission_wire.QueueMoveConflict] = {}
 
         def submit(request: admission_wire.QueueMoveRequest | admission_wire.QueueUndoRequest, _timeout: float
                    ) -> admission_wire.QueueMoveConflict:
-            if request == conflict:
+            if request == native_conflict:
                 ledger[request.request_id] = refused
                 return refused
-            ledger[request.request_id] = moved if request == move else undone
+            ledger[request.request_id] = moved if request == native_move else undone
             raise TimeoutError("the reply was lost")
 
         def read(key: str) -> admission_wire.QueueMoved | admission_wire.QueueMoveConflict | memory_feed.QueueMoveReceiptAbsent:
@@ -532,10 +561,122 @@ class BuildsSavePostTests(unittest.TestCase):
                 self.assertIs(attempts.outcome(*saved.target(), saved.attempt, saved.words), saves.SaveState.MISSING)
                 handler.tracked_queue_move(missing, 3)
                 reply.assert_called_with(409, {"reason": "Check the queue request receipt."})
-                self.assertEqual(native.call_args_list, [call(move, 3), call(undo, 3), call(conflict, 3)])
+                self.assertEqual(native.call_args_list, [call(native_move, 3), call(native_undo, 3),
+                                                        call(native_conflict, 3)])
+
+    def test_queue_connection_refusal_reports_retry_for_move_and_undo(self) -> None:
+        row, revision, move_id, undo_id = (digit * 32 for digit in "abcd")
+        move = admission_wire.QueueMoveRequest(move_id, row, revision, admission_wire.QueueHeadDrop())
+        undo = admission_wire.QueueUndoRequest(undo_id, row, revision, move_id)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            handler.server = server
+            server.review_attempts = saves.SaveAttempts(root / "attempts")
+            memory_feed.register_queue_saves(server.review_attempts, root)
+            with (patch.object(admission_client, "move_queue", side_effect=ConnectionRefusedError),
+                  patch.object(memory_feed, "read_queue_move_receipt", return_value=memory_feed.QueueMoveReceiptAbsent.UNRECORDED),
+                  patch.object(handler, "json_response") as reply):
+                for request in (move, undo):
+                    with self.subTest(request=type(request).__name__):
+                        with suppress(ConnectionRefusedError):
+                            handler.tracked_queue_move(request, 3)
+                        attempt = memory_feed.queue_save_attempt(request)
+                        reopened = saves.SaveAttempts(server.review_attempts.folder)
+                        memory_feed.register_queue_saves(reopened, root)
+                        self.assertEqual(reopened.outcome(*attempt.target(), attempt.attempt, attempt.words),
+                                         saves.Refused("The queue refused the connection.", "save"))
+                        reply.assert_called_with(503, {"reason": "The queue refused the connection."})
+
+    def test_undo_cannot_confirm_a_move_receipt_for_the_same_id_and_row(self) -> None:
+        from scripts.build_queue import admission_records
+
+        row, revision, shared_id = (digit * 32 for digit in "abc")
+        undo = admission_wire.QueueUndoRequest(shared_id, row, revision, shared_id)
+        line = admission_records.QueueMoveLine(revision, (admission_records.QueueMoveMember(row),))
+        moved = admission_wire.QueueMoved(row, line, 2, 1)
+        conflict = admission_wire.QueueMoveConflict(line, "Undo not available")
+        ledger: dict[str, admission_wire.QueueMoved | admission_wire.QueueMoveConflict] = {shared_id: moved}
+
+        def read(key: str) -> admission_wire.QueueMoved | admission_wire.QueueMoveConflict | memory_feed.QueueMoveReceiptAbsent:
+            return ledger.get(key, memory_feed.QueueMoveReceiptAbsent.UNRECORDED)
+
+        def submit(request: admission_wire.QueueUndoRequest, _timeout: float
+                   ) -> admission_wire.QueueMoved | admission_wire.QueueMoveConflict:
+            return ledger.setdefault(request.request_id, conflict)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            handler.server = server
+            attempts = server.review_attempts = saves.SaveAttempts(root / "attempts")
+            memory_feed.register_queue_saves(attempts, root)
+            with (patch.object(memory_feed, "read_queue_move_receipt", side_effect=read),
+                  patch.object(admission_client, "move_queue", side_effect=submit),
+                  patch.object(handler, "json_response") as reply):
+                attempt = memory_feed.queue_save_attempt(undo)
+                with attempts.processing(attempt):
+                    pass
+                self.assertIs(attempts.outcome(*attempt.target(), attempt.attempt, attempt.words), saves.SaveState.UNKNOWN)
+                attempts = server.review_attempts = saves.SaveAttempts(root / "next-attempts")
+                memory_feed.register_queue_saves(attempts, root)
+                handler.tracked_queue_move(undo, 3)
+                reply.assert_called_with(409, json.loads(admission_wire.encode_record(conflict)))
+                self.assertEqual(attempts.outcome(*attempt.target(), attempt.attempt, attempt.words),
+                                 saves.Refused(conflict.reason, "none"))
+                self.assertIn(f"undo:{row}:{shared_id}", ledger)
 
 
 class DisksSavePostTests(unittest.TestCase):
+    def test_measure_receipt_write_failure_refuses_before_launch(self) -> None:
+        from scripts.disks import disks_page
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "disks"
+            attempts = saves.SaveAttempts(root / "attempts")
+            disks_page.register_measure_save(attempts, root)
+            identity, next_identity = "a" * 32, "b" * 32
+            handler = object.__new__(serve.ReviewLinksHandler)
+            server = object.__new__(serve.ReviewLinksServer)
+            server.review_attempts = attempts
+            handler.server = server
+            start = disks_page.start_measure
+
+            def launch(generation: int, _lock: file_lock.ExclusiveLock) -> None:
+                self.assertEqual(disks_page.read_measure_receipt(folder, next_identity),
+                                 disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, generation))
+
+            launch_measure = Mock(side_effect=launch)
+
+            def submit(now: float, *, force: bool, attempt: str) -> disks_page.MeasureRequest:
+                return start(now, launch_measure, force=force, attempt=attempt)
+
+            def post(key: str) -> None:
+                handler.headers = parse_headers(BytesIO(
+                    f"Content-Length: 7\r\n{review_page.SAVE_ATTEMPT_HEADER}: {key}\r\n\r\n".encode()))
+                handler.rfile = BytesIO(b"force=1")
+                handler.disks_measure_post()
+
+            with (patch.object(disks_page, "output_folder", return_value=folder),
+                  patch.object(disks_page, "start_measure", side_effect=submit),
+                  patch.object(disks_page, "session_name_registry", return_value={}),
+                  patch.object(session_folder, "session_root", return_value=None),
+                  patch.object(handler, "json_response") as reply):
+                with patch.object(disks_page, "write_measure_receipt", side_effect=OSError("No space")):
+                    post(identity)
+                launch_measure.assert_not_called()
+                reply.assert_called_once_with(503, {"reason": "The measure could not start."})
+                record = disks_page.measure_save_attempt(identity, b"force=1")
+                self.assertEqual(attempts.outcome(*record.target(), record.attempt, record.words),
+                                 saves.Refused("The measure could not start.", "save"))
+                self.assertIs(disks_page.read_measure_receipt(folder, identity), disks_page.NoMeasureReceipt.UNRECORDED)
+                post(next_identity)
+                launch_measure.assert_called_once()
+                reply.assert_called_with(200, {"state": "started", "target": 1, "sessions": None, "staff_names": {}})
+
     def test_measure_post_replays_its_receipt_without_starting_a_second_measure(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links import save_attempts
@@ -12946,9 +13087,10 @@ addEventListener('DOMContentLoaded', async () => {
             operator.return_value = True
             response = self.request(kill_action.PATH)
             self.assertEqual(response.status, 200)
+            browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(self.root)))
             self.assertEqual(json.loads(response.body), {"token": token, "listed": [reference], "offers": {reference: {
                 "handle": handle, "kill_number": 0, "pid": 17, "started_by": "fixture, worker",
-                "recipient_name": "fixture",
+                "recipient_name": "fixture", "report_token": change_browser.row_token(browser, f"builds/kill/{reference}"),
                 "step": "check",
                 "message": 'nate killed your run "check" (pid 17) from the Builds page at 12:30 UTC.'}},
                 "results": [], "refresh_seconds": 17})

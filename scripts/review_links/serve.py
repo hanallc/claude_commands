@@ -1841,7 +1841,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (query or self.headers.get_content_type() != "application/x-www-form-urlencoded"
                     or self.headers.get_all("Transfer-Encoding") or len(lengths) != 1):
                 raise ValueError
-            limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
+            limit = kill_action.kill_request_bytes()
             length = int(lengths[0])
             if not 0 < length <= limit:
                 raise ValueError
@@ -1880,7 +1880,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     if admitted is not save_attempts.SaveAdmission.ACCEPTED:
                         self.json_response(409, {"reason": "Check the saved stop request."})
                         return
-                    outcome = server.kill_actions.stop(reference, handle, words, kill_number, attempt=attempt)
+                    outcome = server.kill_actions.stop(reference, handle, words, kill_number, attempt=save.attempt)
                     attempts.finish(save, kill_action.kill_save_outcome(outcome, bool(words)))
             else:
                 outcome = server.kill_actions.stop(reference, handle, words, kill_number)
@@ -3016,15 +3016,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         save = memory_feed.queue_save_attempt(request)
         with attempts.processing(save) as admitted:
             if admitted is save_attempts.SaveAdmission.ACCEPTED:
-                result = admission_client.move_queue(request, timeout)
+                assert isinstance(save.receipt, save_attempts.NativeReceipt)
+                native = replace(request, request_id=save.receipt.request_key)
+                if isinstance(native, admission.QueueUndoRequest):
+                    move_key = memory_feed.queue_receipt_key(
+                        memory_feed.QueueSaveAction.MOVE, native.row_id, native.move_request_id)
+                    if isinstance(memory_feed.read_queue_move_receipt(move_key), admission.QueueMoved):
+                        native = replace(native, move_request_id=move_key)
+                try:
+                    result = admission_client.move_queue(native, timeout)
+                except ConnectionRefusedError:
+                    result = admission.Refused("The queue refused the connection.")
+                if isinstance(result, admission.QueueMoved) and result.row_id != request.row_id:
+                    raise ValueError("The queue replied for a different row.")
                 attempts.finish(save, memory_feed.queue_save_outcome(result))
             elif admitted in (save_attempts.SaveState.MISSING, save_attempts.SaveState.PENDING):
                 self.json_response(409, {"reason": "Check the queue request receipt."})
                 return
             else:
-                result = memory_feed.read_queue_move_receipt(request.request_id)
-                if (isinstance(result, memory_feed.QueueMoveReceiptAbsent)
-                        or isinstance(result, admission.QueueMoved) and result.row_id != request.row_id):
+                result = memory_feed.read_queue_attempt_receipt(save)
+                if isinstance(result, memory_feed.QueueMoveReceiptAbsent):
                     self.json_response(409, {"reason": "Check the queue request receipt."})
                     return
         self.queue_move_reply(result)

@@ -681,10 +681,13 @@ function show(next) {
 
 function setMeasuring(value) {
   clearTimeout(measureTimer);
+  measureTimer=null;
   measuring=value;
   document.getElementById("measure-now").disabled=Boolean(measuring);
   pageRefresh.setBusy(measuring ? 'Measuring…' : '');
   if(measuring) measureTimer=setTimeout(()=>{
+    measureTimer=null;
+    if(measureSave?.confirmed && measuring.target===null) return;
     pageRefresh.abandon();
     setMeasuring(null);
     showActionFailure(measureFailure, "The measure did not finish.");
@@ -692,7 +695,13 @@ function setMeasuring(value) {
 }
 
 function finishMeasure(next) {
-  if(measuring && measuring.target!==null && next && (next.generation ?? 0)>=measuring.target) setMeasuring(null);
+  if(!next) return;
+  const generation=next.generation ?? 0;
+  if(measureSave?.confirmed && measureSave.reply && generation>=measureSave.reply.target) {
+    measureSave=null;
+    showActionFailure(measureFailure);
+  }
+  if(measuring && measuring.target!==null && generation>=measuring.target) setMeasuring(null);
 }
 
 // Request a measure and the current sessions. Keep the old sizes until the data file changes.
@@ -706,14 +715,45 @@ function showMeasureAnswer(answer,force) {
   finishMeasure(data);
 }
 let measureSave;
+function postMeasure(url,headers,body,signal) {
+  return fetch(url,{method:"POST",body,signal,
+    headers:{"Content-Type":"application/x-www-form-urlencoded",...headers}});
+}
+
+async function recoverMeasure(save) {
+  if(save.recovering || save.applied) return;
+  save.recovering=true;
+  try {
+    if(!save.reply) {
+      const response=await postMeasure(MEASURE,save.headers,save.body,AbortSignal.timeout(settings.poll_seconds*1000));
+      save.reply=await readMeasureReply(response);
+    }
+    if(!save.reply || measureSave!==save) return;
+    save.applied=true;
+    if(save.press && measuring===save.press) {
+      showMeasureAnswer(save.reply,true);
+      if(measuring===save.press && measureTimer===null) setMeasuring(save.press);
+    } else {
+      showMeasureAnswer(save.reply,false);
+    }
+  } catch {} finally {
+    save.recovering=false;
+  }
+}
+
+async function readMeasureReply(response) {
+  if(!response.ok) return;
+  const result=await response.json();
+  if(["current","started","running"].includes(result?.state) && Number.isSafeInteger(result.target)
+      && result.target>=0) return result;
+}
+
 async function askMeasure(current,force=false) {
   const token=settings.measure_report_token;
   const tracked=Boolean(token);
-  const post=(url,headers,body)=>fetch(url,{method:"POST",body,
-    headers:{"Content-Type":"application/x-www-form-urlencoded",...headers}});
   const body=force ? "force=1" : "";
   if(!tracked || !force) {
-    const response=await post(MEASURE,{},tracked ? "check=1" : body);
+    const response=await postMeasure(MEASURE,{},tracked ? "check=1" : body);
     const answer=await response.json();
     if(!current()) return;
     if(!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
@@ -722,32 +762,16 @@ async function askMeasure(current,force=false) {
       return;
     }
   }
-  const save={};
+  const save={body,press:force ? measuring : null};
   measureSave=save;
   const notice=document.getElementById("measure-save-notice");
-  let reply, postedHeaders;
-  async function accept() {
-    if(!reply) {
-      try {
-        const replay=await post(MEASURE,postedHeaders,body);
-        if(replay.ok) reply=await replay.json();
-      } catch {}
-    }
-    if(measureSave!==save) return;
-    measureSave=null;
-    if(reply && (!force || measuring && current())) showMeasureAnswer(reply,force);
-  }
   await globalThis.savePageAction({page:"disks",action:"measure",item:"measure",token,words:{kind:"no_words"},
     url:MEASURE,post:(url,headers)=>{
-      postedHeaders=headers;
-      return post(url,headers,body);
+      save.headers=headers;
+      return postMeasure(url,headers,body);
     },readReply:async(response)=>{
-      if(!response.ok) return {kind:"check_receipt"};
-      const result=await response.json();
-      if(!["current","started","running"].includes(result?.state) || !Number.isSafeInteger(result.target)
-          || result.target<0) return {kind:"check_receipt"};
-      reply=result;
-      return {outcome:"saved",words_saved:false};
+      save.reply=await readMeasureReply(response);
+      return save.reply ? {outcome:"saved",words_saved:false} : {kind:"check_receipt"};
     },retry:async(kind)=>{
       if(kind!=="save" || measureSave!==save) return;
       measureSave=null;
@@ -755,7 +779,10 @@ async function askMeasure(current,force=false) {
       else await askMeasure(()=>true);
     }},{notice,onOutcome:(result)=>{
       if(measureSave!==save) return;
-      if(result.outcome==="saved") void accept();
+      if(result.outcome==="saved") {
+        save.confirmed=true;
+        void recoverMeasure(save);
+      }
       else if(["refused","missing","undone"].includes(result.outcome)) {
         save.resolved=true;
         if(force && current()) setMeasuring(null);
@@ -763,9 +790,14 @@ async function askMeasure(current,force=false) {
     }});
 }
 async function loadDisks(supersede=false,current=()=>true){
+  const save=measureSave;
   await readData(current);
   if(!current()) return;
-  try{if(!measuring) await askMeasure(current);}
+  try{
+    if(save?.confirmed) {
+      if(measureSave===save) await recoverMeasure(save);
+    } else if(!measuring) await askMeasure(current);
+  }
   catch(error){
     if(!current()) return;
     if(!data) throw error;

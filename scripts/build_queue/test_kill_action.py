@@ -471,7 +471,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
             first = stop(actions, run.reference)
             legacy = worker_lifecycle.read_json_object(record)
-            _ = legacy.pop("save_attempt", None)
+            legacy["save_attempt"] = ""
             legacy_result = cast(dict[str, object], legacy["result"])
             _ = legacy_result.pop("kill_number", None)
             _ = record.write_text(json.dumps(legacy))
@@ -486,7 +486,9 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                           retry, saved.result.get("kill_number")), (1, 0, 1, 1, 2, 2))
 
     def test_stop_receipt_keeps_its_attempt_when_a_newer_stop_replaces_the_result(self) -> None:
-        first, second, missing = ("a" * 32, "b" * 32, "c" * 32)
+        from scripts.review_links.save_attempts import AttemptId
+
+        first, second, missing = AttemptId("a" * 32), AttemptId("b" * 32), AttemptId("c" * 32)
         run = kill_action.OutsideKillCandidate(17, "123", "check")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                                "fixture, worker", "fixture", "worker")
@@ -510,7 +512,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_kill_save_report_recovers_failed_delivery_without_repeating_the_stop(self) -> None:
         from scripts.review_links import change_browser, save_attempts
 
-        identity = "a" * 32
+        identity = save_attempts.AttemptId("a" * 32)
         run = kill_action.OutsideKillCandidate(17, "123", "check")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                                "fixture, worker", "fixture", "worker")

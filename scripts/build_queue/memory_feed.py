@@ -363,6 +363,10 @@ def queue_report_token(browser: change_page.ReviewBrowser, action: QueueSaveActi
     return change_browser.row_token(browser, f"builds/{action}/{row_id}")
 
 
+def queue_receipt_key(action: QueueSaveAction, row_id: str, request_id: str) -> str:
+    return f"{action}:{row_id}:{request_id}"
+
+
 def register_queue_saves(attempts: save_attempts.SaveAttempts, review_root: Path) -> None:
     def register(action: QueueSaveAction) -> None:
         def authorize(item: save_attempts.ItemIdentity, token: str) -> bool:
@@ -376,7 +380,7 @@ def register_queue_saves(attempts: save_attempts.SaveAttempts, review_root: Path
             return hmac.compare_digest(token, queue_report_token(browser, action, item))
 
         attempts.register(save_attempts.PageId("builds"), save_attempts.ActionKind(action),
-                          authorize, read_queue_save_receipt)
+                          authorize, read_queue_save_receipt, word_limit=0)
 
     register(QueueSaveAction.MOVE)
     register(QueueSaveAction.UNDO)
@@ -385,9 +389,10 @@ def register_queue_saves(attempts: save_attempts.SaveAttempts, review_root: Path
 def queue_save_attempt(request: wire.QueueMoveRequest | wire.QueueUndoRequest) -> save_attempts.SaveAttempt:
     action = QueueSaveAction.UNDO if isinstance(request, wire.QueueUndoRequest) else QueueSaveAction.MOVE
     digest = hashlib.sha256(wire.encode_record(request).encode()).hexdigest()
+    receipt = save_attempts.NativeReceipt(queue_receipt_key(action, request.row_id, request.request_id))
     return save_attempts.SaveAttempt(
         save_attempts.PageId("builds"), save_attempts.ActionKind(action), save_attempts.ItemIdentity(request.row_id),
-        save_attempts.AttemptId(request.request_id), save_attempts.NoWords(), save_attempts.NativeReceipt(request.request_id),
+        save_attempts.AttemptId(request.request_id), save_attempts.NoWords(), receipt,
         save_attempts.AdmittedPayloadDigest(digest), save_attempts.DirectSave(), save_attempts.SaveState.PENDING)
 
 
@@ -398,19 +403,28 @@ def queue_save_outcome(result: wire.QueueMoved | wire.QueueMoveConflict | wire.R
 
 
 def read_queue_save_receipt(attempt: save_attempts.SaveAttempt) -> save_attempts.SaveOutcome:
-    if not isinstance(attempt.receipt, save_attempts.NativeReceipt) or attempt.receipt.request_key != attempt.attempt:
-        return save_attempts.SaveState.UNKNOWN
-    result = read_queue_move_receipt(attempt.receipt.request_key)
-    if isinstance(result, QueueMoveReceiptAbsent) or isinstance(result, wire.QueueMoved) and result.row_id != attempt.item:
+    result = read_queue_attempt_receipt(attempt)
+    if isinstance(result, QueueMoveReceiptAbsent):
         return save_attempts.SaveState.UNKNOWN
     return queue_save_outcome(result)
+
+
+def read_queue_attempt_receipt(attempt: save_attempts.SaveAttempt
+                               ) -> wire.QueueMoved | wire.QueueMoveConflict | QueueMoveReceiptAbsent:
+    key = queue_receipt_key(QueueSaveAction(attempt.action), attempt.item, attempt.attempt)
+    if attempt.receipt != save_attempts.NativeReceipt(key):
+        return QueueMoveReceiptAbsent.UNRECORDED
+    result = read_queue_move_receipt(key)
+    if isinstance(result, wire.QueueMoved) and result.row_id != attempt.item:
+        return QueueMoveReceiptAbsent.UNRECORDED
+    return result
 
 
 def read_queue_move_receipt(request_id: str) -> wire.QueueMoved | wire.QueueMoveConflict | QueueMoveReceiptAbsent:
     """Read the request result from the admission ledger."""
     from scripts.build_queue.admission_service import read_state
 
-    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+    if not re.fullmatch(r"(?:(?:move|undo):[0-9a-f]{32}:)?[0-9a-f]{32}", request_id):
         raise ValueError("Invalid queue move request ID.")
     try:
         state = read_state(root() / "admission")

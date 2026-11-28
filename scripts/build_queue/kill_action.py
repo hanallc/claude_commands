@@ -45,6 +45,10 @@ RECOVERY_THREAD = "build kill recovery"
 BUILD_STEPS = CARGO_BUILD_VERBS | {"cargo", "cargo-nextest", "fmt"}
 
 
+def kill_request_bytes() -> int:
+    return conf.read_or_repository("review_links").whole("kill.request_bytes")
+
+
 def kill_report_token(browser: change_page.ReviewBrowser, reference: str) -> str:
     return change_browser.row_token(browser, f"builds/kill/{reference}")
 
@@ -512,6 +516,19 @@ class FinishedStop:
 
 
 @dataclass(frozen=True)
+class LegacyKillRequest:
+    """The request has no save attempt."""
+
+
+LEGACY_KILL_REQUEST = LegacyKillRequest()
+
+
+@dataclass(frozen=True)
+class NoPriorKillRecord:
+    """This is the first Kill request for the row."""
+
+
+@dataclass(frozen=True)
 class SavedKillAction:
     id: str
     run: KillCandidate | OutsideKillCandidate
@@ -520,7 +537,7 @@ class SavedKillAction:
     message: str
     stage: StopRequested | SendingNotice | FinishedStop
     route: DetachedCommand | OutsideCommandTree | OutsideProcessTree
-    save_attempt: str = ""
+    save_attempt: save_attempts.AttemptId | LegacyKillRequest = LEGACY_KILL_REQUEST
 
 
 def kill_save_attempt(attempt: str, reference: str, words: str, body: bytes) -> save_attempts.SaveAttempt:
@@ -671,7 +688,7 @@ class KillActions:
 
     def register_save(self, attempts: save_attempts.SaveAttempts) -> None:
         attempts.register(save_attempts.PageId("builds"), save_attempts.ActionKind("kill"),
-                          self.authorize_report, self.read_save_receipt)
+                          self.authorize_report, self.read_save_receipt, word_limit=kill_request_bytes())
 
     def report_token(self, reference: str) -> str:
         browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(self._root)))
@@ -694,11 +711,11 @@ class KillActions:
             return save_attempts.SaveState.UNKNOWN
         return kill_save_outcome(result, isinstance(attempt.words, save_attempts.SubmittedWords))
 
-    def read_stop_receipt(self, reference: str, attempt: str) -> KillResult:
+    def read_stop_receipt(self, reference: str, attempt: save_attempts.AttemptId) -> KillResult:
         if not re.fullmatch(r"[0-9a-f]{64}", reference) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
             raise ValueError("Invalid Builds stop receipt.")
         try:
-            current = self._read(reference)
+            current = self._read(reference, self._record_path(reference))
         except FileNotFoundError:
             pass
         else:
@@ -709,28 +726,32 @@ class KillActions:
             raise ValueError("The Builds stop receipt has a different attempt.")
         return action.result
 
-    def _receipt_path(self, reference: str, attempt: str) -> Path:
+    def _record_path(self, reference: str) -> Path:
+        return self._folder / f"{reference}.json"
+
+    def _receipt_path(self, reference: str, attempt: save_attempts.AttemptId) -> Path:
         return self._folder / "receipts" / f"{reference}.{attempt}.json"
 
     def _cache(self, action: SavedKillAction) -> None:
         with self._lock:
             self._actions[action.run.reference] = action
 
-    def _read(self, reference: str, path: Path | None = None) -> SavedKillAction:
-        text = (path if path is not None else self._folder / f"{reference}.json").read_text()
-        action = admission_wire.parse_record(text, SavedKillAction)
+    def _read(self, reference: str, path: Path) -> SavedKillAction:
+        action = admission_wire.parse_record(path.read_text(), SavedKillAction)
         if action.result["reference"] != reference or action.run.reference != reference:
             raise ValueError("the Builds stop record has a different run")
         if re.fullmatch(r"[0-9a-f]{32}", action.id) is None:
             raise ValueError("the Builds stop record has an invalid notice ID")
-        if action.save_attempt and not re.fullmatch(r"[0-9a-f]{32}", action.save_attempt):
+        if action.save_attempt == "":
+            action = replace(action, save_attempt=LEGACY_KILL_REQUEST)
+        if isinstance(action.save_attempt, str) and not re.fullmatch(r"[0-9a-f]{32}", action.save_attempt):
             raise ValueError("the Builds stop record has an invalid save attempt")
         _ = action.result.setdefault("kill_number", 0)
         return action
 
     def _save(self, action: SavedKillAction) -> None:
         reference = action.result["reference"]
-        atomic_file.write_text_atomic(self._folder / f"{reference}.json", admission_wire.encode_record(action),
+        atomic_file.write_text_atomic(self._record_path(reference), admission_wire.encode_record(action),
                                       new_file_mode=0o600)
         self._cache(action)
 
@@ -794,7 +815,7 @@ class KillActions:
             self._offers = {reference: offer for reference, offer in self._offers.items() if offer.expires_at > now}
         for reference in listed or ():
             try:
-                actions[reference] = self._read(reference)
+                actions[reference] = self._read(reference, self._record_path(reference))
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
         targets: dict[str, KillTarget | OutsideKillTarget] = {}
@@ -913,7 +934,7 @@ class KillActions:
             try:
                 with self._record_lock(reference):
                     try:
-                        action = self._read(reference)
+                        action = self._read(reference, self._record_path(reference))
                     except FileNotFoundError:
                         self._release_notices(reference)
                     else:
@@ -948,7 +969,7 @@ class KillActions:
                 with self._record_lock(reference):
                     active_id = ""
                     try:
-                        action = self._read(reference)
+                        action = self._read(reference, self._record_path(reference))
                     except FileNotFoundError:
                         pass
                     else:
@@ -965,8 +986,9 @@ class KillActions:
         self.retry_pending()
 
     def stop(self, reference: str, handle: str, words: str, kill_number: int = 0, *,
-             attempt: str = "") -> KillResult | NoStopRoute:
-        if re.fullmatch(r"[0-9a-f]{64}", reference) is None or attempt and not re.fullmatch(r"[0-9a-f]{32}", attempt):
+             attempt: save_attempts.AttemptId | LegacyKillRequest = LEGACY_KILL_REQUEST) -> KillResult | NoStopRoute:
+        if (re.fullmatch(r"[0-9a-f]{64}", reference) is None
+                or isinstance(attempt, str) and not re.fullmatch(r"[0-9a-f]{32}", attempt)):
             return NoStopRoute()
         with self._lock:
             offered = self._offers.get(reference)
@@ -977,11 +999,12 @@ class KillActions:
             return NoStopRoute()
         run = target.candidate
         with self._record_lock(reference):
-            previous: SavedKillAction | NoStopRoute
+            path = self._record_path(reference)
+            previous: SavedKillAction | NoPriorKillRecord
             try:
-                previous = self._read(reference)
+                previous = self._read(reference, path)
             except FileNotFoundError:
-                previous = NoStopRoute()
+                previous = NoPriorKillRecord()
                 current_number = 0
             else:
                 if previous.result["stop"] != StopState.UNCONFIRMED or not isinstance(previous.stage, FinishedStop):
@@ -1013,7 +1036,7 @@ class KillActions:
             body = f"{message}\n{words}" if words else message
             action = SavedKillAction(secrets.token_hex(16), run, result, target.recipient, body, StopRequested(),
                                      route, attempt)
-            if isinstance(previous, SavedKillAction) and previous.save_attempt:
+            if isinstance(previous, SavedKillAction) and isinstance(previous.save_attempt, str):
                 receipt = self._receipt_path(reference, previous.save_attempt)
                 receipt.parent.mkdir(mode=0o700, exist_ok=True)
                 atomic_file.sync_folder(self._folder)
@@ -1025,7 +1048,7 @@ class KillActions:
                 action = self._advance(action)
             except (OSError, ValueError) as error:
                 print(f"review-links build kill {reference}: {error}", file=sys.stderr)
-                action = self._read(reference)
+                action = self._read(reference, path)
             if not isinstance(action.stage, FinishedStop) or any(self._notice_files(reference)):
                 with self._lock:
                     self._retry.add(reference)

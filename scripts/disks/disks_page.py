@@ -123,7 +123,8 @@ def register_measure_save(attempts: save_attempts.SaveAttempts, root: Path) -> N
             return save_attempts.Saved(False)
         return save_attempts.SaveState.UNKNOWN
 
-    attempts.register(save_attempts.PageId("disks"), save_attempts.ActionKind(MEASURE_NAME), authorize, read_receipt)
+    attempts.register(save_attempts.PageId("disks"), save_attempts.ActionKind(MEASURE_NAME),
+                      authorize, read_receipt, word_limit=0)
 
 
 def measure_save_attempt(attempt: str, body: bytes) -> save_attempts.SaveAttempt:
@@ -298,34 +299,42 @@ def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], N
         previous = read_measure_receipt(folder, attempt)
         if isinstance(previous, MeasureRequest):
             return previous
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        sync_folder(folder)
-        if not force and measure_is_current(folder, now):
-            accepted = MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
-        else:
-            def launch_for_save(target: int, lock: file_lock.ExclusiveLock) -> None:
-                try:
-                    launch(target, lock)
-                except (OSError, subprocess.SubprocessError) as error:
-                    raise MeasureLaunchRefused("The measure could not start.") from error
 
-            accepted = reserve_measure(folder, launch_for_save)
-        write_measure_receipt(path, attempt, accepted)
-        return accepted
+        def record(accepted: MeasureRequest) -> None:
+            write_measure_receipt(path, attempt, accepted)
+
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            sync_folder(folder)
+            if not force and measure_is_current(folder, now):
+                accepted = MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
+                record(accepted)
+                return accepted
+            return reserve_measure(folder, launch, record=record)
+        except (OSError, subprocess.SubprocessError) as error:
+            if path.exists():
+                path.unlink()
+                sync_folder(path.parent)
+            raise MeasureLaunchRefused("The measure could not start.") from error
 
 
-def reserve_measure(folder: Path, launch: Callable[[int, file_lock.ExclusiveLock], None]) -> MeasureRequest:
+def reserve_measure(folder: Path, launch: Callable[[int, file_lock.ExclusiveLock], None], *,
+                    record: Callable[[MeasureRequest], None] = lambda _request: None) -> MeasureRequest:
     lock = file_lock.take_exclusive(folder / LOCK_FILE)
     if lock is file_lock.LockResult.BUSY:
         target = int((folder / ACTIVE_FILE).read_text(encoding="utf-8"))
-        return MeasureRequest(MeasureStart.RUNNING, target)
+        accepted = MeasureRequest(MeasureStart.RUNNING, target)
+        record(accepted)
+        return accepted
     try:
         target = published_generation(folder) + 1
         write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
+        accepted = MeasureRequest(MeasureStart.STARTED, target)
+        record(accepted)
         launch(target, lock)
     finally:
         lock.close()
-    return MeasureRequest(MeasureStart.STARTED, target)
+    return accepted
 
 
 def main(argv: Sequence[str] | None = None) -> int:

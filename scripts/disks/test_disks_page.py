@@ -643,6 +643,47 @@ START
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
+    def test_confirmed_measure_keeps_its_attempt_after_a_lost_receipt_replay(self) -> None:
+        self.assert_status_scenario(r"""
+const attempt='a'.repeat(32), attempts=[], posts=[];
+let generation=1, stale=false, receiptAvailable=false;
+settings.measure_report_token='signed';
+function render(){}
+function renderCards(){}
+globalThis.savePageAction=async(request,view)=>{
+ attempts.push(attempt);
+ try{await request.post(request.url,{'X-Review-Save-Attempt':attempt});}catch{}
+ view.onOutcome({outcome:'saved',words_saved:false});
+};
+const fetch=async(url,options)=>{
+ if(url==='measure') {
+  if(options.body==='check=1') return {ok:true,json:async()=>({state:stale?'stale':'current',target:generation})};
+  posts.push([options.headers['X-Review-Save-Attempt'],options.body]);
+  if(!receiptAvailable) throw new Error('Lost measure reply.');
+  return {ok:true,json:async()=>({state:'started',target:2})};
+ }
+ return {ok:true,json:async()=>({generation,measured_at:now/1000,render_seconds:.03,drives:[]})};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ stale=true;
+ await measureButton.press();
+ if(posts.length<2) throw new Error('The first receipt replay must lose its reply.');
+ await pageRefresh.refresh(true);
+ generation=2;
+ advanceTime((settings.wait_seconds+1)*1000);
+ if(!measureIssue.hidden) throw new Error('A lost replay must not report a completed measure as timed out.');
+ if(attempts.length!==1) throw new Error('A stale check must keep the existing attempt.');
+ receiptAvailable=true;
+ await pageRefresh.refresh(true);
+ if(measureButton.disabled || !measureIssue.hidden || measureSave) throw new Error('The target generation must end the press.');
+ if(attempts.length!==1 || posts.some(([id,body])=>id!==attempt || body!=='force=1'))
+  throw new Error('Receipt recovery must use the same attempt and request.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
     def assert_status_scenario(self, scenario: str) -> None:
         with tempfile.TemporaryDirectory() as directory:
             page = disks_page.publish(Path(directory), SETTINGS).read_text()
