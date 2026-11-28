@@ -671,6 +671,25 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertEqual(self.state()["codex_home"], str(self.codex_home))
 
+    def test_binary_override_refuses_a_symlink_to_the_account_launcher(self) -> None:
+        alias = self.root / "codex-alias"
+        alias.symlink_to(INSTALLER.resolve().parents[1] / "accounts/bin/codex")
+        self.environment["CODEX_BIN"] = str(alias)
+        result = self.run_installer("install")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr.splitlines(), [f"codex hooks: install: CODEX_BIN points to a launcher: {alias}"])
+        self.assertFalse(self.hooks_file.exists())
+
+    def test_installer_refuses_when_the_only_installed_codex_is_a_launcher(self) -> None:
+        installed = self.home / ".local/bin/codex"
+        installed.parent.mkdir(parents=True)
+        installed.symlink_to(INSTALLER.resolve().parents[1] / "accounts/bin/codex")
+        self.environment["PATH"] = str(self.home)
+        result = self.run_installer("install")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr.splitlines(), [f"codex hooks: install: codex program not found (looked in PATH and {installed})"])
+        self.assertFalse(self.hooks_file.exists())
+
     def test_trusted_later_copy_wins_without_retrusting_first(self) -> None:
         """A trusted duplicate satisfies check and install without a write."""
         duplicate = {"matcher": "apply_patch", "hooks": [FN_HANDLER]}

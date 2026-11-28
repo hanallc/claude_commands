@@ -186,12 +186,7 @@ def _codex_home() -> str:
 
 def _command_binary() -> str:
     configured = os.environ.get("CODEX_BIN")
-    if configured:
-        return os.path.abspath(configured)
-    try:
-        return resolve_program("codex")
-    except FileNotFoundError:
-        return os.path.join(_home(), ".local", "bin", "codex")
+    return resolve_program("codex", override=os.path.abspath(configured) if configured else "")
 
 
 def _managed_handlers(group: object, hook: CodexHook) -> list[dict[str, object]]:

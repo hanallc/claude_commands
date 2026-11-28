@@ -61,7 +61,8 @@ agents_exec_main() {
             family_args_line="$(agents_codex_args)"
             read -r -a family_args <<< "$family_args_line"
             program="$(_agents_program codex)" || return 1
-            command=(env "CODEX_HOME=$workers_home" "$program" exec "${family_args[@]}")
+            [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
+            command=(env "CODEX_HOME=$workers_home" "$script_dir/../lib/py" "$script_dir/../lib/nix_env.py" exec "$program" exec "${family_args[@]}")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi
@@ -78,6 +79,9 @@ agents_exec_main() {
             command+=(-C "$working_dir" -o "$output_file" -)
 
             if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
+                printf 'cd '
+                printf '%q' "$working_dir"
+                printf ' && '
                 agents_exec_print_argv "${command[@]}"
                 printf ' < '
                 printf '%q' "$prompt_file"
@@ -86,7 +90,7 @@ agents_exec_main() {
                 printf ' 2>&1\n'
                 return 0
             fi
-            ( models_agent_environment; "${command[@]}" < "$prompt_file" > "$log_file" 2>&1 )
+            ( cd -- "$working_dir" && models_agent_environment && "${command[@]}" ) < "$prompt_file" > "$log_file" 2>&1
             ;;
         claude)
             if [[ -n "${AGENT_EXEC_CLAUDE_MODEL:-}" ]]; then

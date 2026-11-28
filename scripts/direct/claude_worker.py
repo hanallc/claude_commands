@@ -99,12 +99,15 @@ def _environment(turn: ClaudeTurn) -> Generator[dict[str, str]]:
 
 
 def _binary(environment: Mapping[str, str]) -> str:
-    binary = environment.get("CLAUDE_BIN", "")
-    if binary:
-        return binary
-    path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
+    override = environment.get("CLAUDE_BIN", "")
+    if not override:
+        path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
+        environment = {**environment, "PATH": path}
     try:
-        return agent_program.resolve_program("claude", environment={**environment, "PATH": path})
+        return agent_program.resolve_program("claude", environment=environment, override=override)
+    except PermissionError as error:
+        print(f"claude_worker: {error}", file=sys.stderr)
+        raise _LaunchFailed(127) from error
     except FileNotFoundError as error:
         print("claude_worker: no claude binary found.", file=sys.stderr)
         raise _LaunchFailed(127) from error

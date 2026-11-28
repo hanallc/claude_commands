@@ -1287,13 +1287,17 @@ def json_items(value: object, context: str) -> list[object]:
 def child_environment(environment: dict[str, str]) -> dict[str, str]:
     """Remove launch proofs, retired identity hints, and NO_COLOR from child processes."""
     return {key: value for key, value in legacy_identity.without_legacy_identity(staff.child_environment(environment)).items()
-            if key not in (nix_env.HEAL_SESSION_ENV, nix_env.HEAL_DIRECTORY_ENV, "NO_COLOR")}
+            if key not in (nix_env.PREPARED_DIRECTORY_ENV, "NO_COLOR")}
 
 
 def _pane_environment(environment: dict[str, str]) -> dict[str, str]:
     """The pane's terminal owns TERM and COLORTERM."""
-    return {**{key: value for key, value in child_environment(environment).items()
-               if key not in ("TERM", "COLORTERM")}, "HERDR_AGENT_PANE": "1"}
+    pane = {key: value for key, value in child_environment(environment).items() if key not in ("TERM", "COLORTERM")}
+    prepared = environment.get(nix_env.PREPARED_DIRECTORY_ENV)
+    if prepared:
+        pane[nix_env.PREPARED_DIRECTORY_ENV] = prepared
+    pane["HERDR_AGENT_PANE"] = "1"
+    return pane
 
 
 def unmarked_environment() -> dict[str, str]:
@@ -7067,7 +7071,7 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
     base_env = dict(os.environ)
     for key in tuple(base_env):
         # scripts/lib/unit_env.sh and unit_runs.environ map every PLAN_DELEGATE_ alias to UNIT_.
-        if (key.startswith(("HERDR_", "CODEX_", "UNIT_", "PLAN_DELEGATE_", "SHOWRUNNER_", "CLAUDE_", "STAFF_", "NIX_HEAL_"))
+        if (key.startswith(("HERDR_", "CODEX_", "UNIT_", "PLAN_DELEGATE_", "SHOWRUNNER_", "CLAUDE_", "STAFF_"))
                 or key in {"ANTHROPIC_API_KEY", "SHELL", "TMUX", "TMUX_PANE"}):
             del base_env[key]
     base_env.update(environment)
@@ -7081,29 +7085,28 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
 def prepare_agent_environment(cwd: str, environment: dict[str, str],
                               unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS) -> PreparedAgentEnvironment | nix_env.Refused:
     """Load the environment once before the launch."""
-    loaded = nix_env.ensure(Path(cwd), agent_base_environment(environment, unset_environment))
+    directory = Path(cwd).resolve()
+    loaded = nix_env.ensure(directory, agent_base_environment(environment, unset_environment))
     if isinstance(loaded, nix_env.Refused):
         print(f"herdr {cwd}: environment is unavailable: {loaded}", file=sys.stderr)
         launch_environment = agent_base_environment(environment, unset_environment)
     else:
         launch_environment = {key: value for key, value in loaded.env.items()
                               if key not in unset_environment
-                              and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}}
+                              and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", nix_env.PREPARED_DIRECTORY_ENV}}
+        if launch_environment.get("IN_NIX_SHELL"):
+            launch_environment[nix_env.PREPARED_DIRECTORY_ENV] = str(directory)
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
-    return PreparedAgentEnvironment(Path(cwd).resolve(), launch_environment,
+    return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
 
 def prepare_session_environment(session_id: str, cwd: str, environment: dict[str, str],
                                 unset_variables: frozenset[str]) -> PreparedAgentEnvironment | nix_env.Refused:
-    """Use a prepared environment only for the selected session and folder."""
-    if (os.environ.get(nix_env.HEAL_SESSION_ENV) == session_id
-            and os.environ.get(nix_env.HEAL_DIRECTORY_ENV) == str(Path(cwd).resolve())):
-        launch_environment = agent_base_environment(environment, unset_variables)
-        return PreparedAgentEnvironment(Path(cwd).resolve(), launch_environment,
-                                        unset_variables | (os.environ.keys() - launch_environment.keys()))
+    """Load the shell and keep the session launch interface for callers."""
+    del session_id
     return prepare_agent_environment(cwd, environment, unset_variables)
 
 
@@ -7251,7 +7254,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV, nix_env.PREPARED_DIRECTORY_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '

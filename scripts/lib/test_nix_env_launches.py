@@ -97,6 +97,7 @@ class HerdrLaunchTests(NixFixture):
         self.assertEqual(opened.call_args.args[3], str(self.work))
         self.assertEqual(opened.call_args.args[4], {
             "IN_NIX_SHELL": "pure", "NIX_LDFLAGS": "-Lfixture",
+            nix_env.PREPARED_DIRECTORY_ENV: str(self.work),
             "PYTHONPATH": str(ROOT / "scripts/lib/session_python_startup"),
         })
         started.assert_called_once()
@@ -172,7 +173,8 @@ class HerdrLaunchTests(NixFixture):
                                    herdr.NoOpeningPrompt(), 100, agent="fixture", unset_environment=frozenset({"REMOVE_ME"}))
         self.assertNotIn("REMOVE_ME", cast(dict[str, str], ensure.call_args.args[1]))
         self.assertEqual(opened.call_args.args[4], {
-            "IN_NIX_SHELL": "pure", "PYTHONPATH": str(ROOT / "scripts/lib/session_python_startup"),
+            "IN_NIX_SHELL": "pure", nix_env.PREPARED_DIRECTORY_ENV: str(self.work),
+            "PYTHONPATH": str(ROOT / "scripts/lib/session_python_startup"),
         })
 
     def test_add_unit_uses_session_cwd_before_opening(self) -> None:
@@ -192,30 +194,22 @@ class HerdrLaunchTests(NixFixture):
             accounts.NamedAccount("claude3", self.home / ".claude3")))
 
 
-    def test_unit_restore_choke_point_consumes_only_its_own_prepared_environment(self) -> None:
-        _ = self.envrc(self.work)
-        handoff = {nix_env.HEAL_SESSION_ENV: "sid", nix_env.HEAL_DIRECTORY_ENV: str(self.work.resolve()),
-                   "IN_NIX_SHELL": "impure", "NIX_LDFLAGS": "-Lprepared"}
+    def test_failed_shell_check_does_not_pass_an_inherited_prepared_directory_to_the_pane(self) -> None:
+        handoff = {nix_env.PREPARED_DIRECTORY_ENV: str(self.work), "IN_NIX_SHELL": "impure"}
         with (patch.dict("os.environ", handoff),
-              patch.object(nix_env, "ensure", return_value=nix_env.Loaded(
-                  {"IN_NIX_SHELL": "impure", "NIX_LDFLAGS": "-Lloaded"}, self.work / ".envrc")) as ensure,
+              patch.object(nix_env, "ensure", return_value=nix_env.Refused("blocked")) as ensure,
               patch.object(herdr, "open_tab", return_value="pane") as opened,
-              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started):
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()),
+              redirect_stderr(io.StringIO())):
             result = herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", ["--resume", "sid"],
                                         herdr.NoOpeningPrompt(), 100, agent="unit")
-            self.assertIsInstance(result, herdr.AgentLaunched)
-            opened.assert_called_once()
-            self.assertEqual(cast(dict[str, str], opened.call_args.args[4])["NIX_LDFLAGS"], "-Lprepared")
-            ensure.assert_not_called()
-            opened.reset_mock()
-            started.reset_mock()
-            result = herdr.launch_agent("host", "space", "title", str(self.work), {}, "claude", ["--resume", "other"],
-                                        herdr.NoOpeningPrompt(), 100, agent="unit")
-            self.assertIsInstance(result, herdr.AgentLaunched)
-            opened.assert_called_once()
-            started.assert_called_once()
-            self.assertEqual(Path(cast(str | Path, ensure.call_args.args[0])), self.work)
-            self.assertEqual(cast(dict[str, str], opened.call_args.args[4])["NIX_LDFLAGS"], "-Lloaded")
+        self.assertIsInstance(result, herdr.AgentLaunched)
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args[0], self.work)
+        self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, cast(dict[str, str], ensure.call_args.args[1]))
+        environment = cast(dict[str, str], opened.call_args.args[4])
+        self.assertEqual(environment["IN_NIX_SHELL"], "impure")
+        self.assertNotIn(nix_env.PREPARED_DIRECTORY_ENV, environment)
 
     def test_herdr_sessions_refusal_prints_one_line_and_opens_nothing(self) -> None:
         reason = "nix_env: fixture: missing shell"
@@ -280,10 +274,10 @@ print('{"type":"result","result":"fixture completed"}')
         return subprocess.run(command, cwd=directory, env=environment, capture_output=True, text=True,
                               timeout=TEST_HANG_GUARD_SECS, check=False)
 
-    def launch_contract(self, relative: str, args: list[str], directory: Path) -> None:
+    def launch_contract(self, relative: str, args: list[str], directory: Path, *, caller: Path | None = None) -> None:
         _ = self.envrc(directory)
         self.env["DIRENV_DIFF"] = "{}"
-        denied = self.run_script(relative, args, directory)
+        denied = self.run_script(relative, args, caller or directory)
         self.assertNotEqual(denied.returncode, 0, denied.stdout)
         self.assertFalse(self.started.exists(), denied.stdout + denied.stderr)
         diagnostics = denied.stderr
@@ -292,9 +286,9 @@ print('{"type":"result","result":"fixture completed"}')
             diagnostics += log.read_text()
         self.assertIn("nix_env:", diagnostics)
         self.assertEqual(len([line for line in diagnostics.splitlines() if "nix_env:" in line]), 1)
-        self.assertTrue(all(row["cwd"] == str(directory) for row in self.direnv_calls()))
+        self.assertEqual({row["cwd"] for row in self.direnv_calls()}, {str(directory)})
         del self.env["DIRENV_DIFF"]
-        result = self.run_script(relative, args, directory)
+        result = self.run_script(relative, args, caller or directory)
         self.assertTrue(self.started.exists(), result.stdout + result.stderr)
         rows = [cast(dict[str, object], json.loads(line)) for line in self.started.read_text().splitlines()]
         self.assertEqual(rows[0]["cwd"], str(directory))
@@ -305,6 +299,24 @@ print('{"type":"result","result":"fixture completed"}')
                              str(self.root / "result"), str(self.root / "launch.log")], self.work)
 
     def test_cli_agent(self) -> None:
+        self.launch_contract("cli_agent/cli_agent.sh", [], self.work)
+
+    def _codex_fixture(self) -> None:
+        with (self.scripts / "agents/models_config.sh").open("a") as script:
+            _ = script.write("\nagents_resolve() { AGENT_FAMILY=codex; }\n"
+                             + "agents_codex_args() { echo '--model fixture'; }\n"
+                             + "agents_workers_home() { printf '%s\\n' \"$HOME/.codex1\"; }\n")
+        self.script(self.bin / "codex", (self.bin / "claude").read_text().partition("\n")[2])
+
+    def test_agent_exec_loads_the_codex_working_directory(self) -> None:
+        self._codex_fixture()
+        self.launch_contract("agents/agent_exec.sh", ["test", "readonly", str(self.work.relative_to(self.root)),
+                             "prompt", str(self.root / "result"), "launch.log"], self.work, caller=self.root)
+        started = cast(dict[str, list[str]], json.loads(self.started.read_text()))
+        self.assertEqual(started["args"][started["args"].index("-C") + 1], str(self.work))
+
+    def test_cli_agent_loads_the_codex_shell(self) -> None:
+        self._codex_fixture()
         self.launch_contract("cli_agent/cli_agent.sh", [], self.work)
 
     def test_claude_worker(self) -> None:

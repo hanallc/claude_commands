@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from functools import cached_property
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass
 
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -137,6 +138,21 @@ class ClaudeWorkerFixture:
 
 
 class ClaudeTurnWaitTests(unittest.TestCase):
+    def test_worker_refuses_a_claude_override_that_runs_accounts(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        launcher = root / "custom-claude"
+        _ = launcher.write_text('#!/bin/sh\nexec py /fixture/accounts.py exec --bare claude "$@"\n')
+        launcher.chmod(0o700)
+        prompt = root / "prompt"
+        _ = prompt.write_text("fixture prompt")
+        turn = claude_worker.ClaudeTurn("fixture", root, root, prompt, root / "summary", root / "log",
+                                       "", "", "", "", False, {"CLAUDE_BIN": str(launcher)})
+        errors = io.StringIO()
+        with redirect_stderr(errors), patch.object(claude_worker, "_deliver") as deliver:
+            self.assertEqual(claude_worker.follow_up(turn, "native"), claude_worker.NotDelivered(127))
+        deliver.assert_not_called()
+        self.assertEqual(errors.getvalue().splitlines(), [f"claude_worker: CLAUDE_BIN points to a launcher: {launcher}"])
+
     def test_wait_uses_the_configured_poll_interval(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = (root / "direct.conf").write_text("claude_worker_poll_secs=0.25\n")

@@ -16,6 +16,9 @@ from unittest.mock import patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures
+from scripts.lib import models_registry
+from scripts.lib.nix_env import PREPARED_DIRECTORY_ENV
+from scripts.lib.probe_session import PROBE_ENV
 
 
 # These are account decisions with a separate, explicit contract.
@@ -349,6 +352,41 @@ class ExecLaunchShellTests(unittest.TestCase):
                 launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
                 self.assertEqual((launched, argv), (program, [program, *arguments]))
                 self.assertEqual({key: environment[key] for key in account}, account)
+
+    def test_bare_claude_resume_on_a_terminal_starts_claude_directly(self) -> None:
+        program = fixtures.installed_program(self.home, "claude")
+        with (patch.object(sys.stdin, "isatty", return_value=True),
+              patch.dict(os.environ, {"SHOWRUNNER_UNIT": "fixture"}),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(accounts.main(["exec", "--bare", "claude", "--resume", "x"]), 0)
+        launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+        self.assertEqual((launched, argv), (program, [program, "--resume", "x"]))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertNotIn(PROBE_ENV, environment)
+        self.assertEqual(environment["SHOWRUNNER_UNIT"], "fixture")
+
+    def test_bare_claude_passes_model_options_and_the_argument_separator_unchanged(self) -> None:
+        program = fixtures.installed_program(self.home, "claude")
+        for arguments in (["--model"], ["--model", "sonnet"], ["--", "--model"]):
+            with (self.subTest(arguments=arguments),
+                  patch.object(models_registry, "claude_model", return_value="changed"),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", "claude", *arguments]), 0)
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *arguments]))
+
+    def test_bare_exec_checks_the_prepared_directory_and_shell_proof(self) -> None:
+        program = fixtures.installed_program(self.home, "codex")
+        for prepared, shell, expected_loads in ((self.folder, "impure", 0),
+                                               (self.folder.parent, "impure", 1), (self.folder, "", 1)):
+            with (self.subTest(prepared=prepared, shell=shell),
+                  patch.dict(os.environ, {PREPARED_DIRECTORY_ENV: str(prepared), "IN_NIX_SHELL": shell}),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeNoEnvrc(dict(os.environ))) as ensure,
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", "codex"]), 0)
+                self.assertEqual(ensure.call_count, expected_loads)
+                launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((launched, argv), (program, [program]))
+                self.assertNotIn(PREPARED_DIRECTORY_ENV, environment)
 
     def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
         for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),

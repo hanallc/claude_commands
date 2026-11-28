@@ -1616,7 +1616,7 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    return _exec_agent("codex", arguments, environment)
+    return _exec_agent("codex", _launch_program("codex", environment), arguments, environment)
 
 
 @dataclass(frozen=True)
@@ -1716,22 +1716,6 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     for name in prepared.remove:
         _ = environment.pop(name, None)
     environment.update(prepared.variables)
-    return _exec_claude(arguments, environment, probe=probe)
-
-
-def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
-    environment = launch_shell_environment(Path.cwd())
-    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"):
-        if name in os.environ:
-            environment[name] = os.environ[name]
-        else:
-            _ = environment.pop(name, None)
-    if tool == "codex":
-        return _exec_agent("codex", arguments, environment)
-    return _exec_claude(arguments, environment)
-
-
-def _exec_claude(arguments: list[str], environment: dict[str, str], *, probe: bool = False) -> int:
     for name in tuple(environment):
         if name.startswith("SHOWRUNNER_"):
             _ = environment.pop(name, None)
@@ -1741,18 +1725,42 @@ def _exec_claude(arguments: list[str], environment: dict[str, str], *, probe: bo
         environment[PROBE_ENV] = "1"
         for name in NATIVE_ID_MARKS:
             _ = environment.pop(name, None)
-    return _exec_agent("claude", arguments, environment)
+    program = _launch_program("claude", environment)
+    if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
+        arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
+        program = str(SCRIPTS / "lib" / "py")
+    else:
+        arguments = models_registry.claude_arguments(arguments, environment)
+    return _exec_agent("claude", program, arguments, environment)
 
 
-def _exec_agent(tool: Literal["claude", "codex"], arguments: list[str], environment: dict[str, str]) -> int:
+def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
+    from scripts.lib.nix_env import PREPARED_DIRECTORY_ENV
+
+    directory = Path.cwd()
+    prepared = os.environ.get(PREPARED_DIRECTORY_ENV)
+    if prepared and os.environ.get("IN_NIX_SHELL") and prepared == str(directory.resolve()):
+        environment = dict(os.environ)
+    else:
+        environment = launch_shell_environment(directory)
+    _ = environment.pop(PREPARED_DIRECTORY_ENV, None)
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"):
+        if name in os.environ:
+            environment[name] = os.environ[name]
+        else:
+            _ = environment.pop(name, None)
+    return _exec_agent(tool, _launch_program(tool, environment), arguments, environment)
+
+
+def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str]) -> str:
     try:
-        program = resolve_program(tool, environment=environment)
-        if tool == "claude":
-            if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
-                arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
-                program = str(SCRIPTS / "lib" / "py")
-            else:
-                arguments = models_registry.claude_arguments(arguments, environment)
+        return resolve_program(tool, environment=environment)
+    except OSError as error:
+        raise AccountsError(f"accounts: could not start {tool}: {error}") from error
+
+
+def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str], environment: dict[str, str]) -> int:
+    try:
         os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
     except OSError as error:
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
@@ -7637,7 +7645,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 if options.probe:
                     raise AccountsError("accounts: --bare cannot be used with --probe")
                 if options.label == "claude" or options.label == "codex":
-                    return _exec_bare(options.label, options.claude_args) or 0
+                    return _exec_bare(options.label, argv[argv.index(options.label) + 1:]) or 0
                 raise AccountsError("accounts: --bare requires claude or codex without an account label")
             return exec_account(options.label, options.claude_args, probe=options.probe, account_config=account_config) or 0
         if options.action == "move":

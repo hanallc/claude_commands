@@ -118,9 +118,18 @@ def _claim(launch: ClaudeLaunch, name: str, env: dict[str, str]) -> None:
         claim.unlink(missing_ok=True)
         if stale or (status.exists() and status.read_text().strip() == "implementing"):
             _ = status.write_text("error\n")
-        try:
+        override = env.get("CLAUDE_BIN", "")
+        search_env = env
+        if not override:
             search_path = os.pathsep.join((str(Path.home() / ".local/bin"), env.get("PATH", os.defpath)))
-            claude = env.get("CLAUDE_BIN") or agent_program.resolve_program("claude", environment={**env, "PATH": search_path})
+            search_env = {**env, "PATH": search_path}
+        try:
+            claude = agent_program.resolve_program("claude", environment=search_env, override=override)
+        except PermissionError as error:
+            _fail(str(error))
+        except OSError:
+            _fail("cannot read claude agents")
+        try:
             result = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True, text=True)
             rows = cast(list[ClaudeAgentRecord], json.loads(result.stdout))
         except (OSError, ValueError):

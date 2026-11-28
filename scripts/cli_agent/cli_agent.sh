@@ -52,10 +52,10 @@ cli_agent_run() {
             read -r -a agent_args <<< "$(agents_codex_args)"
             models_agent_environment
             program="$(_agents_program codex)" || return 1
-            if [[ -z "$invocation" ]]; then
-                exec env "CODEX_HOME=$workers_home" "$program" "${agent_args[@]}"
+            if [[ -n "$invocation" ]]; then
+                agent_args+=("$invocation")
             fi
-            exec env "CODEX_HOME=$workers_home" "$program" "${agent_args[@]}" "$invocation"
+            CODEX_HOME="$workers_home" exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}"
             ;;
         claude)
             source "$CLI_AGENT_DIR/../agents/claude_account.sh"

@@ -12,27 +12,41 @@ from typing import Literal
 _LAUNCHER_DIRECTORY = Path(__file__).resolve().parents[1] / "accounts" / "bin"
 
 
-def resolve_program(tool: Literal["claude", "codex"], *, environment: Mapping[str, str] = os.environ) -> str:
-    """Find the agent executable and skip launchers."""
+def _is_launcher(program: Path) -> bool:
+    try:
+        if program.resolve().is_relative_to(_LAUNCHER_DIRECTORY):
+            return True
+        with program.open("rb") as source:
+            if source.read(2) == b"#!":
+                script = source.read()
+                return any(marker in script for marker in (b"nix_env.py", b"lib.nix_env", b"accounts.py", b"scripts.accounts.accounts"))
+    except OSError:
+        # An executable does not need read permission to run.
+        pass
+    return False
+
+
+def resolve_program(tool: Literal["claude", "codex"], *, environment: Mapping[str, str] = os.environ,
+                    override: str = "") -> str:
+    """Find the agent executable and reject launcher overrides."""
+    path = environment.get("PATH", os.defpath)
+    if override:
+        found = shutil.which(override, path=path or os.curdir)
+        if found is None and os.sep not in override:
+            return override
+        program = Path(found or override).absolute()
+        if _is_launcher(program):
+            raise PermissionError(f"{tool.upper()}_BIN points to a launcher: {program}")
+        return str(program)
     installed = Path.home() / ".local" / "bin" / tool
-    directories = environment.get("PATH", os.defpath).split(os.pathsep)
+    directories = path.split(os.pathsep)
     for directory in [*directories, str(installed.parent)]:
         found = shutil.which(tool, path=directory or os.curdir)
         if not found:
             continue
         program = Path(found)
-        try:
-            if program.resolve().is_relative_to(_LAUNCHER_DIRECTORY):
-                continue
-            with program.open("rb") as source:
-                if source.read(2) == b"#!":
-                    script = source.read()
-                    if any(marker in script for marker in (b"nix_env.py", b"lib.nix_env", b"accounts.py", b"scripts.accounts.accounts")):
-                        continue
-        except OSError:
-            # An executable does not need read permission to run.
-            pass
-        return str(program.absolute())
+        if not _is_launcher(program):
+            return str(program.absolute())
     raise FileNotFoundError(f"{tool} program not found (looked in PATH and {installed})")
 
 
