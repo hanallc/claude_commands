@@ -2558,6 +2558,14 @@ function showQueueError(message) {
   hideTip();
 }
 
+const textFieldTypes = new Set(["textarea", "text", "search", "tel", "url", "email", "password", "number"]);
+function isTextField(element) {
+  return (element?.matches?.("input, textarea") && textFieldTypes.has(element.type)) || element?.isContentEditable;
+}
+function keepsReportFocus(element) {
+  return isTextField(element) || element?.closest("dialog[open]");
+}
+
 function captureReportView() {
   const active = document.activeElement;
   const focus = active?.closest('[data-move-id], [data-tip], [data-owner-key], [id]');
@@ -2577,7 +2585,8 @@ function captureReportView() {
   const focusedRow = active?.closest('.wrow, tr[data-tip]');
   const candidates = [...document.querySelectorAll('.wrow[data-tip], main > section[id]')];
   const anchor = [tipRow, focusedRow].find(inView) || candidates.find(element => inView(element) && element.getBoundingClientRect().top >= 0);
-  const focusSelector = day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
+  const focusSelector = keepsReportFocus(active) ? ''
+    : day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
     : active?.matches?.('.row-add') ? selector(focus) + ' .row-add' : active !== document.body ? selector(focus) : '';
   return {anchor: selector(anchor), top: anchor?.getBoundingClientRect().top,
     focus: focusSelector,
@@ -2587,7 +2596,9 @@ function restoreReportView(view) {
   for (const [selector, open] of view.details) {
     if (selector) document.querySelector(selector)?.toggleAttribute('open', open);
   }
-  if (view.focus) document.querySelector(view.focus)?.focus({preventScroll: true});
+  if (view.focus && !keepsReportFocus(document.activeElement)) {
+    document.querySelector(view.focus)?.focus({preventScroll: true});
+  }
   const anchor = view.anchor && document.querySelector(view.anchor);
   if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - view.top);
   const tipKey = tips.key();
@@ -4252,9 +4263,10 @@ function setPaused(on) {
   if (!on) { void pageRefresh.refresh(true); void reloadWhenPageChanges(); }
 }
 addEventListener("keydown", event => {
-  if (event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented || event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   // Space activates a focused control.
-  if (event.target.closest?.("input, textarea, select, button, summary, [contenteditable]")) return;
+  if (isTextField(document.activeElement) ||
+      event.target.closest?.("input, textarea, select, button, summary, [contenteditable]")) return;
   event.preventDefault();
   setPaused(!paused);
 });
@@ -4292,11 +4304,15 @@ async function loadReport(version,current) {
 }
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
+function canReloadPage() {
+  return !consoleHidden() && !paused && !pageReloading && !document.querySelector("dialog[open]") &&
+    ![...document.querySelectorAll("input, textarea")].some(field => isTextField(field) && field.value !== field.defaultValue);
+}
 async function reloadWhenPageChanges() {
-  if (consoleHidden() || paused || pageReloading) return;
+  if (!canReloadPage()) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading) return;
+    if (!r.ok || !canReloadPage()) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;
@@ -4315,7 +4331,8 @@ addEventListener("message", event => {
   if (event.source === parent && event.origin === location.origin && event.data === "console-shown") {
     reloadWhenPageChanges();
   }
-  if (event.source === parent && event.origin === location.origin && event.data === "console-space") setPaused(!paused);
+  if (event.source === parent && event.origin === location.origin && event.data === "console-space" &&
+      !(document.hasFocus() && isTextField(document.activeElement))) setPaused(!paused);
 });
 </script>
 </body>
