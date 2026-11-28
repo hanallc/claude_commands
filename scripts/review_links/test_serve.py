@@ -802,6 +802,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     self.assertEqual(json.loads(retry.body), saved)
                     if assignee is None:
                         send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                        primary = send.call_args
                     else:
                         primary, copy = send.call_args_list
                         self.assertEqual(primary.args[0], f"session:{producer.current_session}")
@@ -810,6 +811,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                         message = cast(str, copy.args[2])
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
                         self.assertNotIn("Answer with", message)
+                    self.assertIn(the_list.summary_title_request(row.id), cast(str, primary.args[2]))
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
         case = self.review_fixture()
@@ -2170,6 +2172,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((saved["list_number"], saved["key"]), (row.number, row.report.evidence_key))
             notice, = read_new_item_notices(notices)
             self.assertEqual(notice["rows"], [row.id])
+            self.assertIn(the_list.summary_title_request(row.id), notice["words"])
 
             status, _, retry = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
             self.assertEqual(status, 200, retry)
@@ -2548,6 +2551,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
+        self.assertIn(the_list.summary_title_request(item.id), notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
         label = kind.capitalize() if kind in (new_item.ItemType.FEEDBACK, new_item.ItemType.ENHANCEMENT) else kind.value
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
@@ -5486,6 +5490,10 @@ addEventListener('DOMContentLoaded', async () => {
             changed = json.dumps({**request, "assignee_id": None}).encode()
             self.assertEqual(self.new_item_http(changed, finished=True).status, 409)
             self.assertEqual(notify.call_count, 2)
+            titled = [call.args for call in notify.call_args_list
+                      if the_list.summary_title_request(item.id) in cast(str, call.args[2])]
+            self.assertEqual(len(titled), 1)
+            self.assertIn(f"You are the producer of item {item.number}:", cast(str, titled[0][2]))
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], f"session:{case.fixture.unit.current_session}")
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("\n\nNate's words:\n" + request["words"]))

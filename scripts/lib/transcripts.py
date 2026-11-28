@@ -24,6 +24,15 @@ def config_dirs() -> list[Path]:
     return sorted(directories)
 
 
+def claude_project_roots() -> set[Path]:
+    return {(config / "projects").resolve() for config in config_dirs()}
+
+
+def is_claude_transcript(source: Path, roots: set[Path]) -> bool:
+    """Check the project folder of a resolved transcript path."""
+    return source.parent.parent in roots
+
+
 def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
     """List transcript homes with the configured home first, without login filtering."""
     root = Path.home()
@@ -42,9 +51,10 @@ def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
 def transcript_paths(root: Path, pattern: str = "**/*.jsonl") -> list[Path]:
     """Find each logical transcript once, with the plain file preferred."""
     found: dict[Path, Path] = {}
-    for suffix in (".zst", ""):
+    # Retention publishes the archive before it removes the plain file.
+    for suffix in ("", ".zst"):
         for path in root.glob(pattern + suffix):
-            found[uncompressed_path(path)] = path
+            _ = found.setdefault(uncompressed_path(path), path)
     return sorted(found.values(), key=str)
 
 
@@ -114,7 +124,11 @@ def compressed_transcript_lines(path: Path) -> Generator[bytes]:
 
 def transcript_lines(path: Path) -> Generator[bytes]:
     """Yield plain or compressed transcript lines without writing a file."""
-    source = transcript_source(path)
+    yield from transcript_source_lines(transcript_source(path))
+
+
+def transcript_source_lines(source: Path) -> Generator[bytes]:
+    """Read the selected file without switching to another copy."""
     if source.suffix == ".zst":
         try:
             yield from compressed_transcript_lines(source)

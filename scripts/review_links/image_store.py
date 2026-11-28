@@ -10,8 +10,9 @@ import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
@@ -55,9 +56,20 @@ class ImageRecord(ImageReference, ImageHeading):
     questions: NotRequired[list[question_record.StoredQuestion]]
 
 
+class SignedImageAnswer(TypedDict):
+    answer: str
+    feedback: str
+    time: str
+    round_id: str
+    previous_answer_key: NotRequired[str]
+    form_request_key: NotRequired[str]
+
+
 class ImageAnswer(TypedDict):
     message: str
     words: NotRequired[str]
+    signed_answer: NotRequired[SignedImageAnswer]
+    form_request_keys: NotRequired[list[str]]
     answered: list[str]
     recipients: list[str]
     confirmed: list[str]
@@ -65,6 +77,10 @@ class ImageAnswer(TypedDict):
 
 class ImageAnswers(ImageReference):
     heading: NotRequired[ImageHeading]
+    deleted_feedback_round: NotRequired[str]
+    feedback_at_deletion: NotRequired[str]
+    unanswered_at_deletion: NotRequired[Literal[True]]
+    stale_form_request_keys: NotRequired[list[str]]
     attempts: dict[str, ImageAnswer]
     feedback_receipts: NotRequired[dict[str, str]]
 
@@ -144,6 +160,24 @@ def _feedback_receipts(value: object) -> dict[str, str]:
     return cast(dict[str, str], receipts)
 
 
+def _signed_image_answer(value: object, identity: str) -> SignedImageAnswer:
+    match value:
+        case {"answer": str(answer), "feedback": str(feedback), "time": str(stamp), "round_id": str(round_id)} if (
+                answer in ("approved", "feedback")):
+            if datetime.fromisoformat(stamp).utcoffset() == UTC.utcoffset(None):
+                signed: SignedImageAnswer = {"answer": answer, "feedback": feedback, "time": stamp, "round_id": round_id}
+                fields = cast(dict[str, object], value)
+                for key in ("previous_answer_key", "form_request_key"):
+                    if (reference := fields.get(key)) is not None:
+                        if not isinstance(reference, str) or re.fullmatch(r"review:[0-9a-f]{64}", reference) is None:
+                            raise ValueError(f"{identity}: Invalid signed image answer.")
+                        signed[key] = reference
+                return signed
+        case _:
+            pass
+    raise ValueError(f"{identity}: Invalid signed image answer.")
+
+
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
     """Read the saved picture reference and answer attempts."""
     fields = delivery_state.read_fields(_answers_path(directory, identity))
@@ -159,13 +193,29 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             raise ValueError(f"{identity}: invalid image heading")
         heading = cast(dict[str, object], value)
         answers["heading"] = _image_heading(heading.get("title"), heading.get("look_for"), identity)
+    if "deleted_feedback_round" in fields:
+        round_id = fields["deleted_feedback_round"]
+        if not isinstance(round_id, str) or re.fullmatch(r"[0-9a-f]{64}", round_id) is None:
+            raise ValueError(f"{identity}: Invalid feedback round for the removed image.")
+        answers["deleted_feedback_round"] = round_id
+    if "feedback_at_deletion" in fields:
+        feedback_at = fields["feedback_at_deletion"]
+        if not isinstance(feedback_at, str):
+            raise ValueError(f"{identity}: Invalid feedback time for the removed image.")
+        answers["feedback_at_deletion"] = feedback_at
+    if "unanswered_at_deletion" in fields:
+        if fields["unanswered_at_deletion"] is not True:
+            raise ValueError(f"{identity}: Invalid unanswered mark for the removed image.")
+        answers["unanswered_at_deletion"] = True
+    if "stale_form_request_keys" in fields:
+        answers["stale_form_request_keys"] = _texts(fields["stale_form_request_keys"])
     for key, attempt in cast(dict[str, object], attempts).items():
         if not isinstance(attempt, dict):
             raise ValueError(f"{identity}: invalid image answer attempt")
         fields = cast(dict[str, object], attempt)
         if not isinstance(message := fields.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
-        saved: ImageAnswer = {"message": message, "answered": _texts(fields.get("answered")),
+        saved: ImageAnswer = {"message": message, "answered": _texts(fields.get("answered", [])),
                               "recipients": _texts(fields.get("recipients")),
                               "confirmed": _texts(fields.get("confirmed"))}
         if "words" in fields:
@@ -173,8 +223,26 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             if not isinstance(words, str):
                 raise ValueError(f"{identity}: invalid image answer words")
             saved["words"] = words
+        if "signed_answer" in fields:
+            saved["signed_answer"] = _signed_image_answer(fields["signed_answer"], identity)
+        if "form_request_keys" in fields:
+            saved["form_request_keys"] = _texts(fields["form_request_keys"])
         answers["attempts"][key] = saved
     return answers
+
+
+class ImageAnswersUnavailable(Enum):
+    UNAVAILABLE = "the answer record is absent or unreadable"
+
+
+def find_answers(directory: Path, identity: str) -> ImageAnswers | ImageAnswersUnavailable:
+    """Read the server answer for one image without following a symlink."""
+    try:
+        if not directory.is_symlink() and not _answers_path(directory, identity).is_symlink():
+            return read_answers(directory, identity)
+    except (OSError, ValueError):
+        pass
+    return ImageAnswersUnavailable.UNAVAILABLE
 
 
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
