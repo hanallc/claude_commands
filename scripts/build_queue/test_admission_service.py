@@ -3273,6 +3273,105 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_stale_drop_refuses_a_kept_place_that_would_enter_the_gap(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(5):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            moving = line.members[-1].row_id
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-head", moving, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(pinned, wire.QueueMoved)
+            self.assertEqual(pinned.line.members[0].row_id, moving)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 2.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current = move_line(fixture)
+            self.assertEqual(current.kept_runs, (kept.failed_run,))
+            self.assertEqual(tuple(row.kept_before for row in current.members), (1, 0, 0, 0, 1))
+            pins = fixture.server.queue_pins
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest("stale-down", moving,
+                pinned.line.revision, wire.QueueDrop(line.members[2].row_id, "after")))
+            self.assertIsInstance(reply, wire.QueueMoveConflict)
+            self.assertEqual(fixture.server.queue_pins, pins)
+
+    def test_a_stale_drop_survives_a_pinned_departure_outside_its_span(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            requests = [fixture.request(since=fixture.clock.now() + index) for index in range(7)]
+            for request in requests:
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            moving, second, neighbor, fourth, fifth, sixth, leaving = [row.row_id for row in line.members]
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-tail", leaving, line.revision, wire.QueueDrop(sixth, "before")))
+            assert isinstance(pinned, wire.QueueMoved)
+            self.assertEqual(fixture.server.queue_pins, (service.QueuePin(leaving, service.QueueRowAnchor(fifth)),))
+
+            fixture.end_owner(requests[-1].owner)
+            _ = fixture.run_pass()
+            current = move_line(fixture)
+            self.assertNotEqual(current.revision, pinned.line.revision)
+            self.assertEqual(current.members[:4], pinned.line.members[:4])
+            self.assertEqual(fixture.server.queue_pins, ())
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-away-from-tail", moving, pinned.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(reply, wire.QueueMoved), "A pin that left outside the drop span refused the move."
+            self.assertEqual([row.row_id for row in reply.line.members], [second, neighbor, moving, fourth, fifth, sixth])
+
+    def test_a_stale_drop_refuses_a_pin_change_inside_an_unchanged_span(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(5):
+                self.assertIsInstance(fixture.server.handle_request(
+                    fixture.request(since=fixture.clock.now() + index))[0], wire.Wait)
+            line = move_line(fixture)
+            moving, _, pinned, neighbor, _ = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-away", pinned, line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(moved, wire.QueueMoved)
+            restored, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-back", pinned, moved.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(restored, wire.QueueMoved)
+            self.assertEqual(restored.line.members, line.members)
+            pins = fixture.server.queue_pins
+            self.assertTrue(pins)
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-changed-pin", moving, line.revision, wire.QueueDrop(neighbor, "after")))
+            self.assertIsInstance(reply, wire.QueueMoveConflict)
+            self.assertEqual(fixture.server.queue_pins, pins)
+
+    def test_a_queue_move_with_unusable_configuration_logs_both_revisions(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            line = move_line(fixture)
+            reason = "private invalid configuration"
+            fixture.server.configuration = gate.UnusableAdmissionConfiguration(reason)
+            with redirect_stderr(io.StringIO()) as journal:
+                reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "bad-config", "moving-row", "old-revision", wire.QueueHeadDrop()))
+            self.assertEqual(reply, wire.Refused(reason))
+            self.assertEqual(journal.getvalue().splitlines(), [
+                "memory admission: queue move 'bad-config' refused for 'moving-row': "
+                + f"{reason} (requested revision 'old-revision', current revision {line.revision})"])
+
     def test_a_move_across_four_rows_survives_a_mac_wait_outside_its_span(self) -> None:
         from scripts.build_queue.test_placement import PlacementFixture, placement_request, publish_candidate
 
