@@ -10,6 +10,7 @@ during a replay never sends that request again.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import secrets
@@ -32,7 +33,7 @@ REPLAY_HEADER = "X-Undo-Replay"
 SAVE_ATTEMPT_HEADER = "X-Review-Save-Attempt"
 HOLD_FOLDER = ".review-link-holds"
 # The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
-REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", SAVE_ATTEMPT_HEADER.lower()))
+REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", SAVE_ATTEMPT_HEADER.lower(), REQUEST_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 # A browser reads the result of a released send within this time; the sweep then deletes the result file.
@@ -142,6 +143,10 @@ def new_hold_id() -> str:
     return secrets.token_hex(12)
 
 
+def save_attempt_hold_id(attempt: str) -> str:
+    return hashlib.sha256(f'page-save:{attempt}'.encode('ascii')).hexdigest()[:24]
+
+
 def valid_hold_id(text: str) -> bool:
     return len(text) == 24 and all(character in "0123456789abcdef" for character in text)
 
@@ -166,11 +171,13 @@ class Holds:
     that the next server releases.
     """
 
-    def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response) -> None:
+    def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
+                 record_undo: Callable[[str], None] = lambda _hold_id: None) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
         self._record_outcome: RecordHoldReplay = record_replay
+        self._record_undo: Callable[[str], None] = record_undo
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
         self._releasing: set[str] = set()
@@ -279,13 +286,19 @@ class Holds:
                 self._write(hold_id, undone)
                 del self._timers[hold_id]
                 timer.cancel()
-                return UndoResult.UNDONE
-            if hold_id in self._releasing or hold_id in self._failed:
+            elif hold_id in self._releasing or hold_id in self._failed:
                 return UndoResult.ALREADY_SENT
-            saved = self._existing(hold_id)
-        if saved is BadFile.UNREADABLE or saved["state"] == "closing":
-            return UndoResult.MISSING
-        return UndoResult.UNDONE if saved["state"] == "undone" else UndoResult.ALREADY_SENT
+            else:
+                saved = self._existing(hold_id)
+                if saved is BadFile.UNREADABLE or saved["state"] == "closing":
+                    return UndoResult.MISSING
+                if saved["state"] != "undone":
+                    return UndoResult.ALREADY_SENT
+        try:
+            self._record_undo(hold_id)
+        except (OSError, ValueError) as error:
+            print(f"review-links send hold Undo {hold_id}: {error}", file=sys.stderr)
+        return UndoResult.UNDONE
 
     def control_receipt(self, hold_id: str) -> HoldControlReceipt:
         """Read the persisted control for this hold without replaying the send."""
@@ -464,9 +477,10 @@ class Holds:
             busy = self._timers.keys() | self._releasing
         # A released or undone file does not change again, so the reads need no lock.
         for path in self._folder.iterdir():
-            if path.stem in busy:
+            hold_id = path.stem
+            if hold_id in busy:
                 continue
-            if path.suffix != ".json" or not valid_hold_id(path.stem):
+            if path.suffix != ".json" or not valid_hold_id(hold_id):
                 if path.is_file() and path.stat().st_mtime < oldest:
                     path.unlink(missing_ok=True)
                 continue
@@ -476,7 +490,11 @@ class Holds:
             elif saved["state"] == "released" and saved["released_at"] < oldest:
                 path.unlink(missing_ok=True)
             elif saved["state"] == "undone" and saved["undone_at"] < oldest:
-                path.unlink(missing_ok=True)
+                try:
+                    self._record_undo(hold_id)
+                    path.unlink(missing_ok=True)
+                except (OSError, ValueError) as error:
+                    print(f"review-links send hold Undo {hold_id}: {error}", file=sys.stderr)
             elif saved["state"] == "closing" and saved["closed_at"] < oldest:
                 with self._lock:
                     current = self._existing(path.stem)
