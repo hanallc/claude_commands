@@ -283,11 +283,13 @@ try {
       await copyFile(join(sharedFixture, name), join(folder, name));
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
-  const systemRootRead = focusedProof || awsCostShots ? '' : 'from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())';
-  const fixtureOutput = liveAwsCostSource || !(fixtureBuild || systemRootRead) ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'from pathlib import Path; import sys; ' + fixtureBuild + systemRootRead, folder],
-    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}).trim();
-  const systemTemporaryRoot = focusedProof || awsCostShots ? tmpdir() : fixtureOutput;
+  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
+  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
+  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
+    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
+      'from pathlib import Path; import json,sys; ' + fixtureBuild + readSocketSettings, folder],
+      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -641,9 +643,9 @@ try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, 'memory-proof-chrome-'));
+    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
     try {
-      const temporary = join(profile, 'tmp');
+      const temporary = join(profile, chromeTemp);
       await mkdir(temporary);
       // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
       const sharedDebugger = process.env.CHROME_DEBUGGER;
@@ -651,7 +653,7 @@ try {
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
+      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
         chrome?.once('exit', resolve);
         chrome?.once('error', resolve);

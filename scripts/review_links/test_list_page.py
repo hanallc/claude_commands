@@ -48,7 +48,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
 from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results, shared_firefox)
+                                                       assert_status_states, firefox_probe_results, shared_firefox,
+                                                       start_pipe_chrome)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -186,14 +187,12 @@ class _Chrome(Browser):
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
+                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+        super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
             assert writer is not None

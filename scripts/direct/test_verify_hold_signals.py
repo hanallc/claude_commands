@@ -32,7 +32,6 @@ from scripts.direct.verify_hold_wait_test_support import (
 
 INVOKE = VERIFY.parent.parent / "lint/invoke.sh"
 SIGNAL_EXIT_SECONDS = 5
-_SIGNAL_FIXTURE_PARENT = Path("/dev/shm") if Path("/dev/shm").is_dir() else None
 
 
 @contextmanager
@@ -49,12 +48,6 @@ def full_output_pipe() -> Generator[int]:
 
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
-    @classmethod
-    @override
-    def setUpClass(cls, *, fixture_parent: Path | None = _SIGNAL_FIXTURE_PARENT) -> None:
-        # Keep fixture copies and cleanup writes off the disk shared by other tests.
-        super().setUpClass(fixture_parent=fixture_parent)
-
     def assert_group_stop_clears_memory_wait(self, signum: signal.Signals) -> None:
         process = self.start_memory_queued_lint()
         queued = self.memory_queue_pids()
@@ -314,7 +307,7 @@ class VerifyExitTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-exit-", dir=_SIGNAL_FIXTURE_PARENT)))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-exit-")))
 
     def verify_exit_command(self, token: Path, action: str) -> list[str]:
         harness = shell_functions(INVOKE, "close_verify_exit_stderr") + shell_functions(
