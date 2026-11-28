@@ -19,7 +19,7 @@ from unittest import mock
 from scripts.aws_target import admin_secrets, aws_target, config as aws_config, deploy, hana_box, hana_placement, hana_placement_adapter, hana_provider, hana_render, hana_replacement_record, hana_spend, ledger
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.ledger_test_support import CostFixture, HANA_GUEST_RUNTIME_SETTINGS, git_only, text_setting
-from scripts.lib import conf, process_start
+from scripts.lib import conf, live_code, process_start
 
 
 IDENTITY = hana_box.DeploymentIdentity('fixture-deployment', 'fixture-instance', 'fixture-spot-request', 'us-east-2')
@@ -1111,18 +1111,23 @@ class HanaBoxTests(CostFixture):
             raise subprocess.TimeoutExpired(arguments, timeout)
         pauses: list[float] = []
         settings = hana_box.read_settings(conf.read(self.workload_path))
+        finders = tuple(sys.meta_path)
         with mock.patch.object(sys, 'stderr', StringIO()):
             self.assertEqual(aws_target.serve(self.settings, self.state, self.workload_path, run=run,
                 pause=pauses.append, keep_running=lambda: len(calls) < 2), 0)
         self.assertEqual(calls, [settings.controller_tick_timeout_s] * 2)
         self.assertEqual(pauses, [settings.tick_interval_s] * 2)
+        self.assertEqual(tuple(sys.meta_path), finders)
 
     def test_serve_cli_dispatches_to_bounded_supervisor(self) -> None:
-        with mock.patch.object(sys, 'argv', ['aws_target.py', 'serve', '--settings', str(self.settings),
-                '--directory', str(self.state), '--hana-settings', str(self.workload_path)]), \
-                mock.patch.object(aws_target, 'serve', return_value=0) as serve:
+        checkout_code = mock.Mock(spec=live_code.CheckoutCode)
+        with (mock.patch.object(sys, 'argv', ['aws_target.py', 'serve', '--settings', str(self.settings),
+                '--directory', str(self.state), '--hana-settings', str(self.workload_path)]),
+              mock.patch.object(live_code, 'start', return_value=checkout_code) as guard,
+              mock.patch.object(aws_target, 'serve', return_value=0) as serve):
             self.assertEqual(aws_target.main(), 0)
-            serve.assert_called_once_with(self.settings, self.state, self.workload_path)
+            guard.assert_called_once_with(Path(aws_target.__file__).resolve().parents[2])
+            serve.assert_called_once_with(self.settings, self.state, self.workload_path, checkout_code=checkout_code)
 
     def test_caps_changed_before_start_confirm_stopped_without_starting(self) -> None:
         _ = self.controller.request('execution-one')

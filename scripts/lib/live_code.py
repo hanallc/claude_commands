@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
+import fcntl
 from functools import cache
 from importlib import import_module
 from importlib.abc import MetaPathFinder
@@ -60,6 +61,21 @@ def _move_reader() -> Callable[[], AbstractContextManager[object]]:
             raise
         return nullcontext
     return cast(Callable[[], AbstractContextManager[object]], getattr(lock, "shared"))
+
+
+def _move_is_live() -> bool:
+    # Use the path from waiting_rows.journal_path().with_suffix(".lock").
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        with (state / "live-settings" / "waiting.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        # An unavailable lock cannot prove that a move is live.
+        pass
+    return False
 
 
 def _read(path: Path) -> str:
@@ -137,6 +153,7 @@ class CheckoutCode:
         except git_files.NotACheckout:
             self._head = None
         self.start_revision: str = ""
+        self._started_with_left_marker: bool = False
         if guard_imports:
             self._start_guarded(keep_fds)
         else:
@@ -146,34 +163,48 @@ class CheckoutCode:
         head = self._head
         if head is None:
             return
-        overlapped = head.move_marker.is_file()
+        overlapped = False
         started_ns = _interpreter_start_ns()
         while True:
-            with _move_reader()():
-                if not head.move_marker.is_file():
-                    self.start_revision = head.revision()
-                    if not head.move_marker.is_file():
-                        overlapped = overlapped or head.changed_after(started_ns)
-                        break
+            if head.move_marker.is_file():
                 overlapped = True
-            time.sleep(0.05)
-        if overlapped:
-            restart(keep_fds=keep_fds)
+                if _move_is_live():
+                    time.sleep(0.05)
+                    continue
+                self.start_revision = head.revision()
+                if not head.move_marker.is_file():
+                    continue
+                self._started_with_left_marker = True
+                print(f"live_code: {head.move_marker}: the move did not finish", file=sys.stderr)
+                break
+            with _move_reader()():
+                self.start_revision = head.revision()
+                if head.move_marker.is_file():
+                    overlapped = True
+                    continue
+            if overlapped or head.changed_after(started_ns):
+                restart(keep_fds=keep_fds)
+            break
         if self.start_revision:
-            sys.meta_path.insert(0, _CheckoutFinder(self.checkout, self._pin_import, self._committed_spec))
+            # A pinned start reads only Git objects and needs no checkout reader.
+            move_reader = nullcontext if self._started_with_left_marker else _move_reader()
+            sys.meta_path.insert(0, _CheckoutFinder(self.checkout, self._pin_import, self._committed_spec, move_reader))
 
     def revision(self) -> str:
         """Return the current commit, or an empty string if Git has no HEAD."""
         return self._head.revision() if self._head is not None else ""
 
     def moved(self) -> bool:
-        """Return true when Git publishes a different commit."""
+        """Check for a new commit or the removal of a marker found at startup."""
+        if self._started_with_left_marker and self._head is not None and not self._head.move_marker.is_file():
+            return True
         revision = self.revision()
         return bool(self.start_revision and revision and revision != self.start_revision)
 
     def _pin_import(self) -> bool:
         # The marker exists before the checkout files change and until the move ends.
-        return self._head is not None and (self._head.move_marker.is_file() or self.moved())
+        return self._started_with_left_marker or (
+            self._head is not None and (self._head.move_marker.is_file() or self.moved()))
 
     def _committed_spec(self, name: str) -> ModuleSpec | None:
         assert self._head is not None
@@ -239,17 +270,19 @@ class _CheckoutLoader(SourceFileLoader):
 
 class _CheckoutFinder(MetaPathFinder):
     def __init__(self, checkout: Path, pin_import: Callable[[], bool],
-                 committed_spec: Callable[[str], ModuleSpec | None]) -> None:
+                 committed_spec: Callable[[str], ModuleSpec | None],
+                 move_reader: Callable[[], AbstractContextManager[object]]) -> None:
         self.scripts: Path = checkout / "scripts"
         self.pin_import: Callable[[], bool] = pin_import
         self.committed_spec: Callable[[str], ModuleSpec | None] = committed_spec
+        self.move_reader: Callable[[], AbstractContextManager[object]] = move_reader
 
     @override
     def find_spec(self, fullname: str, path: Sequence[str] | None = None,
                   target: ModuleType | None = None) -> ModuleSpec | None:
         if fullname != "scripts" and not fullname.startswith("scripts."):
             return None
-        with _move_reader()():
+        with self.move_reader():
             reading_live_files = not self.pin_import()
             spec = PathFinder.find_spec(fullname, path, target) if reading_live_files else None
             if not reading_live_files or self.pin_import():

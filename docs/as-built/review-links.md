@@ -2772,7 +2772,9 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks for a checkout move after `code_check_seconds`, which starts at five seconds.
   It reads the interval when the monotonic deadline expires.
-  If a move overlaps startup, the server waits for it to finish and replaces the interpreter.
+  If a move holds the settings journal lock, the server waits for it and replaces the interpreter.
+  If a marker remains without a live move, the server logs the marker path and starts with imports pinned to HEAD.
+  The next code check detects removal of that marker.
   After startup, `live_code` loads late Python imports from the start commit if the checkout moves.
   The server defers a restart while a delivery, branch deletion, or send replay is active.
   When these operations are idle, the server leaves the serve loop and keeps the listening socket open.

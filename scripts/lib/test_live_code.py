@@ -1,5 +1,7 @@
 """Test checkout moves and re-exec in separate processes."""
 from collections.abc import Mapping
+import fcntl
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -60,6 +62,7 @@ import sys
 from scripts.lib import live_code
 
 checkout = Path(sys.argv[1])
+mode = sys.argv[2]
 sys.path.insert(0, str(checkout))
 first = 'FIXTURE_STARTED' not in os.environ
 if first:
@@ -73,28 +76,42 @@ if first:
 assert os.getpid() == int(os.environ['FIXTURE_STARTED'])
 code = live_code.start(checkout)
 from scripts.start_fixture import late
+if mode.startswith('left marker'):
+    assert not code.moved()
 print(code.start_revision, early.VALUE, late.VALUE, flush=True)
+if mode.startswith('left marker'):
+    input()
+    from scripts.start_fixture import after_recovery
+    print(code.moved(), after_recovery.VALUE, flush=True)
 """
         before = {"scripts/start_fixture/early.py": "VALUE = 'old'\n",
-                  "scripts/start_fixture/late.py": "VALUE = 'old'\n"}
+                  "scripts/start_fixture/late.py": "VALUE = 'old'\n",
+                  "scripts/start_fixture/after_recovery.py": "VALUE = 'old'\n"}
         after = {path: "VALUE = 'new code'\n" for path in before}
-        for mode in ("published ref", "packed ref", "detached HEAD", "marker present"):
+        for mode in ("published ref", "packed ref", "detached HEAD", "marker present",
+                     "left marker removed", "left marker with new HEAD"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 checkout = Path(folder) / "checkout"
                 move = CheckoutMove(checkout, before=before, after=after)
                 if mode == "detached HEAD":
                     _ = git(checkout, "checkout", "--detach", move.before)
                 error_log = Path(folder) / "error"
-                with error_log.open("w") as stderr, subprocess.Popen(
-                        [sys.executable, "-B", "-c", probe, str(checkout)],
+                state = Path(folder) / "state"
+                lock_path = state / "live-settings" / "waiting.lock"
+                lock_path.parent.mkdir(parents=True)
+                with lock_path.open("a") as lock, error_log.open("w") as stderr, subprocess.Popen(
+                        [sys.executable, "-B", "-c", probe, str(checkout), mode],
                         cwd=Path(__file__).resolve().parents[2],
+                        env={**os.environ, "XDG_STATE_HOME": str(state)},
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as child:
                     assert child.stdin is not None and child.stdout is not None
                     output = child.stdout
 
                     def read_line() -> str:
                         self.assertEqual(select.select([output], [], [], 10)[0], [output], error_log.read_text())
-                        return cast(str, output.readline()).strip()
+                        line = cast(str, output.readline())
+                        self.assertNotEqual(line, "", error_log.read_text())
+                        return line.strip()
 
                     def advance() -> None:
                         assert child.stdin is not None
@@ -102,9 +119,12 @@ print(code.start_revision, early.VALUE, late.VALUE, flush=True)
                         child.stdin.flush()
 
                     marker = checkout / ".git" / "waiting-rows.move"
+                    left_marker = mode.startswith("left marker")
                     try:
                         self.assertEqual(read_line(), "ready")
-                        if mode == "marker present":
+                        if mode == "marker present" or left_marker:
+                            if not left_marker:
+                                fcntl.flock(lock, fcntl.LOCK_EX)
                             _ = marker.write_text("{}")
                             _ = git(checkout, "read-tree", "-m", "-u", move.before, move.after)
                         advance()
@@ -114,6 +134,15 @@ print(code.start_revision, early.VALUE, late.VALUE, flush=True)
                             self.assertEqual(select.select([output], [], [], 0.2)[0], [])
                             _ = git(checkout, "update-ref", "HEAD", move.after, move.before)
                             marker.unlink()
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                        elif left_marker:
+                            advance()
+                            self.assertEqual(read_line(), f"{move.before} new code old")
+                            if mode == "left marker removed":
+                                marker.unlink()
+                            else:
+                                _ = git(checkout, "update-ref", "HEAD", move.after, move.before)
+                            advance()
                         else:
                             move.move()
                             if mode == "packed ref":
@@ -121,7 +150,14 @@ print(code.start_revision, early.VALUE, late.VALUE, flush=True)
                             advance()
                         remaining, _ = child.communicate(timeout=10)
                         self.assertEqual(child.returncode, 0, error_log.read_text())
-                        self.assertEqual(remaining.splitlines(), ["reexec new code", f"{move.after} new code new code"])
+                        if left_marker:
+                            self.assertEqual(remaining.splitlines(), ["True old"])
+                            self.assertEqual(error_log.read_text().splitlines(),
+                                             [f"live_code: {marker}: the move did not finish"])
+                        else:
+                            self.assertEqual(remaining.splitlines(),
+                                             ["reexec new code", f"{move.after} new code new code"])
+                            self.assertEqual(error_log.read_text(), "")
                     finally:
                         if child.poll() is None:
                             child.kill()

@@ -75,8 +75,10 @@ class AwsServeTests(unittest.TestCase):
 
         serve = aws_target.serve
 
-        def serve_with_fixture(settings: Path, directory: Path, workload: Path) -> int:
-            return serve(settings, directory, workload, run=run, pause=lambda _seconds: move.move())
+        def serve_with_fixture(settings: Path, directory: Path, workload: Path, *,
+                               checkout_code: live_code.CheckoutCode) -> int:
+            return serve(settings, directory, workload, checkout_code=checkout_code,
+                         run=run, pause=lambda _seconds: move.move())
 
         with (mock.patch.object(live_code, "start", return_value=move.code) as guard,
               mock.patch.object(aws_target, "serve", side_effect=serve_with_fixture),

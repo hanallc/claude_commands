@@ -740,13 +740,13 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
 
 
 def serve(settings_path: Path, directory: Path, workload_path: Path, *,
+          checkout_code: live_code.CheckoutCode | None = None,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
-    checkout_code = live_code.start(Path(__file__).resolve().parents[2])
     from scripts.aws_target.hana_box import read_settings as lifecycle_settings
     while keep_running():
-        if checkout_code.moved():
+        if checkout_code is not None and checkout_code.moved():
             live_code.restart()
         settings = lifecycle_settings(conf.read(workload_path))
         try:
@@ -801,7 +801,8 @@ def main() -> int:
     if args.command == 'snapshot':
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
-        return serve(args.settings, args.directory, args.hana_settings)
+        checkout_code = live_code.start(Path(__file__).resolve().parents[2])
+        return serve(args.settings, args.directory, args.hana_settings, checkout_code=checkout_code)
     return controller_tick(args.settings, args.directory, args.hana_settings)
 
 

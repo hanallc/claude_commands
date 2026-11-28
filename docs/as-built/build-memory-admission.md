@@ -1365,7 +1365,11 @@ It uses the last usable configuration and retries a failed clear on a later loop
 A shorter service start preserves the claim.
 The admission service checks for a checkout move at `source_check_seconds`.
 At startup, `live_code` checks the move marker and the Git file times.
-If a move overlapped startup, the service waits for it to finish and replaces the interpreter.
+If a move holds the settings journal lock, the service waits for it and replaces the interpreter.
+If a marker remains without a live move, the service logs the marker path and starts.
+`live_code` then loads late Python imports from the HEAD commit it read at startup.
+Removal of that marker makes `CheckoutCode.moved()` return true, even if HEAD is unchanged.
+The admission service starts its restart interval when it sees a new revision.
 After startup, `live_code` loads late Python imports from the start commit if the checkout moves.
 Each new revision restarts the `source_settle_seconds` interval.
 The service saves its state when the interval ends.
