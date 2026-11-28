@@ -967,16 +967,17 @@ window.fetch=async (path,options={})=>{
         _ = self.add("Deploy beta", owner=OTHER.id)
         for search, filter_on, message, actions in (
             ("xa", False, 'No item contains "xa".', ["Clear search"]),
-            ("", True, "No item matches Owner: sdlc and Unread only.", ["Show all items"]),
-            ("xa", True, 'No item contains "xa" and matches Owner: sdlc and Unread only.',
+            ("", True, "No item matches Owner: sdlc and Show: Blocked.", ["Show all items"]),
+            ("xa", True, 'No item contains "xa" and matches Owner: sdlc and Show: Blocked.',
              ["Clear search", "Show all items"]),
         ):
             with self.subTest(search=search, filter_on=filter_on):
                 params = json.dumps({"search": search, "filterOn": filter_on, "message": message,
                                      "actions": actions, "owner": OWNER.id})
                 self.browser_row_expansion("const example=" + params + ";\n" + r'''
-const words=document.querySelector('#list-search'),unread=document.querySelector('#list-unread');
-if(example.filterOn){selectOwner(example.owner);unread.click();}
+const words=document.querySelector('#list-search');
+const blocked=()=>chip('show','blocked').getAttribute('aria-pressed')==='true';
+if(example.filterOn){selectOwner(example.owner);chip('show','blocked').click();}
 if(example.search){
  const filtered=new Promise(resolve=>words.addEventListener('filterchange',resolve,{once:true}));
  words.value=example.search;words.dispatchEvent(new Event('input'));await filtered;
@@ -991,10 +992,10 @@ check(JSON.stringify([...empty().querySelectorAll('button:not([hidden])')].map(b
 if(example.search){
  clear().click();
  check(!words.value && document.activeElement===words,'Clear search empties and focuses the search box.');
- check(unread.checked===example.filterOn,'Clear search preserves Unread only.');
+ check(blocked()===example.filterOn,'Clear search preserves the Show chip.');
  if(example.filterOn){
   check(chip('owner','staff:'+example.owner).getAttribute('aria-pressed')==='true'
-   && message()==='No item matches Owner: sdlc and Unread only.','Clear search preserves Owner and updates the message.');
+   && message()==='No item matches Owner: sdlc and Show: Blocked.','Clear search preserves Owner and updates the message.');
   const filtered=new Promise(resolve=>words.addEventListener('filterchange',resolve,{once:true}));
   words.value=example.search;words.dispatchEvent(new Event('input'));await filtered;
  }else check(!empty() && rows.every(row=>!row.hidden),'Clear search shows the items.');
@@ -1002,7 +1003,7 @@ if(example.search){
 if(example.filterOn){
  reset().click();
  const all=chip('owner','all');
- check(!words.value && !unread.checked && all.getAttribute('aria-pressed')==='true'
+ check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
   && document.activeElement===all,'Show all items resets the filters and focuses the first filter.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
@@ -1026,7 +1027,7 @@ if(example.filterOn){
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
         controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div data-record-filters>',
                     'data-filter-row="owner"', '<div class="record-filter-words">', 'data-filter-row="show"',
-                    'id="list-unread"', '<div class="list-top-bands">')
+                    '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('<h1 class="page-title">The Studio</h1>', studio)
@@ -1058,7 +1059,7 @@ if(example.filterOn){
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
-  const scrolling=['#filter-owner-all','#list-search','#filter-show-all','#list-unread'].map(find);
+  const scrolling=['#filter-owner-all','#list-search','#filter-show-all'].map(find);
   check(tabs.length>0 && filters.matches('.page-top ~ [data-record-filters]') && filters.nextElementSibling===band &&
    scrolling.every(control=>filters.contains(control)),
    'The picture tabs freeze. The scrolling filters precede the Top priority card.');
@@ -1127,7 +1128,7 @@ if(example.filterOn){
   search.focus();await paint();
   check(document.activeElement===search && hit(search) && scrollY<pageScroll,
    'Focus scrolls the page to Search.');
-  for(const selector of ['#filter-owner-all','#filter-show-all','#list-unread']){
+  for(const selector of ['#filter-owner-all','#filter-show-all']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
    control.focus();await paint();
@@ -1843,7 +1844,8 @@ window.fetch=()=>new Promise(resolve=>{
         back = "new Promise(resolve=>{addEventListener('popstate',resolve,{once:true});history.back();})"
         _ = evaluate(back)
         self.assertIs(evaluate(opened), False)
-        _ = evaluate("document.getElementById('list-unread').focus()")
+        last_show = "[...document.querySelectorAll('[data-filter-row=\"show\"] button:not([hidden])')].at(-1)"
+        _ = evaluate(f"{last_show}.focus()")
         for key, code in (("Tab", 9), ("Enter", 13)):
             if key == "Enter":
                 self.assertIs(evaluate(f"document.activeElement==={link}"), True)
@@ -4984,8 +4986,7 @@ frame.addEventListener('load',async()=>{
   }
   const chip=(name,value)=>doc.querySelector('[data-filter-row="'+name+'"] [data-filter-value="'+value+'"]');
   const selected=name=>doc.querySelector('[data-filter-row="'+name+'"] [aria-pressed="true"]').dataset.filterValue;
-  const unread=doc.getElementById('list-unread');
-  const filters=()=>[selected('owner'),selected('producer'),search.value,unread.checked];
+  const filters=()=>[selected('owner'),selected('producer'),search.value];
   const pendingWords=scenario==='pending-words' ? 'item' : '';
   const originalFilters=filters();
   if(pendingWords) originalFilters[2]=pendingWords;
@@ -5058,7 +5059,7 @@ frame.addEventListener('load',async()=>{
    if(scenario==='closed') check(keptSource(),'A closed target keeps the source form and draft.');
   }else{
    const title=target.querySelector('.list-row');
-   const fallback=['producer','open','pending-words','unread-words'].includes(scenario);
+   const fallback=['producer','open','pending-words','retired-unread'].includes(scenario);
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
@@ -5075,7 +5076,7 @@ frame.addEventListener('load',async()=>{
   const expected=originalFilters.slice();
   if(['producer','open','pending-words'].includes(scenario)) expected[0]='all';
   if(scenario==='producer') expected[1]='all';
-  if(['open','unread-words'].includes(scenario) || pendingWords) expected[2]='';
+  if(['open','retired-unread'].includes(scenario) || pendingWords) expected[2]='';
   check(filters().every((value,index)=>value===expected[index]),'the jump keeps each matching filter: '+JSON.stringify(filters()));
   if(scenario==='repeat'){
    const jumpPlace=win.location.href,jumpHistoryLength=win.history.length;
@@ -5142,7 +5143,6 @@ frame.addEventListener('load',async()=>{
    });
    const changes=[
     ['Show',()=>chip('show','all').click()],
-    ['Unread only',()=>unread.click()],
     ['Owner',()=>chip('owner','all').click()],
     ['Producer',()=>chip('producer','all').click()],
     ['Search',clearSearch],
@@ -5197,7 +5197,7 @@ frame.addEventListener('load',async()=>{
                 proof = os.environ.get("LIST_JUMP_PROOF")
                 cases = [(30, "open"), (29, "closed"), (31, "producer"), (99, "missing"), (29, "repeat"),
                          (2, "history"), (2, "banner"), (30, "pending-words"), (30, "unavailable-producer"),
-                         (30, "unread-words")]
+                         (30, "retired-unread")]
                 if proof:
                     cases.append((29, "proof"))
                 for number, case in cases:
@@ -5207,7 +5207,9 @@ frame.addEventListener('load',async()=>{
                         filters = {"sort": "#", "item": f"{MORTY.id}/{source.id}"}
                         if case in ("open", "closed", "producer", "missing"):
                             filters.update(owner=OWNER.id, producer=MORTY.id, q="linked item")
-                        if case == "unread-words":
+                        if case == "retired-unread":
+                            # An old place can still hold the retired Unread only value. The jump ignores it;
+                            # only the words hide the target.
                             filters.update(unread="1", q="item")
                         place = studio_page.PAGE_PATH + "?show=working#" + urlencode(filters)
                         if case == "open":
@@ -6134,11 +6136,11 @@ document.body.append(result);
         tag_query = urlencode({"tag": json.dumps(["alpha", "shared", smile, "a\u0000b", "a\ud800b"])})
         tag_fragment = urlencode({"tag": json.dumps(["beta"])})
         numbers = ["1", "2"] if search_fold.fold(upper) == search_fold.fold(lower) else ["1"]
-        unread_alias = "show=unread&unread=0"
+        # Old links can still name the retired Unread only filter; it no longer filters rows.
+        retired_unread = "show=unread&unread=1"
         all_rows = ["1", "2", "3", "4"]
-        unread_rows = ["1", "2", "4"]
         before = r'''<script>
-const [address,firstRows,loadedRows,allCount,firstUnread,loadedUnread,firstTags]=CASE;
+const [address,firstRows,loadedRows,allCount,firstTags]=CASE;
 history.replaceState(null,'',address);
 const snapshot=()=>({
  rows:[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).sort(),
@@ -6146,7 +6148,6 @@ const snapshot=()=>({
   [chip.id,chip.dataset.filterCount,chip.getAttribute('aria-pressed')]),
  tags:[...document.querySelectorAll('#list-tag [data-list-tag]')].map(chip=>
   [chip.dataset.listTag,Number(chip.querySelector('b').textContent),chip.getAttribute('aria-pressed')==='true']),
- unread:document.querySelector('#list-unread').checked,
 });
 const firstPaint=snapshot();
 </script>'''
@@ -6156,10 +6157,9 @@ const check=(ok,message)=>{if(!ok) failures.push(message);};
 const loaded=snapshot();
 check(JSON.stringify(firstPaint.rows)===JSON.stringify(firstRows),'The server shows the matching rows.');
 check(JSON.stringify(loaded.rows)===JSON.stringify(loadedRows),'Script start shows the matching rows.');
-check(firstPaint.unread===firstUnread && loaded.unread===loadedUnread,'Unread has the expected state.');
 if(firstTags)
  check(JSON.stringify(firstPaint.tags)===JSON.stringify(firstTags),'The server shows the expected tag counts and selection.');
-if(firstUnread===loadedUnread)
+if(JSON.stringify(firstRows)===JSON.stringify(loadedRows))
  check(JSON.stringify(firstPaint)===JSON.stringify(loaded),'Script start keeps the rows and chip counts.');
 check(document.querySelector('#filter-show-all').dataset.filterCount===String(allCount),'The All chip has the expected count.');
 const row=document.querySelector('[data-number="1"]');
@@ -6167,18 +6167,18 @@ check(JSON.parse(row.dataset.sortValues)[3].includes('\0'),'The Item sort key ke
 void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 </script>'''
         script = "<script>" + list_page.SCRIPT
-        for server_query, browser_fragment, first_rows, loaded_rows, all_count, first_unread, loaded_unread in (
-                ("", "", all_rows, all_rows, 4, False, False),
-                (query, fragment, numbers, numbers, len(numbers) + 1, False, False),
-                (query, fragment + "&unread=1", numbers, numbers, len(numbers) + 1, False, True),
-                ("unread=0", "show=unread", all_rows, all_rows, 4, False, False),
-                ("show=parked", unread_alias, ["1", "2", "3"], ["1", "2"], 3, False, True),
-                ("", unread_alias, all_rows, unread_rows, 3, False, True),
-                ("show=unread", "", unread_rows, unread_rows, 3, True, True),
-                (unread_alias, "unread=0", unread_rows, unread_rows, 3, True, True),
-                (key_query, key_fragment, ["4"], ["4"], 1, False, False),
-                (owner_query, "", ["1", "2", "4"], ["1", "2", "4"], 3, False, False),
-                (tag_query, tag_fragment, ["1"], ["1"], 1, False, False),
+        for server_query, browser_fragment, first_rows, loaded_rows, all_count in (
+                ("", "", all_rows, all_rows, 4),
+                (query, fragment, numbers, numbers, len(numbers) + 1),
+                (query, fragment + "&unread=1", numbers, numbers, len(numbers) + 1),
+                ("unread=1", "show=unread", all_rows, all_rows, 4),
+                ("show=parked", retired_unread, ["1", "2", "3"], ["1", "2", "3"], 4),
+                ("", retired_unread, all_rows, all_rows, 4),
+                ("show=unread", "", all_rows, all_rows, 4),
+                (retired_unread, "unread=1", all_rows, all_rows, 4),
+                (key_query, key_fragment, ["4"], ["4"], 1),
+                (owner_query, "", ["1", "2", "4"], ["1", "2", "4"], 3),
+                (tag_query, tag_fragment, ["1"], ["1"], 1),
         ):
             with self.subTest(query=server_query, fragment=browser_fragment):
                 address = ("?" + server_query if server_query else "") + ("#" + browser_fragment if browser_fragment else "")
@@ -6188,7 +6188,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     tag_query: [("All", 4, False), ("alpha", 2, True), ("a\ufffdb", 1, False),
                                 ("beta", 1, False), ("shared", 2, True), (smile, 1, True)],
                 }.get(server_query)
-                case = json.dumps((address, first_rows, loaded_rows, all_count, first_unread, loaded_unread, first_tags))
+                case = json.dumps((address, first_rows, loaded_rows, all_count, first_tags))
                 markup = list_page.render(self.root / "reviews", include_counts=False, query=server_query).decode()
                 page = markup.replace(script, before.replace("CASE", case) + script, 1)
                 page = page.replace("</body>", after + "</body>", 1)
@@ -6285,7 +6285,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                           ("producer-answering", "Producer answering"),
                           ("working", "Working"), ("blocked", "Blocked"), ("parked", "Parked"),
                           ("scheduled", "Scheduled")])
-        self.assertIn('role="switch" id="list-unread" value="1">Unread only</label>', controls)
+        self.assertNotIn('list-unread', body)
+        self.assertNotIn('Unread only', body)
         owners = controls.split('data-filter-row="owner"', 1)[1].split('</div>', 1)[0]
         producers = body.split('data-filter-row="producer"', 1)[1].split('</div>', 1)[0]
         chip = r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>(\d+)</b>'
@@ -6804,12 +6805,9 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const chip=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')];
-const unread=document.getElementById('list-unread');
-unread.click();
-check(chip('all').querySelector('b').textContent==='1','All counts only the unread item when the switch is on.');
-check(visible().map(row=>row.dataset.number).join() === '1','the Unread view shows only the open item');
+check(chip('all').querySelector('b').textContent==='1','All counts only the open item.');
+check(visible().map(row=>row.dataset.number).join() === '1','the page shows only the open item');
 check(document.querySelector('[data-list-count]').textContent.endsWith(' · 1 unread'),'the page total counts one unread item');
-unread.click();
 check(!chip('closed') && !document.querySelector('[data-number="2"]'),'Closed has no chip or row.');
 const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
 document.body.append(result);
@@ -6820,7 +6818,7 @@ document.body.append(result);
         self.assertEqual(list_page.saved_action_state(MORTY.id, closed.id)["unread"], "false")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_status_counts_partition_all_items_with_and_without_unread(self) -> None:
+    def test_browser_status_counts_partition_all_items(self) -> None:
         states = (the_list.ItemState.NEW, the_list.ItemState.WORKING, the_list.ItemState.BLOCKED,
                   the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.DELIVERED, the_list.ItemState.DONE,
                   the_list.ItemState.PAUSED, the_list.ItemState.CLOSED)
@@ -6892,7 +6890,6 @@ document.body.append(result);
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
 const chip=name=>chips.find(button=>button.dataset.filterValue===name);
-const unread=document.getElementById('list-unread');
 const total=document.querySelector('[data-list-count]');
 const entries=[
  ['all',[1,2,3,4,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23],[1,3,4,6,9,11,13,15,18,19,20,21,22]],
@@ -6903,23 +6900,19 @@ const entries=[
 const count=button=>Number(button.dataset.filterCount);
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
-for(const onlyUnread of [false,true]){
- if(unread.checked!==onlyUnread) unread.click();
- check(count(chips[0])===1+chips.slice(1).reduce((sum,button)=>sum+count(button),0),
-  'The status counts and the unparked Done item sum to All.');
- check(total.textContent.includes(' · '+count(chips[1])+' need you · '),'The total equals the Needs me count.');
- entries.forEach(([name,all,unreadItems],index)=>{
-  const expected=onlyUnread ? unreadItems : all;
-  const button=chips[index];
-  button.click();
-  check(button.dataset.filterValue===name && count(button)===expected.length && visible().join()===expected.join(),
-   name+' counts and shows its items with Unread only '+(onlyUnread ? 'on' : 'off')+'.');
- });
-}
+check(count(chips[0])===1+chips.slice(1).reduce((sum,button)=>sum+count(button),0),
+ 'The status counts and the unparked Done item sum to All.');
+check(total.textContent.includes(' · '+count(chips[1])+' need you · '),'The total equals the Needs me count.');
+check(total.textContent.endsWith(' · '+entries[0][2].length+' unread'),'The total counts the unread items.');
+entries.forEach(([name,all],index)=>{
+ const button=chips[index];
+ button.click();
+ check(button.dataset.filterValue===name && count(button)===all.length && visible().join()===all.join(),
+  name+' counts and shows its items.');
+});
 const row=number=>document.querySelector('[data-number="'+number+'"]');
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
-unread.click();
 chip('producer-answering').click();
 expand(17);
 check(!row(17).hidden && detail(17)?.querySelector('[data-waiting-note]')?.textContent==='dwight will answer.',
@@ -8094,11 +8087,9 @@ window.fetch=async(_path,options={})=>{
   check(row('58').dataset.unread==='true' && row('58').querySelector('.list-dot'),'an unread response restores the dot');
   check(Boolean(form.querySelector('[value="read"]')),'an unread response restores Mark read');
   if(form.querySelector('[value="read"]')){
-   document.getElementById('list-unread').click();
    submit('58','read');finishPost({item_state:'Waiting for nate',parked:'false',unread:'false'});await flush();await flush();
    check(!row('58').querySelector('.list-dot') && !form.querySelector('[value="read"]'),'the restored Mark read button works');
-   check(row('58').hidden && document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
-    'Mark read animates the row when it leaves Unread');
+   check(!row('58').hidden,'Mark read keeps the row in All');
   }
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
@@ -11581,11 +11572,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             for saved in (False, True):
                 with self.subTest(action=action, park_request_saved=saved):
                     self.browser_action_sequence('''
- location.hash=new URLSearchParams({show:'parked',unread:'1',item:row.dataset.key}).toString();
+ location.hash=new URLSearchParams({show:'working',reveal:'1',item:row.dataset.key}).toString();
  await flush();
  const linked=document.querySelector('[data-linked-item]');
  const isLinked=()=>!linked.hidden && linked.contains(row) && recordIsOpen(row);
- check(isLinked(),'The read item starts linked under Parked with Unread only on.');
+ check(isLinked(),'The parked item starts linked outside Working.');
  const saved=PARK_RECEIPT;
  const action=PARK_ACTION;
  const previous='Nov 17 13:00 EST';
@@ -11704,8 +11695,6 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  check(updateKey()===0,'the Closed item has a zero Update key');
  check(!row.querySelector('.list-dot') && !form.querySelector('[value="read"]'),
   'the Closed item has no unread controls');
- onlyUnread();
- check(row.hidden,'the Closed item stays out of Unread');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -11755,8 +11744,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  form.elements.until.value='2026-12-03';
  submit('park');
  finishPost({reason:'Fixture refuses Park'});await flush();
- show('all');onlyUnread();
- check(!row.hidden && row.dataset.state==='Working','the refusal returns the Working row to Unread');
+ show('all');
+ check(!row.hidden && row.dataset.state==='Working','the refusal returns the Working row to All');
  check(row.querySelector('.list-dot') && form.querySelector('[value="read"]'),
   'the refusal restores the unread controls');
  check(JSON.parse(row.dataset.sortValues)[7]===original,'the refusal restores the Update sort key');
@@ -11824,31 +11813,22 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 """.replace('EXPECTED_REDUCTION', json.dumps(reduced_motion)), reduced_motion=reduced_motion, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_mark_read_fades_at_click_and_restores_after_a_lost_response(self) -> None:
+    def test_browser_mark_read_keeps_the_row_and_retries_after_a_lost_response(self) -> None:
         item = self.add("Check the unread update", number=1)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "An update is ready."}, source="morty")
         self.browser_action_sequence(r"""
- onlyUnread();
- const motion=()=>document.querySelector('[data-record-motion]')?.getAnimations({subtree:true})[0];
- const read=submit('read'),firstExit=motion();
- check(row.hidden && firstExit,'Mark read starts the fade before the response');
+ show('all');
+ const read=submit('read');
+ check(!row.hidden,'Mark read keeps the row in All before the response');
  losePost();await flush();
- const restored=motion();
- check(!row.hidden && restored && restored!==firstExit,'a lost Mark read response slides the row back');
+ check(!row.hidden && row.dataset.unread==='true','a lost Mark read response keeps the row unread');
  check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
   'the restored item shows the failure reason');
- await finishRowMotion();
  check(!form.querySelector('[value="read"]').disabled,'the restored item can retry Mark read');
  check(submit('read').id===read.id,'the exact Mark read retry uses the same ID');
- finishPost({unread:'true'});await flush();
- check(!row.hidden && row.dataset.unread==='true','a newer unread update returns the row to Unread');
- await finishRowMotion();
- form.elements.words.value='Send the update.';
- form.elements.words.dispatchEvent(new Event('input'));
- submit('tell');
- check(row.hidden && motion(),'Tell morty starts the fade before the response in Unread');
  finishPost({unread:'false'});await flush();
- check(row.hidden,'Tell morty keeps the row outside Unread after confirmation');
+ check(!row.hidden && row.dataset.unread==='false' && !row.querySelector('.list-dot'),
+  'the saved Mark read clears the dot and keeps the row in All');
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -11958,50 +11938,29 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(self.firefox_probe(markup.replace('</body>', probe+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_explicit_actions_release_open_rows_from_unread_only(self) -> None:
+    def test_browser_explicit_actions_keep_open_rows_in_all(self) -> None:
         _ = self.add("Check the current result", number=1)
         _ = self.add("Keep the next result in view", number=2)
         for actions in (("park", "read"), ("read", "park"), ("read",)):
             with self.subTest(actions=actions):
                 self.browser_action_sequence("const actions=" + json.dumps(actions) + r""";
- const linked=document.querySelector('[data-linked-item]');
- const follow=async()=>{
-  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
-  location.hash=new URLSearchParams({show:'all',unread:'1',item:row.dataset.key});
-  await changed;
- };
- onlyUnread();
- await follow();
+ show('all');
  for(const action of actions){
-  if(action==='read' && row.dataset.parked==='true') show('parked');
-  if(action==='read' && !recordIsOpen(row)) row.querySelector('.list-toggle').click();
-  if(action==='park' && row.dataset.unread==='false'){
-   await follow();
-   check(!linked.hidden && linked.contains(row),'The read item opens through its link outside Unread only.');
-  }
+  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
   check(!row.hidden && recordIsOpen(row),'The action starts with open details.');
-  const section=row.closest('[data-linked-item]');
-  const staysVisible=action==='park' && row.dataset.unread==='true';
   form.elements.until.value='2026-12-03';
   submit(action);
-  if(staysVisible) check(!row.hidden,'All keeps the unread row visible during Park.');
-  else check(row.hidden && (section || document).querySelector('[data-record-motion]'),
-   action+' starts the fade in the same table before the response.');
-  if(section) check(!section.hidden,'The linked section stays visible during its fade.');
+  check(!row.hidden,'All keeps the row visible during '+action+'.');
   const parked=action==='park' || row.dataset.parked==='true';
-  finishPost({unread:action==='read' ? 'false' : 'true',parked:String(parked),
-   parked_until:parked ? 'Dec 3 00:00 EST' : ''});
+  const unread=action==='read' ? 'false' : 'true';
+  finishPost({unread,parked:String(parked),parked_until:parked ? 'Dec 3 00:00 EST' : ''});
   await flush();
   for(const animation of document.getAnimations()) animation.finish();
   await flush();
-  check(row.hidden===(action==='read') && linked.hidden,
-   action+' uses the saved unread state to show or hide the row in the main table.');
-  check(!history.state.recordTable.linkedItem,'The action releases the link.');
+  check(!row.hidden && row.dataset.unread===unread,action+' keeps the row in All with the saved unread state.');
  }
  if(actions.includes('park')){
-  onlyUnread(false);
-  show('all');
-  check(!row.hidden && !linked.contains(row) && linked.hidden,'All shows the parked row in the main table.');
+  check(!row.hidden,'All shows the parked row.');
   for(const view of ['needs-me','producer-answering','working','blocked']){
    show(view);
    check(row.hidden,'The parked row is absent from '+view+'.');
@@ -12015,19 +11974,18 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_ask_leaves_unread_and_clears_the_dot_after_saving(self) -> None:
+    def test_browser_ask_clears_the_dot_after_saving(self) -> None:
         self.browser_action_sequence(r"""
- onlyUnread();
+ show('all');
  check(!row.hidden && row.querySelector('.list-dot'),'the item starts unread');
  form.elements.words.value='Which check passed?';
  form.elements.words.dispatchEvent(new Event('input'));
  submit('question');
- check(row.hidden,'Ask question starts the fade before the response in Unread');
  finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
- check(row.hidden && row.dataset.unread==='false','the saved question keeps the row outside Unread');
- onlyUnread(false);show('working');
- check(row.hidden && row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]'),
-  'The saved question also keeps the row outside Working with unread cleared.');
+ check(row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]'),
+  'The saved question clears the unread controls.');
+ show('working');
+ check(row.hidden,'The saved question keeps the row outside Working.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -12093,7 +12051,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_direct_link_keeps_a_read_item_outside_unread_results(self) -> None:
+    def test_browser_retired_unread_link_opens_a_read_item_in_the_results(self) -> None:
         _ = self.add("The unread item", number=1)
         target = self.add("The read item", number=2)
         _ = the_list.mark_read(MORTY.id, target.id, source="nate")
@@ -12102,16 +12060,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  const results=document.querySelector('table[aria-label="The List"]');
  const section=document.querySelector('[data-linked-item]');
  const count=document.querySelector('[data-list-count]');
- const unread=document.getElementById('list-unread');
- location.hash=new URLSearchParams({show:'all',unread:'1',item:target.dataset.key}).toString();
+ location.hash=new URLSearchParams({show:'unread',unread:'1',item:target.dataset.key}).toString();
  await flush();
- check(unread.checked && results.querySelectorAll('[data-list-item]:not([hidden])').length===1 &&
-  count.textContent.startsWith('1 of 2'),'Unread only keeps one row in the results.');
- check(!section.hidden && section.contains(target) && !target.hidden && recordIsOpen(target),
-  'The direct link opens the read item outside the results.');
- onlyUnread(false);
- check(section.hidden && results.contains(target) && !target.hidden && count.textContent.startsWith('2 of 2'),
-  'The read item rejoins the results when Unread only is off.');
+ check(section.hidden && results.contains(target) && !target.hidden && recordIsOpen(target) &&
+  count.textContent.startsWith('2 of 2'),'An old Unread only link opens the read item in the results.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -13121,12 +13073,12 @@ window.fetch=async(_url,options)=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_restores_ask_focus_after_a_failed_post(self) -> None:
         self.browser_action_sequence(r"""
- onlyUnread();
+ show('working');
  const ask=form.querySelector('[value="question"]'),input=form.elements.words;
  input.value='Which check passed?';input.dispatchEvent(new Event('input'));
  ask.focus();
  submit('question');
- check(row.hidden,'The row leaves Unread during the request');
+ check(!row.hidden && ask.disabled,'The row stays in Working with Ask disabled during the request');
  ask.blur();
  check(document.activeElement===document.body,'The browser has no focused control while Ask is disabled');
  losePost();await flush();
@@ -13138,30 +13090,6 @@ window.fetch=async(_url,options)=>{
  finishPost({reason:'The POST was refused'});await flush();
  check(document.activeElement===search,'A failed request preserves the focus the user chose');
 """, reduced_motion=True)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_restores_ask_focus_after_the_unread_row_finishes_its_animation(self) -> None:
-        _ = self.add("Restore the unread row", number=1)
-        for user_selects_search in (False, True):
-            with self.subTest(user_selects_search=user_selects_search):
-                self.browser_action_sequence(r"""
- onlyUnread();
- const ask=form.querySelector('[value="question"]'),input=form.elements.words;
- input.value='Which check passed?';input.dispatchEvent(new Event('input'));
- ask.focus();
- submit('question');
- ask.blur();
- losePost();await flush();
- const spacer=document.querySelector('[data-record-motion]');
- const animation=spacer?.getAnimations({subtree:true})[0];
- check(animation && getComputedStyle(row).display==='none','The row is still hidden by the animation');
- if(!animation) throw new Error('The restored row must animate.');
- const search=document.querySelector('#list-search');
- if(USER_SELECTS_SEARCH) search.focus();
- animation.finish();await flush();
- check(!row.hidden && !ask.disabled,'The row and Ask button are available');
- check(document.activeElement===(USER_SELECTS_SEARCH ? search : ask),'Focus returns only if the user did not move it');
-""".replace('USER_SELECTS_SEARCH', json.dumps(user_selects_search)), add_item=False)
 
     def add_item_with_failed_question(self) -> the_list.ListItem:
         root = self.root / "reviews"
@@ -13188,31 +13116,6 @@ window.fetch=async(_url,options)=>{
  check(refreshed===row && !refreshed.hidden,'The refresh keeps the same row visible');
  check(recordIsOpen(refreshed) && document.activeElement===refreshed.querySelector('.list-toggle'),
   'The expanded row keeps focus through refresh');
-""", reduced_motion=True, add_item=False)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_moves_focus_when_a_mixed_question_save_removes_the_row_from_unread(self) -> None:
-        item = self.add_item_with_failed_question()
-        _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
-        _ = self.add("The next unread item", number=2)
-        self.browser_action_sequence(r"""
- onlyUnread();
- check(!row.hidden && recordDetails(row).textContent.includes('Which check failed?') &&
-  !recordDetails(row).querySelector('[data-question-delivery-failed]'),
-  'Unread shows the question with no delivery warning.');
- const snapshot=document.documentElement.cloneNode(true);
- snapshot.querySelector('[data-number="1"]').dataset.unread='false';
- refreshMarkup=snapshot.outerHTML;
- const ask=form.querySelector('[value="question"]'),input=form.elements.words;
- input.value='Which check is next?';input.dispatchEvent(new Event('input'));
- ask.focus();
- submit('question');
- ask.blur();
- finishPost({unread:'false',waiting_for_answer:'false'});await flush();
- const refreshed=document.querySelector('[data-number="1"]');
- check(refreshed!==row && refreshed.hidden,'The item leaves Unread and the List refreshes');
- check(document.activeElement===document.querySelector('[data-number="2"] .list-toggle'),
-  'Focus moves to the next unread item and stays there through refresh');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -13253,35 +13156,6 @@ window.fetch=async(_url,options)=>{
  check(renewed!==sort,'The List replaces the sort button during refresh');
  check(document.activeElement===renewed,'The selected column sort keeps focus');
 """, reduced_motion=True, add_item=False)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_skips_a_row_that_is_still_in_its_return_animation(self) -> None:
-        _ = self.add("The first unread item", number=1)
-        _ = self.add("The second unread item", number=2)
-        self.browser_action_sequence(r"""
- onlyUnread();
- const second=document.querySelector('[data-number="2"]');
- function ask(target){
-  target.elements.words.value='Which check passed?';target.elements.words.dispatchEvent(new Event('input'));
-  const button=target.querySelector('[value="question"]');
-  button.focus();
-  check(button.getClientRects().length && document.activeElement===button,'Ask is visible and has focus.');
-  submit('question',target);
- }
- ask(form);
- const failFirst=finishPost;
- second.querySelector('.list-toggle').click();
- ask(recordDetails(second).querySelector('form'));
- failFirst({reason:'The save failed'});await flush();
- const returning=row.nextElementSibling.getAnimations({subtree:true})[0];
- check(!row.hidden && !row.querySelector('.list-toggle').getClientRects().length,
-  'The first row returns but its animation still hides its toggle');
- returning.pause();
- finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
- check(document.activeElement===document.getElementById('list-search'),
-  'Search receives focus because neither row has an available toggle');
- returning.finish();
-""", add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_question_response_preserves_focus_in_the_parent_console(self) -> None:
@@ -13467,9 +13341,10 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
 <iframe></iframe><img hidden src="/complete"><script>
 const frame=document.querySelector('iframe'), errors=[];
 const check=(ok,message)=>{if(!ok) errors.push(message);};
-const open=(show,key='',unread='')=>new Promise(resolve=>{
+// A new fixture value makes each open a full page load, even when only the address fragment changes.
+const open=(show,key='',fresh='')=>new Promise(resolve=>{
  frame.onload=resolve;
- frame.src='LIST_PATH?fixture='+show+unread+'#'+new URLSearchParams({show,unread,...(key ? {item:key} : {})});
+ frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
 });
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
@@ -13504,9 +13379,9 @@ const change=async path=>{
 (async()=>{
  try{
   await open('all','','1');
-  check(!row().hidden && hasDot(),'the item starts in Unread');
+  check(!row().hidden && hasDot(),'the item starts unread');
   check(await act('question','Which check passed?')==='','the first question saves without a status message');
-  check(row().hidden && !hasDot(),'the saved question leaves Unread and clears the dot');
+  check(!row().hidden && !hasDot(),'the saved question keeps the row in All and clears the dot');
   check(recordDetails(row()).querySelector('[data-waiting-questions] time[datetime]'),
    'the save response supplies the asked time for the waiting row');
   const key=row().dataset.key;
@@ -13525,7 +13400,7 @@ const change=async path=>{
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
-   'Needs me with Unread only shows the answer in the panel and clears the question note.');
+   'Needs me shows the answer in the panel and clears the question note.');
   check(unreadQuestion?.querySelectorAll('time[datetime]').length===2 &&
    unreadQuestion.querySelector('.question-unread')?.textContent==='Unread',
    'the unread answer shows both times and the Unread mark');
@@ -14085,7 +13960,6 @@ window.fetch=async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
- const onlyUnread=(on=true)=>{const control=document.getElementById('list-unread');if(control.checked!==on) control.click();};
  const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
  const loseParkPost=async()=>{losePost();await flush();await flush();};
  const listSnapshot=()=>{
@@ -15557,14 +15431,13 @@ window.fetch=async(_path,options={})=>{
         probe = '''<script>
 (async()=>{
  const row=document.querySelector('[data-list-item]');
- document.getElementById('list-unread').click();
  row.querySelector('.list-toggle').click();
  const form=recordDetails(row).querySelector('form');
  const before=row.dataset.unread==='true' && row.querySelector('.list-dot') && form.querySelector('[value="read"]') && !row.hidden;
  form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
  form.requestSubmit(form.querySelector('[value="ACTION"]'));
  await new Promise(resolve=>setTimeout(resolve,0));
- const cleared=row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]') && row.hidden;
+ const cleared=row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]') && !row.hidden;
  const retained=row.dataset.unread==='true' && row.querySelector('.list-dot') && form.querySelector('[value="read"]') && !row.hidden;
  const after=EXPECTED_UNREAD ? retained : cleared;
  const notice=form.querySelector('[data-send-status]').textContent;
@@ -16051,7 +15924,6 @@ const selectedShow=()=>selectedFilter('show');
 const select=(name,value)=>staffChip(name,value).click();
 const count=value=>Number(chip(value).querySelector('b').textContent);
 const staffCount=(name,value)=>Number(staffChip(name,value).dataset.filterCount);
-const unread=()=>document.getElementById('list-unread');
 const searchField=()=>document.getElementById('list-search');
 const clearFilter=()=>document.querySelector('[data-clear-filter-words]');
 const border=()=>getComputedStyle(searchField()).borderTopColor;
@@ -16137,11 +16009,6 @@ try{
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
  }
  show('needs-me');check(visible().length===1 && visible()[0].dataset.number==='58','Needs me');
- show('all');unread().click();
- check(visible().map(row=>row.dataset.number).sort().join() === '105,106,41,63','Unread only includes unread parked items in All.');
- check(['owner','producer','show'].every(name=>staffCount(name,'all')===4),
-       'All three All chips count the unread parked row with Unread only.');
- unread().click();
  show('parked');check(visible().length===1 && visible()[0].dataset.number==='41','Parked');
  check(!chip('closed'),'Show has no Closed chip.');
  show('all');check(visible().length===5 && count('all')===5,'All shows and counts every open row.');
@@ -16377,14 +16244,14 @@ try{
  const restoredOldAddress=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
  location.hash=new URLSearchParams({show:'unread',state:'Working',owner:OWNER,q:'106'});
  await restoredOldAddress;
- check(selectedShow()==='working' && selectedFilter('owner')==='staff:'+OWNER && unread().checked &&
-  visible().map(row=>row.dataset.number).join(',')==='106','An old address restores the Show and Owner chips, switch and search.');
+ check(selectedShow()==='working' && selectedFilter('owner')==='staff:'+OWNER &&
+  visible().map(row=>row.dataset.number).join(',')==='106','An old address restores the Show and Owner chips and search.');
 
  for(const target of rows().filter(row=>row.dataset.state==='Done' || row.dataset.parked==='true')){
   location.hash=new URLSearchParams({item:target.dataset.key});await flush();
   check(!target.hidden && recordIsOpen(target),'an item link shows '+target.dataset.state);
   check(selectedShow()==='all' &&
-    selectedFilter('owner')==='all' && !unread().checked && selectedFilter('producer')==='all' &&
+    selectedFilter('owner')==='all' && selectedFilter('producer')==='all' &&
     document.getElementById('list-search').value==='','An item link selects Show and clears the other filters.');
  }
  const retained=rows().find(row=>row.dataset.number==='106');

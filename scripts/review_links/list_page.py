@@ -169,9 +169,9 @@ SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "sta
                  "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT = {state: search_fold.fold(state.value) for state in the_list.ItemState}
-UNREAD_FILTER = ("unread", "1", "true")
-UNREAD_FIELD, UNREAD_VALUE, UNREAD_MATCH = UNREAD_FILTER
-LINK_REVEAL_FIELDS = (("openQuestion", "true", ""), (UNREAD_FIELD, "false", UNREAD_FIELD))
+# An old link can still name the retired Unread only filter as its Show value.
+RETIRED_UNREAD_SHOW = "unread"
+LINK_REVEAL_FIELDS = (("openQuestion", "true"),)
 # Match the whitespace that String.trim removes.
 QUERY_WHITESPACE = ("\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                     + "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
@@ -194,11 +194,11 @@ class SearchText(NamedTuple):
 
 def show_aliases() -> dict[str, dict[str, ListChip]]:
     aliases: dict[str, dict[str, ListChip]] = {}
-    for show in ("", "*", "open", "done", "closed", UNREAD_FIELD, *ListChip):
+    for show in ("", "*", "open", "done", "closed", RETIRED_UNREAD_SHOW, *ListChip):
         states = {"Closed": ListChip.ALL}
-        if show in ("", "open", ListChip.ALL, UNREAD_FIELD):
+        if show in ("", "open", ListChip.ALL, RETIRED_UNREAD_SHOW):
             states.update({state.value: CHIP_BY_QUEUE[queue] for state, queue in QUEUE_BY_STATE.items()})
-        if show in ("done", "closed", UNREAD_FIELD):
+        if show in ("done", "closed", RETIRED_UNREAD_SHOW):
             states[""] = ListChip.ALL
         aliases[show] = states
     for show in ("waiting-answer", "morty-answering"):
@@ -2769,7 +2769,6 @@ class ListQuery:
     selected: dict[str, str]
     tags: frozenset[str]
     words: str
-    unread: bool
     keys: frozenset[str]
     item: str
     reveal: bool
@@ -2784,8 +2783,6 @@ class ListQuery:
             return fields.get(name, [""])[0]
 
         raw_show = first("show")
-        if raw_show == UNREAD_FIELD:
-            fields[UNREAD_FIELD] = [UNREAD_VALUE]
         show_aliases = SHOW_ALIASES.get(raw_show, SHOW_ALIASES["*"])
         show = show_aliases.get(first("state"), show_aliases.get("", raw_show))
         owner = next((value for key in record_table.OWNER_QUERY_KEYS if (value := first(key))), "")
@@ -2802,14 +2799,12 @@ class ListQuery:
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
-        }, read_tag_query(first("tag")), first("q"), first(UNREAD_FIELD) == UNREAD_VALUE, keys,
+        }, read_tag_query(first("tag")), first("q"), keys,
                    item, first("reveal") == "1")
 
     def eligible(self, entry: ListRecord, text: SearchText, search: str, *, parked: bool) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
-            return False
-        if self.unread and str(isinstance(item.unread_at, datetime)).lower() != UNREAD_MATCH:
             return False
         if search:
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
@@ -2823,11 +2818,8 @@ class ListQuery:
     def reveals(self, entry: ListRecord, open_question: bool) -> bool:
         if self.item != entry.key:
             return False
-        values = {"openQuestion": str(open_question).lower(),
-                  UNREAD_FIELD: str(isinstance(entry.item.unread_at, datetime)).lower()}
-        active = {UNREAD_FIELD: self.unread}
-        return self.reveal or any((not filter_name or active[filter_name]) and values[field] == value
-                                  for field, value, filter_name in LINK_REVEAL_FIELDS)
+        values = {"openQuestion": str(open_question).lower()}
+        return self.reveal or any(values[field] == value for field, value in LINK_REVEAL_FIELDS)
 
 
 TOP_LABEL = '<span class="list-top-label">' + TOP_FLAG + 'Top priority</span>'
@@ -3000,7 +2992,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
     producer_selected = f'staff:{selection.selected["producer"]}' if selection.selected["producer"] else "all"
     show_selected = selection.selected["show"] or "all"
-    check_unread = ' checked' if selection.unread else ''
     words = selection.words
     hide_empty = ' hidden' if shown or not query else ''
     hide_link = '' if linked_row else ' hidden'
@@ -3053,8 +3044,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
                + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + f'<label class="list-unread-switch"><input type="checkbox" role="switch" id="list-unread" value="{UNREAD_VALUE}"{check_unread}>'
-               + 'Unread only</label></div>'
+               + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names)
                + '<p data-missing-item role="status" hidden></p>'
@@ -3216,20 +3206,11 @@ padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
-.list-unread-switch{display:inline-flex;align-items:center;gap:7px;min-height:34px;color:var(--ink-2);
-font-size:13px;cursor:pointer;margin-inline-start:auto}
-.list-unread-switch input{appearance:none;position:relative;width:32px;height:18px;margin:0;border:1px solid var(--ink-3);
-border-radius:12px;background:var(--card);cursor:pointer}
-.list-unread-switch input::before{content:"";position:absolute;inset:3px auto 3px 3px;aspect-ratio:1;
-background:var(--ink-2);border-radius:50%}
-.list-unread-switch input:checked{border-color:var(--filter-selected-ink);background:var(--filter-selected-bg)}
-.list-unread-switch input:checked::before{inset-inline: auto 3px;background:var(--filter-selected-ink)}
 .list-show-filter [data-hidden-action-status]{margin:0 0 8px calc(5rem + 8px)}
 @media(max-width:620px){
 .list-show-filter{display:flex;flex-direction:column;gap:4px;margin-bottom:8px}
 .list-show-controls{display:contents}
 .list-show-filter [data-hidden-action-status]{margin-bottom:0}
-.list-unread-switch{order:1}
 }
 @media(max-width:620px) and (max-height:260px){
 [data-record-filters] .record-filter-row{grid-template-columns:minmax(0,1fr)}
@@ -3764,7 +3745,6 @@ const chipsByQueue=''' + json.dumps(CHIP_BY_QUEUE) + ''';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
-const [unreadField,unreadValue,unreadMatch]=''' + json.dumps(UNREAD_FILTER) + r''';
 const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
 const linkRevealFields=''' + json.dumps(LINK_REVEAL_FIELDS) + r''';
@@ -4223,9 +4203,6 @@ const tableView=createRecordTable({content:()=>content,
  defaultShow:'all',
  normalizeWords,
  expandFilters:params=>{
-  const show=params.get('show') || '';
-  if(show===unreadField) params.set(unreadField,unreadValue);
-  else if(params.has(unreadField) && params.get(unreadField)!==unreadValue) params.set(unreadField,'');
   expandStateAlias(params,(show,state)=>{
    show=show || '';
    const aliases=Object.hasOwn(showAliases,show) ? showAliases[show] : showAliases['*'];
@@ -4238,12 +4215,11 @@ const tableView=createRecordTable({content:()=>content,
    params.delete(showrunner);
   }
  },
- filters:['producer',unreadField,'tag'],
+ filters:['producer','tag'],
  staffChipFilters:staffFilters,
  emptyFilters:(root,{filters})=>[
   ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
   ...listTagSelection(filters.tag).map(tag=>'Tag: '+tag),
-  ...(filters[unreadField] ? ['Unread only'] : []),
  ],
  firstFilter:root=>root.querySelector('#filter-owner-all'),
  closeHiddenItem:changingFilters=>changingFilters || !saving,
@@ -4265,8 +4241,7 @@ const tableView=createRecordTable({content:()=>content,
   const place=recordPlaceParams();
   return resolveListKey(content,place.get('item'))===key && place.get('reveal')==='1';
  },
- revealLinked:(data,{filters})=>linkRevealFields.some(([field,value,filter])=>
-  (!filter || filters[filter]) && (data[field] || 'false')===value),
+ revealLinked:data=>linkRevealFields.some(([field,value])=>(data[field] || 'false')===value),
  missingItem:raw=>{
   const key=resolveListKey(content,raw);
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
@@ -4278,7 +4253,7 @@ const tableView=createRecordTable({content:()=>content,
   placeTagUndos();
  },
  eligibleChip:(data,search,{filters})=>{
-  if((filters[unreadField] && data[unreadField]!==unreadMatch) || (search && !matchesWords(data,search))) return;
+  if(search && !matchesWords(data,search)) return;
   const tags=listTagSelection(filters.tag);
   if(tags.length){
    const itemTags=data.tags ? JSON.parse(data.tags) : [];

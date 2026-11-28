@@ -12746,7 +12746,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_list_applies_address_filters_before_javascript_runs(self) -> None:
         _ = self.add_list_filter_items()
-        query = "?show=parked&producer=pa&unread=1&q=parked"
+        query = "?show=parked&producer=pa&q=parked"
         for path in (list_page.PAGE_PATH, studio_page.PAGE_PATH):
             with self.subTest(path=path):
                 if path == list_page.PAGE_PATH:
@@ -12754,14 +12754,14 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(redirect.status, 303)
                     self.assertEqual(redirect.headers["location"], studio_page.PAGE_PATH + query)
                 visible, chips = self.list_filter_markup(query)
-                self.assertEqual(visible, ["1"])
-                self.assertEqual(chips["show", "all"], ("false", "1"))
-                self.assertEqual(chips["show", "parked"], ("true", "1"))
+                self.assertEqual(visible, ["1", "3"])
+                self.assertEqual(chips["show", "all"], ("false", "2"))
+                self.assertEqual(chips["show", "parked"], ("true", "2"))
                 self.assertEqual(chips["show", "working"], ("false", "0"))
-                self.assertEqual(chips["producer", "all"], ("false", "2"))
-                self.assertEqual(chips["producer", "staff:pa"], ("true", "1"))
+                self.assertEqual(chips["producer", "all"], ("false", "3"))
+                self.assertEqual(chips["producer", "staff:pa"], ("true", "2"))
                 self.assertEqual(chips["producer", "staff:pb"], ("false", "1"))
-                self.assertEqual(chips["owner", "all"], ("true", "1"))
+                self.assertEqual(chips["owner", "all"], ("true", "2"))
 
     def test_list_search_shows_a_parked_item_with_an_unread_answer_before_javascript_runs(self) -> None:
         morty = self.configure_list_keeper()

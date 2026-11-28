@@ -90,7 +90,7 @@ def count_filter_row(facets: tuple[FilterFacet, ...], data: Mapping[str, str],
 
 
 OWNER_QUERY_KEYS = ("owner", "showrunner")
-LIST_QUERY_FIELDS = ("show", "unread", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
+LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
 def identity_attribute(value: str) -> str:

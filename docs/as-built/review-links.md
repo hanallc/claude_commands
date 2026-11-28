@@ -273,7 +273,7 @@ The shared frame freezes the title, the action area, and the status line at the 
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
 On a desktop, only the Producer picture tabs freeze among the Studio filters.
-The Tag, Owner and Show chips, Search, and the Unread only switch scroll with the table.
+The Tag, Owner and Show chips and Search scroll with the table.
 The Top priority card scrolls below these filters.
 The frozen top has an opaque page background.
 The content scrolls under it.
@@ -1623,10 +1623,10 @@ Blocked includes other unparked items in Blocked or Paused.
 Scheduled includes items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
-The Unread only switch shows and counts unread items.
+An unread item shows a dot, and the total counts the unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
-Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to Unread). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
+Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
 In All, each Owner and Producer chip counts matching parked items.
@@ -1795,12 +1795,12 @@ The State column shows the saved state of each item.
 Closing an item clears its unread mark.
 An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
-An older address with `show=unread` turns on Unread only.
+An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
 Parked items also match the word `Parked`.
-The address retains the owner, producer, status chip, unread switch, search, column, and direction.
+The address retains the owner, producer, status chip, search, column, and direction.
 
 A row opens to show its latest status, completion condition, item links, and log.
 In the Studio, write `Run this command:` in its own Next step paragraph.
@@ -1903,7 +1903,7 @@ If the item stops matching the filters, it starts to fade as soon as the user su
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
 Tell shows `sent to <producer>` and reports whether the update remains unread.
-Tell applies the current filters. A read item leaves the view when Unread only is on.
+Tell applies the current filters.
 Tell with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
 List and Images share the code that saves and sends a question.
@@ -2157,7 +2157,6 @@ Tell moves a Waiting for nate or Delivered item to Working in the same write tha
 Remove hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
-With Unread only on, the row leaves the view when the user presses Mark read, Ask question, or Tell.
 The row returns when the server reports an unread update and the row matches the current filters.
 The shared table fades and collapses the row and its open details when an action hides them.
 The request starts without waiting for the animation.
@@ -2382,7 +2381,7 @@ The page title is The Studio.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Tag and Owner chips follow the Producer picture tabs.
-Search sits on the right after the Owner chips and before the Show chips and the Unread only switch.
+Search sits on the right after the Owner chips and before the Show chips.
 The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
