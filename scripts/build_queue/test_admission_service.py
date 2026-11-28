@@ -10786,6 +10786,53 @@ class RunPlaceTests(unittest.TestCase):
             _ = fixture.run_pass()
             self.assertEqual(set(fixture.server.reservations), {returning.episode})
 
+    def test_replacement_keeps_the_head_move_and_its_follower(self) -> None:
+        from scripts.build_queue.test_placement import PlacementFixture, local_candidate, placement_request
+
+        def unit_step(fixture: PlacementFixture, routed: bool) -> wire.AdmitRequest | wire.PlacementRequest:
+            if routed:
+                request = placement_request(fixture)
+                return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected")),
+                               constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            direct = fixture.request(run=fixture.run_owner())
+            return replace(direct, identity=replace(direct.identity, unit="unit-board", job=StepJob("test-affected")))
+
+        for routed in (False, True):
+            with self.subTest(routed=routed), PlacementFixture() as fixture:
+                fixture.free(0)
+                fixture.hold_starts()
+                before = [fixture.request(since=fixture.clock.now() - offset) for offset in (2, 1)]
+                for request in before:
+                    self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+                old = unit_step(fixture, routed)
+                wait_type = wire.PlacementWait if routed else wire.Wait
+                self.assertIsInstance(fixture.server.handle_request(old)[0], wait_type)
+                fixture.clock.advance(1)
+                follower = fixture.request()
+                self.assertIsInstance(fixture.server.handle_request(follower)[0], wire.Wait)
+                line = self.reading(fixture).view.move_line
+                assert isinstance(line, records.QueueMoveLine)
+                self.assertEqual(fixture.queue_pids(), [*(request.owner.pid for request in before),
+                                                        old.owner.pid, follower.owner.pid])
+                _, _, old_row, follower_row = line.members
+                moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "unit-to-head", old_row.row_id, line.revision, wire.QueueHeadDrop()))
+                assert isinstance(moved, wire.QueueMoved)
+                self.assertEqual(moved.new_place, 1)
+                followed, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "follow-unit", follower_row.row_id, moved.line.revision, wire.QueueDrop(old_row.row_id, "after")))
+                assert isinstance(followed, wire.QueueMoved)
+                self.assertEqual(followed.new_place, 2)
+                pins = fixture.server.queue_pins
+
+                fixture.clock.advance(1)
+                new = unit_step(fixture, routed)
+                self.assertIsInstance(fixture.server.handle_request(new)[0], wait_type)
+                self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
+                                                        *(request.owner.pid for request in before)])
+                self.assertEqual(self.reading(fixture).view.move_line, followed.line)
+                self.assertEqual(service.read_state(fixture.state_dir).queue_pins, pins)
+
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)

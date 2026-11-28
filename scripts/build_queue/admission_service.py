@@ -3126,7 +3126,7 @@ class AdmissionServer:
     def _held_owners(self) -> set[str]:
         return {records.waiter_owner(self.waiters[episode].row) for episode in self.local_holds if episode in self.waiters}
 
-    def _run_place(self, request: wire.AdmitRequest | wire.LaunchRequest, place: WaiterPlace,
+    def _run_place(self, request: wire.AdmitRequest | wire.LaunchRequest, row: records.Waiter,
                    machines: tuple[str, ...]) -> None:
         if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace):
             return
@@ -3141,11 +3141,11 @@ class AdmissionServer:
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
                 self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
         elif self._run_alive(run):
-            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit)
+            new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines)
 
-    def _take_place(self, new: wire.RunPlace, repository: str, job: str,
+    def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
                     machines: tuple[str, ...]) -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
         config = self.last_usable_configuration
@@ -3161,12 +3161,34 @@ class AdmissionServer:
         line = status_wire.UnitPlace(repository, job, machines,
             replaces=max((0, *(line.replaces for _, line in waiting), *(kept.replaces for kept in held))),
             took_place=took_place)
+        if waiting and self.queue_pins:
+            self._inherit_wait_move(new.first_owner, row, {place.run for place, _ in waiting})
         for place, older in waiting:
             self.run_places[records.run_owner(place.run.pid, place.run.start_time)] = replace(
                 place, unit_place=replace(older, replaced_by=new.run))
             self._end_replaced_run(place.run)
         since = min((new.since, *(place.since for place, _ in waiting), *(kept.since for kept in held)))
         return replace(new, since=since, unit_place=line)
+
+    def _inherit_wait_move(self, owner: wire.Owner, row: records.Waiter, runs: set[wire.RunIdentity]) -> None:
+        """Transfer the move ID before cleanup can remove a pin that uses it."""
+        moved = {pin.row_id for pin in self.queue_pins}
+        anchors = {pin.anchor.row_id for pin in self.queue_pins if isinstance(pin.anchor, QueueRowAnchor)}
+        linked = (moved | anchors) - self.lost_move_ids
+        # A row with its own move takes precedence over an anchor for another row.
+        old = min((place for place in self.places.values() if isinstance(place.run, wire.RunIdentity)
+                   and place.run in runs and place.move_id in linked),
+                  key=lambda place: (place.move_id not in moved, place.since, place.owner.pid), default=None)
+        if old is None:
+            return
+        key = _place_key(owner, row["since"])
+        new = self.places[key]
+        self._depart_queue_id(new.move_id)
+        self.places[_place_key(old.owner, old.since)] = replace(old, move_id="")
+        if (waiting := self.waiters.get(old.episode)) is not None:
+            _ = waiting.row.pop("move_id", None)
+        row["move_id"] = old.move_id
+        self.places[key] = replace(new, move_id=old.move_id)
 
     def _waiting_runs(self, unit: str, repository: str,
                       job: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
@@ -6058,7 +6080,7 @@ done
                     self._remove_waiter(previous, claim_disposition=WaiterClaimDisposition.TRANSFER)
                 waiting = WaitingAdmission(admission, row, NO_CONNECTION, continuation_claim=claim)
                 self.waiters[request.episode] = waiting
-                self._run_place(admission, waiter_place(row, request.episode), tuple(dict.fromkeys(
+                self._run_place(admission, row, tuple(dict.fromkeys(
                     candidate.destination.target for candidate in request.constraints.candidates
                     if not isinstance(candidate.eligibility, placement.FixedExclusion))))
         for episode, waiting in tuple(self.waiters.items()):
@@ -7672,13 +7694,13 @@ done
             place_key = _place_key(request.owner, request.since)
             row = self._row(request, self.places.get(place_key, records.NoWaiter()))
             place = waiter_place(row, key)
-            self._run_place(request, place, (self.host,))
             previous = self.waiters.get(key)
             claim = previous.continuation_claim if previous is not None else NoContinuationClaim()
             if previous is not None and previous.connection is not connection:
                 self._remove_waiter(previous, claim_disposition=WaiterClaimDisposition.TRANSFER)
             self.waiters[key] = WaitingAdmission(request, row, connection, continuation_claim=claim)
             self._save_place(request, row)
+            self._run_place(request, row, (self.host,))
             self._watch_owner(request.owner)
             if (isinstance(request, wire.AdmitRequest) and request.token_back_at
                     and not isinstance(place.token_left_at, TokenNotLeft)):
