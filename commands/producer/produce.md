@@ -94,6 +94,7 @@ Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scrip
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
+Give each new item a succinct, representative, understandable summary title with `--title` at once. Use at most 60 characters.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--evidence`, or `--add-evidence`.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.

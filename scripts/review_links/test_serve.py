@@ -629,6 +629,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     self.assertEqual(retry.status, 200, retry.body)
                     self.assertEqual(json.loads(retry.body), saved)
                     send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                    self.assertIn(the_list.summary_title_request(row.id), cast(str, send.call_args.args[2]))
                     if assignee is not None:
                         self.assertIn(f"{assignee.name} is the assignee.", cast(str, send.call_args.args[2]))
 
@@ -1329,6 +1330,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.assertEqual((saved["list_number"], saved["key"]), (row.number, row.reviews[0]))
             notice, = read_new_item_notices(notices)
             self.assertEqual(notice["rows"], [row.id])
+            self.assertIn(the_list.summary_title_request(row.id), notice["words"])
 
             status, _, retry = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
             self.assertEqual(status, 200, retry)
@@ -1680,6 +1682,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
+        self.assertIn(the_list.summary_title_request(item.id), notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
         label = kind.capitalize() if kind in (new_item.ItemType.FEEDBACK, new_item.ItemType.ENHANCEMENT) else kind.value
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
@@ -4490,6 +4493,10 @@ class ReviewLinksServerTests(unittest.TestCase):
             changed = json.dumps({**request, "assignee_id": None}).encode()
             self.assertEqual(self.new_item_http(changed, finished=True).status, 409)
             self.assertEqual(notify.call_count, 2)
+            titled = [call.args for call in notify.call_args_list
+                      if the_list.summary_title_request(item.id) in cast(str, call.args[2])]
+            self.assertEqual(len(titled), 1)
+            self.assertIn(f"You are the producer of item {item.number}:", cast(str, titled[0][2]))
         self.assertEqual(the_list.records(morty.id), [item])
 
     def scheduled_notice_fixture(self) -> tuple[bytes, staff.StaffId, staff.StaffId, Path]:

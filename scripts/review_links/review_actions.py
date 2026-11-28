@@ -303,24 +303,33 @@ def prepare_submission_delivery(saved: review_submissions.SavedSubmission, words
         return delivery
 
 
-def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
+@dataclass(frozen=True)
+class FiledListRow:
+    """The List row that a New item filed."""
+    identity: str
+    producer: staff.StaffId
+
+
+def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> FiledListRow | review_submissions.NoListFiling:
     """Finish a staged List row before claiming its notice."""
     route = review_submissions.list_filing_route(saved)
     if isinstance(route, review_submissions.NoListFiling):
-        return
+        return route
     if isinstance(route, review_submissions.ListFilingUnavailable):
         review_submissions.skip_list_filing(saved, route.reason)
-        return
+        return review_submissions.NoListFiling()
     key = review_items.submission_review_key(saved)
     evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     words = saved.words
     try:
-        _ = the_list.add_review_item(route["keeper"], review_submissions.submission_title(words), owner=route["owner"],
-                                     producer=route["producer"], unit=route["unit"], words=words, evidence=evidence,
-                                     review_key=key, source=route["source"],
-                                     reservation=review_submissions.list_filing_reservation(saved))
+        number = the_list.add_review_item(route["keeper"], review_submissions.submission_title(words), owner=route["owner"],
+                                          producer=route["producer"], unit=route["unit"], words=words, evidence=evidence,
+                                          review_key=key, source=route["source"],
+                                          reservation=review_submissions.list_filing_reservation(saved))
     except the_list.RetiredListProducer as error:
         review_submissions.skip_list_filing(saved, str(error))
+        return review_submissions.NoListFiling()
+    return FiledListRow(f"L{number}", route["producer"])
 
 
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
@@ -330,7 +339,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
     with review_submissions.submission_for_delivery(address) as filing:
         if isinstance(filing, review_submissions.NoNativeSubmission):
             return change_page.NoMessageDelivery()
-        _ensure_list_filing(filing.saved())
+        filed = _ensure_list_filing(filing.saved())
         assignment = filing.details.assignment
     assignee = ""
     if isinstance(assignment, new_item_dialog.ChosenAssignee):
@@ -379,7 +388,10 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                     label = notice.kind.capitalize()
                 if notice.from_command:
                     source = ""
-            message = (f'New {label} {saved.id}{source}.{assignee}\n\n{words or saved.words}{evidence}\n\n'
+            title = ""
+            if isinstance(filed, FiledListRow) and filed.producer == saved.owner:
+                title = "\n\n" + the_list.summary_title_request(filed.identity)
+            message = (f'New {label} {saved.id}{source}.{assignee}\n\n{words or saved.words}{evidence}{title}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,
