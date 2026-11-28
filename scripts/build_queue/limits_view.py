@@ -195,6 +195,7 @@ class RepositoryRow:
     natedev: Cell = field(default_factory=Cell)
     mac: Cell = field(default_factory=Cell)
     aws: Cell = field(default_factory=Cell)
+    mac_linux: Cell = field(default_factory=Cell)
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,7 @@ class BuildLimits:
     unplaced: WaitGroups
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
     limit_read_at: Mapping[str, float] = field(default_factory=dict[str, float])
+    mac_linux: MachineLimits | None = None
 
 
 def recorded_origin(identity: str) -> str:
@@ -1059,6 +1061,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     rows: dict[str, RepositoryRow] = {}
     local_waits: WaitGroups = {}
     mac_waits: WaitGroups = {}
+    mac_linux_waits: WaitGroups = {}
     aws_waits: WaitGroups = {}
     unplaced: WaitGroups = {}
     metric_waits: dict[str, WaitGroups] = {}
@@ -1087,8 +1090,12 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             # The checkout can match any row, even one with a known key.
             unresolved_policy = True
 
-    def remote_wait(machine: str) -> WaitGroups:
-        return aws_waits if machine in saved.aws_targets else unplaced
+    def remote_wait(machine: str, name: str, *, scaler: bool = False) -> WaitGroups:
+        if machine == "mac-linux":
+            return row(name).mac_linux.waits if name else mac_linux_waits
+        if scaler or machine in saved.aws_targets:
+            return row(name).aws.waits if name else aws_waits
+        return unplaced
 
     for name in historical_names:
         _ = row(name)
@@ -1149,7 +1156,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 record_wait(destination, entry.wait, visible.name)
             continue
         step = entry.step
-        pinned = step.route.target if isinstance(step.route, target_config.PinnedTarget) else local
+        pinned = step.route.target if isinstance(step.route, target_config.PinnedTarget) else (
+            step.placement_targets[0] if len(step.placement_targets) == 1 else local)
         reason = waiting_cause(step)
         waiter = waiting_records.get((step.pid, step.since))
         identity = waiter.get("repo_identity", "") if waiter is not None else ""
@@ -1177,7 +1185,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             mac_name = mac_row_name(scope)
             destination = row(mac_name).mac.waits if mac_name else mac_waits
         elif machine != local:
-            destination = row(name).aws.waits if name and machine in saved.aws_targets else remote_wait(machine)
+            scaler = any(candidate.destination.provider == "scaler"
+                and candidate.destination.target == machine for candidate in step.placement_candidates)
+            destination = remote_wait(machine, name, scaler=scaler)
         elif isinstance(reason, records.GpuSlotWait):
             if name:
                 destination = row(name).natedev.waits
@@ -1309,6 +1319,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.other_used = 0
             if cell.used or cell.limit is not None or cell.waits or cell.runs or cell.other_used or cell.gpu:
                 item.quiet = False
+        if item.mac_linux.waits:
+            item.quiet = False
         if unattributed and item.natedev.policy is CellPolicy.NO_LIMIT:
             item.natedev.used = None
             item.natedev.runs.clear()
@@ -1347,6 +1359,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         return facts_line(facts, machine, explanation.now, zone)
 
     limit_read_at.update({item.natedev.setting: explanation.now for item in rows.values() if item.natedev.setting})
+    show_mac_linux = bool(mac_linux_waits) or any(item.mac_linux.waits for item in rows.values())
     return BuildLimits(MachineLimits(local_state(snapshots, local, bool(inputs.reservations), zone),
                                     (*limits, *shared), local_waits, unattributed, local_note, facts_text("natedev")),
                        MachineLimits(mac_state(snapshots, zone), (), mac_waits, mac_heading.unattributed,
@@ -1356,4 +1369,5 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                            aws_waits, facts=facts_text("aws")),
                        tuple(sorted(rows.values(), key=lambda item: (first_rows.get(item.name, len(first_rows)),
                                                                      item.name.casefold(), item.name))),
-                       saved.history is ReadingState.UNAVAILABLE, unplaced, limit_read_at=limit_read_at)
+                       saved.history is ReadingState.UNAVAILABLE, unplaced, limit_read_at=limit_read_at,
+                       mac_linux=MachineLimits("", (), mac_linux_waits) if show_mac_linux else None)

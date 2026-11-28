@@ -19,7 +19,8 @@ from unittest import mock
 from xml.etree import ElementTree
 
 from scripts.aws_target import hana_box, hana_placement
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, limits_view, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
+from scripts.build_queue import limits_view, placement, queue_view
 from scripts.build_queue import snapshot_codec, test_memory_hover
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -249,6 +250,8 @@ class BuildLimitsTests(unittest.TestCase):
         })()""", {"build_limits": snapshot_codec.snapshot_value(section)}, limits=True)
         assert isinstance(rendered, str)
         table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        self.assertIsNone(section.mac_linux)
+        self.assertIsNone(table.find(".//thead/tr[1]/th/span[@data-machine='mac-linux']"))
         self.assertEqual({button.get("data-limit-cell"): button.get("data-setting")
                           for button in table.findall(".//button")}, {
             "limit:cell:natedev:hana": "max_runs.natedev.hana",
@@ -262,6 +265,39 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(rows["hana"].findtext("td[5]/span"), "1")
         self.assertEqual(rows["quiet"].findtext("td[2]/button[@class='limit-edit none']"), "No limit")
         self.assertIsNotNone(rows["Memory for builds"].find("td[2]/span[@class='num build-limit-fixed']"))
+
+    def test_a_gate_with_one_remote_target_waits_under_that_machine(self) -> None:
+        base = head_reading()
+        guest = replace(base.view.waiting[0], route=target_config.ANY_ELIGIBLE_TARGET,
+            project="claude_commands", reason=records.MachineChoiceWait(), placement_targets=("mac-linux",))
+        cloud = replace(guest, pid=guest.pid + 1, placement_targets=("claude-aws",),
+            placement_candidates=(placement.CandidateEligibility(placement.PlacementDestination(
+                "scaler", "claude-aws", "aws", claim_state.WHOLE_MAC), placement.TemporaryExclusion("busy")),))
+        waits = (limits_view.VisibleWait(queue_view.WaitingBuild(1, guest), "Guest gate"),
+                 limits_view.VisibleWait(queue_view.WaitingBuild(2, cloud), "AWS gate"))
+        saved = limits_view.Background(frozenset({"https://example.invalid/team/claude_commands"}),
+                                      limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC)
+        row = next(item for item in shown.repositories if item.name == "claude_commands")
+        words = limits_view.wait_words(guest.reason).one
+        self.assertEqual(wait_names(shown.unplaced), {})
+        self.assertEqual(wait_names(row.mac_linux.waits), {words: ["Guest gate"]})
+        self.assertEqual(wait_names(row.aws.waits), {words: ["AWS gate"]})
+        self.assertEqual(wait_names(row.natedev.waits), {})
+        rendered, tooltip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return [$('build-limits-content').innerHTML, pageTooltipHtml('limit:cell:mac_linux:claude_commands', data)];
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True))
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        headings = table.findall(".//thead/tr[1]/th/span[@class='machine']")
+        self.assertEqual([heading.get("data-machine") for heading in headings], ["natedev", "mac", "mac-linux", "aws"])
+        self.assertEqual(headings[2].text, "mac-linux")
+        self.assertEqual([heading.text for heading in table.findall(".//thead/tr[2]/th")][6:9],
+                         ["Running", "Limit", "Waiting"])
+        repository_row = next(item for item in table.findall(".//tbody/tr") if item.findtext("th") == row.name)
+        self.assertIsNone(repository_row.find("td[8]/button"))
+        self.assertEqual(repository_row.findtext("td[9]/span"), "1")
+        self.assertIn("Guest gate", tooltip)
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         config = fixture.root / "build_admission.conf"

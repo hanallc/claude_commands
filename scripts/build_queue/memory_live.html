@@ -77,9 +77,14 @@ __PAGE_FRAME_STYLE__
 .build-limits-table { width: 100%; min-width: 1040px; border-collapse: collapse; table-layout: fixed;
   border: 1px solid var(--line); font-size: .875rem; }
 .build-limits-table col.repository { width: 14.5%; }
-.build-limits-table col.running { width: 11%; }
-.build-limits-table col.limit { width: 10.5%; }
-.build-limits-table col.waiting { width: 7%; }
+.build-limits-table:has([data-machine="mac-linux"]) { min-width: 1260px;
+  --limit-running-width: 8%; --limit-value-width: 6.875%; --limit-waiting-width: 6.5%; }
+.build-limits-table:has([data-machine="mac-linux"]) :is(.columns th, .group th:not(:first-child)) {
+  white-space: nowrap;
+}
+.build-limits-table col.running { width: var(--limit-running-width, 11%); }
+.build-limits-table col.limit { width: var(--limit-value-width, 10.5%); }
+.build-limits-table col.waiting { width: var(--limit-waiting-width, 7%); }
 .build-limits-table :is(th, td) { padding: 6px 12px; text-align: left; vertical-align: middle; overflow-wrap: anywhere; }
 .build-limits-table :is(thead, .group) { background: color-mix(in srgb, var(--line) 25%, var(--card)); }
 .build-limits-table thead tr:first-child th { padding-top: 10px; padding-bottom: 4px; vertical-align: top; }
@@ -2065,9 +2070,12 @@ function detailRows(label, value, parts) {
   return phrase.length <= 30 ? [{...field(label, phrase), valueParts}]
     : [field(label, ''), {...field('', phrase, 'long'), valueParts}];
 }
+function hasGateReasons(row) {
+  return /^(natedev|mac-linux|aws): /.test(row.because || '');
+}
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on === 'natedev or Mac' ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on === 'natedev or Mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2113,8 +2121,9 @@ function stepTooltip(key, data) {
   const unavailableLocation = guest ? guestFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
   const namedTargets = !waiting && (guest || namesGuest)
-    ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || ''),
-      ...detailRows('Because', row.because, row.because_parts)] : [];
+    ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || '')] : [];
+  const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
+    ? detailRows('Because', row.because, row.because_parts) : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, unavailable && !guestRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
@@ -2127,8 +2136,10 @@ function stepTooltip(key, data) {
   if (macRow(row) && row.gate_label && !row.gate_label.startsWith('placement ')) {
     detailFields.push(field('Mac build', row.gate_label));
   }
-  if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation, ...namedTargets,
-    ...(waiting && namesGuest ? routeFields(row) : []), ...callFields];
+  if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
+    ...(!waiting && !guest && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
+    ...namedTargets, ...runningReasons,
+    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []), ...callFields];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
       const suffix = [recorded(part.pid) ? part.pid : '', part.started_at > 0 ? ago(part.started_at, data.read_at) : '']
@@ -2166,7 +2177,7 @@ function stepTooltip(key, data) {
       rows.push(...groupRows(need));
     }
   } else {
-    rows.push(...(guest ? guestFields : runningLocation), ...namedTargets);
+    rows.push(...(guest ? guestFields : runningLocation), ...namedTargets, ...runningReasons);
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
@@ -2857,7 +2868,7 @@ function limitTooltipRows(key, limits) {
   if (kind === "unplaced") return limitWaitFields(limits.unplaced);
   const data = limits[machine];
   if (!data) return [];
-  const name = {natedev: words.local, mac: words.mac, aws: words.aws}[machine];
+  const name = {natedev: words.local, mac: words.mac, mac_linux: "mac-linux", aws: words.aws}[machine];
   const identity = parts.join(":");
   if (kind === "machine") {
     return [...(data.unattributed_note ? [field("Repository counts", data.unattributed_note)] : []),
@@ -2895,13 +2906,14 @@ function renderBuildLimits(limits) {
   section.querySelector("summary .name").textContent = words.title;
   if (!section.open) return;
   const container = $("build-limits-content");
-  const machines = [["natedev", words.local], ["mac", words.mac], ["aws", words.aws]].filter(([key]) => limits[key]);
+  const machines = [["natedev", words.local], ["mac", words.mac], ["mac_linux", "mac-linux"], ["aws", words.aws]]
+    .filter(([key]) => limits[key]);
   const headings = machines.map(([key, name]) => {
     const data = limits[key];
     const {unattributed, unattributed_kept = 0} = data;
     const waiting = limitWaitCount(data.waits);
     return `<th scope="colgroup" colspan="3" class="first"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}>
-      <span class="machine" data-machine="${key}">${esc(name)}</span>
+      <span class="machine" data-machine="${key === "mac_linux" ? name : key}">${esc(name)}</span>
       ${data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : ""}
       <div class="build-limit-facts">${esc(data.facts ?? "")}${waiting ? `${data.facts ? " · " : ""}<span data-tip="limit:machine:${key}"
         data-wait-count="${waiting}">${waiting} more wait</span>` : ""}</div>
