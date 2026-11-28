@@ -3273,6 +3273,79 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_stale_drop_up_survives_a_kept_place_before_its_left_neighbor(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(7):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, neighbor, fourth, moving, last, pinned = [row.row_id for row in line.members]
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-before-neighbor", pinned, line.revision, wire.QueueDrop(first, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            before_ids = [head, first, pinned, neighbor, fourth, moving, last]
+            self.assertEqual([row.row_id for row in before.line.members], before_ids)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 2.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=3),))
+            self.assertNotEqual(move_line(fixture).revision, before.line.revision)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-up", moving, before.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(moved, wire.QueueMoved), "The kept place stays before the left neighbor."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, first, pinned, moving, neighbor, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=3),))
+
+    def test_a_stale_drop_down_leaves_a_kept_place_with_a_pinned_follower(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(8):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, neighbor, third, fourth, last, moving, follower = [row.row_id for row in line.members]
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-source", moving, line.revision, wire.QueueDrop(head, "after")))
+            assert isinstance(pinned, wire.QueueMoved)
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-follower", follower, pinned.line.revision, wire.QueueDrop(moving, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in before.line.members],
+                             [head, moving, follower, first, neighbor, third, fourth, last])
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 2.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=2),))
+            self.assertNotEqual(move_line(fixture).revision, before.line.revision)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-down", moving, before.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(moved, wire.QueueMoved), "The pinned follower keeps the kept place before it."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, follower, first, neighbor, moving, third, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=2),))
+
     def test_a_stale_drop_survives_a_kept_place_before_an_earlier_pin(self) -> None:
         from scripts.build_queue.test_queue_order import move_line
 
@@ -3369,7 +3442,7 @@ class ReplyPublicationTests(unittest.TestCase):
             assert isinstance(reply, wire.QueueMoved), "A pin that left outside the drop span refused the move."
             self.assertEqual([row.row_id for row in reply.line.members], [second, neighbor, moving, fourth, fifth, sixth])
 
-    def test_a_stale_drop_refuses_a_pin_change_inside_an_unchanged_span(self) -> None:
+    def test_a_stale_drop_accepts_a_pin_change_that_keeps_the_result(self) -> None:
         from scripts.build_queue.test_queue_order import move_line
 
         with AdmissionFixture() as fixture:
@@ -3379,7 +3452,7 @@ class ReplyPublicationTests(unittest.TestCase):
                 self.assertIsInstance(fixture.server.handle_request(
                     fixture.request(since=fixture.clock.now() + index))[0], wire.Wait)
             line = move_line(fixture)
-            moving, _, pinned, neighbor, _ = [row.row_id for row in line.members]
+            moving, second, pinned, neighbor, last = [row.row_id for row in line.members]
             moved, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "pin-away", pinned, line.revision, wire.QueueDrop(neighbor, "after")))
             assert isinstance(moved, wire.QueueMoved)
@@ -3392,7 +3465,57 @@ class ReplyPublicationTests(unittest.TestCase):
 
             reply, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "stale-changed-pin", moving, line.revision, wire.QueueDrop(neighbor, "after")))
-            self.assertIsInstance(reply, wire.QueueMoveConflict)
+            assert isinstance(reply, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in reply.line.members], [second, pinned, neighbor, moving, last])
+            self.assertEqual(fixture.server.queue_pins, (*pins, service.QueuePin(moving, service.QueueRowAnchor(neighbor))))
+
+    def test_a_stale_drop_refuses_a_change_in_the_order_of_common_rows(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(6):
+                self.assertIsInstance(fixture.server.handle_request(
+                    fixture.request(since=fixture.clock.now() + index))[0], wire.Wait)
+            line = move_line(fixture)
+            first, second, moving, crossed, neighbor, last = [row.row_id for row in line.members]
+            swapped, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "swap-first-two", second, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(swapped, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in swapped.line.members], [second, first, moving, crossed, neighbor, last])
+            pins = fixture.server.queue_pins
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-after-swap", moving, line.revision, wire.QueueDrop(neighbor, "after")))
+            self.assertEqual(reply, wire.QueueMoveConflict(swapped.line, "The queue changed. Try the move again."))
+            self.assertEqual(fixture.server.queue_pins, pins)
+
+    def test_a_stale_head_drop_and_undo_require_the_current_revision(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(3):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            first, _, moving = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "move-to-head", moving, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + 3))[0], wire.Wait)
+            current = move_line(fixture)
+            self.assertNotEqual(current.revision, moved.line.revision)
+            pins = fixture.server.queue_pins
+
+            head, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-head", first, moved.line.revision, wire.QueueHeadDrop()))
+            undo, = fixture.server.handle_request(wire.QueueUndoRequest(
+                "stale-undo", moving, moved.line.revision, "move-to-head"))
+            self.assertEqual(head, wire.QueueMoveConflict(current, "The queue changed. Try the move again."))
+            self.assertEqual(undo, wire.QueueMoveConflict(current, "Undo not available"))
             self.assertEqual(fixture.server.queue_pins, pins)
 
     def test_a_queue_move_with_unusable_configuration_logs_both_revisions(self) -> None:

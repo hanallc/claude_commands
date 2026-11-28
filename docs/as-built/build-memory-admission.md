@@ -3007,6 +3007,11 @@ A speculative Mac copy waits for placement outside the table while its parent ho
 A refusal before launch keeps the pin. Closing the attempt removes the local waiter and drops its slot claim.
 
 The service checks the order revision for all rows, including rows without handles.
+For a stale drop next to a row, the service previews the move on the saved order and the current order.
+The moved row must have the same neighbors and cross the same items in both previews.
+Items present in both lines must have the same order in both previews.
+Kept places count as items. The head and end count as neighbors.
+A head drop and Undo require the current revision.
 The replay ledger records the reply and the anchor from before the move.
 Undo restores the step to that anchor in the full order.
 The anchor is the head or the row that directly preceded the step.
