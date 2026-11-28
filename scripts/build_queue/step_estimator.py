@@ -913,6 +913,11 @@ def git_identity(argv: list[str], cwd: str) -> tuple[Repository, str]:
     return _GIT_IDENTITIES[key]
 
 
+def repository_name_from_origin(origin: str) -> str:
+    """Get the repository name from its normalized origin."""
+    return origin.rsplit("/", 1)[-1]
+
+
 def _read_git_identity(directory: str, cwd: str) -> tuple[Repository, str]:
     facts = record.git_facts(directory)
     worktree = Path(facts["worktree"] or cwd).name
@@ -925,7 +930,7 @@ def _read_git_identity(directory: str, cwd: str) -> tuple[Repository, str]:
     checkout_name = Path(facts["repo_path"] or cwd).name
     if key.startswith("git-root:"):
         return RepositoryIdentity(key, checkout_name), worktree
-    name = key.rsplit("/", 1)[-1]
+    name = repository_name_from_origin(key)
     legacy = name if checkout_name == name and name not in GENERIC_REPO_NAMES else ""
     return RepositoryIdentity(key, name, legacy), worktree
 

@@ -1,6 +1,7 @@
 """Read the published records for the Build limits section."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -10,18 +11,19 @@ from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from threading import Thread
 from pathlib import Path
+from time import time
 from typing import Literal, cast, final
 from urllib.parse import urlsplit
 
 from scripts.aws_target import config as aws_config, hana_box, hana_placement, spend
-from scripts.build_queue import admission_protocol as wire, admission_records as records
-from scripts.build_queue import placement, queue_view, target_availability
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
+from scripts.build_queue import placement, queue_view, step_estimator, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_wait import public_queue_text
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
 from scripts.buildlog import charts, machine_facts, repository, store
-from scripts.lib import conf, git_files
+from scripts.lib import conf, git_files, waiting_rows
 from scripts.lint.memory_admit import gpu_test_reservation, repository_run_owner, reserved_repository_runs
 from scripts.mac_test import claim_state, eligibility, mac_test
 
@@ -158,6 +160,8 @@ class Metric:
     unreadable: bool = False
     reserved_waiting: int = 0
     exempt_runs: int = 0
+    setting: str = ""
+    limit_text: str = ""
 
 
 class CellPolicy(StrEnum):
@@ -181,6 +185,7 @@ class Cell:
     show_marks: bool = True
     verify_used: int = 0
     gpu: Metric | None = None
+    setting: str = ""
 
 
 @dataclass
@@ -212,6 +217,7 @@ class BuildLimits:
     history_unavailable: bool
     unplaced: WaitGroups
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
+    limit_read_at: Mapping[str, float] = field(default_factory=dict[str, float])
 
 
 def recorded_origin(identity: str) -> str:
@@ -342,16 +348,32 @@ def refresh_queue_origins(origins: Origins, checkouts: frozenset[CheckoutUse | W
         mac_folders={use.folder for use in checkouts if isinstance(use, WaitingCheckout) and use.may_wait_on_mac})
 
 
-def recent_steps(connection: sqlite3.Connection, now: float) -> frozenset[str]:
-    """Collect the origins recorded by build steps in the last 30 days."""
-    rows = cast(Iterable[tuple[object]], connection.execute(
-        """SELECT DISTINCT repo_identity FROM steps WHERE started_at >= ? AND started_at <= ?""",
+@dataclass(frozen=True)
+class RecordedRepository:
+    identity: str
+    name: str
+
+
+type RepositoryHistory = frozenset[str | RecordedRepository]
+
+
+def recent_steps(connection: sqlite3.Connection, now: float) -> RepositoryHistory:
+    """Collect repository identities recorded by build steps in the last 30 days."""
+    rows = cast(Iterable[tuple[object, object]], connection.execute(
+        """SELECT DISTINCT repo_identity, repo FROM steps WHERE started_at >= ? AND started_at <= ?""",
         (store.utc_iso(now - HISTORY_SECONDS), store.utc_iso(now))))
-    return frozenset(origin for (identity,) in rows
-                     if isinstance(identity, str) and (origin := recorded_origin(identity)))
+    history: set[str | RecordedRepository] = set()
+    for identity, name in rows:
+        if not isinstance(identity, str):
+            continue
+        if recorded_origin(identity):
+            history.add(identity)
+        elif isinstance(name, str) and local_repository_name(identity, name):
+            history.add(RecordedRepository(identity, name))
+    return frozenset(history)
 
 
-def read_history(now: float) -> frozenset[str] | ReadingState:
+def read_history(now: float) -> RepositoryHistory | ReadingState:
     history = charts.read_index(lambda connection: recent_steps(connection, now))
     return ReadingState.UNAVAILABLE if isinstance(history, charts.IndexUnavailable) else history
 
@@ -361,16 +383,38 @@ class HanaCapacity:
     repository: str
     limit: int
     used: int | ReadingState
+    setting: str = ""
 
 
 @dataclass(frozen=True)
 class Background:
-    history: frozenset[str] | ReadingState
+    history: RepositoryHistory | ReadingState
     aws_money: Metric
     cloud_slots: int | ReadingState = ReadingState.OMITTED
     hana: tuple[HanaCapacity, ...] | ReadingState = ReadingState.OMITTED
     aws_targets: frozenset[str] = field(default_factory=frozenset[str])
     origins: Origins = field(default_factory=Origins)
+    limit_read_at: Mapping[str, float] = field(default_factory=dict[str, float])
+
+
+@dataclass(frozen=True)
+class CloudSlotSample:
+    limit: int
+    read_at: float
+
+
+def queue_cloud_slots(reading: records.QueueRead) -> CloudSlotSample | None:
+    if isinstance(reading, wire.CloudQueueRead) and reading.cloud:
+        return CloudSlotSample(reading.cloud_slots, reading.explanation.now)
+    return None
+
+
+def with_cloud_slots(saved: Background, queue: CloudSlotSample | None) -> Background:
+    read_at = saved.limit_read_at.get("cloud_gate_slots", float("-inf"))
+    if queue is None or queue.read_at < read_at:
+        return saved
+    return replace(saved, cloud_slots=queue.limit,
+                   limit_read_at={**saved.limit_read_at, "cloud_gate_slots": queue.read_at})
 
 
 def hana_use(target: str, transport: HanaControlTransport, policy: hana_placement.EnabledHanaRoute) -> int | ReadingState:
@@ -456,11 +500,14 @@ def read_hana_occupancy(routes: tuple[HanaRoute, ...]) -> dict[HanaRoute, int | 
 
 def spending(now: float) -> Metric:
     used = limit = None
+    limit_text = ""
     qualifier = ""
     unreadable = True
     try:
         account = conf.read("aws_target")
-        limit = float(account.value("daily_limit_usd", aws_config.money, recover_invalid=False))
+        amount = account.value("daily_limit_usd", aws_config.money, recover_invalid=False)
+        limit = float(amount)
+        limit_text = format(amount, "f")
         today = datetime.fromtimestamp(now, UTC).date().isoformat()
         directory = target_config.ssh_target_state_directory("aws")
         shown = spend.read_spend(account.source, directory, int(now), today)
@@ -472,7 +519,7 @@ def spending(now: float) -> Metric:
                 qualifier = "bill" if day.source == "AWS bill" else "estimate"
     except (OSError, ValueError, KeyError, ArithmeticError):
         pass
-    return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable)
+    return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable, limit_text=limit_text)
 
 
 def read_cloud_slots() -> int:
@@ -486,7 +533,7 @@ def safe_read[T](read: Callable[[], T]) -> T | ReadingState:
         return ReadingState.UNAVAILABLE
 
 
-def background(history: frozenset[str] | ReadingState, money: Metric | ReadingState,
+def background(history: RepositoryHistory | ReadingState, money: Metric | ReadingState,
                cloud_slots: int | ReadingState, routes: AwsRoutes | ReadingState,
                occupancy: Mapping[HanaRoute, int | ReadingState] | ReadingState,
                origins: Origins | ReadingState) -> Background:
@@ -494,9 +541,11 @@ def background(history: frozenset[str] | ReadingState, money: Metric | ReadingSt
     aws = AwsRoutes() if isinstance(routes, ReadingState) else routes
     hana_routes = routes if isinstance(routes, ReadingState) else routes.hana
     hana = (hana_routes if isinstance(hana_routes, ReadingState) else
-            tuple(HanaCapacity(route.settings.repository_key, 1,
+            tuple(HanaCapacity(route.settings.repository_key, route.settings.max_steps,
                                occupancy if isinstance(occupancy, ReadingState)
-                               else occupancy.get(route, ReadingState.OMITTED)) for route in hana_routes))
+                               else occupancy.get(route, ReadingState.OMITTED),
+                               "max_steps" if route.transport.settings == conf.path("hana_aws") else "")
+                  for route in hana_routes))
     spend_metric = Metric("money", None, None, "USD", unreadable=money is ReadingState.UNAVAILABLE)
     return Background(history, spend_metric if isinstance(money, ReadingState) else money,
                       cloud_slots, hana, aws.targets,
@@ -509,9 +558,10 @@ def background_once(now: float, reading: records.QueueRead) -> Background:
     hana_routes = routes.hana if isinstance(routes, AwsRoutes) else routes
     occupancy = (safe_read(lambda: read_hana_occupancy(hana_routes))
                  if isinstance(hana_routes, tuple) else ReadingState.OMITTED)
-    return background(safe_read(lambda: read_history(now)), safe_read(lambda: spending(now)),
-                      safe_read(read_cloud_slots), routes, occupancy,
-                      safe_read(lambda: refresh_queue_origins(Origins(), active_checkouts(reading))))
+    saved = background(safe_read(lambda: read_history(now)), safe_read(lambda: spending(now)),
+                       safe_read(read_cloud_slots), routes, occupancy,
+                       safe_read(lambda: refresh_queue_origins(Origins(), active_checkouts(reading))))
+    return replace(saved, limit_read_at=dict.fromkeys(("daily_limit_usd", "cloud_gate_slots", "max_steps"), now))
 
 
 type RefreshKey = date | frozenset[CheckoutUse | WaitingCheckout] | tuple[HanaRoute, ...] | targets.TargetSnapshot
@@ -522,6 +572,7 @@ class SourceSample[T]:
     value: T | ReadingState
     started_at: float
     key: RefreshKey | None
+    read_at: float | None = None
 
 
 class SourceCache[T]:
@@ -531,7 +582,8 @@ class SourceCache[T]:
 
     def refresh(self, result: Future[SourceSample[T]], read: Callable[[], T | ReadingState],
                 started_at: float, key: RefreshKey | None) -> None:
-        result.set_result(SourceSample(safe_read(read), started_at, key))
+        read_at = time()
+        result.set_result(SourceSample(safe_read(read), started_at, key, read_at))
 
     def reusable(self) -> T | ReadingState:
         return ReadingState.OMITTED if self.sample is None else self.sample.value
@@ -558,15 +610,19 @@ class LimitsRefresh:
     def __init__(self, report_interval: float, token_interval: float) -> None:
         self.report_interval = report_interval
         self.token_interval = token_interval
-        self.history = SourceCache[frozenset[str]]()
+        self.history = SourceCache[RepositoryHistory]()
         self.money = SourceCache[Metric]()
         self.cloud_slots = SourceCache[int]()
+        self.queue_slots: CloudSlotSample | None = None
         self.routes = SourceCache[AwsRoutes]()
         self.hana_occupancy = SourceCache[dict[HanaRoute, int | ReadingState]]()
         self.origins = SourceCache[Origins]()
 
     def current(self, reading: records.QueueRead, now: float, wall: float) -> Background:
         checkouts = active_checkouts(reading)
+        queue_slots = queue_cloud_slots(reading)
+        if queue_slots is not None and (self.queue_slots is None or queue_slots.read_at >= self.queue_slots.read_at):
+            self.queue_slots = queue_slots
 
         def read_origins() -> Origins:
             previous = self.origins.reusable()
@@ -579,12 +635,16 @@ class LimitsRefresh:
         occupancy = (self.hana_occupancy.current(now, self.token_interval,
                       lambda: read_hana_occupancy(hana_routes), key=hana_routes)
                      if isinstance(hana_routes, tuple) and hana_routes else ReadingState.OMITTED)
-        return background(
+        saved = background(
             self.history.current(now, self.report_interval, lambda: read_history(wall)),
             self.money.current(now, self.report_interval, lambda: spending(wall), key=day),
             self.cloud_slots.current(now, self.report_interval, read_cloud_slots),
             routes, occupancy,
             self.origins.current(now, self.token_interval, read_origins, key=checkouts))
+        limit_read_at = {key: cache.sample.read_at for key, cache in (
+            ("daily_limit_usd", self.money), ("cloud_gate_slots", self.cloud_slots), ("max_steps", self.routes))
+            if cache.sample is not None and cache.sample.read_at is not None}
+        return with_cloud_slots(replace(saved, limit_read_at=limit_read_at), self.queue_slots)
 
 
 class MacClaimUse(Enum):
@@ -735,7 +795,86 @@ def clean_label(*candidates: str) -> str:
 
 
 def short_name(origin: str) -> str:
-    return clean_label(origin.rsplit("/", 1)[-1])
+    return clean_label(step_estimator.repository_name_from_origin(origin))
+
+
+def local_repository_name(identity: str, name: str) -> str:
+    """Use the name that admission records with a local Git identity."""
+    if re.fullmatch(r"git-root:(?:[0-9a-f]{40}|[0-9a-f]{64})", identity):
+        return clean_label(name)
+    return ""
+
+
+def reservation_local_name(reservation: records.Reservation, name: str) -> str:
+    waiter = reservation.get("queue_waiter")
+    reserved = reservation.get("repo_identity", "")
+    waiting = waiter.get("repo_identity", "") if waiter is not None else ""
+    if reserved and waiting and reserved != waiting:
+        return ""
+    return local_repository_name(reserved or waiting, name)
+
+
+def recorded_reservation_origin(reservation: records.Reservation) -> str | None:
+    """Return None when the two recorded public origins disagree."""
+    waiter = reservation.get("queue_waiter")
+    waiting = recorded_origin(waiter.get("repo_identity", "")) if waiter is not None else ""
+    reserved = recorded_origin(reservation.get("repo_identity", ""))
+    if waiting and reserved and waiting != reserved:
+        return None
+    return waiting or reserved or recorded_origin(reservation["repo"])
+
+
+def historical_repository_names(history: RepositoryHistory | ReadingState) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = {}
+    if isinstance(history, frozenset):
+        for item in history:
+            if isinstance(item, RecordedRepository):
+                repository_name = item.name
+                label = local_repository_name(item.identity, repository_name)
+            elif recorded_origin(item):
+                repository_name = step_estimator.repository_name_from_origin(item)
+                label = clean_label(repository_name)
+            else:
+                continue
+            if label:
+                names.setdefault(label, set()).add(repository_name)
+    return names
+
+
+def repository_edit_settings(names: Mapping[str, set[str]]) -> dict[str, str]:
+    """Offer a setting only when one name identifies one row."""
+    uses = Counter(name for row_names in names.values() for name in row_names)
+    settings: dict[str, str] = {}
+    for label, row_names in names.items():
+        if len(row_names) == 1:
+            name, = row_names
+            key = waiting_rows.RUN_LIMIT_PREFIX + name
+            if uses[name] == 1 and waiting_rows.run_limit_key(waiting_rows.RUN_LIMIT_STEM, key):
+                settings[label] = key
+    return settings
+
+
+def known_repository_names(history: RepositoryHistory | ReadingState, reading: records.QueueRead | None = None,
+                           origins: Origins | None = None) -> set[str]:
+    if reading is None:
+        settings = repository_edit_settings(historical_repository_names(history)).values()
+    else:
+        waits = tuple(VisibleWait(queue_view.WaitingBuild(index, step), "")
+                      for index, step in enumerate(reading.view.waiting, 1))
+        saved = Background(history, Metric("money", None, None), origins=origins or Origins())
+        section = build_limits(reading, (), waits, {}, {}, saved, UTC)
+        settings = (row.natedev.setting for row in section.repositories if row.natedev.setting)
+    return {key.removeprefix(waiting_rows.RUN_LIMIT_PREFIX) for key in settings}
+
+
+def known_repository(name: str) -> bool:
+    """Check recent build steps and current queue records for the repository."""
+    history = safe_read(lambda: read_history(time()))
+    reading = safe_read(admission_client.view)
+    if isinstance(reading, ReadingState):
+        return name in known_repository_names(history)
+    origins = safe_read(lambda: refresh_queue_origins(Origins(), active_checkouts(reading)))
+    return name in known_repository_names(history, reading, origins if isinstance(origins, Origins) else None)
 
 
 def policy_label(key: str) -> str:
@@ -915,7 +1054,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     local_limits = {key.removeprefix(prefix): limit for key, limit in policy.by_machine_and_repository.items()
                     if key.startswith(prefix)}
     origins = saved.origins
-    history = saved.history if isinstance(saved.history, frozenset) else ()
+    historical_names = historical_repository_names(saved.history)
+    current_names: dict[str, set[str]] = {}
     rows: dict[str, RepositoryRow] = {}
     local_waits: WaitGroups = {}
     mac_waits: WaitGroups = {}
@@ -936,32 +1076,28 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             rows[name] = RepositoryRow(name)
         return rows[name]
 
-    def observe_local(origin: str, repository_key: str = "") -> str:
+    def observe_local(name: str, repository_key: str) -> None:
         nonlocal unresolved_policy
-        name = short_name(origin)
         if name:
-            keys = keys_by_row.setdefault(name, set())
+            current_names.setdefault(name, set()).add(repository_key)
             if repository_key in local_limits:
-                keys.add(repository_key)
+                keys_by_row.setdefault(name, set()).add(repository_key)
             _ = row(name)
         elif repository_key in local_limits:
             # The checkout can match any row, even one with a known key.
             unresolved_policy = True
-        return name
 
     def remote_wait(machine: str) -> WaitGroups:
         return aws_waits if machine in saved.aws_targets else unplaced
 
-    for key in local_limits:
-        origin = recorded_origin(key)
-        name = short_name(origin) if origin else policy_label(key)
-        if name:
-            keys_by_row.setdefault(name, set()).add(key)
-            if inputs.verify_run_owners.get(key):
-                _ = row(name)
-
-    for origin in history:
-        _ = observe_local(origin)
+    for name in historical_names:
+        _ = row(name)
+    if isinstance(saved.history, frozenset):
+        for item in saved.history:
+            if isinstance(item, RecordedRepository) and item.identity in local_limits:
+                name = local_repository_name(item.identity, item.name)
+                if name:
+                    keys_by_row.setdefault(name, set()).add(item.identity)
 
     repository_runs = reserved_repository_runs(inputs, policy)
     seen = {owner for key in local_limits for owner in repository_runs.get(key, ())}
@@ -970,17 +1106,14 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     for reservation in inputs.reservations:
         owner = repository_run_owner(reservation)
         waiter = reservation.get("queue_waiter")
-        waiting_origin = recorded_origin(waiter.get("repo_identity", "")) if waiter is not None else ""
-        reserved_origin = recorded_origin(reservation.get("repo_identity", ""))
-        origin = ""
-        if not (waiting_origin and reserved_origin and waiting_origin != reserved_origin):
-            identity = waiting_origin or reserved_origin or recorded_origin(reservation["repo"])
-            origin = origins.resolve(identity, reservation["worktree"])
+        identity = recorded_reservation_origin(reservation)
+        origin = origins.resolve(identity, reservation["worktree"]) if identity is not None else ""
         recorded_unit = reservation.get("unit", "") or (waiter.get("unit", "") if waiter is not None else "")
         session = waiter.get("session_id", "") if waiter is not None else reservation.get("session_id", "")
         session_name = waiter.get("session_name", "") if waiter is not None else reservation.get("session_name", "")
         repository_name = waiter.get("repository_name", reservation["repo"]) if waiter is not None else reservation["repo"]
-        name = observe_local(origin, repository_name)
+        name = reservation_local_name(reservation, repository_name) or short_name(origin)
+        observe_local(name, repository_name)
         if owner in limited_owners:
             if policy.for_step(local, repository_name, reservation["step"]):
                 _ = run_labels.setdefault((repository_name, owner),
@@ -999,8 +1132,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
 
     policy_wait_indices: dict[str, int] = {}
     local_policy_waits: list[LocalPolicyWait] = []
-    waiting_origins = {(waiter["pid"], waiter["since"]): origin for _, waiter in reading.ordered
-                       if (origin := recorded_origin(waiter.get("repo_identity", "")))}
+    waiting_records = {(waiter["pid"], waiter["since"]): waiter for _, waiter in reading.ordered}
 
     def record_wait(destination: WaitGroups, reason: records.WaitingStepReason | wire.CloudSlotWait, name: str) -> None:
         # Keep each policy group separate without publishing private keys.
@@ -1019,18 +1151,26 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         step = entry.step
         pinned = step.route.target if isinstance(step.route, target_config.PinnedTarget) else local
         reason = waiting_cause(step)
-        recorded = waiting_origins.get((step.pid, step.since), "")
+        waiter = waiting_records.get((step.pid, step.since))
+        identity = waiter.get("repo_identity", "") if waiter is not None else ""
+        repository_name = waiter.get("repository_name", step.project) if waiter is not None else step.project
+        recorded = recorded_origin(identity)
         checkout = origins.resolve("", step.folder)
-        origin = "" if recorded and checkout and recorded != checkout else recorded or checkout
-        name = short_name(origin or recorded_origin(step.project)) or policy_label(step.project)
+        conflicting = bool(recorded and checkout and recorded != checkout)
+        origin = "" if conflicting else recorded or checkout
+        verified_name = local_repository_name(identity, repository_name) or short_name(origin)
+        name = verified_name or short_name(recorded_origin(step.project)) or policy_label(step.project)
         machine = reason.machine if isinstance(reason, records.RunLimitWait) else pinned
         if isinstance(reason, records.RunLimitWait) and machine == local:
-            if not origin and not (recorded and checkout) and name and step.project == reason.repository:
+            if not verified_name and not conflicting and name and step.project == reason.repository:
                 _ = row(name)
             else:
-                name = observe_local(origin, reason.repository)
+                name = verified_name
+                observe_local(name, reason.repository)
             local_policy_waits.append(LocalPolicyWait(reason, name, visible.name))
             continue
+        if verified_name and repository_name:
+            observe_local(verified_name, repository_name)
         if (machine in mac_targets or (not isinstance(reason, records.RunLimitWait)
                                        and isinstance(step.route, target_config.MacOnly))):
             scope = reason.repository if isinstance(reason, records.RunLimitWait) else origins.mac_scopes.get(step.folder, "")
@@ -1055,6 +1195,20 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             destination = local_waits
         record_wait(destination, reason, visible.name)
 
+    # Current admission records supply the keys while a repository has active work.
+    repository_names = {**historical_names, **current_names}
+    for name, candidates in repository_names.items():
+        configured = candidates.intersection(local_limits)
+        if configured:
+            keys_by_row.setdefault(name, set()).update(configured)
+    recorded_keys = {key for keys in keys_by_row.values() for key in keys}
+    for key in local_limits.keys() - recorded_keys:
+        name = short_name(recorded_origin(key)) or policy_label(key)
+        if name:
+            keys_by_row.setdefault(name, set()).add(key)
+            if inputs.verify_run_owners.get(key):
+                _ = row(name)
+    settings = repository_edit_settings(repository_names) if local == "natedev" and not unresolved_policy else {}
     bindings = Counter(key for keys in keys_by_row.values() for key in keys)
     bound_rows = {key: name for name, keys in keys_by_row.items() for key in keys if bindings[key] == 1}
     for waiting in local_policy_waits:
@@ -1062,11 +1216,12 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         destination = row(name).natedev.waits if name and not unresolved_policy else local_waits
         record_wait(destination, waiting.reason, waiting.name)
 
-    cloud_slots = saved.cloud_slots
+    slot_reading = with_cloud_slots(saved, queue_cloud_slots(reading))
+    cloud_slots = slot_reading.cloud_slots
+    limit_read_at = {**slot_reading.limit_read_at, "gpu_test_slots": explanation.now}
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
     if isinstance(reading, wire.CloudQueueRead) and reading.cloud:
-        cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
             if isinstance(cloud.wait, wire.CloudSlotWait):
                 if isinstance(cloud.wait.state, ReservedCloudSlot):
@@ -1099,6 +1254,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 continue
             cell.policy = CellPolicy.CONFIGURED
             cell.limit = capacity.limit
+            cell.setting = capacity.setting
             cell.used = capacity.used if isinstance(capacity.used, int) else None
             if capacity.used is ReadingState.UNAVAILABLE:
                 cell.note = PAGE_WORDS["not_available"]
@@ -1125,16 +1281,22 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             continue
         cell = rows[name].natedev
         cell.limit, cell.used = limit, count
+        setting = waiting_rows.RUN_LIMIT_PREFIX + repository_key
+        if settings.get(name) == setting:
+            cell.setting = setting
         cell.verify_used = verify_used
         cell.runs, cell.merge_above = runs, merge_above
 
     for key in sorted(gpu.repositories):
         if name := bound_rows.get(key) or short_name(recorded_origin(key)) or policy_label(key):
-            row(name).natedev.gpu = Metric("gpu", gpu_used if occupancy is not None else None, gpu.slots)
+            row(name).natedev.gpu = Metric("gpu", gpu_used if occupancy is not None else None, gpu.slots,
+                                          setting="gpu_test_slots")
 
     for name, item in rows.items():
-        if name in keys_by_row and not unresolved_policy:
-            item.natedev.policy = CellPolicy.CONFIGURED if keys_by_row[name] else CellPolicy.NO_LIMIT
+        if not unresolved_policy and (name in keys_by_row or name in repository_names):
+            item.natedev.policy = CellPolicy.CONFIGURED if keys_by_row.get(name) else CellPolicy.NO_LIMIT
+        if item.natedev.policy is CellPolicy.NO_LIMIT:
+            item.natedev.setting = settings.get(name, "")
         if unresolved_policy and item.natedev.other_used:
             unattributed += item.natedev.other_used
             item.natedev.other_used = 0
@@ -1177,17 +1339,21 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  PAGE_WORDS["not_available"] if saved.hana is ReadingState.UNAVAILABLE else "")
     cloud = Metric("cloud", cloud_used if isinstance(cloud_slots, int) else None,
                    cloud_slots if isinstance(cloud_slots, int) else None, waits=metric_waits.get("cloud", {}),
-                   unreadable=cloud_slots is ReadingState.UNAVAILABLE, reserved_waiting=cloud_waiting)
+                   unreadable=cloud_slots is ReadingState.UNAVAILABLE, reserved_waiting=cloud_waiting,
+                   setting="cloud_gate_slots" if isinstance(cloud_slots, int) else "")
     first_rows = {"claude_commands": 0, "hana": 1}
 
     def facts_text(machine: machine_facts.Machine) -> str:
         return facts_line(facts, machine, explanation.now, zone)
 
+    limit_read_at.update({item.natedev.setting: explanation.now for item in rows.values() if item.natedev.setting})
     return BuildLimits(MachineLimits(local_state(snapshots, local, bool(inputs.reservations), zone),
                                     (*limits, *shared), local_waits, unattributed, local_note, facts_text("natedev")),
                        MachineLimits(mac_state(snapshots, zone), (), mac_waits, mac_heading.unattributed,
                                      mac_heading.note, facts_text("mac"), unattributed_kept=mac_heading.kept),
-                       MachineLimits(aws_state, (cloud, saved.aws_money), aws_waits, facts=facts_text("aws")),
+                       MachineLimits(aws_state, (cloud, replace(saved.aws_money,
+                           setting="daily_limit_usd" if saved.aws_money.limit is not None else "")),
+                           aws_waits, facts=facts_text("aws")),
                        tuple(sorted(rows.values(), key=lambda item: (first_rows.get(item.name, len(first_rows)),
                                                                      item.name.casefold(), item.name))),
-                       saved.history is ReadingState.UNAVAILABLE, unplaced)
+                       saved.history is ReadingState.UNAVAILABLE, unplaced, limit_read_at=limit_read_at)

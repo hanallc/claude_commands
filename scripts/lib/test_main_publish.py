@@ -28,7 +28,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 def pending_rows() -> Generator[list[waiting_rows.WaitingChange]]:
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         rows = list(pending.changes)
-        rows.extend(waiting_rows.WaitingChange(stem, key, save.value, "", publish_on_main=False, save_order=save.order)
+        rows.extend(waiting_rows.WaitingChange(stem, key, save.edit, "", publish_on_main=False, save_order=save.order)
                     for stem, keys in pending.accepted.items() for key, save in keys.items()
                     if isinstance(save, waiting_rows.AcceptedSave)
                     and not any((row.stem, row.key) == (stem, key) for row in pending.changes))

@@ -213,7 +213,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             clone = admit()
             self.assertEqual(staff.by_id(identity), clone)
 
-    def _save_during_registry_move(self, *values: str) -> tuple[str, list[str]]:
+    def _save_during_registry_move(self, *values: str) -> tuple[str, list[waiting_rows.SettingEdit]]:
         registry = self.write(self.repo / "config/models.conf", "[fixture]\nmodel=old\n")
         colors = self.write(self.repo / "config/statusline.conf", "account.claude1=brown\n")
         self.seed()
@@ -264,15 +264,15 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             self.assertEqual(len(saves), 1)
             self.assertEqual(saves[0].result(timeout=TEST_HANG_GUARD_SECS), [0] * len(values))
             with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
-                queued = [row.value for row in journal.changes]
-                queued.extend(save.value for keys in journal.accepted.values() for save in keys.values()
+                queued = [row.edit for row in journal.changes]
+                queued.extend(save.edit for keys in journal.accepted.values() for save in keys.values()
                               if isinstance(save, waiting_rows.AcceptedSave))
                 return colors.read_text(), queued
 
     def test_registry_pull_and_save_share_one_lock_until_restore(self) -> None:
         text, pending = self._save_during_registry_move("#667788", "#112233")
         self.assertEqual(text, "account.claude1=#112233\n")
-        self.assertEqual(pending, ["#112233"])
+        self.assertEqual(pending, [waiting_rows.SetValue("#112233")])
 
     def test_a_save_matching_the_registry_pull_leaves_no_receipt(self) -> None:
         text, pending = self._save_during_registry_move("#445566")

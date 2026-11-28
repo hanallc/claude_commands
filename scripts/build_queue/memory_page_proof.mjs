@@ -15,6 +15,7 @@
 // Use --build-tools as the third argument for the Build tools proof.
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
+// Use --limits-edit after the output folder to check the Build limits editor.
 // Add a published page from main to save the before image.
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
@@ -76,6 +77,7 @@ const verifyCallProof = previousPage === '--verify-call';
 const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
+const limitsEditProof = previousPage === '--limits-edit';
 const queueDragProof = previousPage === '--queue-drag';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
@@ -87,7 +89,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof;
+  || standingProof || outsideQueueProof || limitsEditProof || killProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -426,6 +428,7 @@ try {
 
   let servedReading = base;
   let currentFixture = base;
+  const limitPosts = [];
   const killTime = killProof ? execFileSync(process.env.PYTHON || 'python3', ['-c', [
     'from datetime import datetime',
     'from scripts.lib.user_zone import user_zone',
@@ -486,6 +489,33 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const server = createServer(async (req, res) => {
+    if (limitsEditProof && req.url.split('?', 1)[0] === '/console/tune') {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET') {
+        const key = new URL(req.url, 'http://localhost').searchParams.get('key');
+        const fixed = key === 'max_steps';
+        const current = {'max_steps':'1', 'daily_limit_usd':'0.001', 'cloud_gate_slots':'16',
+          'max_runs.natedev.bevy_brp':null};
+        res.end(JSON.stringify({token:'limit-token', current:key in current ? current[key] : '2',
+          removable:key.startsWith('max_runs.natedev.'),
+          whole:key !== 'daily_limit_usd', minimum:key === 'daily_limit_usd' ? '0.001' : '1', maximum:fixed ? '1' : null}));
+      } else {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        limitPosts.push(Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString())));
+        const change = limitPosts.at(-1);
+        if (limitPosts.length === 1) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({reason:'The setting could not be saved.'}));
+        } else if (change.remove) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({reason:'Publication failed.', live_missing:true, live_value:null, live_read_at:2}));
+        } else {
+          res.end(JSON.stringify({state:'saved', live_value:change.value, live_read_at:2}));
+        }
+      }
+      return;
+    }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
       res.writeHead(200, {'Content-Type':'application/json'});
       if (req.method === 'POST') {
@@ -731,6 +761,240 @@ try {
           fitLabels();
           })()`);
         };
+        if (limitsEditProof) {
+          const words = JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
+            'import json; from scripts.build_queue.limits_view import PAGE_WORDS; print(json.dumps(PAGE_WORDS))'],
+            {cwd:repo, encoding:'utf8'}));
+          const wait = names => ({slot:{words:{one:'1 run waits.',many:'{count} runs wait.'}, names}});
+          const cell = (fields = {}) => ({limit:null, used:null, other_used:0, policy:'unresolved', merge_above:[],
+            runs:[], other:[], waits:{}, ...fields});
+          const metric = (label, used, limit, fields = {}) => ({label, used, limit, qualifier:'', unit:'', waits:{}, ...fields});
+          const row = (name, natedev, mac = {}, aws = {}) => ({
+            name, natedev:cell(natedev), mac:cell(mac), aws:cell(aws), quiet:!natedev.limit,
+          });
+          servedReading = {...base, build_limits:{
+            words, history_unavailable:false, unplaced:{},
+            limit_read_at:{daily_limit_usd:1, 'max_runs.natedev.hana':1},
+            natedev:{state:'In use', facts:'load 52.7/32 · battery 100% charged · not in use', waits:{},
+              shared:[metric('memory', 6, 22.1, {unit:'GiB'})]},
+            mac:{state:'On', facts:'link 7 ms · load 12.2/12 · battery 100% charged · not in use', waits:{}, shared:[]},
+            aws:{state:'', facts:'no box running', waits:{}, shared:[
+              metric('cloud', 0, 16, {setting:'cloud_gate_slots'}),
+              metric('money', 1.2, 0.001, {unit:'USD', qualifier:'estimate', setting:'daily_limit_usd'})]},
+            repositories:[
+              row('claude_commands', {setting:'max_runs.natedev.claude_commands', used:3, limit:2,
+                merge_above:['Merge'], waits:wait(Array(5).fill('Build'))}, {limit:1, used:1}),
+              row('hana', {setting:'max_runs.natedev.hana', used:2, limit:2, waits:wait(Array(14).fill('Test')),
+                gpu:metric('gpu', 1, 2, {setting:'gpu_test_slots'})}, {limit:1, used:1, waits:wait(['A','B','C'])},
+                {setting:'max_steps', used:0, limit:1}),
+              row('bevy_brp', {setting:'max_runs.natedev.bevy_brp', policy:'no_limit', used:0}, {limit:1, used:0}),
+              row('cargo-liner', {setting:'max_runs.natedev.cargo-liner', used:0, limit:1, waits:wait(['Build'])},
+                {limit:1, used:0}),
+              ...['nateroids', 'obsidian_knife'].map(name => row(name,
+                {setting:`max_runs.natedev.${name}`, policy:'no_limit', used:0})),
+            ],
+          }};
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const editorReady = () => evaluate(`new Promise((resolve, reject) => {
+              const save = document.querySelector('#limit-editor .save');
+              if (!save.disabled) return resolve(true);
+              const observer = new MutationObserver(() => {
+                if (save.disabled) return;
+                observer.disconnect();
+                resolve(true);
+              });
+              observer.observe(save, {attributes:true});
+              setTimeout(() => {observer.disconnect(); reject(Error('The editor did not load.'));}, 2000);
+            })`);
+          const ready = async key => {
+            await evaluate(`document.querySelector('button[data-setting="' + ${JSON.stringify(key)} + '"]').click()`);
+            await editorReady();
+          };
+          await evaluate(`(() => {
+            document.querySelector('#build-limits').open = true;
+            renderBuildLimits(proofData.build_limits);
+          })()`);
+          assert.equal(await evaluate(`document.querySelector('button[data-setting="daily_limit_usd"]').textContent`), '$0.001');
+          for (const key of ['max_steps', 'gpu_test_slots', 'cloud_gate_slots', 'daily_limit_usd']) {
+            await ready(key);
+            assert.equal(await evaluate(`!!document.querySelector('#limit-editor input[type=checkbox]')`), false);
+            if (key === 'max_steps') {
+              assert.deepEqual(await evaluate(`[...document.querySelectorAll('#limit-editor .stepper button')].map(b => b.disabled)`),
+                [true, true]);
+            }
+            if (key === 'daily_limit_usd') {
+              assert.deepEqual(await evaluate(`(() => {
+                const form = document.querySelector('#limit-editor');
+                const input = form.querySelector('input');
+                const enter = value => {
+                  input.value = value;
+                  input.dispatchEvent(new Event('input'));
+                };
+                enter('0.00099999999999999999');
+                const refused = form.querySelector('.save').disabled;
+                enter('35.001');
+                form.querySelector('.stepper button:last-of-type').click();
+                return [refused, input.value, form.querySelector('.save').disabled];
+              })()`), [true, '36.001', false]);
+            }
+            await evaluate(`document.querySelector('#limit-editor input').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true}))`);
+            assert.equal(await evaluate(`!!document.querySelector('#limit-editor')`), false);
+          }
+          await ready('max_runs.natedev.hana');
+          assert.deepEqual(await evaluate(`(() => {
+            const [less, more] = document.querySelectorAll('#limit-editor .stepper button');
+            const input = document.querySelector('#limit-editor input');
+            less.click();
+            const minimum = [input.value, less.disabled];
+            more.click();
+            return [...minimum, input.value, less.disabled];
+          })()`), ['1', true, '2', false]);
+          await evaluate(`document.querySelector('#limit-editor .cancel').click()`);
+          assert.equal(await evaluate(`!!document.querySelector('#limit-editor')`), false);
+          await ready('max_runs.natedev.hana');
+          await evaluate(`(() => {
+            const input = document.querySelector('#limit-editor input[type=number]');
+            input.value = '3';
+            input.dispatchEvent(new Event('input', {bubbles:true}));
+          })()`);
+          const editorShot = async checked => {
+            const clip = await evaluate(`(() => {
+            const section = document.querySelector('#build-limits');
+            section.scrollIntoView({block:'center'});
+            const sectionRect = section.getBoundingClientRect();
+            const editor = section.querySelector('#limit-editor');
+            const rect = editor.getBoundingClientRect();
+            const headers = [...section.querySelectorAll('thead .columns th')];
+            const rows = [...section.querySelectorAll('tbody tr:not(.group)')];
+            const factsFit = [...section.querySelectorAll('.build-limit-facts')].every(facts => {
+              const range = document.createRange();
+              range.selectNodeContents(facts);
+              const lines = [...range.getClientRects()];
+              return lines.length === 1 && lines[0].right <= facts.getBoundingClientRect().right;
+            });
+            return {x:sectionRect.left, y:sectionRect.top + scrollY, width:sectionRect.width,
+              height:sectionRect.height, scale:1,
+              dark: matchMedia('(prefers-color-scheme: dark)').matches,
+              fits: rect.left >= sectionRect.left && rect.right <= sectionRect.right
+                && rect.top >= sectionRect.top && rect.bottom <= sectionRect.bottom,
+              clipped: [...section.querySelectorAll('th,td,input,button')].some(cell => cell.scrollWidth > cell.clientWidth + 1),
+              aligned: headers.length === 9 && rows.every(row => [...row.cells].slice(1).every((cell, index) =>
+                Math.abs(cell.getBoundingClientRect().left - headers[index].getBoundingClientRect().left) < 1)),
+              factsFit, checked: editor.querySelector('[type=checkbox]').checked};
+            })()`);
+            const {dark, fits, clipped, aligned, factsFit, checked:actual, ...area} = clip;
+            assert.deepEqual({dark, fits, clipped, aligned, factsFit, checked:actual},
+              {dark:true, fits:true, clipped:false, aligned:true, factsFit:true, checked});
+            return call('Page.captureScreenshot', {format:'png', captureBeyondViewport:true, clip:area});
+          };
+          assert.equal(await evaluate(`document.querySelector('button[data-setting="max_runs.natedev.hana"]').textContent`), '2');
+          const shot = await editorShot(false);
+          const save = (text, openTip = false) => evaluate(`new Promise((resolve, reject) => {
+            const form = document.querySelector('#limit-editor');
+            const output = form.querySelector('output');
+            const observer = new MutationObserver(() => {
+              if (output.textContent !== ${JSON.stringify(text)}) return;
+              observer.disconnect();
+              resolve(form.querySelector('input').value);
+            });
+            observer.observe(output, {childList:true});
+            form.querySelector('.save').click();
+            if (${openTip}) {
+              const button = document.querySelector('button[data-setting="max_runs.natedev.hana"]');
+              const {x, y} = button.getBoundingClientRect();
+              showTip(button.dataset.limitCell, x, y, button);
+              if (!document.querySelector('#tip').textContent.includes('2 of 3')) {
+                observer.disconnect();
+                reject(Error('The pending removal must show the previous limit.'));
+              }
+            }
+            setTimeout(() => {observer.disconnect(); reject(Error(output.textContent));}, 2000);
+          })`);
+          assert.equal(await save('The setting could not be saved.'), '3');
+          assert.equal(await save('Saved'), '3');
+          assert.deepEqual(limitPosts, Array(2).fill({page:'builds', key:'max_runs.natedev.hana',
+            value:'3', token:'limit-token'}));
+          assert.equal(await evaluate(`document.querySelector('button[data-setting="max_runs.natedev.hana"]').textContent`), '3');
+          await evaluate(`document.querySelector('#limit-editor .cancel').click()`);
+          await ready('daily_limit_usd');
+          await evaluate(`(() => {
+            const input = document.querySelector('#limit-editor input[type=number]');
+            input.value = '0.0025';
+            input.dispatchEvent(new Event('input', {bubbles:true}));
+          })()`);
+          assert.equal(await save('Saved'), '0.0025');
+          assert.equal(await evaluate(`(() => {
+            const reading = proofData.build_limits;
+            if (reading.aws.shared.find(metric => metric.label === 'money').limit !== 0.001) throw Error('The fixture changed.');
+            renderBuildLimits(reading);
+            return document.querySelector('button[data-setting="daily_limit_usd"]').textContent;
+          })()`), '$0.0025');
+          await evaluate(`document.querySelector('#limit-editor .cancel').click()`);
+          await ready('max_runs.natedev.hana');
+          await evaluate(`document.querySelector('#limit-editor input[type=checkbox]').click()`);
+          await save('Publication failed.', true);
+          assert.deepEqual(limitPosts.at(-1), {page:'builds', key:'max_runs.natedev.hana', remove:'1', token:'limit-token'});
+          assert.deepEqual(await evaluate(`[
+            document.querySelector('button[data-setting="max_runs.natedev.hana"]').textContent,
+            tips.key(),
+            document.querySelector('#tip').textContent.includes('No limit'),
+            document.querySelector('#tip').textContent.includes('2 of 3')
+          ]`), ['No limit', 'limit:cell:natedev:hana', true, false]);
+          await ready('max_runs.natedev.bevy_brp');
+          assert.equal(await evaluate(`document.querySelector('#limit-editor .was').textContent`), 'now no limit');
+          assert.equal(await evaluate(`document.querySelector('button.limit-edit.none[data-setting="max_runs.natedev.bevy_brp"]').textContent`),
+            'No limit');
+          assert.deepEqual(await evaluate(`[...document.querySelectorAll('#limit-editor .stepper :is(button,input)')].map(control => control.disabled)`),
+            [true, true, true]);
+          const noLimitShot = await editorShot(true);
+          assert.equal(await evaluate(`(() => {
+            const reading = structuredClone(proofData.build_limits);
+            reading.limit_read_at.daily_limit_usd = 3;
+            renderBuildLimits(reading);
+            return document.querySelector('button[data-setting="daily_limit_usd"]').textContent;
+          })()`), '$0.001');
+          assert.deepEqual(await evaluate(`(() => {
+            document.querySelector('#limit-editor input[type=checkbox]').click();
+            const input = document.querySelector('#limit-editor input[type=number]');
+            return [input.value, input.disabled];
+          })()`), ['1', false]);
+          await save('Saved');
+          assert.deepEqual(limitPosts.at(-1), {page:'builds', key:'max_runs.natedev.bevy_brp', value:'1', token:'limit-token'});
+          await call('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const narrow = await evaluate(`(() => {
+            document.querySelector('#build-limits').open = true;
+            renderBuildLimits(proofData.build_limits);
+            const table = document.querySelector('.build-limits-scroll');
+            table.scrollLeft = table.scrollWidth;
+            const {clientWidth, scrollWidth} = document.documentElement;
+            return {scrolls:table.scrollLeft > 0, clientWidth, scrollWidth};
+          })()`);
+          assert.ok(narrow.scrolls && narrow.scrollWidth <= narrow.clientWidth, JSON.stringify(narrow));
+          const point = await evaluate(`(() => {
+            const button = document.querySelector('button[data-setting="daily_limit_usd"]');
+            button.scrollIntoView({block:'center', inline:'center'});
+            const {left, top, width, height} = button.getBoundingClientRect();
+            return {x:left + width / 2, y:top + height / 2};
+          })()`);
+          await call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
+          await call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
+          await editorReady();
+          const editorFits = await evaluate(`(() => {
+            const editor = document.querySelector('#limit-editor');
+            if (!editor) return false;
+            const {left, top, right, bottom} = editor.getBoundingClientRect();
+            const {clientWidth, clientHeight} = document.documentElement;
+            return document.querySelector('.build-limits-scroll').scrollLeft > 0
+              && left >= 0 && top >= 0 && right <= clientWidth && bottom <= clientHeight;
+          })()`);
+          assert.equal(editorFits, true, 'The editor from a scrolled AWS column must fit inside the viewport.');
+          await writeFile(resolve(folder, 'limits-edit-dark.png'), Buffer.from(shot.data, 'base64'));
+          await writeFile(resolve(folder, 'limits-edit-nolimit-dark.png'), Buffer.from(noLimitShot.data, 'base64'));
+          console.log(JSON.stringify({pass:true, proof:'Build limits', output:folder}));
+          break browserProof;
+        }
         if (awsCostShots) {
           servedReading = liveAwsCostSource ? base : readings.aws_costs;
           await navigate('memory_live.html');

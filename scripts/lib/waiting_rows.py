@@ -8,7 +8,7 @@ except FileNotFoundError:
 
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 import fcntl
 import json
 import os
@@ -29,6 +29,11 @@ WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
 ORDER_PATH = "config/settings-orders.json"
 LEGACY_GATE_STEM = "merge_gate"
+RUN_LIMIT_STEM = "build_admission"
+RUN_LIMIT_PATH = f"config/{RUN_LIMIT_STEM}.conf"
+RUN_LIMIT_PREFIX = "max_runs.natedev."
+RUN_LIMIT_MARK = f"# removable: {RUN_LIMIT_PREFIX}"
+ORIGIN_MAIN = "refs/remotes/origin/main"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
@@ -102,12 +107,31 @@ def named_row(source: str, key: str, value: str, comment: str) -> str:
 
 
 @dataclass(frozen=True)
+class SetValue:
+    value: str
+
+
+@dataclass(frozen=True)
+class RemoveValue:
+    pass
+
+
+type SettingEdit = SetValue | RemoveValue
+
+
+def setting_matches(edit: SettingEdit, current: str | None) -> bool:
+    if isinstance(edit, RemoveValue):
+        return current is None
+    return current == edit.value
+
+
+@dataclass(frozen=True)
 class WaitingChange:
     """A live Save that waits for publication or a Mac pull."""
 
     stem: str
     key: str
-    value: str
+    edit: SettingEdit
     message: str
     publish_on_main: bool = True
     save_order: int = 0
@@ -116,7 +140,7 @@ class WaitingChange:
 class WaitingChangeRecord(TypedDict):
     stem: str
     key: str
-    value: str
+    value: str | None
     message: str
     publish_on_main: NotRequired[bool]
     save_order: NotRequired[int]
@@ -139,10 +163,15 @@ class AcceptedOrder:
 
 @dataclass(frozen=True)
 class AcceptedSave(AcceptedOrder):
-    """An accepted Save whose value is still pending."""
+    """An accepted edit that is still pending."""
 
-    value: str
+    edit: SettingEdit
     legacy_base: str | None = None
+    added_run_limit: bool = False
+
+    def with_addition(self, stem: str, key: str, added: bool) -> AcceptedSave:
+        added_run_limit = added and isinstance(self.edit, SetValue) and run_limit_key(stem, key)
+        return replace(self, added_run_limit=added_run_limit) if added_run_limit != self.added_run_limit else self
 
 
 type SaveOrders = dict[str, dict[str, int]]
@@ -151,7 +180,9 @@ type SaveOrders = dict[str, dict[str, int]]
 class AcceptedSaveRecord(TypedDict):
     order: int
     value: NotRequired[str | None]
+    remove: NotRequired[Literal[True]]
     legacy_base: NotRequired[str | None]
+    added_run_limit: NotRequired[Literal[True]]
 
 
 class SettingsJournalRecord(TypedDict):
@@ -159,6 +190,41 @@ class SettingsJournalRecord(TypedDict):
     accepted: NotRequired[dict[str, dict[str, AcceptedSaveRecord]]]
     register: NotRequired[dict[str, dict[str, AcceptedSaveRecord]]]
     changes: list[WaitingChangeRecord]
+
+
+def _saved_record(row: WaitingChange | AcceptedOrder) -> WaitingChangeRecord | AcceptedSaveRecord:
+    if isinstance(row, WaitingChange):
+        value = row.edit.value if isinstance(row.edit, SetValue) else None
+        return WaitingChangeRecord(stem=row.stem, key=row.key, value=value, message=row.message,
+                                   publish_on_main=row.publish_on_main, save_order=row.save_order)
+    record = AcceptedSaveRecord(order=row.order)
+    if isinstance(row, AcceptedSave):
+        record["legacy_base"] = row.legacy_base
+        if isinstance(row.edit, RemoveValue):
+            record["remove"] = True
+            record["value"] = None
+        else:
+            record["value"] = row.edit.value
+            if row.added_run_limit:
+                record["added_run_limit"] = True
+    return record
+
+
+def _pending_change(row: WaitingChangeRecord) -> WaitingChange:
+    value = row["value"]
+    edit = RemoveValue() if value is None else SetValue(value)
+    return WaitingChange(row["stem"], row["key"], edit,
+                         row["message"], row.get("publish_on_main", True), row.get("save_order", 0))
+
+
+def _accepted_order(row: AcceptedSaveRecord) -> AcceptedOrder:
+    order = row["order"]
+    if (value := row.get("value")) is not None:
+        return AcceptedSave(order, SetValue(value), row.get("legacy_base"), row.get("added_run_limit", False))
+    # Old receipts can have a null value. A removal has an explicit flag.
+    if row.get("remove") is True:
+        return AcceptedSave(order, RemoveValue(), row.get("legacy_base"))
+    return AcceptedOrder(order)
 
 
 @dataclass
@@ -174,7 +240,7 @@ class LockedJournal:
     def save(self) -> None:
         record = {"last_order": self.last_order, "register": self.accepted,
                   "changes": self.changes}
-        write_text_atomic(self.path, json.dumps(record, default=asdict, indent=2) + "\n", new_file_mode=0o600)
+        write_text_atomic(self.path, json.dumps(record, default=_saved_record, indent=2) + "\n", new_file_mode=0o600)
         self.migrating = False
 
     def order(self, stem: str, key: str) -> int:
@@ -182,21 +248,50 @@ class LockedJournal:
         return save.order if save else 0
 
     def accept(self, stem: str, key: str, save: AcceptedSave) -> bool:
-        if 0 < self.order(stem, key) >= save.order:
+        keys = self.accepted.setdefault(stem, {})
+        previous = keys.get(key)
+        if previous is not None and 0 < previous.order >= save.order:
             return False
-        self.accepted.setdefault(stem, {})[key] = save
+        if isinstance(previous, AcceptedSave) and previous.added_run_limit:
+            save = save.with_addition(stem, key, True)
+        keys[key] = save
         self.last_order = max(self.last_order, save.order)
         return True
 
-    def restore(self, checkout: Path, head: str) -> None:
+    def accept_edit(self, stem: str, key: str, order: int, edit: SettingEdit, *, current: str | None,
+                    legacy_base: str | None = None) -> bool:
+        return self.accept(stem, key, AcceptedSave(order, edit, legacy_base).with_addition(stem, key, current is None))
+
+    def record_replayed_run_limits(self, checkout: Path, plan: MovePlan) -> None:
+        """Record new additions from the completed move."""
+        keys = self.accepted.get(RUN_LIMIT_STEM, {})
+        if RUN_LIMIT_PATH not in plan["after"] or not any(isinstance(save, AcceptedSave) for save in keys.values()):
+            return
+        if (checkout / "config").resolve() != conf.directory().resolve():
+            return
+        tracked = conf.settings(tree_text(checkout, plan["target"], RUN_LIMIT_PATH) or "")
+        replayed = conf.settings(plan["after"][RUN_LIMIT_PATH] or "")
+        orders = published_orders(checkout, plan["target"])
+        changed = False
+        for key, save in keys.items():
+            if (isinstance(save, AcceptedSave) and isinstance(save.edit, SetValue) and not save.added_run_limit
+                    and key in replayed and key not in tracked
+                    and not committed_save(checkout, plan["target"], RUN_LIMIT_STEM, key, save, orders)):
+                keys[key] = save.with_addition(RUN_LIMIT_STEM, key, True)
+                changed = True
+        if changed:
+            self.save()
+
+    def restore(self, checkout: Path, head: str, *, confirmed_main: str = "") -> None:
         """Recover the move and apply pending values to the live files."""
-        recover_move(checkout, head)
+        recover_move(checkout, head, self)
         if (checkout / "config").resolve() != conf.directory().resolve():
             return
         orders = published_orders(checkout, head)
         legacy_keys = _legacy_keys(self)
         changed = self._migrate(checkout, head)
         files: dict[str, str] = {}
+        origin_orders: SaveOrders | None = None
         for stem in self.accepted.keys() | orders.keys():
             path = f"config/{stem}.conf"
             keys = self.accepted.setdefault(stem, {})
@@ -204,15 +299,27 @@ class LockedJournal:
             for key in dict.fromkeys((*keys, *published)):
                 save = keys.get(key, AcceptedOrder(0))
                 order = published.get(key, 0)
-                if not isinstance(save, AcceptedSave) or published_save(checkout, head, stem, key, save, order):
+                if order > self.last_order:
+                    self.last_order = order
+                    changed = True
+                if not isinstance(save, AcceptedSave) or committed_save(checkout, head, stem, key, save, orders):
+                    if isinstance(save, AcceptedSave) and save.added_run_limit:
+                        if origin_orders is None:
+                            confirmed_main = confirmed_main or origin_main(checkout)
+                            origin_orders = published_orders(checkout, confirmed_main) if confirmed_main else {}
+                        if not published_save(checkout, confirmed_main, stem, key, save, origin_orders):
+                            continue
                     current = AcceptedOrder(max(save.order, order))
                     changed = changed or current != keys.get(key)
                     keys[key] = current
                     self.last_order = max(self.last_order, current.order)
                 else:
                     text = files[path] if path in files else live_text(conf.path(stem)) or ""
-                    setting = conf.settings(text).get(key)
-                    files[path] = replace_value(text, setting.line, save.value) if setting else append_setting(text, key, save.value)
+                    files[path] = setting_text(stem, text, key, save.edit)
+                    if not save.added_run_limit and path == RUN_LIMIT_PATH and key not in conf.settings(text):
+                        current_save = save.with_addition(stem, key, True)
+                        keys[key] = current_save
+                        changed |= current_save is not save
         _restore_legacy_rows(checkout, head, legacy_keys, files)
         if changed or self.migrating:
             self.save()
@@ -227,13 +334,16 @@ class LockedJournal:
             if not row.publish_on_main:
                 if row.save_order >= self.order(row.stem, row.key):
                     base = tree_value(checkout, head, row.stem, row.key) if not row.save_order else None
-                    self.accepted.setdefault(row.stem, {})[row.key] = AcceptedSave(row.save_order, row.value, base)
+                    keys = self.accepted.setdefault(row.stem, {})
+                    previous = keys.get(row.key)
+                    added = isinstance(previous, AcceptedSave) and previous.added_run_limit
+                    keys[row.key] = AcceptedSave(row.save_order, row.edit, base).with_addition(row.stem, row.key, added)
                     self.last_order = max(self.last_order, row.save_order)
                 continue
             if not row.save_order:
                 row = replace(row, save_order=self.last_order + 1)
             if row.save_order > self.order(row.stem, row.key):
-                accepted_order |= self.accept(row.stem, row.key, AcceptedSave(row.save_order, row.value))
+                accepted_order |= self.accept(row.stem, row.key, AcceptedSave(row.save_order, row.edit))
             self.changes.append(row)
         return accepted_order or old != self.changes
 
@@ -276,16 +386,15 @@ def _read_journal(path: Path) -> LockedJournal:
         else:
             record = cast(SettingsJournalRecord, data)
         register = record.get("register")
-        changes = [WaitingChange(**row) for row in record["changes"]]
+        changes = [_pending_change(row) for row in record["changes"]]
         if register is None:
             waiting = {(*migrated_setting_name(row.stem, row.key), row.save_order) for row in changes}
-            register = {stem: {key: AcceptedSaveRecord(order=row["order"], value=row.get("value")
-                                                      if (*migrated_setting_name(stem, key), row["order"]) in waiting else None)
+            register = {stem: {key: (row if row.get("value") is not None
+                                    and (*migrated_setting_name(stem, key), row["order"]) in waiting
+                                    else AcceptedSaveRecord(order=row["order"]))
                                for key, row in keys.items()} for stem, keys in record.get("accepted", {}).items()}
         accepted: dict[str, dict[str, AcceptedOrder]] = {
-            stem: {key: AcceptedSave(row["order"], value, row.get("legacy_base"))
-                   if (value := row.get("value")) is not None else AcceptedOrder(row["order"])
-                   for key, row in keys.items()} for stem, keys in register.items()
+            stem: {key: _accepted_order(row) for key, row in keys.items()} for stem, keys in register.items()
         }
         migrated_register = _migrate_register(accepted)
         migrated_changes = _migrate_waiting_names(changes)
@@ -329,6 +438,68 @@ def replace_value(source: str, index: int, value: str) -> str:
     return "".join(lines)
 
 
+def run_limit_key(stem: str, key: str) -> bool:
+    return (stem == RUN_LIMIT_STEM and key.startswith(RUN_LIMIT_PREFIX)
+            and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", key.removeprefix(RUN_LIMIT_PREFIX)) is not None)
+
+
+def run_limit_mark(lines: list[str]) -> int | None:
+    return next((index for index, line in enumerate(lines) if line.strip() == RUN_LIMIT_MARK), None)
+
+
+def run_limit_template(lines: list[str], mark: int | None) -> str:
+    if mark is not None and mark and (limit := lines[mark - 1].strip()).startswith("# whole:"):
+        return limit
+    return ""
+
+
+def _run_limit_comment_start(lines: list[str], index: int) -> int:
+    first = index
+    while first and (comment := lines[first - 1].strip()).startswith("#") and comment != RUN_LIMIT_MARK:
+        first -= 1
+    return first
+
+
+def _remove_run_limit(source: str, index: int) -> str:
+    lines = source.splitlines(keepends=True)
+    missing_final_newline = index == len(lines) - 1 and not source.endswith("\n")
+    del lines[_run_limit_comment_start(lines, index):index + 1]
+    if missing_final_newline and lines:
+        lines[-1] = lines[-1].removesuffix("\n")
+    return "".join(lines)
+
+
+def remove_setting(stem: str, source: str, key: str) -> str:
+    if not run_limit_key(stem, key):
+        raise conf.Unusable(f"{stem}: {key}: removal is not allowed")
+    setting = conf.settings(source).get(key)
+    return _remove_run_limit(source, setting.line) if setting else source
+
+
+def setting_text(stem: str, source: str, key: str, edit: SettingEdit) -> str:
+    """Apply the edit to the configuration text."""
+    if isinstance(edit, RemoveValue):
+        return remove_setting(stem, source, key)
+    value = edit.value
+    settings = conf.settings(source)
+    setting = settings.get(key)
+    if setting is not None:
+        return replace_value(source, setting.line, value)
+    if not run_limit_key(stem, key):
+        return append_setting(source, key, value)
+    lines = source.splitlines(keepends=True)
+    mark = run_limit_mark(lines)
+    if mark is None or not (limit := run_limit_template(lines, mark)):
+        raise conf.Unusable(f"{stem}: {key}: the run limit template is missing")
+    last = max((row.line for name, row in settings.items() if run_limit_key(stem, name)), default=mark)
+    ending = "\n"
+    if not lines[last].endswith("\n"):
+        lines[last] += "\n"
+        ending = ""
+    lines[last + 1:last + 1] = [f"{limit}\n", f"{key}={value}{ending}"]
+    return "".join(lines)
+
+
 def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local_line: str, value: str) -> None:
     if not re.search(r"[ \t]#", local_line.partition("=")[2]):
         return
@@ -343,15 +514,17 @@ def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local
 
 def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     """Apply one Save to HEAD with the inline comment that replay keeps."""
+    text = setting_text(change.stem, head, change.key, change.edit)
+    if isinstance(change.edit, RemoveValue):
+        return text
+    value = change.edit.value
     setting = conf.settings(head).get(change.key)
-    text = (replace_value(head, setting.line, change.value) if setting
-            else append_setting(head, change.key, change.value))
     local_setting = conf.settings(local).get(change.key)
-    if local_setting is None or local_setting.value != change.value:
+    if local_setting is None or local_setting.value != value:
         return text
     lines = text.splitlines(keepends=True)
     local_line = local.splitlines(keepends=True)[local_setting.line]
-    _replay_inline_comment(lines, setting or conf.settings(text).get(change.key), local_line, change.value)
+    _replay_inline_comment(lines, setting or conf.settings(text).get(change.key), local_line, value)
     return "".join(lines)
 
 
@@ -415,11 +588,22 @@ def tree_value(checkout: Path, commit: str, stem: str, key: str) -> str | None:
     return setting.value if setting else None
 
 
-def published_save(checkout: Path, commit: str, stem: str, key: str, save: AcceptedSave, order: int) -> bool:
+def origin_main(checkout: Path) -> str:
+    refs = git(checkout, "for-each-ref", "--count=1", "--format=%(refname) %(objectname)", ORIGIN_MAIN)
+    ref, _, tip = refs.strip().partition(" ")
+    return tip if ref == ORIGIN_MAIN else ""
+
+
+def committed_save(checkout: Path, commit: str, stem: str, key: str, save: AcceptedSave, orders: SaveOrders) -> bool:
+    order = orders.get(stem, {}).get(key, 0)
     if save.order or order > 0:
         return order >= save.order
     value = tree_value(checkout, commit, stem, key)
-    return value == save.value or value != save.legacy_base
+    return setting_matches(save.edit, value) or value != save.legacy_base
+
+
+def published_save(checkout: Path, origin: str, stem: str, key: str, save: AcceptedSave, orders: SaveOrders) -> bool:
+    return bool(origin) and committed_save(checkout, origin, stem, key, save, orders)
 
 
 def published_orders(checkout: Path, commit: str) -> SaveOrders:
@@ -528,11 +712,22 @@ def _restore_legacy_rows(checkout: Path, head: str, keys: dict[str, set[str]], f
         _restore_legacy_gate_link(checkout, head, gate_keys, files)
 
 
-def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str, AcceptedOrder]]:
+def pending_files(checkout: Path, journal: LockedJournal, *, head: str = "HEAD") -> dict[str, dict[str, AcceptedSave]]:
     if (checkout / "config").resolve() != conf.directory().resolve():
         return {}
-    return {f"config/{stem}.conf": keys for stem, keys in journal.accepted.items()
-            if any(isinstance(save, AcceptedSave) for save in keys.values())}
+    orders: SaveOrders | None = None
+    files: dict[str, dict[str, AcceptedSave]] = {}
+    for stem, keys in journal.accepted.items():
+        saves = {key: save for key, save in keys.items() if isinstance(save, AcceptedSave)}
+        if not saves:
+            continue
+        if orders is None:
+            orders = published_orders(checkout, head)
+        pending = {key: save for key, save in saves.items()
+                   if not committed_save(checkout, head, stem, key, save, orders)}
+        if pending:
+            files[f"config/{stem}.conf"] = pending
+    return files
 
 
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
@@ -540,7 +735,7 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
     changed = changed_paths(checkout, move.head, target, WAITING_PATHS)
-    managed = pending_files(checkout, pending)
+    managed = pending_files(checkout, pending, head=move.head)
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
@@ -548,8 +743,8 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
     for path in sorted(touched):
         stem, saves = Path(path).stem, managed.get(path, {})
         published = orders.get(stem, {})
-        settled = {key: order for key, save in saves.items() if isinstance(save, AcceptedSave)
-                   and published_save(checkout, target, stem, key, save, order := published.get(key, 0))}
+        settled = {key: published.get(key, 0) for key, save in saves.items()
+                   if committed_save(checkout, target, stem, key, save, orders)}
         if path not in changed and not settled and path not in forced:
             continue
         incoming = tree_text(checkout, target, path)
@@ -564,19 +759,58 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
 
 
 def replay_settings(path: str, head: str, local: str, target: str | None,
-                    saves: dict[str, AcceptedOrder], settled: dict[str, int]) -> str | None:
-    before, incoming = conf.settings(head), conf.settings(target or "")
+                    saves: dict[str, AcceptedSave], settled: dict[str, int]) -> str | None:
+    stem = Path(path).stem
+    added_run_limit = False
+    target_lines = (target or "").splitlines(keepends=True)
+    incoming = conf.settings(target or "")
+    for key, save in saves.items():
+        if not run_limit_key(stem, key):
+            continue
+        old, current = conf.settings(head).get(key), conf.settings(local).get(key)
+        if isinstance(save.edit, RemoveValue):
+            if old is not None and current is None:
+                head = _remove_run_limit(head, old.line)
+            continue
+        new = incoming.get(key)
+        if key not in settled:
+            if target is None:
+                raise OSError(f"the target removes a file with waiting rows: {path}")
+            if new is None:
+                try:
+                    text = setting_text(stem, "".join(target_lines), key, save.edit)
+                except conf.Unusable as error:
+                    raise OSError(str(error)) from error
+                target_lines = text.splitlines(keepends=True)
+                incoming = conf.settings(text)
+                new = incoming[key]
+        if current is None:
+            continue
+        lines = local.splitlines(keepends=True)
+        line = lines[current.line]
+        same_save = new and new.value == save.edit.value and settled.get(key) == save.order
+        if key not in settled or same_save:
+            _replay_inline_comment(target_lines, new, line, save.edit.value)
+        if not save.added_run_limit or current.value != save.edit.value:
+            continue
+        limit = run_limit_template(lines, run_limit_mark(lines))
+        start = _run_limit_comment_start(lines, current.line)
+        if limit and start + 1 == current.line and lines[start].rstrip("\r\n") == limit:
+            local = _remove_run_limit(local, current.line)
+            if old is not None:
+                head = _remove_run_limit(head, old.line)
+            added_run_limit = True
+    before = conf.settings(head)
     lines = local.splitlines(keepends=True)
     head_lines = head.splitlines(keepends=True)
     baseline = head_lines.copy()
-    target_lines = (target or "").splitlines(keepends=True)
     for key, setting in conf.settings(local).items():
         old, new = before.get(key), incoming.get(key)
-        if isinstance(save := saves.get(key), AcceptedSave):
-            line = lines[setting.line]
-            same_save = new and new.value == save.value and settled.get(key) == save.order
-            if key not in settled or same_save:
-                _replay_inline_comment(target_lines, new, line, save.value)
+        if (save := saves.get(key)) is not None:
+            if isinstance(save.edit, SetValue) and not run_limit_key(stem, key):
+                same_save = new and new.value == save.edit.value and settled.get(key) == save.order
+                if key not in settled or same_save:
+                    _replay_inline_comment(target_lines, new, lines[setting.line], save.edit.value)
             lines[setting.line] = head_lines[old.line] if old else ""
         elif old is None and new and new.value == setting.value and (
                 saves or (conf.full_model_color_key(Path(path).stem, key) and model_color_value(setting.value)
@@ -588,7 +822,8 @@ def replay_settings(path: str, head: str, local: str, target: str | None,
                 target_lines[new.line] = replace_value(target_lines[new.line], 0, setting.value)
     # Appending a key adds a separator when the last line has no newline.
     normalized, expected = "".join(lines), "".join(baseline)
-    if normalized != expected and not ("" in lines and normalized == expected + "\n" and not expected.endswith("\n")):
+    if normalized != expected and not ((added_run_limit or "" in lines) and normalized == expected + "\n"
+                                       and not expected.endswith("\n")):
         raise OSError(f"{path} has local edits other than setting values")
     if target is None and expected != head:
         raise OSError(f"the target removes a file with waiting rows: {path}")
@@ -704,7 +939,7 @@ def staged_overlap(path: str) -> OSError:
                    + f"Inspect it with git diff --cached -- {shlex.quote(path)}")
 
 
-def recover_move(checkout: Path, head: str) -> None:
+def recover_move(checkout: Path, head: str, pending: LockedJournal) -> None:
     """Recover only changes that the move recorded."""
     marker = move_marker(checkout)
     if (record := live_text(marker)) is None:
@@ -731,7 +966,10 @@ def recover_move(checkout: Path, head: str) -> None:
             if current != after and (current != plan["before"][path]
                                      or file_version(checkout / path) != writes["files_before"][path]):
                 raise worktree_edit(path)
-        write_files(checkout, plan["after"])
+    if head != plan["source"]:
+        pending.record_replayed_run_limits(checkout, plan)
+        if writes is not None:
+            write_files(checkout, plan["after"])
     marker.unlink()
 
 

@@ -36,7 +36,7 @@ from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
@@ -55,7 +55,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page, machines_page
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
+from scripts.build_queue import admission_client, admission_wire, kill_action, limits_view, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
@@ -9175,6 +9175,158 @@ class ReviewLinksServerTests(unittest.TestCase):
                     status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=sent_origin)
                     self.assertEqual(status, 403)
             publish.assert_not_called()
+
+    def test_builds_tune_refuses_bounds_that_conf_refuses(self) -> None:
+        _ = conf.path("build_admission").write_text("# whole: 1..2.5\ngpu_test_slots=2\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console_tune, "run") as publish):
+            reply = self.request(f"{console_tune.PAGE_PATH}?page=builds&key=gpu_test_slots")
+            self.assertEqual(reply.status, 400)
+            form = urlencode({"page": "builds", "key": "gpu_test_slots",
+                              "value": "2", "token": self.server.new_item_token})
+            self.assertEqual(self.post(console_tune.PAGE_PATH, form, origin=origin)[0], 400)
+            publish.assert_not_called()
+
+    def test_builds_tune_uses_live_bounds_and_builds_save_words(self) -> None:
+        key = "max_runs.natedev.hana"
+        for document, contents in (
+            ("build_admission", f"# whole: 1..3\n# removable: max_runs.natedev.\n\n# whole: 2..4\n{key}=2\n"),
+            ("aws_target", "# range: 0.125..\ndaily_limit_usd=35\n"),
+            ("hana_aws", "# whole: 1..1\nmax_steps=1\n"),
+        ):
+            path = conf.path(document)
+            _ = path.write_text(contents, encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+        class SaveClock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return datetime(2026, 11, 28, 17, 34, tzinfo=timezone.utc).astimezone(tz)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console_tune, "datetime", SaveClock),
+              patch.object(limits_view, "read_history", return_value=frozenset({"https://example.invalid/hana"})),
+              patch.object(admission_client, "view", side_effect=OSError("No queue in this test")),
+              patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
+              patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+            for setting, bounds in ((key, ("2", True, "2", "4")),
+                                    ("daily_limit_usd", ("35", False, "0.125", None)),
+                                    ("max_steps", ("1", True, "1", "1"))):
+                reply = self.request(f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': setting})}")
+                self.assertEqual(reply.status, 200)
+                body = cast(dict[str, object], json.loads(reply.body))
+                self.assertEqual(tuple(body[field] for field in ("current", "whole", "minimum", "maximum")), bounds)
+                self.assertEqual(body["token"], self.server.new_item_token)
+            for setting, value in ((key, "1"), (key, "5"), (key, "2.5"), ("daily_limit_usd", "0.124"),
+                                   ("max_steps", "2"), ("max_runs.natedev.other", "3"), ("max_runs.mac.hana", "3")):
+                form = urlencode({"page": "builds", "key": setting, "value": value, "token": self.server.new_item_token})
+                status, _ = self.post(console_tune.PAGE_PATH, form, origin=origin)
+                self.assertEqual(status, 400, (setting, value))
+            publish.assert_not_called()
+            form = urlencode({"page": "builds", "key": key, "value": "3", "token": self.server.new_item_token})
+            status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+            result = cast(dict[str, object], json.loads(body))
+            self.assertIsInstance(result.pop("live_read_at"), float)
+            self.assertEqual((status, result), (200, {"state": "saved", "live_value": "2"}))
+            publish.assert_called_once_with((*accounts_page.TUNE, "build_admission", key, "3",
+                "--why", f"nate changed {key} with Save on the Builds page.",
+                "--user-words", f"Save on the Builds page, 12:34 EST, {key} 2 to 3"),
+                capture_output=True, text=True, check=False)
+
+    def test_builds_tune_uses_the_shared_repository_discovery(self) -> None:
+        key = "max_runs.natedev.hana"
+        _ = conf.path("build_admission").write_text(f"# whole: 1..\n{key}=2\n", encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(limits_view, "known_repository", side_effect=[True, False]) as known,
+              patch.object(limits_view, "read_history", side_effect=AssertionError("Use shared discovery.")),
+              patch.object(console_tune, "run") as publish):
+            route = f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': key})}"
+            self.assertEqual(self.request(route).status, 200)
+            fields = {"page": "builds", "key": key, "value": "3", "token": self.server.new_item_token}
+            status, body = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
+            self.assertEqual((status, json.loads(body)),
+                             (400, {"reason": "The repository is not known.", "live_value": None}))
+            self.assertEqual(known.call_args_list, [call("hana"), call("hana")])
+            publish.assert_not_called()
+
+    def test_builds_tune_removes_and_adds_known_repository_limits(self) -> None:
+        key = "max_runs.natedev.hana"
+        new_key = "max_runs.natedev.bevy_brp"
+        unknown = "max_runs.natedev.unknown"
+        family = "# whole: 2..5\n# removable: max_runs.natedev.\n\n"
+        rows = f"# whole: 1..\n{key}=3\n# whole: 1..\n{unknown}=4\n"
+        config = conf.path("build_admission")
+        _ = config.write_text(f"{family}{rows}# whole: 1..\ngpu_test_slots=2\n", encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+
+        class SaveClock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return datetime(2026, 11, 28, 17, 34, tzinfo=timezone.utc).astimezone(tz)
+
+        def post(setting: str, **change: str) -> tuple[int, bytes]:
+            fields = {"page": "builds", "key": setting, "token": self.server.new_item_token, **change}
+            return self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console_tune, "datetime", SaveClock),
+              patch.object(limits_view, "read_history", return_value=frozenset(
+                  {"https://example.invalid/hana", "https://example.invalid/bevy_brp"})),
+              patch.object(admission_client, "view", side_effect=OSError("No queue in this test")),
+              patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
+              patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+            for setting, expected in ((new_key, (None, "2", "5", True)), ("gpu_test_slots", ("2", "1", None, False))):
+                reply = self.request(f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': setting})}")
+                self.assertEqual(reply.status, 200)
+                body = cast(dict[str, object], json.loads(reply.body))
+                self.assertEqual(tuple(body[field] for field in ("current", "minimum", "maximum", "removable")),
+                                 expected)
+            reply = self.request(f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': unknown})}")
+            self.assertEqual(reply.status, 400)
+            self.assertEqual(post(unknown, value="3")[0], 400)
+            self.assertEqual(post(unknown, remove="1")[0], 400)
+            self.assertEqual(post("gpu_test_slots", remove="1")[0], 400)
+            self.assertEqual(post(key, remove="1", value="3")[0], 400)
+            self.assertEqual(post(new_key, value="1")[0], 400)
+            publish.assert_not_called()
+            self.assertEqual(post(key, remove="1")[0], 200)
+            self.assertEqual(post(new_key, value="2")[0], 200)
+            for requested, (setting, option, words) in zip(publish.call_args_list, (
+                (key, "--remove", "3 to No limit"), (new_key, "2", "No limit to 2"),
+            ), strict=True):
+                self.assertEqual(requested, call((*accounts_page.TUNE, "build_admission", setting, option,
+                    "--why", f"nate changed {setting} with Save on the Builds page.",
+                    "--user-words", f"Save on the Builds page, 12:34 EST, {setting} {words}"),
+                    capture_output=True, text=True, check=False))
+
+    def test_builds_tune_reports_confirmed_removal_after_publish_failure(self) -> None:
+        key = "max_runs.natedev.hana"
+        config = conf.path("build_admission")
+        family = "# whole: 1..\n# removable: max_runs.natedev.\n\n"
+        origin = f"http://127.0.0.1:{self.port}"
+        form = urlencode({"page": "builds", "key": key, "remove": "1", "token": self.server.new_item_token})
+        for name, live, missing in (("removed", None, True), ("kept", "3", False), ("unreadable", None, False)):
+            def publish(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+                if name == "removed":
+                    _ = config.write_text(family, encoding="utf-8")
+                elif name == "unreadable":
+                    _ = config.write_bytes(b"\xff")
+                return subprocess.CompletedProcess(["tune"], 2, stderr="Publication failed.")
+
+            _ = config.write_text(f"{family}# whole: 1..\n{key}=3\n", encoding="utf-8")
+            with (self.subTest(name=name), patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                  patch.object(limits_view, "known_repository", return_value=True),
+                  patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
+                  patch.object(console_tune, "run", side_effect=publish) as run_tune):
+                status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+                result = cast(dict[str, object], json.loads(body))
+                self.assertEqual((status, result["reason"], result["live_value"]), (503, "Publication failed.", live))
+                self.assertIsInstance(result["live_read_at"], float)
+                self.assertEqual(result.get("live_missing", False), missing)
+                run_tune.assert_called_once()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"

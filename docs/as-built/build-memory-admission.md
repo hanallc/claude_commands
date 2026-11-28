@@ -549,6 +549,29 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
+The Build limits table shows Running, Limit and Waiting for each machine.
+The GPU tests row appears below the repository that uses those places.
+All repositories shows shared memory use, AWS places and AWS spending.
+The table scrolls inside its card on narrow screens.
+The feed supplies the setting key for each editable limit.
+The boxes change `gpu_test_slots`, `cloud_gate_slots`, `daily_limit_usd` and `max_steps`.
+The natedev boxes add, change or remove `max_runs.natedev.<repository>` keys for known repositories.
+The page uses the name in current admission records for the setting key.
+For an idle public repository, the page gets the name from the saved origin with the same rule as admission.
+For an idle local Git repository, the page uses the name in recent build history.
+The editor and Save use the same setting keys. They require one valid name for the row and one row for that name.
+A box shows No limit when the repository has no limit.
+Mac and memory limits use plain text.
+The editor reads the current value and bounds through the console tune route.
+Select No limit to disable the number controls and remove the repository limit on Save.
+Clear No limit on a repository without a limit to start at the family minimum.
+Cancel and Escape close the editor. Save uses the same route and request token as the other console pages.
+The box and its tooltip use the live value from the Save response until the feed publishes a newer sample of that setting.
+A confirmed removal shows No limit even when publication to main fails.
+An open tooltip refreshes when the box changes.
+The AWS places box keeps the newest limit sample when the last cloud job ends.
+The AWS spending limit and its stepper keep the configured decimal places.
+
 The Build limits section shows one facts line under each machine heading, in `<div class="build-limit-facts">` below the state.
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render and passes it to `limits_view.build_limits(..., facts=)`.
 `limits_view.facts_line()` writes each line into `MachineLimits.facts` with the `facts_*` words in `PAGE_WORDS`.

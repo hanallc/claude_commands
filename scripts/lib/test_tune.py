@@ -14,9 +14,12 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, models_registry, tune, waiting_rows
+from scripts.build_queue import admission_client, admission_records, limits_view, queue_fixture
+from scripts.lib import conf, live_settings, mac_wake, main_publish, models_registry, tune, waiting_rows
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
+from scripts.lib.waiting_rows import RemoveValue, SetValue
 from scripts.production import staff
 
 SCRIPT = Path(__file__).with_name("tune.py")
@@ -224,14 +227,16 @@ class TuneTests(PublicationTestCase):
         peer = repo.root / "peer"
         _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
         key, value = "model.gpt-6.2-sol", "#304050"
+        edit = SetValue(value)
         override = f"{key}.mac=#506070\n"
         with mock.patch.dict(os.environ, {**repo.env, "MODELS_CONFIG_FILE": str(models)}, clear=True):
             saved = live_settings.stage_save(live_settings.WaitingChange(
-                "statusline", key, value, "tune(statusline): save model color"))
+                "statusline", key, edit, "tune(statusline): save model color"))
             assert isinstance(saved, live_settings.StagedSave)
             self.assertEqual(saved.replaced_value, "")
-            _ = live_settings.write_mac("statusline", key, value, order=saved.order)
-            _ = live_settings.stage_save(live_settings.WaitingChange("example", "amount", "3", "tune(example): save amount"))
+            _ = live_settings.write_mac("statusline", key, edit, order=saved.order)
+            _ = live_settings.stage_save(live_settings.WaitingChange(
+                "example", "amount", SetValue("3"), "tune(example): save amount"))
             _ = (peer / colors).write_text(base + override)
             _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                          "commit", "-qam", "Add the Mac model color")
@@ -257,9 +262,9 @@ class TuneTests(PublicationTestCase):
                 with self.subTest(order=order):
                     _ = colors.write_text("")
                     for key in order:
-                        self.assertEqual(live_settings.write_live("statusline", key, "#304050"), "")
+                        self.assertEqual(live_settings.write_live("statusline", key, SetValue("#304050")), "")
                     for key in order:
-                        self.assertEqual(live_settings.write_live("statusline", key, "#506070"), "#304050")
+                        self.assertEqual(live_settings.write_live("statusline", key, SetValue("#506070")), "#304050")
                     self.assertEqual(colors.read_text(), "".join(f"{key}=#506070\n" for key in order))
 
     def test_save_refuses_a_catalog_model_with_a_known_host_suffix(self) -> None:
@@ -335,7 +340,7 @@ class TuneTests(PublicationTestCase):
                 ("example", MODELS.id, BOB.id),
             ):
                 with self.subTest(stem=stem, key=key, value=value), self.assertRaises(conf.Unusable):
-                    _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, value, "refused"))
+                    _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, SetValue(value), "refused"))
                 self.assertEqual(rows.read_text(), MAP_HEADER)
                 self.assertEqual(self.snapshot(), baseline)
         self.assertEqual(self.waiting(), [])
@@ -347,12 +352,13 @@ class TuneTests(PublicationTestCase):
         _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
         with (mock.patch.dict(os.environ, repo.env, clear=True),
                 mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
+            edit = SetValue(BOB.id)
             saved = live_settings.stage_save(live_settings.WaitingChange(
-                "producer_map", MODELS.id, BOB.id, "tune(producer_map): models reports to bob"))
+                "producer_map", MODELS.id, edit, "tune(producer_map): models reports to bob"))
             assert isinstance(saved, live_settings.StagedSave)
             self.assertEqual(saved.replaced_value, "")
             self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
-            self.assertTrue(live_settings.write_mac("producer_map", MODELS.id, BOB.id, order=saved.order))
+            self.assertTrue(live_settings.write_mac("producer_map", MODELS.id, edit, order=saved.order))
             # An unrelated commit reaches main first; the waiting row and its comment stay live across the pull.
             _ = (peer / "other.txt").write_text("peer\n")
             _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -360,7 +366,7 @@ class TuneTests(PublicationTestCase):
             _ = repo.git(peer, "push", "-q", "origin", "main")
             self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
             remapped = live_settings.stage_save(live_settings.WaitingChange(
-                "producer_map", MODELS.id, DWIGHT.id, "tune(producer_map): models reports to dwight"))
+                "producer_map", MODELS.id, SetValue(DWIGHT.id), "tune(producer_map): models reports to dwight"))
             assert isinstance(remapped, live_settings.StagedSave)
             self.assertEqual(remapped.replaced_value, BOB.id)
             self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
@@ -406,7 +412,7 @@ class TuneTests(PublicationTestCase):
         with (mock.patch.dict(os.environ, repo.env, clear=True),
                 mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
             saved = live_settings.stage_save(live_settings.WaitingChange(
-                "producer_map", MODELS.id, DWIGHT.id, "tune(producer_map): models reports to dwight"))
+                "producer_map", MODELS.id, SetValue(DWIGHT.id), "tune(producer_map): models reports to dwight"))
             assert isinstance(saved, live_settings.StagedSave)
             _ = (peer / "other.txt").write_text("peer\n")
             _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -440,7 +446,7 @@ class TuneTests(PublicationTestCase):
             waiting_rows.move_to(mac, "origin/main^")
             self.assertIn("amount=4", (mac / "config/example.conf").read_text())
             with pending_rows() as changes:
-                self.assertEqual([change.value for change in changes], ["4"])
+                self.assertEqual([change.edit for change in changes], [SetValue("4")])
             waiting_rows.move_to(mac, "origin/main")
             with pending_rows() as changes:
                 self.assertEqual(changes, [])
@@ -455,7 +461,7 @@ class TuneTests(PublicationTestCase):
         original = repo.head()
         with mock.patch.dict(os.environ, repo.env, clear=True):
             saved = live_settings.stage_save(live_settings.WaitingChange(
-                "example", "amount", "3", "tune(example): amount 2 -> 3"))
+                "example", "amount", SetValue("3"), "tune(example): amount 2 -> 3"))
             assert isinstance(saved, live_settings.StagedSave)
             first = saved.replaced_value
         self.assertEqual(first, "2")
@@ -483,7 +489,7 @@ class TuneTests(PublicationTestCase):
         args = ["example", "amount", "2", "--why", "Approved tuning", "--user-words", "yes"]
         with mock.patch.dict(os.environ, repo.env, clear=True), redirect_stdout(io.StringIO()) as output:
             with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
-                self.assertTrue(pending.accept("example", "amount", waiting_rows.AcceptedSave(1, "3")))
+                self.assertTrue(pending.accept("example", "amount", waiting_rows.AcceptedSave(1, SetValue("3"))))
                 pending.save()
             self.assertIn("amount=2", repo.config.read_text())
             self.assertEqual(tune.main(args), 0, output.getvalue())
@@ -564,7 +570,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("amount=3 stays live; main does not have it", result.stderr)
         self.assertIn("amount=3", repo.config.read_text())
-        self.assertEqual([change.value for change in self.waiting()], ["3"])
+        self.assertEqual([change.edit for change in self.waiting()], [SetValue("3")])
         _ = repo.git(repo.checkout, "reset", "-q", "--keep", "HEAD^")
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False):
@@ -581,7 +587,7 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True):
             for value in ("3", "4"):
                 _ = live_settings.stage_save(live_settings.WaitingChange(
-                    "example", "amount", value, f"tune(example): amount -> {value}"))
+                    "example", "amount", SetValue(value), f"tune(example): amount -> {value}"))
             lines = live_settings.publish(repo.checkout, wait=True)
         self.assertEqual(lines, ["main: amount=3 has a newer live value; no commit", "main: pushed", "mac: pulled"])
         self.assertEqual(repo.git(repo.origin, "log", "--format=%s", "-1", "main"), "tune(example): amount -> 4")
@@ -846,6 +852,608 @@ class TuneTests(PublicationTestCase):
                 self.assertEqual(tune.main(arguments), 0)
                 forward.assert_called_once_with("lib/tune.py", arguments, label="tune",
                                                 ssh_program=repo.env.get("ZONE_SSH") or "ssh")
+
+
+LIMIT_STEM = "build_admission"
+LIMIT_KEY = "max_runs.natedev.hana"
+LIMIT_TEMPLATE = "# whole: 2..5\n# removable: max_runs.natedev.\n\n"
+LIMIT_ROW = f"# Hana run limit.\n# whole: 2..5\n{LIMIT_KEY}=2\n"
+OTHER_LIMIT = "# whole: 2..5\nmax_runs.natedev.claude_commands=2\n"
+LIMIT_SECTION = "# Other setting.\ngpu_test_slots=2\n"
+LIMIT_APPROVAL = ("--why", "Approved run limit", "--user-words", "Save the run limit")
+
+
+class RunLimitTuneTests(PublicationTestCase):
+    def fixture(self, text: str) -> Path:
+        repo = self.repository
+        self.enterContext(mock.patch.dict(os.environ, repo.env, clear=True))
+        _ = self.enterContext(mock.patch.object(main_publish, "ready"))
+        _ = self.enterContext(mock.patch.object(main_publish, "push", return_value=(True, "published in the fixture")))
+        _ = self.enterContext(mock.patch.object(mac_wake, "start"))
+        _ = self.enterContext(mock.patch.object(admission_client, "view", return_value=limits_view.ReadingState.UNAVAILABLE))
+        _ = self.enterContext(mock.patch.object(limits_view, "read_history", return_value=frozenset({"https://example.invalid/hana"})))
+        config = repo.config.with_name(f"{LIMIT_STEM}.conf")
+        _ = config.write_text(text)
+        _ = config.with_name("live_settings.conf").write_text(
+            "readers=fixture:sample\n" + "".join(f"# whole: 1..\n{step}_seconds=2\n"
+                                              for step in ("fetch", "push", "mac_pull", "mac_write"))
+        )
+        _ = repo.git(repo.checkout, "add", "config")
+        _ = repo.git(repo.checkout, "commit", "-qm", "Add run limit fixture")
+        return config
+
+    def incoming_config(self, source: Path, text: str | None) -> str:
+        repo = self.repository
+        peer = repo.root / "peer"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(peer))
+        path = peer / "config" / source.name
+        if text is None:
+            path.unlink()
+        else:
+            _ = path.write_text(text)
+        _ = repo.git(peer, "commit", "-qam", "Change the upstream config")
+        incoming = repo.git(peer, "rev-parse", "HEAD")
+        _ = repo.git(repo.checkout, "fetch", "-q", str(peer), incoming)
+        return incoming
+
+    def test_add_run_limit_uses_the_template_and_follows_the_last_limit(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        for value in ("1", "6", "2.5"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()):
+                self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, value, *LIMIT_APPROVAL]), 2)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "3", *LIMIT_APPROVAL]), 0)
+        self.assertEqual(source.read_text(), LIMIT_TEMPLATE + OTHER_LIMIT + f"# whole: 2..5\n{LIMIT_KEY}=3\n" + LIMIT_SECTION)
+
+    def test_remove_run_limit_removes_its_comments_and_retries_as_already_removed(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + OTHER_LIMIT + LIMIT_SECTION)
+        arguments = [LIMIT_STEM, LIMIT_KEY, "--remove", *LIMIT_APPROVAL]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(tune.main(arguments), 0)
+        self.assertEqual(source.read_text(), LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        head, modified = self.repository.head(), source.stat().st_mtime_ns
+        with (redirect_stdout(io.StringIO()) as output,
+              mock.patch.object(live_settings, "publish", side_effect=AssertionError("Nothing to publish"))):
+            self.assertEqual(tune.main(arguments), 0)
+        self.assertEqual(output.getvalue(), f"already {LIMIT_KEY} removed\n")
+        self.assertEqual((self.repository.head(), source.stat().st_mtime_ns), (head, modified))
+
+    def test_remove_refuses_an_unmarked_key(self) -> None:
+        source = self.fixture(LIMIT_ROW + LIMIT_SECTION)
+        for key in (LIMIT_KEY, "gpu_test_slots"):
+            with self.subTest(key=key), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(tune.main([LIMIT_STEM, key, "--remove", *LIMIT_APPROVAL]), 2)
+            self.assertEqual(errors.getvalue(), f"tune: {LIMIT_STEM}: {key}: removal is not allowed\n")
+        self.assertEqual(source.read_text(), LIMIT_ROW + LIMIT_SECTION)
+        self.assertFalse(self.repository.ssh_log.exists())
+
+    def test_add_run_limit_refuses_an_unknown_repository(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_SECTION)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(tune.main([LIMIT_STEM, "max_runs.natedev.unknown", "3", *LIMIT_APPROVAL]), 2)
+        self.assertIn("unknown repository unknown", errors.getvalue())
+        self.assertEqual(source.read_text(), LIMIT_TEMPLATE + LIMIT_SECTION)
+        self.assertFalse(self.repository.ssh_log.exists())
+
+    def test_write_live_refuses_to_add_a_run_limit_without_a_save(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        with self.assertRaisesRegex(conf.Unusable, "use Save to add a run limit"):
+            _ = live_settings.write_live(LIMIT_STEM, LIMIT_KEY, SetValue("3"))
+        self.assertEqual(source.read_text(), original)
+        self.assertFalse(waiting_rows.journal_path().exists())
+
+    def test_add_run_limit_accepts_a_local_repository_from_the_queue(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        key = "max_runs.natedev.local-repo"
+        reading = queue_fixture.head_reading(fields={
+            "repo_identity": "git-root:" + "1" * 40, "repository_name": "local-repo"})
+        with (mock.patch.object(admission_client, "view", return_value=reading),
+              mock.patch.object(limits_view, "read_history", return_value=frozenset[str]()),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(tune.main([LIMIT_STEM, "max_runs.natedev.unknown", "3", *LIMIT_APPROVAL]), 2)
+            self.assertIn("unknown repository unknown", errors.getvalue())
+            self.assertEqual(source.read_text(), original)
+            self.assertEqual(tune.main([LIMIT_STEM, key, "3", *LIMIT_APPROVAL]), 0, errors.getvalue())
+        expected = LIMIT_TEMPLATE.removesuffix("\n") + f"# whole: 2..5\n{key}=3\n\n" + LIMIT_SECTION
+        self.assertEqual(source.read_text(), expected)
+
+    def test_removal_round_trips_in_the_journal_and_restores_a_failed_write(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_ROW + LIMIT_SECTION
+        source = self.fixture(original)
+        change = live_settings.WaitingChange(LIMIT_STEM, LIMIT_KEY, RemoveValue(), "Remove the run limit")
+        saved = live_settings.stage_save(change)
+        assert isinstance(saved, live_settings.StagedSave)
+        journal = waiting_rows.journal_path()
+        recorded = journal.read_text()
+        self.assertIn('"remove": true', recorded)
+        self.assertIn('"value": null', recorded)
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.changes, [live_settings.WaitingChange(
+                LIMIT_STEM, LIMIT_KEY, RemoveValue(), change.message, save_order=saved.order)])
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY], waiting_rows.AcceptedSave(saved.order, RemoveValue()))
+            _ = source.write_text(original)
+            pending.restore(self.repository.checkout, "HEAD")
+        self.assertEqual(source.read_text(), LIMIT_TEMPLATE + LIMIT_SECTION)
+
+    def test_recovery_treats_a_legacy_null_as_an_order_only_receipt(self) -> None:
+        repo = self.repository
+        with mock.patch.dict(os.environ, repo.env, clear=True):
+            before = repo.config.read_bytes()
+            journal = waiting_rows.journal_path()
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            _ = journal.write_text(
+                '{"last_order": 7, "register": {"example": {"amount": {"order": 7, "value": null}}}, "changes": []}\n'
+            )
+            with waiting_rows.locked_journal(journal) as pending:
+                pending.restore(repo.checkout, "HEAD")
+                self.assertEqual(pending.accepted["example"]["amount"], waiting_rows.AcceptedOrder(7))
+            self.assertEqual(repo.config.read_bytes(), before)
+
+    def test_mac_writes_a_removal_and_keeps_it_across_a_pull(self) -> None:
+        repo = self.repository
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + LIMIT_SECTION)
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        mac_config = mac / "config" / source.name
+        commands: list[str] = []
+
+        def write_mac(command: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            commands.append(command)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with mock.patch.object(main_publish, "ssh", side_effect=write_mac):
+            self.assertEqual(live_settings.write_mac(LIMIT_STEM, LIMIT_KEY, RemoveValue(), order=2),
+                             f"mac: live now: {LIMIT_KEY} removed")
+        command, = commands
+        remote = shlex.split(command)
+        self.assertEqual(remote[:1], ["LIVE_SETTINGS_SAVE_ORDER=2"])
+        self.assertEqual(remote[3:], ["--remove", LIMIT_STEM, LIMIT_KEY])
+        name, _, order = remote[0].partition("=")
+        with (mock.patch.dict(os.environ, {**repo.env, name: order, "CONF_DIR": str(mac_config.parent),
+                                         "XDG_STATE_HOME": str(mac / "state")}, clear=True),
+              mock.patch("platform.system", return_value="Darwin")):
+            self.assertEqual(live_settings.main(remote[3:]), 0)
+            self.assertEqual(mac_config.read_text(), LIMIT_TEMPLATE + LIMIT_SECTION)
+            _ = source.write_text(source.read_text().replace("gpu_test_slots=2", "gpu_test_slots=3"))
+            _ = repo.git(repo.checkout, "commit", "-qam", "Change the GPU limit")
+            _ = repo.git(mac, "fetch", "-q", "origin", "main")
+            waiting_rows.move_to(mac, "origin/main", fast_forward=True)
+            self.assertEqual(mac_config.read_text(), LIMIT_TEMPLATE + LIMIT_SECTION.replace("slots=2", "slots=3"))
+
+    def test_mac_records_an_addition_before_the_pull_publishes_it(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        repo = self.repository
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        mac_config = mac / "config" / source.name
+        with (mock.patch.dict(os.environ, {**repo.env, "LIVE_SETTINGS_SAVE_ORDER": "1",
+                                         "CONF_DIR": str(mac_config.parent), "XDG_STATE_HOME": str(mac / "state")},
+                             clear=True),
+              mock.patch("platform.system", return_value="Darwin")):
+            self.assertEqual(live_settings.main([LIMIT_STEM, LIMIT_KEY, "3"]), 0)
+            self.assertEqual(mac_config.read_text(),
+                             LIMIT_TEMPLATE + OTHER_LIMIT + f"# whole: 2..5\n{LIMIT_KEY}=3\n" + LIMIT_SECTION)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                                 waiting_rows.AcceptedSave(1, SetValue("3"), added_run_limit=True))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "3", *LIMIT_APPROVAL]), 0)
+        main = repo.head()
+        _ = repo.git(mac, "fetch", "-q", str(repo.checkout), main)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(mac_config.parent), "XDG_STATE_HOME": str(mac / "state")}):
+            waiting_rows.move_to(mac, main, fast_forward=True)
+            self.assertEqual(mac_config.read_text(), source.read_text())
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                                 waiting_rows.AcceptedSave(1, SetValue("3"), added_run_limit=True))
+            _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+            _ = repo.git(mac, "fetch", "-q", str(repo.origin), "main:refs/remotes/origin/main")
+            waiting_rows.restore_live(mac)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY], waiting_rows.AcceptedOrder(1))
+
+    def test_mac_keeps_a_local_edit_to_a_committed_run_limit_with_stale_origin(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        repo = self.repository
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        mac_config = mac / "config" / source.name
+        tracking = repo.git(mac, "rev-parse", "origin/main")
+        mac_environment = {"CONF_DIR": str(mac_config.parent), "XDG_STATE_HOME": str(mac / "state")}
+        with (mock.patch.dict(os.environ, {**mac_environment, "LIVE_SETTINGS_SAVE_ORDER": "1"}),
+              mock.patch("platform.system", return_value="Darwin")):
+            self.assertEqual(live_settings.main([LIMIT_STEM, LIMIT_KEY, "3"]), 0)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "3", *LIMIT_APPROVAL]), 0)
+        first = repo.head()
+        _ = repo.git(mac, "fetch", "-q", str(repo.checkout), first)
+        with mock.patch.dict(os.environ, mac_environment):
+            waiting_rows.move_to(mac, first, fast_forward=True)
+        self.assertEqual(mac_config.read_text(), source.read_text())
+        _ = mac_config.write_text(mac_config.read_text().replace(f"{LIMIT_KEY}=3", f"{LIMIT_KEY}=4"))
+
+        _ = source.write_text(source.read_text().replace("gpu_test_slots=2", "gpu_test_slots=3"))
+        _ = repo.git(repo.checkout, "commit", "-qam", "Change the GPU limit")
+        second = repo.head()
+        _ = repo.git(mac, "fetch", "-q", str(repo.checkout), second)
+        with mock.patch.dict(os.environ, mac_environment):
+            waiting_rows.move_to(mac, second, fast_forward=True)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                                 waiting_rows.AcceptedSave(1, SetValue("3"), added_run_limit=True))
+        self.assertEqual(repo.git(mac, "rev-parse", "HEAD"), second)
+        self.assertEqual(repo.git(mac, "rev-parse", "origin/main"), tracking)
+        self.assertEqual(mac_config.read_text(), source.read_text().replace(f"{LIMIT_KEY}=3", f"{LIMIT_KEY}=4"))
+
+    def test_save_writes_a_repository_known_only_to_natedev_live_on_mac(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        repo = self.repository
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        mac_config = mac / "config" / source.name
+        key = "max_runs.natedev.local-repo"
+        reading = queue_fixture.head_reading(fields={
+            "repo_identity": "git-root:" + "1" * 40, "repository_name": "local-repo"})
+        expected = LIMIT_TEMPLATE.removesuffix("\n") + f"# whole: 2..5\n{key}=3\n\n" + LIMIT_SECTION
+
+        def ssh(command: str, *, host: str = "mac", **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(host, "mac")
+            assignment, _, _, *arguments = shlex.split(command)
+            name, _, order = assignment.partition("=")
+            self.assertEqual(name, live_settings.SAVE_ORDER_ENV)
+            self.assertEqual(arguments, ["--natedev-run-limit", LIMIT_STEM, key, "3"])
+            with (mock.patch.dict(os.environ, {**repo.env, name: order, "CONF_DIR": str(mac_config.parent),
+                                             "XDG_STATE_HOME": str(mac / "state")}, clear=True),
+                  mock.patch("platform.system", return_value="Darwin"),
+                  mock.patch.object(admission_client, "view", return_value=limits_view.ReadingState.UNAVAILABLE) as view,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = live_settings.main(arguments)
+                view.assert_not_called()
+            return subprocess.CompletedProcess([], code, output.getvalue(), errors.getvalue())
+
+        def publish(_checkout: Path, *, wait: bool) -> list[str]:
+            self.assertTrue(wait)
+            self.assertEqual(mac_config.read_text(), expected)
+            return []
+
+        with (mock.patch.object(admission_client, "view", return_value=reading) as view,
+              mock.patch.object(limits_view, "read_history", return_value=frozenset[str]()),
+              mock.patch.object(main_publish, "ssh", side_effect=ssh) as remote_write,
+              mock.patch.object(live_settings, "publish", side_effect=publish),
+              mock.patch("platform.system", return_value="Linux"), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(tune.main([LIMIT_STEM, key, "3", *LIMIT_APPROVAL]), 0)
+            view.assert_called_once_with()
+            remote_write.assert_called_once()
+        self.assertIn(f"mac: live now: {key}=3", output.getvalue())
+        self.assertEqual(source.read_text(), expected)
+
+    def test_second_save_writes_a_pending_run_limit_the_mac_missed(self) -> None:
+        self.check_second_save_after_missed_mac_write(push_fails=False)
+
+    def test_second_save_writes_the_mac_row_after_the_first_push_fails(self) -> None:
+        self.check_second_save_after_missed_mac_write(push_fails=True)
+
+    def check_second_save_after_missed_mac_write(self, *, push_fails: bool) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        repo = self.repository
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        mac_config = mac / "config" / source.name
+        key = "max_runs.natedev.local-repo"
+        reading = queue_fixture.head_reading(fields={
+            "repo_identity": "git-root:" + "1" * 40, "repository_name": "local-repo"})
+
+        def ssh(command: str, **_options: object) -> str | subprocess.CompletedProcess[str]:
+            assignment, _, _, *arguments = shlex.split(command)
+            name, _, order = assignment.partition("=")
+            self.assertEqual(name, live_settings.SAVE_ORDER_ENV)
+            if order == "1":
+                return "the Mac is unavailable"
+            self.assertEqual(order, "2")
+            with (mock.patch.dict(os.environ, {**repo.env, name: order, "CONF_DIR": str(mac_config.parent),
+                                             "XDG_STATE_HOME": str(mac / "state")}, clear=True),
+                  mock.patch("platform.system", return_value="Darwin"),
+                  mock.patch.object(admission_client, "view", return_value=limits_view.ReadingState.UNAVAILABLE),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = live_settings.main(arguments)
+            return subprocess.CompletedProcess([], code, output.getvalue(), errors.getvalue())
+
+        def push(checkout: Path, **_options: object) -> tuple[bool, str]:
+            if push_fails and waiting_rows.tree_value(checkout, "HEAD", LIMIT_STEM, key) == "3":
+                return False, "push refused"
+            _ = repo.git(checkout, "push", "-q", "origin", "main")
+            return True, "pushed"
+
+        head, origin = repo.head(), repo.remote_tip()
+        with (mock.patch.object(admission_client, "view", return_value=reading) as view,
+              mock.patch.object(limits_view, "read_history", return_value=frozenset[str]()),
+              mock.patch.object(main_publish, "ssh", side_effect=ssh),
+              mock.patch.object(main_publish, "ready", side_effect=None if push_fails else
+                                [main_publish.Refusal("main is busy"), None]),
+              mock.patch.object(main_publish, "push", side_effect=push),
+              mock.patch.object(live_settings, "pull_mac", return_value="mac: pulled"),
+              mock.patch("platform.system", return_value="Linux"),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(tune.main([LIMIT_STEM, key, "3", *LIMIT_APPROVAL]), 2)
+            self.assertIn("push refused" if push_fails else "main is busy", errors.getvalue())
+            self.assertEqual(mac_config.read_text(), original)
+            if push_fails:
+                self.assertNotEqual(repo.head(), head)
+                self.assertEqual(waiting_rows.tree_value(repo.checkout, "HEAD", LIMIT_STEM, key), "3")
+            else:
+                self.assertEqual(repo.head(), head)
+            self.assertEqual(repo.remote_tip(), origin)
+            self.assertEqual(tune.main([LIMIT_STEM, key, "4", *LIMIT_APPROVAL]), 0)
+            view.assert_called_once_with()
+        self.assertIn(f"mac: live now: {key}=4", output.getvalue())
+        self.assertEqual(mac_config.read_text(), source.read_text())
+        self.assertEqual(conf.settings(mac_config.read_text())[key].value, "4")
+        self.assertEqual(repo.remote_tip(), repo.head())
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][key], waiting_rows.AcceptedOrder(2))
+
+    def test_direct_mac_receiver_refuses_an_unknown_run_limit(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        arguments = [LIMIT_STEM, "max_runs.natedev.unknown", "3"]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {live_settings.SAVE_ORDER_ENV: "1"}),
+              mock.patch.object(main_publish, "ssh") as ssh,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(live_settings.main(arguments), 1)
+            self.assertIn("unknown repository unknown", errors.getvalue())
+            ssh.assert_not_called()
+        self.assertEqual(source.read_text(), original)
+        self.assertFalse(waiting_rows.journal_path().exists())
+
+    def test_direct_receiver_records_a_run_limit_addition_without_an_order(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        with mock.patch("platform.system", return_value="Linux"):
+            self.assertEqual(live_settings.main([LIMIT_STEM, LIMIT_KEY, "3"]), 0)
+        self.assertEqual(source.read_text(),
+                         LIMIT_TEMPLATE + OTHER_LIMIT + f"# whole: 2..5\n{LIMIT_KEY}=3\n" + LIMIT_SECTION)
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                             waiting_rows.AcceptedSave(0, SetValue("3"), added_run_limit=True))
+
+    def test_model_color_flag_does_not_allow_an_unknown_run_limit(self) -> None:
+        original = LIMIT_TEMPLATE + LIMIT_SECTION
+        source = self.fixture(original)
+        for system, order in (("Linux", "0"), ("Darwin", "1")):
+            with (self.subTest(system=system), mock.patch("platform.system", return_value=system),
+                  mock.patch.dict(os.environ, {live_settings.SAVE_ORDER_ENV: order}),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(live_settings.main([
+                    "--accepted-model-color", LIMIT_STEM, "max_runs.natedev.unknown", "3"]), 1)
+                self.assertIn("unknown repository unknown", errors.getvalue())
+                self.assertEqual(source.read_text(), original)
+                self.assertFalse(waiting_rows.journal_path().exists())
+
+    def test_run_limit_subjects_use_missing_and_removed(self) -> None:
+        _ = self.fixture(LIMIT_TEMPLATE + LIMIT_SECTION)
+        repo = self.repository
+        for value, subject in (("3", "<missing> -> 3"), ("4", "3 -> 4"), ("--remove", "4 -> <removed>")):
+            with self.subTest(value=value), redirect_stdout(io.StringIO()):
+                self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, value, *LIMIT_APPROVAL]), 0)
+                self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"),
+                                 f"tune({LIMIT_STEM}): {LIMIT_KEY} {subject}")
+
+    def test_queued_mac_pull_removes_the_run_limit_and_records_its_order(self) -> None:
+        repo = self.repository
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + LIMIT_SECTION)
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        _ = (repo.root / "OFFLINE").write_text("")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "--remove", *LIMIT_APPROVAL]), 0)
+        self.assertIn("mac: queued", output.getvalue())
+        self.assertIsInstance(main_publish.read_queue(), main_publish.PendingMacPull)
+        _ = repo.git(mac, "fetch", "-q", "origin", "main")
+        mac_config = mac / "config" / source.name
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(mac_config.parent), "XDG_STATE_HOME": str(mac / "state")}):
+            waiting_rows.move_to(mac, "origin/main", fast_forward=True)
+            self.assertEqual(mac_config.read_text(), LIMIT_TEMPLATE + LIMIT_SECTION)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertGreater(pending.order(LIMIT_STEM, LIMIT_KEY), 0)
+
+    def test_queued_mac_pull_gets_the_added_row_and_its_order(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION)
+        repo = self.repository
+        mac = repo.root / "mac"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(mac))
+        _ = (repo.root / "OFFLINE").write_text("")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "3", *LIMIT_APPROVAL]), 0)
+        self.assertIn("mac: queued", output.getvalue())
+        self.assertIsInstance(main_publish.read_queue(), main_publish.PendingMacPull)
+        main = repo.head()
+        _ = repo.git(mac, "fetch", "-q", str(repo.checkout), main)
+        mac_config = mac / "config" / source.name
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(mac_config.parent), "XDG_STATE_HOME": str(mac / "state")}):
+            waiting_rows.move_to(mac, main, fast_forward=True)
+            self.assertEqual(mac_config.read_text(), source.read_text())
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY], waiting_rows.AcceptedOrder(1))
+
+    def test_admission_reads_no_limit_before_the_removal_is_published(self) -> None:
+        config = self.repository.root / "memory.conf"
+        queue_fixture.write_memory_config(config)
+        before = config.read_text() + "\n" + LIMIT_TEMPLATE + LIMIT_ROW + "max_runs.exempt_unit=natemerge\n"
+        _ = self.fixture(before)
+        limits = admission_records.read_memory_config().policy.repository_runs
+        self.assertEqual(limits.for_repository("natedev", "hana"), admission_records.RepositoryRunLimit(2))
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, RemoveValue(), "Remove the run limit"))
+        limits = admission_records.read_memory_config().policy.repository_runs
+        self.assertEqual(limits.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
+
+    def test_a_new_limit_can_replace_a_removal_before_publication(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + OTHER_LIMIT + LIMIT_SECTION)
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, RemoveValue(), "Remove the run limit"))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(tune.main([LIMIT_STEM, LIMIT_KEY, "3", *LIMIT_APPROVAL]), 0)
+        self.assertEqual(source.read_text(), LIMIT_TEMPLATE + LIMIT_ROW.replace("=2", "=3") + OTHER_LIMIT + LIMIT_SECTION)
+
+    def test_a_pull_keeps_a_local_range_edit_to_an_existing_limit(self) -> None:
+        original = LIMIT_TEMPLATE + f"# whole: 1..\n{LIMIT_KEY}=2\n" + LIMIT_SECTION
+        source = self.fixture(original)
+        repo = self.repository
+        head = repo.head()
+        peer = repo.root / "peer"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(peer))
+        _ = (peer / "config" / source.name).write_text(original.replace("gpu_test_slots=2", "gpu_test_slots=3"))
+        _ = repo.git(peer, "commit", "-qam", "Change the GPU limit")
+        incoming = repo.git(peer, "rev-parse", "HEAD")
+        _ = repo.git(repo.checkout, "fetch", "-q", str(peer), incoming)
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        local = source.read_text().replace("# whole: 1..", "# whole: 2..5")
+        _ = source.write_text(local)
+
+        with self.assertRaisesRegex(OSError, "has local edits other than setting values"):
+            waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        self.assertEqual(repo.head(), head)
+        self.assertEqual(source.read_text(), local)
+
+    def test_a_pending_limit_publishes_after_main_removes_its_row(self) -> None:
+        without_limit = LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + OTHER_LIMIT + LIMIT_SECTION)
+        repo = self.repository
+        relative = f"config/{source.name}"
+        incoming = self.incoming_config(source, without_limit)
+        saved = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        assert isinstance(saved, live_settings.StagedSave)
+
+        waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        added = f"# whole: 2..5\n{LIMIT_KEY}=3\n"
+        expected = without_limit.replace(LIMIT_SECTION, added + LIMIT_SECTION)
+        self.assertEqual(source.read_text(), expected)
+        _ = live_settings.publish(repo.checkout, wait=True)
+        self.assertEqual(source.read_text(), expected)
+        self.assertEqual(waiting_rows.show(repo.checkout, "HEAD", relative), expected)
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY], waiting_rows.AcceptedOrder(saved.order))
+
+    def test_a_pull_records_a_replayed_limit_with_an_inline_comment(self) -> None:
+        without_limit = LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + OTHER_LIMIT + LIMIT_SECTION)
+        repo = self.repository
+        incoming = self.incoming_config(source, without_limit)
+        saved = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        assert isinstance(saved, live_settings.StagedSave)
+        row = f"{LIMIT_KEY}=3  # Keep this comment.\n"
+        _ = source.write_text(source.read_text().replace(f"{LIMIT_KEY}=3\n", row))
+        expected = without_limit.replace(LIMIT_SECTION, "# whole: 2..5\n" + row + LIMIT_SECTION)
+
+        def fail_replay(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path == source and text == expected:
+                raise OSError("The replay write failed")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        with (mock.patch.object(waiting_rows, "write_text_atomic", side_effect=fail_replay),
+              self.assertRaisesRegex(OSError, "The replay write failed")):
+            waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        self.assertEqual(repo.head(), incoming)
+        self.assertTrue(waiting_rows.move_marker(repo.checkout).exists())
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                             waiting_rows.AcceptedSave(saved.order, SetValue("3"), added_run_limit=True))
+        waiting_rows.restore_live(repo.checkout)
+        self.assertEqual(source.read_text(), expected)
+        self.assertFalse(waiting_rows.move_marker(repo.checkout).exists())
+        _ = live_settings.publish(repo.checkout, wait=True)
+        self.assertEqual(waiting_rows.show(repo.checkout, "HEAD", f"config/{source.name}"), expected)
+
+    def test_a_pull_keeps_the_addition_until_its_save_is_published(self) -> None:
+        without_limit = LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION
+        source = self.fixture(without_limit)
+        repo = self.repository
+        incoming = self.incoming_config(source, LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_ROW + LIMIT_SECTION)
+        saved = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Add the run limit"))
+        assert isinstance(saved, live_settings.StagedSave)
+
+        waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        expected = LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_ROW.replace("=2", "=3") + LIMIT_SECTION
+        self.assertEqual(source.read_text(), expected)
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY],
+                             waiting_rows.AcceptedSave(saved.order, SetValue("3"), added_run_limit=True))
+        _ = live_settings.publish(repo.checkout, wait=True)
+        with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+            self.assertEqual(pending.accepted[LIMIT_STEM][LIMIT_KEY], waiting_rows.AcceptedOrder(saved.order))
+
+    def test_a_pull_refuses_to_remove_the_file_with_a_pending_limit(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + LIMIT_SECTION)
+        repo = self.repository
+        head = repo.head()
+        incoming = self.incoming_config(source, None)
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        local = source.read_text()
+        with self.assertRaisesRegex(OSError, "the target removes a file with waiting rows"):
+            waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        self.assertEqual(repo.head(), head)
+        self.assertEqual(source.read_text(), local)
+
+    def test_a_pull_refuses_to_remove_a_pending_limit_and_its_template(self) -> None:
+        source = self.fixture(LIMIT_TEMPLATE + LIMIT_ROW + LIMIT_SECTION)
+        repo = self.repository
+        head = repo.head()
+        incoming = self.incoming_config(source, LIMIT_SECTION)
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        local = source.read_bytes()
+        with self.assertRaisesRegex(OSError, "the run limit template is missing"):
+            waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        self.assertEqual(repo.head(), head)
+        self.assertEqual(source.read_bytes(), local)
+        self.assertFalse(waiting_rows.move_marker(repo.checkout).exists())
+
+    def test_a_new_limit_publishes_with_its_inline_comment(self) -> None:
+        original = LIMIT_TEMPLATE + OTHER_LIMIT + LIMIT_SECTION
+        source = self.fixture(original)
+        repo = self.repository
+        peer = repo.root / "peer"
+        relative = f"config/{source.name}"
+        _ = repo.git(repo.root, "clone", "-q", str(repo.checkout), str(peer))
+        _ = (peer / relative).write_text(original.replace("gpu_test_slots=2", "gpu_test_slots=3"))
+        _ = repo.git(peer, "commit", "-qam", "Change the GPU limit")
+        incoming = repo.git(peer, "rev-parse", "HEAD")
+        _ = repo.git(repo.checkout, "fetch", "-q", str(peer), incoming)
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("2"), "Add the run limit"))
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        added = f"# whole: 2..5\n{LIMIT_KEY} = 3  # Keep this comment.\n"
+        expected = LIMIT_TEMPLATE + OTHER_LIMIT + added + LIMIT_SECTION
+        _ = source.write_text(expected)
+        waiting_rows.move_to(repo.checkout, incoming, fast_forward=True)
+        expected = expected.replace("gpu_test_slots=2", "gpu_test_slots=3")
+        self.assertEqual(source.read_text(), expected)
+        _ = live_settings.publish(repo.checkout, wait=True)
+        self.assertEqual(source.read_text(), expected)
+        self.assertEqual(waiting_rows.show(repo.checkout, "HEAD", relative), expected)
+
+    def test_add_then_remove_keeps_the_missing_final_newline(self) -> None:
+        original = (LIMIT_TEMPLATE + OTHER_LIMIT).rstrip("\n")
+        source = self.fixture(original)
+        repo = self.repository
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, SetValue("3"), "Set the run limit"))
+        _ = live_settings.stage_save(live_settings.WaitingChange(
+            LIMIT_STEM, LIMIT_KEY, RemoveValue(), "Remove the run limit"))
+        self.assertEqual(source.read_text(), original)
+        _ = live_settings.publish(repo.checkout, wait=True)
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(waiting_rows.show(repo.checkout, "HEAD", f"config/{source.name}"), original)
 
 
 if __name__ == "__main__":

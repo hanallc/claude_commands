@@ -164,6 +164,71 @@ def aws_cost_fixture() -> dict[str, object]:
 
 
 class MemoryHoverTests(unittest.TestCase):
+    def test_build_limits_use_a_fresh_sample_even_when_the_value_returns_to_its_old_value(self) -> None:
+        values = cast(list[str], self.page_expression("""(() => {
+            const metric = {setting:"daily_limit_usd", unit:"USD", used:0, limit:35, waits:{}};
+            const show = time => limitMetricCells(metric, {}, "Money today", "money", false, {[metric.setting]:time});
+            const before = show(1);
+            recordLimitSave(metric.setting, "36", 3);
+            const after = show(1);
+            const stale = show(2);
+            return [before, after, stale, show(4)];
+        })()""", {}, limits=True))
+        found = [value.split("</button>", 1)[0].rsplit(">", 1)[-1] for value in values]
+        self.assertEqual(found, ["$35.00", "$36.00", "$36.00", "$35.00"])
+
+    def test_build_limits_tooltip_uses_the_same_saved_limit_as_the_box(self) -> None:
+        cell = limits_view.Cell(limit=2, used=1, setting="max_runs.natedev.hana",
+                                policy=limits_view.CellPolicy.CONFIGURED)
+        reading = {"words": dict(limits_view.PAGE_WORDS), "natedev": {},
+                   "repositories": [{"name": "hana", "natedev": snapshot_codec.snapshot_value(cell)}],
+                   "limit_read_at": {cell.setting: 1}}
+        result = self.page_expression("""(() => {
+            const cell = data.repositories[0].natedev;
+            const show = () => [
+                limitCell(cell, data.words, "natedev", "hana", "natedev", data.limit_read_at)
+                    .split("</button>")[0].split(">").at(-1),
+                limitTooltipRows("limit:cell:natedev:hana", data).find(row => row.label === "Limit").value
+            ];
+            recordLimitSave(cell.setting, "3", 2);
+            const changed = show();
+            recordLimitSave(cell.setting, null, 3);
+            return [changed, show()];
+        })()""", reading, limits=True)
+        self.assertEqual(result, [["3", "1 of 3"], ["No limit", "No limit"]])
+
+    def test_build_limits_stepper_keeps_all_decimal_digits(self) -> None:
+        result = self.page_expression("""(() => {
+            const minimum = decimalLimit("0.001");
+            const below = decimalLimit("0.00099999999999999999");
+            const maximum = decimalLimit("36.0011");
+            return [
+                stepLimit(decimalLimit("35.001"), 1, minimum, null),
+                stepLimit(decimalLimit("35.000000000000000000001"), 1, minimum, null),
+                stepLimit(decimalLimit("36.001"), 1, minimum, maximum),
+                stepLimit(decimalLimit("0.0011"), -1, minimum, maximum),
+                limitBound(below, minimum, maximum) === minimum,
+            ];
+        })()""", {}, limits=True)
+        self.assertEqual(result, ["36.001", "36.000000000000000000001", "36.0011", "0.001", True])
+
+    def test_build_limits_refresh_the_open_tooltip_when_the_box_changes(self) -> None:
+        cell = limits_view.Cell(limit=2, used=1, setting="max_runs.natedev.hana",
+                                policy=limits_view.CellPolicy.CONFIGURED)
+        empty = limits_view.MachineLimits("", (), {})
+        section = limits_view.BuildLimits(empty, empty, empty,
+            (limits_view.RepositoryRow("hana", natedev=cell),), False, {}, limit_read_at={cell.setting: 1})
+        result = self.page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            activeLimitTip = "limit:cell:natedev:hana";
+            const before = pageTooltipHtml(activeLimitTip, data);
+            recordLimitSave("max_runs.natedev.hana", null, 2);
+            renderBuildLimits(data.build_limits);
+            return [before.includes("1 of 2"), refreshedLimitTip.includes("No limit"),
+                    refreshedLimitTip.includes("1 of 2")];
+        })()""", {"build_limits": snapshot_codec.snapshot_value(section)}, limits=True)
+        self.assertEqual(result, [True, True, False])
+
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
                                      ["Test <one>", "Test two"])
@@ -186,23 +251,19 @@ class MemoryHoverTests(unittest.TestCase):
         table = ElementTree.fromstring(f"<root>{rendered}</root>")
         detail = table.find(f".//td[@data-tip='{keys[0]}']/span")
         assert detail is not None
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-loader-circle", "lucide lucide-hourglass"])
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/span")],
-                         ["build-limit-mark free", "build-limit-mark line", None])
-        self.assertEqual(detail.findtext("span[2]"), "1 of 2")
+        self.assertEqual(detail.findtext("span"), "1")
+        self.assertEqual([mark.get("class") for mark in detail.findall("span/i")],
+                         ["build-limit-mark run", "build-limit-mark free"])
         self.assertNotIn("Test two", rendered)
         self.assertNotIn("wait for space", rendered)
-        pending = table.find(f".//td[@data-tip='{keys[5]}']/span/span[@data-wait-count='2']")
+        pending = table.find(f".//span[@data-tip='{keys[5]}'][@data-wait-count='2']")
         assert pending is not None
-        self.assertEqual(pending.findtext("span"), "2")
-        self.assertEqual([icon.get("class") for icon in pending.findall("{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-hourglass"])
-        gpu = table.find(f".//td[@data-tip='{keys[3]}']/span/span[@class='build-limit-chip build-limit-gpu']")
+        self.assertEqual(pending.text, "2")
+        gpu = table.find(".//tbody/tr[@class='sub']")
         assert gpu is not None
-        self.assertEqual(gpu.findtext("span"), "0 of 2")
-        self.assertEqual(len(table.findall(".//tbody//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']")), 1)
-        self.assertIsNone(table.find(".//thead//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']"))
+        self.assertEqual(gpu.findtext("th"), "GPU tests")
+        self.assertEqual(gpu.findtext("td/span"), "0")
+        self.assertEqual(gpu.findtext("td[2]/span"), "2")
         self.assertIsNotNone(table.find(".//th[@data-tip='limit:machine:mac']"))
         for value in (tooltip, heading, metric, mac_wait_tip):
             column = ElementTree.fromstring(value)
@@ -3124,6 +3185,11 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         if limits:
             functions += html[html.index("function limitMarks("):html.index('$("build-limits").addEventListener')]
             constants += f"const buildLimitIcons = {json.dumps(memory_feed.build_limit_icons())};\n"
+            constants += """
+let activeLimitTip;
+let refreshedLimitTip = "";
+const tips = {key: () => activeLimitTip, refresh: html => {refreshedLimitTip = html;}};
+"""
         if walk or limits or history:
             functions += html[html.index("function esc(s)"):html.index("const consoleHidden =")]
             constants += """

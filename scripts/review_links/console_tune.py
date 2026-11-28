@@ -1,12 +1,17 @@
-"""Publish settings from the shared Go button."""
+"""Publish settings from console pages."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 import re
 from subprocess import run
+from threading import Lock
+import time
 
-from scripts.lib import conf
+from scripts.build_queue import limits_view
+from scripts.lib import conf, live_settings, user_zone, waiting_rows
 from scripts.review_links.accounts_page import TUNE, Refused, Saved, SaveFailed
 
 PAGE_PATH = "/console/tune"
@@ -34,7 +39,83 @@ class TunableSetting:
         return number
 
 
-SETTINGS: dict[tuple[str, str], TunableSetting] = {}
+BUILDS_PAGE = "builds"
+NO_LIMIT = "No limit"
+SETTINGS: dict[tuple[str, str], TunableSetting | str] = {
+    (BUILDS_PAGE, waiting_rows.RUN_LIMIT_PREFIX + "*"): waiting_rows.RUN_LIMIT_STEM,
+    (BUILDS_PAGE, "gpu_test_slots"): "build_admission",
+    (BUILDS_PAGE, "cloud_gate_slots"): "build_admission",
+    (BUILDS_PAGE, "daily_limit_usd"): "aws_target",
+    (BUILDS_PAGE, "max_steps"): "hana_aws",
+}
+BUILD_SAVE_LOCK = Lock()
+
+
+@dataclass(frozen=True)
+class BuildSetting:
+    document: str
+    source: Path
+    key: str
+    rule: str
+    current: str | None
+    whole: bool
+    minimum: str | None
+    maximum: str | None
+    removable: bool
+
+    def validate(self, value: str) -> Decimal:
+        config = conf.ConfigRead(self.document, self.source, {self.key: conf.Setting(value, self.rule, 0)},
+                                 repository_allowed=False)
+        return config.value(self.key, conf.decimal, recover_invalid=False)
+
+    def browser_fields(self) -> dict[str, object]:
+        return {"current": self.current, "whole": self.whole, "removable": self.removable,
+                "minimum": self.minimum, "maximum": self.maximum}
+
+
+def build_setting(key: str) -> BuildSetting | Refused:
+    family = waiting_rows.RUN_LIMIT_PREFIX + "*"
+    repository_limit = waiting_rows.run_limit_key(waiting_rows.RUN_LIMIT_STEM, key)
+    document = SETTINGS.get((BUILDS_PAGE, family if repository_limit else key))
+    if not isinstance(document, str) or key == family:
+        return Refused("This page cannot change that setting.")
+    source = conf.path(document)
+    try:
+        text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return Refused("The setting is not available.")
+    entries = conf.settings(text)
+    if conf.host_override(source, entries, key) is not None:
+        return Refused("This page cannot change that setting.")
+    entry = entries.get(key)
+    template = ""
+    if repository_limit:
+        if not limits_view.known_repository(key.removeprefix(waiting_rows.RUN_LIMIT_PREFIX)):
+            return Refused("The repository is not known.")
+        lines = text.splitlines()
+        template = waiting_rows.run_limit_template(lines, waiting_rows.run_limit_mark(lines))
+    if entry is None and not template:
+        return Refused("This page cannot change that setting.")
+    rule = entry.limit if entry is not None else template
+    form, colon, bounds = rule.partition(":")
+    if colon and form in ("# whole", "# range"):
+        try:
+            low, high = (part.strip() for part in bounds.split(".."))
+            minimum = format(conf.decimal(low), "f") if low else None
+            maximum = format(conf.decimal(high), "f") if high else None
+            current = format(conf.decimal(entry.value), "f") if entry is not None else None
+            setting = BuildSetting(document, source, key, rule, current, form == "# whole",
+                                   minimum, maximum, bool(template))
+            _ = setting.validate(entry.value if entry is not None else low or high or "0")
+            return setting
+        except ValueError:
+            pass
+    return Refused("The setting bounds are not available.")
+
+
+@dataclass(frozen=True)
+class MissingLiveKey:
+    """The live configuration has no entry for a removable key."""
 
 
 @dataclass(frozen=True)
@@ -42,20 +123,65 @@ class TuneOutcome:
     """The tune result and the live setting read after the attempt."""
 
     result: Saved | Refused | SaveFailed
-    live: conf.UsableLiveValue[str] | conf.UnavailableValue
+    live: conf.UsableLiveValue[str] | conf.UnavailableValue | MissingLiveKey
+    live_read_at: float | None = None
 
 
-def save(page: str, key: str, value: str) -> TuneOutcome:
+def save(page: str, key: str, value: str | None) -> TuneOutcome:
     """Check the registered setting, publish it, and read its live value."""
-    if (setting := SETTINGS.get((page, key))) is None:
+    if page == BUILDS_PAGE:
+        with BUILD_SAVE_LOCK:
+            return save_build_limit(key, value)
+    if value is None or not isinstance(setting := SETTINGS.get((page, key)), TunableSetting):
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
     checked = setting.validate(value)
-    result = checked if isinstance(checked, Refused) else _publish(setting, key, format(checked, "f"))
-    live = conf.read(setting.document).origin(key, _live_decimal)
+    result = checked if isinstance(checked, Refused) else _publish(setting.document, key, format(checked, "f"),
+        why=f"The user confirmed the change with Go on the {setting.page_title} page.",
+        words=f"{key} set to {format(checked, 'f')} with Go on the {setting.page_title} page")
+    return TuneOutcome(result, live_value(setting.document, key))
+
+
+def save_build_limit(key: str, value: str | None) -> TuneOutcome:
+    setting = build_setting(key)
+    if isinstance(setting, Refused):
+        return TuneOutcome(setting, conf.UnavailableValue(setting.reason))
+    old = setting.current if setting.current is not None else NO_LIMIT
+    try:
+        if value is None and not setting.removable:
+            raise ValueError("This page cannot remove that setting.")
+        number = None if value is None else format(setting.validate(_live_decimal(value)), "f")
+        if number is not None:
+            _ = live_settings.editable_setting(setting.document, key, number)
+        local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
+    except (OSError, ValueError) as error:
+        live = conf.UnavailableValue(str(error)) if setting.current is None else conf.UsableLiveValue(setting.current)
+        return TuneOutcome(Refused(str(error)), live)
+    new = number if number is not None else NO_LIMIT
+    result = _publish(setting.document, key, number,
+        why=f"nate changed {key} with Save on the Builds page.",
+        words=f"Save on the Builds page, {local_time}, {key} {old} to {new}")
+    read_at = time.time()
+    return TuneOutcome(result, live_build_limit(setting), read_at)
+
+
+def live_build_limit(setting: BuildSetting) -> conf.UsableLiveValue[str] | conf.UnavailableValue | MissingLiveKey:
+    reading = conf.read(setting.document)
+    if (setting.removable and isinstance(reading.settings, dict)
+            and reading.effective_key(setting.key) not in reading.settings):
+        return MissingLiveKey()
+    return usable_live_value(reading.origin(setting.key, _build_decimal))
+
+
+def live_value(document: str, key: str) -> conf.UsableLiveValue[str] | conf.UnavailableValue:
+    return usable_live_value(conf.read(document).origin(key, _live_decimal))
+
+
+def usable_live_value(live: conf.UsableLiveValue[str] | conf.RecoveredValue[str] | conf.UnavailableValue
+                      ) -> conf.UsableLiveValue[str] | conf.UnavailableValue:
     if isinstance(live, conf.RecoveredValue):
-        live = conf.UnavailableValue(live.reason)
-    return TuneOutcome(result, live)
+        return conf.UnavailableValue(live.reason)
+    return live
 
 
 def _live_decimal(value: str) -> str:
@@ -64,11 +190,13 @@ def _live_decimal(value: str) -> str:
     return value
 
 
-def _publish(setting: TunableSetting, key: str, value: str) -> Saved | SaveFailed:
+def _build_decimal(value: str) -> str:
+    return format(conf.decimal(value), "f")
+
+
+def _publish(document: str, key: str, value: str | None, *, why: str, words: str) -> Saved | SaveFailed:
     try:
-        done = run((*TUNE, setting.document, key, value,
-                    "--why", f"The user confirmed the change with Go on the {setting.page_title} page.",
-                    "--user-words", f"{key} set to {value} with Go on the {setting.page_title} page"),
+        done = run((*TUNE, document, key, "--remove" if value is None else value, "--why", why, "--user-words", words),
                    capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))

@@ -341,7 +341,7 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual(live_settings.main(["statusline", "account.claude1", "#445566"]), 0)
         self.assertEqual((self.checkout / path).read_text(), "account.claude1=#445566\naccount.claude2=yellow\n")
         with pending_rows() as changes:
-            self.assertEqual([change.value for change in changes], ["#445566"])
+            self.assertEqual([change.edit for change in changes], [waiting_rows.SetValue("#445566")])
         target = self.peer_change(path, "brown", "#445566")
         waiting_rows.move_to(self.checkout, target)
         with pending_rows() as changes:
@@ -440,7 +440,7 @@ class WaitingRowsTests(unittest.TestCase):
         waiting_rows.move_to(self.checkout, target)
         self.assertEqual(path.read_text(), SETTINGS.replace("amount=2", "amount=3") + "extra=8\n")
         with pending_rows() as changes:
-            self.assertEqual([row.value for row in changes], ["3"])
+            self.assertEqual([row.edit for row in changes], [waiting_rows.SetValue("3")])
 
     def test_a_current_pull_keeps_the_local_value_and_comment(self) -> None:
         relative = "config/example.conf"
@@ -504,7 +504,7 @@ class WaitingRowsTests(unittest.TestCase):
         target = self.peer_change(relative, "amount=2\n", "")
         waiting_rows.move_to(self.checkout, target)
         with pending_rows() as changes:
-            self.assertEqual([row.value for row in changes], ["3"])
+            self.assertEqual([row.edit for row in changes], [waiting_rows.SetValue("3")])
         self.assertEqual(conf.settings((self.checkout / relative).read_text())["amount"].value, "3")
         self.peer_order("example", "amount", 2)
         published = self.peer_change(relative, "limit=5\n", "limit=5\namount=3\n")
@@ -919,7 +919,8 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
         validate = mock.Mock(wraps=live_settings.editable_setting)
         with mock.patch.object(live_settings, "editable_setting", validate):
-            saved = live_settings.stage_save(live_settings.WaitingChange("example", "amount", "3", "fixture"))
+            saved = live_settings.stage_save(live_settings.WaitingChange(
+                "example", "amount", waiting_rows.SetValue("3"), "fixture"))
         validate.assert_called_once_with("example", "amount", "3", accepted=False)
         self.assertEqual(saved, live_settings.StagedSave("2", 1))
         self.assertEqual((self.checkout / relative).read_text(), SETTINGS.replace("amount=2", "amount=3"))

@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo, available_timezones
 from scripts.lib import conf as config, live_settings, mac_wake, main_publish, user_zone  # noqa: E402
 from scripts.lib.main_publish import Refusal as Refusal
 from scripts.lib.main_publish import checkout_of, first_line as _first_line, queue, read_queue
+from scripts.lib.waiting_rows import SetValue
 
 MAC = "mac"
 SENDER = "zone"
@@ -199,14 +200,15 @@ def set_zone(name: str) -> int:
     delivered = True
     label = datetime.now(ZoneInfo(zone)).tzname() or zone
     message = f"{SUBJECT}{zone}): set with /zone ({label})"
-    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message))
+    edit = SetValue(zone)
+    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, edit, message))
     if isinstance(saved, live_settings.UnchangedSave):
         print("was: the same; nothing to change")
     else:
         before = saved.replaced_value
         print(f"was: {before}")
         print(f"live now: {KEY}={zone}")
-        mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
+        mac = live_settings.write_mac(STEM, KEY, edit, order=saved.order)
         print(mac)
         if not isinstance(mac, live_settings.MacWriteSuperseded):
             text = notice(zone, before)

@@ -14,6 +14,7 @@ import re
 import sys
 
 from scripts.lib import conf, live_settings, main_publish
+from scripts.lib.waiting_rows import RemoveValue, SetValue
 from scripts.build_hold.override_guard import refuse_overrides
 
 SUBJECT = "tune("
@@ -22,7 +23,8 @@ SUBJECT = "tune("
 class RequestedValueChange(argparse.Namespace):
     file: str = ""
     key: str = ""
-    value: str = ""
+    value: str | None = None
+    remove: bool = False
     why: str = ""
     user_words: str = ""
 
@@ -36,17 +38,27 @@ def change(args: RequestedValueChange) -> int:
     """Make the value live here and on the Mac at once; main and the Mac pull follow."""
     source = conf.path(args.file).resolve()
     checkout = main_publish.checkout_of(source)
+    if args.remove:
+        edit = RemoveValue()
+        new = "<removed>"
+        detail = f"{args.key} removed"
+    else:
+        assert args.value is not None
+        edit = SetValue(args.value)
+        new = edit.value
+        detail = f"{args.key}={new}"
 
     def describe(old: str) -> str:
-        return (f"{SUBJECT}{args.file}): {args.key} {old} -> {args.value}\n\n"
+        return (f"{SUBJECT}{args.file}): {args.key} {old} -> {new}\n\n"
                 + f"{args.why}\n\nUser-Approved: {args.user_words}")
 
-    saved = live_settings.stage_save(live_settings.WaitingChange(args.file, args.key, args.value, ""),
-                                     describe=describe)
+    saved = live_settings.stage_save(live_settings.WaitingChange(args.file, args.key, edit, ""), describe=describe)
     if isinstance(saved, live_settings.UnchangedSave):
-        print(f"already {args.key}={args.value}")
+        print(f"already {detail}")
+        if isinstance(edit, RemoveValue):
+            return 0
     else:
-        print(f"live now: {args.key}={args.value}")
+        print(f"live now: {detail}")
         if args.file in ("hana_aws", "build_targets", "build_folders"):
             from scripts.aws_target import hana_render
 
@@ -54,12 +66,12 @@ def change(args: RequestedValueChange) -> int:
                 print("The Hana image is now stale. Build and register a current Hana image.")
         for line in live_settings.start_readers(args.file):
             print(line)
-        print(live_settings.write_mac(args.file, args.key, args.value, order=saved.order))
+        print(live_settings.write_mac(args.file, args.key, edit, order=saved.order, added_run_limit=saved.added_run_limit))
     try:
         lines = live_settings.publish(checkout, wait=True) or []
     except (main_publish.Refusal, OSError) as error:
         print(f"tune: {' '.join(str(error).split())}", file=sys.stderr)
-        print(f"tune: {args.key}={args.value} stays live; main does not have it; the notes timer tries again",
+        print(f"tune: {detail} stays live; main does not have it; the notes timer tries again",
               file=sys.stderr)
         return 2
     for line in lines:
@@ -72,12 +84,18 @@ def main(arguments: list[str] | None = None) -> int:
     refuse_overrides(Path(__file__), "lib/tune.py")
     argv = sys.argv[1:] if arguments is None else arguments
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("file", "key", "value"):
+    for name in ("file", "key"):
         _ = parser.add_argument(name)
+    _ = parser.add_argument("value", nargs="?")
+    _ = parser.add_argument("--remove", action="store_true")
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
     try:
         args = parser.parse_args(argv, namespace=RequestedValueChange())
+        if args.remove == (args.value is not None):
+            raise main_publish.Refusal("supply a value or --remove")
+        if args.value is None:
+            args.value = ""
         _one_line("--why", args.why)
         _one_line("--user-words", args.user_words)
         _one_line("file", args.file)

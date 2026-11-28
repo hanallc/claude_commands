@@ -474,15 +474,24 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
-`console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
-The server validates exact decimal steps from the minimum.
-It refuses pairs absent from the table.
-The AWS Machines page uses `aws_machines` in this table and in the POST.
-The frame leaves the table empty for a page to register its settings.
-The route calls `tune.py` with the page and Go button in the reason and user words.
+`console_tune.SETTINGS` registers allowed page and key pairs with the target document.
+For Go, the server validates exact decimal steps from the registered minimum.
+The AWS Machines page uses `aws_machines` in the table and in the POST.
+Builds uses `builds` in the table and in the POST.
+Its registered keys are `max_runs.natedev.<repository>`, `gpu_test_slots`, `cloud_gate_slots`, `daily_limit_usd` and `max_steps`.
+Builds uses `GET /console/tune?page=builds&key=<key>` to read the token, live value, bounds and removal permission.
+The route uses `limits_view.known_repository` to check recent build history and current queue records.
+For a missing repository key, the server reads the bounds above the removable family marker in `build_admission.conf`.
+Builds sends `remove=1` in place of `value` to remove a repository limit.
+The editor checks decimal bounds before Save. The server uses the config validator to make the final check.
+The route calls `tune.py` with the page and action in the reason and user words.
+Builds records the local time, key, old value and new value for Save.
+The approval text uses No limit for a missing or removed key.
 It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 503.
 Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
+After a Builds save attempt, the response includes the time of its configuration read in `live_read_at`.
+The response includes `live_missing: true` when the live file confirms a removable key is missing.
 
 The bottom-left `For you` button shows the global action count.
 The collapsed rail keeps an icon and badge.

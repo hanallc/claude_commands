@@ -2342,8 +2342,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(409 if isinstance(result, admission.QueueMoveConflict) else 200, content)
 
     def tune_token(self, query: str) -> None:
-        """Return the console request token for a Go confirmation."""
-        if self.command != "GET" or query:
+        """Return the console request token and any requested Builds bounds."""
+        fields = parse_qs(query, keep_blank_values=True)
+        builds = (set(fields) == {"page", "key"} and fields["page"] == [console_tune.BUILDS_PAGE]
+                  and len(fields["key"]) == 1)
+        if self.command != "GET" or (query and not builds):
             self.json_response(400, {"reason": "Use the Go button on the console page."})
             return
         refusal = self.tailscale_refusal()
@@ -2351,7 +2354,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": refusal or "Open the Go button on this console."})
             return
         server = cast(ReviewLinksServer, self.server)
-        self.json_response(200, {"token": server.new_item_token})
+        if builds:
+            setting = console_tune.build_setting(fields["key"][0])
+            if isinstance(setting, accounts_page.Refused):
+                self.json_response(400, {"reason": setting.reason})
+                return
+            self.json_response(200, {"token": server.new_item_token, **setting.browser_fields()})
+        else:
+            self.json_response(200, {"token": server.new_item_token})
 
     def tune_post(self, query: str) -> None:
         """Apply one setting from the shared Go button."""
@@ -2372,14 +2382,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
             self.json_response(403, {"reason": "The Go token expired. Confirm again."})
             return
-        if set(fields) != {"page", "key", "value"} or any(len(values) != 1 for values in fields.values()):
-            self.json_response(400, {"reason": "Send one page, key and value."})
+        remove = (set(fields) == {"page", "key", "remove"} and fields["page"] == [console_tune.BUILDS_PAGE]
+                  and fields["remove"] == ["1"])
+        if ((set(fields) != {"page", "key", "value"} and not remove)
+                or any(len(values) != 1 for values in fields.values())):
+            self.json_response(400, {"reason": "Send one page, key and value or removal."})
             return
-        outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0])
+        outcome = console_tune.save(fields["page"][0], fields["key"][0], None if remove else fields["value"][0])
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,
         }
+        if outcome.live_read_at is not None:
+            response["live_read_at"] = outcome.live_read_at
+        if isinstance(outcome.live, console_tune.MissingLiveKey):
+            response["live_missing"] = True
         if isinstance(result, accounts_page.Refused):
             self.json_response(400, {**response, "reason": result.reason})
         elif isinstance(result, accounts_page.SaveFailed):
