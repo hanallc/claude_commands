@@ -3731,7 +3731,8 @@ def command_supervise(args: argparse.Namespace) -> int:
             try:
                 current = _read_record_if_present(record_path)
                 if current is None:
-                    return int(bool(record.get("scope_error")))
+                    return int(bool(record.get("scope_error"))
+                               or (_cancels_pass(record) and record["status"] != "finished"))
                 record = current
                 cancelled = _cancels_pass(record)
                 if cancelled:
@@ -3759,7 +3760,10 @@ def command_supervise(args: argparse.Namespace) -> int:
         _ = _retry_result_delivery(record_path)
         saved = _read_record_if_present(record_path)
         if saved is None:
-            return int(bool(record.get("scope_error")))
+            return int(bool(record.get("scope_error")) or (cancelled and record["status"] != "finished"))
+        cancelled = _cancels_pass(saved)
+        if cancelled and saved["status"] != "finished":
+            return 1
         if (saved.get("delivery") != record.get("delivery") and not _worker_result_pending(saved.get("delivery", ""))
                 and _needs_completion(saved)):
             completion = _finish_with_stop_cleanup_retries(record_path, saved, retry_settings)

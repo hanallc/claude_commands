@@ -328,7 +328,7 @@ class DetachedRunsTests(unittest.TestCase):
         module = self.root / f"{module_name}.py"
         received = self.root / "completion-thread"
         settled = self.root / "settled-worker"
-        dispatch = "fixture-pass"
+        dispatch = "pass-1"
         write_text_atomic(module, "from pathlib import Path\n"
                           + "from scripts.herdr.worker_panes import StoppedDiagnosticRecovery\n"
                           + f"def run_finished(thread, dispatch): Path({str(received)!r}).write_text(thread + ' ' + dispatch)\n"
@@ -336,6 +336,8 @@ class DetachedRunsTests(unittest.TestCase):
                           + f"    Path({str(settled)!r}).write_text(worker)\n"
                           + "    return StoppedDiagnosticRecovery.SETTLED\n")
         replacement = 'raise ImportError("completion API moved")\n'
+        self.set_pass("active", time.time())
+        _ = self.save_pass_stage()
         path = self.record([sys.executable, "-c",
             f"from pathlib import Path; Path({str(module)!r}).write_text({replacement!r})"])
         self.update_record(path, pane_dispatch_id=dispatch)
@@ -343,15 +345,8 @@ class DetachedRunsTests(unittest.TestCase):
         def completion_import(name: str) -> object:
             return import_module(module_name if name == "scripts.herdr.turn_end" else name)
 
-        results: list[str] = []
-
-        def deliver_result(record: detached_run_record.RunRecord, result: detached_runs.CommandResult) -> str:
-            results.append(detached_runs.result_text(record, result))
-            return "sent: fixture delivered the result"
-
         self.addCleanup(sys.modules.pop, module_name, None)
         with (patch.object(sys, "path", [str(self.root), *sys.path]),
-              patch.object(detached_runs, "deliver", side_effect=deliver_result),
               patch.object(detached_runs, "import_module", new=completion_import)):
             record = self.supervise(path)
         self.assertEqual(module.read_text(), replacement)
@@ -360,7 +355,7 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(received.read_text(), f"{self.worker_id} {dispatch}")
         self.assertEqual(settled.read_text(), self.worker_id)
         self.assertIs(record.get("completion_pending"), False)
-        message, = results
+        message, = cast(list[str], self.pending()["messages"])
         self.assertIn("Result: PASS (exit 0)", message)
 
     # Criterion 1: start returns at once with a detached supervisor and a running record.
@@ -1700,6 +1695,21 @@ sys.exit(1)
         events = scope / "cgroup.events"
         _ = events.write_text("populated 1\n")
         return path, cgroups, events
+
+    def test_supervisor_fails_when_a_cancelled_slice_cannot_be_read_at_completion(self) -> None:
+        path, _, _ = self.record_populated_slice()
+        self.update_record(path, stop_pass_requested=True, stop_reason="Fixture stop.")
+        with (patch.object(detached_runs, "_run", return_value=143),
+              patch.object(detached_runs, "deliver_in_fresh_process", return_value=1),
+              patch.object(process_stop, "slice_has_ended", side_effect=[
+                  True, True, process_stop.SliceStopFailed("fixture slice read failed")]) as slice_check):
+            exit_code = detached_runs.main(["supervise", str(path)])
+
+        self.assertEqual(slice_check.call_count, 3)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["status"], "running")
+        self.assertNotIn("completion_pending", saved)
+        self.assertEqual(exit_code, 1)
 
     def test_live_run_index_keeps_a_slice_after_its_supervisor_exits(self) -> None:
         path, cgroups, events = self.record_populated_slice()
