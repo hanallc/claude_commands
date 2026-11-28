@@ -630,8 +630,9 @@ def render_rebuilds() -> bytes:
     config = conf.path("statusline")
     damaged: list[str] = []
     completed = need.read_completed_needs(damaged)
-    rebuilds = rebuild_list(rebuild_row.read(config), rebuild_row.read_recorded_changes(config), staff.snapshot(),
-                            completed, damaged)
+    answer = rebuild_row.read(config)
+    changes = rebuild_row.read_recorded_changes(config, answer=answer)
+    rebuilds = rebuild_list(answer, changes, staff.snapshot(), completed, damaged)
     return change_page.document(REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed")
 
 

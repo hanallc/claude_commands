@@ -5,6 +5,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lint.memory_test_support import write_config_fixture
 
+import fcntl
 import json
 import io
 import os
@@ -41,6 +42,7 @@ from scripts.hooks import review_hold_delivery
 from scripts.message import review_hold
 from scripts.review_links import for_you, new_item_dialog
 from scripts.agents import remote
+from scripts.review_links.test_for_you import comparison_cache_details, manifest_record_path, write_comparison_fixture
 from scripts.statusline import adhoc_items, assignment, counts_row, rebuild_row
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -159,10 +161,13 @@ def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache:
     seed_interpreter_cache(home / ".cache")
     cache = cache if cache is not None else home / ".local/state/showrunner/rebuilds"
     cache.parent.mkdir(parents=True, exist_ok=True)
-    metadata = {"commit": "a" * 40, "source": ["/etc/nixos", "main", "natedev", "MacBook-Pro"],
-                "natedev": "/nix/store/fixture-linux", "mac": "/nix/store/fixture-mac",
-                "running_system_probes": {"natedev": True, "mac": True}}
-    _ = cache.write_text(row + "\n9999999999\n" + str(configuration) + "\n" + json.dumps(metadata) + "\n", encoding="utf-8")
+    expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                           "/nix/store/fixture-linux", "/nix/store/fixture-mac")
+    observed = {machine: f"/nix/store/older-{machine}" if f"rebuild {machine}" in row else expected.path_for(machine)
+                for machine in rebuild_row.MACHINES}
+    metadata = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
+    write_comparison_fixture(cache, row, metadata, source=str(configuration))
+
 
 
 OWNER = staff.StaffRow(staff.StaffId("9c5e3298-b8da-5d9d-9a8f-1a023259fefd"), "showrunner", "show", staff.StaffRoot(), current_session=staff.StaffId("9c5e3298-b8da-5d9d-9a8f-1a023259fefd"))
@@ -571,13 +576,15 @@ class ForYouStatusTests(unittest.TestCase):
             config = root / "statusline.conf"
             cache = root / "rebuild-cache"
             _ = config.write_text(f"rebuild.cache={cache}\n", encoding="utf-8")
-            _ = cache.write_text("\n9999999999\n", encoding="utf-8")
+            seed_rebuild_cache(root, config, cache=cache)
+            saved = cache.read_text(encoding="utf-8")
 
             def read_console_actions() -> for_you.StatusLineActions:
-                _ = cache.write_text("\n0\n", encoding="utf-8")
+                _ = cache.write_text(saved.replace("\n9999999999\n", "\n0\n"), encoding="utf-8")
                 return for_you.StatusLineActions(other_count=3)
 
             with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": os.devnull,
+                                         "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"),
                                          "STATUSLINE_SYSTEM": "Darwin",
                                          "REBUILD_NEEDS_DIR": str(root / "needs")}),
                   patch.object(sys, "argv", ["assignment.py", "-r"]),
@@ -1792,7 +1799,6 @@ class RoleTests(ConfiguredShellTests):
         self.assertEqual(self.command_lines({**payload, "session_id": WORKER.id}, command=command), [
             "worker | ~",
             "90,000 | 5-hour 5% left | weekly 10% left",
-            "For you: Unavailable",
         ])
 
     def role(self, session_id: str = "aaaa-1111", **marks: str) -> str:
@@ -2688,8 +2694,10 @@ class CountsRowTests(ConfiguredShellTests):
                 self.assertEqual((line, due), ("", ""))
                 self.assertEqual(set(sources[:-1]), {str(path) for path in expected})
                 built = cache.stat().st_mtime_ns
+                watched_mtimes = {path: path.stat().st_mtime_ns for path in expected}
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines()))
                 self.assertEqual(cache.stat().st_mtime_ns, built)
+                self.assertEqual({path: path.stat().st_mtime_ns for path in expected}, watched_mtimes)
 
     def test_the_cache_is_rebuilt_only_when_a_file_it_was_read_from_changes(self) -> None:
         self.questions({"since": "2026-10-16T19:00", "text": "A"})
@@ -2749,8 +2757,11 @@ class CountsRowTests(ConfiguredShellTests):
 class RebuildRowTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"REBUILD_NEEDS_DIR": str(Path(directory) / "needs")})))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "REBUILD_NEEDS_DIR": str(directory / "needs"),
+            "SHOWRUNNER_STATE_DIR": str(directory / "state"),
+        })))
 
     def settings(self) -> rebuild_row.RebuildSettings:
         return rebuild_row.RebuildSettings(Path("/test/nixos"), "main", "natedev", "MacBook-Pro", "mac", 60, 120, 600)
@@ -2761,6 +2772,18 @@ class RebuildRowTests(unittest.TestCase):
             return local if command[0] == "realpath" else mac
         paths = rebuild_row.ExpectedSystems("a" * 40, (), expected, expected)
         return rebuild_row.row(self.settings(), paths, run)
+
+    def nix_machine(self, command: list[str], commit: str) -> str:
+        expression = command[-1]
+        self.assertEqual(command[:-1], ["nix", "eval", "--json", "--no-write-lock-file", "--expr"])
+        self.assertIn(f"?rev={commit}", expression)
+        targets = {
+            "natedev": 'nixosConfigurations."natedev"',
+            "mac": 'darwinConfigurations."MacBook-Pro"',
+        }
+        matches = [machine for machine, attribute in targets.items() if attribute in expression]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
 
     def test_8ab801c_differs_from_613d31d_then_the_1628_rebuild_clears_the_item(self) -> None:
         self.assertEqual(self.answer("/nix/store/8ab801c-system", "/nix/store/main-system"), "rebuild natedev")
@@ -2805,11 +2828,13 @@ class RebuildRowTests(unittest.TestCase):
     def test_cache_stores_the_last_evaluation_and_clears_after_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "statusline.conf"
-            cache = Path(directory) / "cache"
+            cache = Path(directory) / "counts"
             _ = config.write_text("rebuild.repo=/test/nixos\nrebuild.ref=main\nrebuild.natedev=natedev\n"
                                   + f"rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=120\nrebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n", encoding="utf-8")
             commands: list[list[str]] = []
-            running = "/nix/store/old"
+            evaluated: list[str] = []
+            expected = {"natedev": "/nix/store/main-linux", "mac": "/nix/store/main-mac"}
+            running = {"natedev": "/nix/store/old-linux", "mac": "/nix/store/old-mac"}
 
             def run(command: list[str], *, timeout: int = 30) -> str:
                 commands.append(command)
@@ -2817,23 +2842,82 @@ class RebuildRowTests(unittest.TestCase):
                 if command[0] == "git":
                     return "a" * 40
                 if command[0] == "nix":
-                    return json.dumps({"natedev": "/nix/store/main", "mac": "/nix/store/main"})
-                return running
+                    machine = self.nix_machine(command, "a" * 40)
+                    evaluated.append(machine)
+                    return json.dumps(expected[machine])
+                self.assertIn(command[0], ("realpath", "ssh"))
+                return running["natedev" if command[0] == "realpath" else "mac"]
 
             rebuild_row.write(config, run)
+            self.assertEqual(evaluated, ["natedev", "mac"])
+            observations = [manifest_record_path(cache, machine) for machine in rebuild_row.MACHINES]
+            self.assertEqual(len(set(observations)), len(rebuild_row.MACHINES))
+            for path in observations:
+                self.assertEqual(path.read_text(), "true\n")
             line, due, source, details = cache.read_text(encoding="utf-8").splitlines()
             self.assertEqual(line, "rebuild natedev, rebuild mac")
             self.assertGreater(int(due), time.time())
             self.assertEqual(source, str(config))
             self.assertEqual(rebuild_row.read(config).expected, rebuild_row.ExpectedSystems(
-                "a" * 40, ("/test/nixos", "main", "natedev", "MacBook-Pro"), "/nix/store/main", "/nix/store/main"))
+                "a" * 40, ("/test/nixos", "main", "natedev", "MacBook-Pro"), expected["natedev"], expected["mac"]))
             commands.clear()
             rebuild_row.write(config, run)
             self.assertEqual(commands, [])
-            running = "/nix/store/main"
-            _ = cache.write_text("\n0\n" + str(config) + "\n" + details + "\n", encoding="utf-8")
+            running.update(expected)
+            target = cache.with_name("old-cache")
+            expired = "\n0\n" + str(config) + "\n" + details + "\n"
+            _ = target.write_text(expired, encoding="utf-8")
+            fields = cast(dict[str, object], json.loads(details))
+            _ = fields.pop("manifest")
+            _ = fields.pop("comparison_started_ns")
+            write_comparison_fixture(cache, "", json.dumps(fields), due="0", source=str(config))
+            for machine in rebuild_row.MACHINES:
+                _ = manifest_record_path(cache, machine).write_text("true\n")
             rebuild_row.write(config, run)
+            self.assertFalse(cache.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), expired)
+            for machine, old in zip(rebuild_row.MACHINES, observations, strict=True):
+                cleared = manifest_record_path(cache, machine)
+                self.assertNotEqual(cleared, old)
+                self.assertEqual(cleared.read_text(), "false")
+                self.assertEqual(old.read_text(), "true\n")
             self.assertEqual(cache.read_text(encoding="utf-8").splitlines()[0], "")
+            self.assertEqual(evaluated, ["natedev", "mac"])
+
+    def test_observation_locks_match_through_file_aliases_and_state_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+            alias = state.with_name("alias")
+            alias.symlink_to(state, target_is_directory=True)
+            cache = state / "rebuilds"
+            case_alias = state / "Rebuilds"
+            target = state / "prior"
+            _ = target.write_text("previous")
+            cache.symlink_to(target)
+            aliases = (cache, alias / cache.name, case_alias)
+            original_flock = fcntl.flock
+
+            def nonblocking_flock(descriptor: int, operation: int) -> None:
+                original_flock(descriptor, operation | fcntl.LOCK_NB)
+
+            lock_directory = rebuild_row._lock_cache_directory  # pyright: ignore[reportPrivateUsage]
+            with (lock_directory(cache, writable=True),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state / "other")}),
+                  patch.object(fcntl, "flock", side_effect=nonblocking_flock)):
+                for after_replacement in (False, True):
+                    if after_replacement:
+                        new = state / "replacement"
+                        _ = new.write_text("current")
+                        os.replace(new, cache)
+                    for name in aliases:
+                        with self.subTest(cache=name, after_replacement=after_replacement):
+                            with self.assertRaises(BlockingIOError), lock_directory(name):
+                                self.fail("A separate reader acquired the lock.")
+            self.assertEqual(target.read_text(), "previous")
+            if case_alias.exists():
+                with lock_directory(case_alias) as reader, reader.open_text(case_alias.name) as stream:
+                    self.assertEqual(stream.read(), "current")
 
     def test_running_system_probe_availability_survives_cache_round_trip(self) -> None:
         for failed in ("natedev", "mac", ""):
@@ -2843,27 +2927,39 @@ class RebuildRowTests(unittest.TestCase):
                 _ = config.write_text("rebuild.repo=/fixture/nixos\nrebuild.ref=main\nrebuild.natedev=natedev\n"
                     + "rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=120\n"
                     + f"rebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n", encoding="utf-8")
+                commit = "a" * 40
+                expected = {"natedev": "/nix/store/expected-linux", "mac": "/nix/store/expected-mac"}
+                evaluated: list[str] = []
 
                 def run(command: list[str], *, timeout: int = 30) -> str:
-                    _ = timeout
                     if command[0] == "git":
-                        return "a" * 40
+                        return commit
                     if command[0] == "nix":
-                        return json.dumps({"natedev": "/nix/store/expected", "mac": "/nix/store/expected"})
+                        self.assertEqual(timeout, 120)
+                        machine = self.nix_machine(command, commit)
+                        evaluated.append(machine)
+                        return json.dumps(expected[machine])
+                    self.assertIn(command[0], ("realpath", "ssh"))
                     machine = "mac" if command[0] == "ssh" else "natedev"
                     if machine == failed:
                         failure = subprocess.CompletedProcess(command, 255, "", "Fixture probe failure.")
                         with patch.object(subprocess, "run", return_value=failure):
                             return rebuild_row.command_output(command)
-                    return "/nix/store/expected"
+                    return expected[machine]
 
                 rebuild_row.write(config, run)
+                self.assertEqual(evaluated, ["natedev", "mac"])
                 details = cast(dict[str, object], json.loads(cache.read_text().splitlines()[3]))
                 self.assertEqual(details.get("running_system_probes"),
                                  {"natedev": failed != "natedev", "mac": failed != "mac"})
                 answer = rebuild_row.read(config)
-                self.assertEqual(answer.probes.natedev, failed != "natedev")
-                self.assertEqual(answer.probes.mac, failed != "mac")
+                self.assertEqual(answer.expected, rebuild_row.ExpectedSystems(
+                    commit, ("/fixture/nixos", "main", "natedev", "MacBook-Pro"), expected["natedev"], expected["mac"]))
+                self.assertEqual(answer.failure, rebuild_row.NoEvaluationFailure())
+                for machine in rebuild_row.MACHINES:
+                    outcome = (rebuild_row.RunningProbeOutcome.FAILED if machine == failed
+                               else rebuild_row.RunningProbeOutcome.SUCCEEDED)
+                    self.assertIs(answer.probes.outcome(machine), outcome)
                 self.assertEqual(answer.row(), "")
 
     def test_changes_list_commits_after_each_switch_with_the_session_that_wrote_them(self) -> None:
@@ -2875,6 +2971,11 @@ class RebuildRowTests(unittest.TestCase):
                                   + "rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=120\n"
                                   + f"rebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n"
                                   + "rebuild.generations=~/.local/state/rebuild/generations.log\n", encoding="utf-8")
+            write_comparison_fixture(cache, "", json.dumps({
+                "running_system_probes": dict.fromkeys(rebuild_row.MACHINES),
+                "confirmed_running_systems": {},
+                "evaluated_system_paths": {},
+            }), source=str(config))
             switched = {"natedev": "a" * 40, "mac": "b" * 40}
             # The running natedev system is the earlier switch, so a later switch to another system is not the base.
             def switch(path: str, generation: int, revision: str) -> str:
@@ -2936,7 +3037,7 @@ class RebuildRowTests(unittest.TestCase):
             for line, machines in (("rebuild natedev, rebuild mac", "natedev\nmac\n"),
                                    ("rebuild mac", "mac\n"), ("", "")):
                 with self.subTest(line=line):
-                    _ = cache.write_text(line + "\n9999999999\n" + str(config) + "\n", encoding="utf-8")
+                    seed_rebuild_cache(Path(directory), config, line, cache=cache)
                     result = subprocess.run(
                         ["python3", str(PROGRAM.with_name("rebuild_row.py")), "read", "--config", str(config)],
                         capture_output=True, text=True, check=False,
@@ -2948,21 +3049,28 @@ class RebuildRowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "statusline.conf"
             cache = Path(directory) / "cache"
+            _ = config.write_text("rebuild.cache=/\n", encoding="utf-8")
+            with patch.object(rebuild_row, "_lock_cache_directory") as lock:
+                self.assertEqual(rebuild_row.read(config), rebuild_row.RebuildAnswer((), False, needs=()))
+                rebuild_row.write(config)
+                rebuild_row.write_changes(config)
+                lock.assert_not_called()
             _ = config.write_text(f"rebuild.cache={cache}\n", encoding="utf-8")
             self.assertEqual(rebuild_row.read(config),
-                             rebuild_row.RebuildAnswer((), True, needs=()))
+                             rebuild_row.RebuildAnswer((), True, needs=(), unavailable_observed_needs=frozenset(rebuild_row.MACHINES)))
             for text in ("invalid\n9999999999\n", "rebuild mac\ninvalid\n"):
                 with self.subTest(text=text):
                     _ = cache.write_text(text, encoding="utf-8")
                     self.assertEqual(rebuild_row.read(config),
-                                     rebuild_row.RebuildAnswer((), True, needs=()))
+                                     rebuild_row.RebuildAnswer((), True, needs=(), unavailable_observed_needs=frozenset(rebuild_row.MACHINES)))
 
     def test_stale_cache_keeps_the_answer_for_the_reader_and_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "statusline.conf"
             cache = Path(directory) / "cache"
             _ = config.write_text(f"rebuild.cache={cache}\n", encoding="utf-8")
-            _ = cache.write_text("rebuild natedev, rebuild mac\n0\n" + str(config) + "\n", encoding="utf-8")
+            seed_rebuild_cache(Path(directory), config, "rebuild natedev, rebuild mac", cache=cache)
+            _ = cache.write_text(cache.read_text().replace("\n9999999999\n", "\n0\n"), encoding="utf-8")
             answer = rebuild_row.read(config)
             self.assertTrue(answer.refresh_due)
             self.assertEqual(answer.row(), "rebuild natedev, rebuild mac")
@@ -2979,6 +3087,7 @@ class RebuildRowTests(unittest.TestCase):
             _ = config.write_text("rebuild.repo=/test/nixos\nrebuild.ref=main\nrebuild.natedev=natedev\n"
                                   + f"rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=47\nrebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n", encoding="utf-8")
             commands: list[list[str]] = []
+            evaluated: list[str] = []
             commit = "a" * 40
             running = "/nix/store/old"
 
@@ -2990,26 +3099,27 @@ class RebuildRowTests(unittest.TestCase):
                                                "--end-of-options", "main^{commit}"])
                     return commit + "\0Update the settings"
                 if command[0] == "nix":
-                    self.assertIn(f"?rev={commit}", command[-1])
-                    self.assertIn('nixosConfigurations."natedev"', command[-1])
-                    self.assertIn('darwinConfigurations."MacBook-Pro"', command[-1])
-                    return json.dumps({"natedev": "/nix/store/main", "mac": "/nix/store/main"})
+                    evaluated.append(self.nix_machine(command, commit))
+                    return json.dumps("/nix/store/main")
                 return running
 
             rebuild_row.write(config, run)
-            self.assertEqual([command[0] for command in commands], ["git", "nix", "realpath", "ssh"])
+            self.assertEqual([command[0] for command in commands], ["git", "nix", "nix", "realpath", "ssh"])
+            self.assertEqual(evaluated, ["natedev", "mac"])
             for changed in (False, True):
                 with self.subTest(changed=changed):
                     lines = cache.read_text(encoding="utf-8").splitlines()
                     lines[1] = "0"
                     _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
                     commands.clear()
+                    evaluated.clear()
                     running = "/nix/store/main"
                     if changed:
                         commit = "b" * 40
                     rebuild_row.write(config, run)
                     self.assertEqual([command[0] for command in commands],
-                                     ["git", "nix", "realpath", "ssh"] if changed else ["git", "realpath", "ssh"])
+                                     ["git", "nix", "nix", "realpath", "ssh"] if changed else ["git", "realpath", "ssh"])
+                    self.assertEqual(evaluated, ["natedev", "mac"] if changed else [])
                     self.assertEqual(rebuild_row.read(config).row(), "")
 
     def test_failed_eval_waits_for_a_retry_and_a_new_commit_bypasses_the_wait(self) -> None:
@@ -3021,7 +3131,11 @@ class RebuildRowTests(unittest.TestCase):
                     _ = config.write_text("rebuild.repo=/test/nixos\nrebuild.ref=main\nrebuild.natedev=natedev\n"
                         + "rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=59\n"
                         + f"rebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n", encoding="utf-8")
-                    evaluated = 0
+                    machines = ("natedev", "mac")
+                    failed = (failure.removeprefix("empty "),) if failure.startswith("empty ") else machines
+                    confirmed = tuple(machine for machine in machines if machine not in failed)
+                    evaluated: list[str] = []
+                    evaluation_fails = True
                     commit = "a" * 40
                     now = 1000.0
 
@@ -3029,57 +3143,60 @@ class RebuildRowTests(unittest.TestCase):
                         return now
 
                     def run(command: list[str], *, timeout: int = 30) -> str:
-                        nonlocal evaluated, now
+                        nonlocal now
                         if command[0] == "git":
                             return commit
                         if command[0] != "nix":
                             return "/nix/store/old"
-                        evaluated += 1
+                        machine = self.nix_machine(command, commit)
+                        evaluated.append(machine)
                         self.assertEqual(timeout, 59)
-                        self.assertIn(f"?rev={commit}", command[-1])
-                        paths = {"natedev": "/nix/store/main", "mac": "/nix/store/main"}
-                        if evaluated == 1:
-                            now += 59
-                            if failure.startswith("empty"):
-                                paths[failure.removeprefix("empty ")] = ""
-                            else:
-                                effect = (subprocess.TimeoutExpired(command, timeout) if failure == "timeout"
-                                          else subprocess.CompletedProcess(command, 1, "", "eval failed"))
-                                with patch.object(subprocess, "run", side_effect=[effect]) as process:
-                                    output = rebuild_row.command_output(command, timeout=timeout)
-                                self.assertEqual(process.call_args.kwargs["timeout"], 59)
-                                return output
-                        return json.dumps(paths)
+                        if not evaluation_fails or machine not in failed:
+                            return json.dumps("/nix/store/main")
+                        now += timeout
+                        if failure.startswith("empty "):
+                            return json.dumps("")
+                        effect = (subprocess.TimeoutExpired(command, timeout) if failure == "timeout"
+                                  else subprocess.CompletedProcess(command, 1, "", "eval failed"))
+                        with patch.object(subprocess, "run", side_effect=[effect]) as process:
+                            output = rebuild_row.command_output(command, timeout=timeout)
+                        self.assertEqual(process.call_args.kwargs["timeout"], 59)
+                        return output
 
                     stale = rebuild_row.ExpectedSystems(
                         commit, ("/test/nixos", "main", "natedev", "MacBook-Pro"), "", "")
                     _ = cache.write_text("\n0\n" + str(config) + "\n" + stale.details() + "\n", encoding="utf-8")
                     rebuild_row.write(config, run, clock=clock)
-                    self.assertEqual(evaluated, 1)
+                    self.assertEqual(evaluated, list(machines))
                     answer = rebuild_row.read(config, clock=clock)
                     self.assertIsInstance(answer.expected, rebuild_row.NoExpectedSystems)
-                    self.assertEqual(answer.failure, rebuild_row.EvaluationFailure(commit, stale.source, 1059))
+                    failed_at = 1000 + 59 * len(failed)
+                    self.assertEqual(answer.failure,
+                                     rebuild_row.EvaluationFailure(commit, stale.source, failed_at, confirmed))
                     self.assertEqual(answer.row(), {
                         "empty natedev": "rebuild mac", "empty mac": "rebuild natedev"}.get(failure, ""))
-                    # The cache retains the row, but never stores partial paths for reuse.
+                    # The cache records only the successful paths for this commit.
                     details = cast(dict[str, object], json.loads(cache.read_text().splitlines()[3]))
                     self.assertNotIn("natedev", details)
                     self.assertNotIn("mac", details)
+                    self.assertEqual(tuple(answer.evaluated_system_paths), confirmed)
                     for elapsed in (60, 120, 539):
-                        now = 1059 + elapsed
+                        now = failed_at + elapsed
                         commit = "" if elapsed == 120 else "a" * 40
                         rebuild_row.write(config, run, clock=clock)
                         delayed = rebuild_row.read(config, clock=clock)
-                        self.assertEqual(evaluated, 1)
+                        self.assertEqual(evaluated, list(machines))
                         self.assertEqual(delayed.row(), answer.row())
                         self.assertEqual(delayed.failure, answer.failure)
                     if changed:
                         commit = "b" * 40
-                        now = 1059 + 599
+                        now = failed_at + 599
                     else:
-                        now = 1059 + 600
+                        now = failed_at + 600
+                    evaluation_fails = False
                     rebuild_row.write(config, run, clock=clock)
-                    self.assertEqual(evaluated, 2)
+                    expected_evaluations = [*machines, *(machines if changed else failed)]
+                    self.assertEqual(evaluated, expected_evaluations)
                     success = rebuild_row.read(config, clock=clock)
                     self.assertEqual(success.expected, rebuild_row.ExpectedSystems(
                         commit, stale.source, "/nix/store/main", "/nix/store/main"))
@@ -3088,7 +3205,7 @@ class RebuildRowTests(unittest.TestCase):
                     self.assertEqual(success.row(), "rebuild natedev, rebuild mac")
                     now += 60
                     rebuild_row.write(config, run, clock=clock)
-                    self.assertEqual(evaluated, 2)
+                    self.assertEqual(evaluated, expected_evaluations)
 
     def test_open_needs_show_without_an_evaluation_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -3100,7 +3217,7 @@ class RebuildRowTests(unittest.TestCase):
                     need.add_need(machine, "a" * 40, "Apply the settings.", "fixture")
                     self.assertEqual(rebuild_row.read(config).row(), "rebuild natedev" if machine == "natedev"
                                      else "rebuild natedev, rebuild mac")
-            _ = cache.write_text("rebuild mac\n9999999999\n" + str(config) + "\n", encoding="utf-8")
+            seed_rebuild_cache(Path(directory), config, "rebuild mac", cache=cache)
             self.assertEqual(rebuild_row.read(config).row(), "rebuild natedev, rebuild mac")
             for path in need.needs_folder().glob("*.json"):
                 path.unlink()
