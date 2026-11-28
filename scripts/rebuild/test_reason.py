@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.production import staff
 from scripts.rebuild import need
 from scripts.review_links import change_browser, change_page, for_you, review_items, review_page, staff_names
+from scripts.review_links.test_for_you import manifest_record_path
 from scripts.statusline import assignment, rebuild_row
 
 
@@ -36,6 +37,7 @@ class RebuildReasonTests(unittest.TestCase):
             "CONF_DIR": str(self.root),
             "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
             "REBUILD_NEEDS_DIR": str(self.root / "needs"),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner-state"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         }))
@@ -86,11 +88,16 @@ class RebuildReasonTests(unittest.TestCase):
             self.assertEqual(command[:3], ["git", "-C", str(self.repo)])
             return command_result(command, timeout=timeout)
 
-        self.cache.unlink(missing_ok=True)
+        reused_evaluation = False
+        if self.cache.exists():
+            previous = rebuild_row.read(self.config)
+            reused_evaluation = isinstance(previous.expected, rebuild_row.ExpectedSystems) and previous.expected.commit == target
+            line, _, source, fields = self.cache.read_text().splitlines()
+            _ = self.cache.write_text(f"{line}\n0\n{source}\n{fields}\n")
         with patch.object(need, "command_result", side_effect=run):
             rebuild_row.write(self.config, clock=lambda: 9_999_999_900)
             rebuild_row.write_changes(self.config)
-        self.assertEqual(evaluations, list(expected))
+        self.assertEqual(evaluations, [] if reused_evaluation else list(expected))
         answer = rebuild_row.read(self.config)
         self.assertIsInstance(answer.expected, rebuild_row.ExpectedSystems)
         self.assertEqual(answer.configured_revision(), target)
@@ -291,7 +298,7 @@ class RebuildReasonTests(unittest.TestCase):
         self.assertEqual(actions.value.waiting_rebuilds,
                          "rebuild natedev: Raise the builds swap limit from 4 GiB to 8 GiB for conc… +1, "
                          + "rebuild mac: Apply the Mac settings.")
-        changes = rebuild_row.changes_path(self.cache)
+        changes = manifest_record_path(self.cache, "changes")
         self.assertEqual(actions.sources.stamps[changes], assignment.file_stamp(changes))
         self.assertEqual(damaged.value.other_count, "unavailable")
         self.assertEqual(damaged.value.waiting_rebuilds, actions.value.waiting_rebuilds)

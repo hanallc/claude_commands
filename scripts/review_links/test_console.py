@@ -32,7 +32,7 @@ from scripts.review_links import (
     review_submissions,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_for_you import comparison_cache_details
+from scripts.review_links.test_for_you import comparison_cache_details, manifest_record_path, write_comparison_fixture
 from scripts.statusline import rebuild_row
 from scripts.review_links.test_page_frame import window_probe_results
 
@@ -102,9 +102,9 @@ class ConsoleTests(unittest.TestCase):
                                                "/nix/store/current-natedev", "/nix/store/current-mac")
         details = comparison_cache_details(expected, {"natedev": expected.natedev},
                                            rebuild_row.RunningSystemProbes(True, False))
-        _ = cache.write_text(f"\n9999999999\n\n{details}\n", encoding="utf-8")
+        write_comparison_fixture(cache, "", details)
         if saved_mac_path:
-            _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": {
+            _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": {
                 "running_path": expected.mac, "active_revision": revision,
                 "configured_revision": revision, "commits": []}}), encoding="utf-8")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),

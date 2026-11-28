@@ -5,6 +5,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lint.memory_test_support import write_config_fixture
 
+import fcntl
 import json
 import io
 import os
@@ -41,7 +42,7 @@ from scripts.hooks import review_hold_delivery
 from scripts.message import review_hold
 from scripts.review_links import for_you, new_item_dialog
 from scripts.agents import remote
-from scripts.review_links.test_for_you import comparison_cache_details
+from scripts.review_links.test_for_you import comparison_cache_details, manifest_record_path, write_comparison_fixture
 from scripts.statusline import adhoc_items, assignment, counts_row, rebuild_row
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -165,7 +166,7 @@ def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache:
     observed = {machine: f"/nix/store/older-{machine}" if f"rebuild {machine}" in row else expected.path_for(machine)
                 for machine in rebuild_row.MACHINES}
     metadata = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
-    _ = cache.write_text(f"{row}\n9999999999\n{configuration}\n{metadata}\n", encoding="utf-8")
+    write_comparison_fixture(cache, row, metadata, source=str(configuration))
 
 
 
@@ -583,6 +584,7 @@ class ForYouStatusTests(unittest.TestCase):
                 return for_you.StatusLineActions(other_count=3)
 
             with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": os.devnull,
+                                         "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"),
                                          "STATUSLINE_SYSTEM": "Darwin",
                                          "REBUILD_NEEDS_DIR": str(root / "needs")}),
                   patch.object(sys, "argv", ["assignment.py", "-r"]),
@@ -2692,8 +2694,10 @@ class CountsRowTests(ConfiguredShellTests):
                 self.assertEqual((line, due), ("", ""))
                 self.assertEqual(set(sources[:-1]), {str(path) for path in expected})
                 built = cache.stat().st_mtime_ns
+                watched_mtimes = {path: path.stat().st_mtime_ns for path in expected}
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines()))
                 self.assertEqual(cache.stat().st_mtime_ns, built)
+                self.assertEqual({path: path.stat().st_mtime_ns for path in expected}, watched_mtimes)
 
     def test_the_cache_is_rebuilt_only_when_a_file_it_was_read_from_changes(self) -> None:
         self.questions({"since": "2026-10-16T19:00", "text": "A"})
@@ -2753,8 +2757,11 @@ class CountsRowTests(ConfiguredShellTests):
 class RebuildRowTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"REBUILD_NEEDS_DIR": str(Path(directory) / "needs")})))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "REBUILD_NEEDS_DIR": str(directory / "needs"),
+            "SHOWRUNNER_STATE_DIR": str(directory / "state"),
+        })))
 
     def settings(self) -> rebuild_row.RebuildSettings:
         return rebuild_row.RebuildSettings(Path("/test/nixos"), "main", "natedev", "MacBook-Pro", "mac", 60, 120, 600)
@@ -2843,6 +2850,10 @@ class RebuildRowTests(unittest.TestCase):
 
             rebuild_row.write(config, run)
             self.assertEqual(evaluated, ["natedev", "mac"])
+            observations = [manifest_record_path(cache, machine) for machine in rebuild_row.MACHINES]
+            self.assertEqual(len(set(observations)), len(rebuild_row.MACHINES))
+            for path in observations:
+                self.assertEqual(path.read_text(), "true\n")
             line, due, source, details = cache.read_text(encoding="utf-8").splitlines()
             self.assertEqual(line, "rebuild natedev, rebuild mac")
             self.assertGreater(int(due), time.time())
@@ -2853,10 +2864,60 @@ class RebuildRowTests(unittest.TestCase):
             rebuild_row.write(config, run)
             self.assertEqual(commands, [])
             running.update(expected)
-            _ = cache.write_text("\n0\n" + str(config) + "\n" + details + "\n", encoding="utf-8")
+            target = cache.with_name("old-cache")
+            expired = "\n0\n" + str(config) + "\n" + details + "\n"
+            _ = target.write_text(expired, encoding="utf-8")
+            fields = cast(dict[str, object], json.loads(details))
+            _ = fields.pop("manifest")
+            _ = fields.pop("comparison_started_ns")
+            write_comparison_fixture(cache, "", json.dumps(fields), due="0", source=str(config))
+            for machine in rebuild_row.MACHINES:
+                _ = manifest_record_path(cache, machine).write_text("true\n")
             rebuild_row.write(config, run)
+            self.assertFalse(cache.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), expired)
+            for machine, old in zip(rebuild_row.MACHINES, observations, strict=True):
+                cleared = manifest_record_path(cache, machine)
+                self.assertNotEqual(cleared, old)
+                self.assertEqual(cleared.read_text(), "false")
+                self.assertEqual(old.read_text(), "true\n")
             self.assertEqual(cache.read_text(encoding="utf-8").splitlines()[0], "")
             self.assertEqual(evaluated, ["natedev", "mac"])
+
+    def test_observation_locks_match_through_file_aliases_and_state_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+            alias = state.with_name("alias")
+            alias.symlink_to(state, target_is_directory=True)
+            cache = state / "rebuilds"
+            case_alias = state / "Rebuilds"
+            target = state / "prior"
+            _ = target.write_text("previous")
+            cache.symlink_to(target)
+            aliases = (cache, alias / cache.name, case_alias)
+            original_flock = fcntl.flock
+
+            def nonblocking_flock(descriptor: int, operation: int) -> None:
+                original_flock(descriptor, operation | fcntl.LOCK_NB)
+
+            lock_directory = rebuild_row._lock_cache_directory  # pyright: ignore[reportPrivateUsage]
+            with (lock_directory(cache, writable=True),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state / "other")}),
+                  patch.object(fcntl, "flock", side_effect=nonblocking_flock)):
+                for after_replacement in (False, True):
+                    if after_replacement:
+                        new = state / "replacement"
+                        _ = new.write_text("current")
+                        os.replace(new, cache)
+                    for name in aliases:
+                        with self.subTest(cache=name, after_replacement=after_replacement):
+                            with self.assertRaises(BlockingIOError), lock_directory(name):
+                                self.fail("A separate reader acquired the lock.")
+            self.assertEqual(target.read_text(), "previous")
+            if case_alias.exists():
+                with lock_directory(case_alias) as reader, reader.open_text(case_alias.name) as stream:
+                    self.assertEqual(stream.read(), "current")
 
     def test_running_system_probe_availability_survives_cache_round_trip(self) -> None:
         for failed in ("natedev", "mac", ""):
@@ -2910,6 +2971,11 @@ class RebuildRowTests(unittest.TestCase):
                                   + "rebuild.mac=MacBook-Pro\nrebuild.ssh=mac\nrebuild.interval=60\nrebuild.eval_timeout=120\n"
                                   + f"rebuild.eval_retry_seconds=600\nrebuild.cache={cache}\n"
                                   + "rebuild.generations=~/.local/state/rebuild/generations.log\n", encoding="utf-8")
+            write_comparison_fixture(cache, "", json.dumps({
+                "running_system_probes": dict.fromkeys(rebuild_row.MACHINES),
+                "confirmed_running_systems": {},
+                "evaluated_system_paths": {},
+            }), source=str(config))
             switched = {"natedev": "a" * 40, "mac": "b" * 40}
             # The running natedev system is the earlier switch, so a later switch to another system is not the base.
             def switch(path: str, generation: int, revision: str) -> str:
@@ -2983,14 +3049,20 @@ class RebuildRowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "statusline.conf"
             cache = Path(directory) / "cache"
+            _ = config.write_text("rebuild.cache=/\n", encoding="utf-8")
+            with patch.object(rebuild_row, "_lock_cache_directory") as lock:
+                self.assertEqual(rebuild_row.read(config), rebuild_row.RebuildAnswer((), False, needs=()))
+                rebuild_row.write(config)
+                rebuild_row.write_changes(config)
+                lock.assert_not_called()
             _ = config.write_text(f"rebuild.cache={cache}\n", encoding="utf-8")
             self.assertEqual(rebuild_row.read(config),
-                             rebuild_row.RebuildAnswer((), True, needs=()))
+                             rebuild_row.RebuildAnswer((), True, needs=(), unavailable_observed_needs=frozenset(rebuild_row.MACHINES)))
             for text in ("invalid\n9999999999\n", "rebuild mac\ninvalid\n"):
                 with self.subTest(text=text):
                     _ = cache.write_text(text, encoding="utf-8")
                     self.assertEqual(rebuild_row.read(config),
-                                     rebuild_row.RebuildAnswer((), True, needs=()))
+                                     rebuild_row.RebuildAnswer((), True, needs=(), unavailable_observed_needs=frozenset(rebuild_row.MACHINES)))
 
     def test_stale_cache_keeps_the_answer_for_the_reader_and_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

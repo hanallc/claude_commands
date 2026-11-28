@@ -4,8 +4,6 @@ from __future__ import annotations
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
-from scripts.lib.checkout_test_support import python_tool_source
-
 import contextlib
 import errno
 import fcntl
@@ -59,7 +57,7 @@ from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
-from scripts.review_links.test_for_you import comparison_cache_details
+from scripts.review_links.test_for_you import comparison_cache_details, manifest_record_path, write_comparison_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
@@ -9369,9 +9367,17 @@ addEventListener('DOMContentLoaded', async () => {
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
 
     def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
-        parent = self.root.parent / "blocked-cache-parent"
-        parent.touch()
-        _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={parent / 'rebuild-cache'}\n")
+        cache = self.root.parent / "rebuild-cache"
+        _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={cache}\n")
+        parent_inode = cache.parent.stat().st_ino
+        flock = fcntl.flock
+
+        def fail_cache_lock(descriptor: int | TextIO, operation: int) -> None:
+            if isinstance(descriptor, int) and os.fstat(descriptor).st_ino == parent_inode:
+                raise OSError(errno.EIO, "Fixture cache lock failed.")
+            flock(descriptor, operation)
+
+        reported = 0
         for machine in rebuild_row.MACHINES:
             with self.subTest(machine=machine):
                 with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root.parent / f"actions-{machine}")}):
@@ -9379,9 +9385,12 @@ addEventListener('DOMContentLoaded', async () => {
                         title="Restore access", command="github-warmup", machine=machine, cwd="/fixture",
                         requested_by="staff-fixture", reason="Access is required.", waits="Release",
                         concerns="console", dedupe_key="restore-access")
-                    with redirect_stderr(StringIO()) as log:
+                    with (patch.object(fcntl, "flock", side_effect=fail_cache_lock),
+                          patch.object(rebuild_row.CacheDirectory, "open_text") as read,
+                          redirect_stderr(StringIO()) as log):
                         reply = self.request("/console/for-you.json")
                         count = self.request("/console/for-you.json?view=count")
+                read.assert_not_called()
                 self.assertEqual((reply.status, count.status), (200, 200))
                 payload = cast(console.ForYouPayload, json.loads(reply.body))
                 self.assertIs(payload["available"], True)
@@ -9390,7 +9399,8 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual([entry["key"] for entry in payload["entries"]], [action.key])
                 self.assertEqual(json.loads(count.body),
                                  {"available": True, "count": 1, "other_count": 1, "rebuild_machines": []})
-                self.assertIn("rebuild observed needs:", log.getvalue())
+                reported += log.getvalue().count("Fixture cache lock failed.")
+        self.assertEqual(reported, 1)
 
     def test_for_you_routes_keep_the_other_machines_count_when_a_lock_close_fails(self) -> None:
         config = conf.path("statusline")
@@ -9398,20 +9408,18 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
         expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
                                                "/nix/store/expected-natedev", "/nix/store/expected-mac")
-        open_path = Path.open
+        open_text = rebuild_row.CacheDirectory.open_text
         for machine, other in (("mac", "natedev"), ("natedev", "mac")):
             with self.subTest(machine=machine):
                 observed = {machine: expected.path_for(machine), other: f"/nix/store/older-{other}"}
                 details = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
-                _ = cache.write_text(f"rebuild {other}\n9999999999\n{config}\n{details}\n", encoding="utf-8")
-                lock_path = rebuild_row.observation_lock_path(cache, machine)
+                write_comparison_fixture(cache, f"rebuild {other}", details, source=str(config))
+                lock_path = manifest_record_path(cache, machine)
                 closed = 0
 
-                def open_with_close_error(path: Path, mode: str = "r", buffering: int = -1,
-                                          encoding: str | None = None, errors: str | None = None,
-                                          newline: str | None = None) -> IO[str]:
-                    stream = open_path(path, mode, buffering, encoding, errors, newline)
-                    if path == lock_path:
+                def open_with_close_error(directory: rebuild_row.CacheDirectory, filename: str) -> TextIO:
+                    stream = open_text(directory, filename)
+                    if filename == lock_path.name:
                         close = stream.close
 
                         def fail_close() -> None:
@@ -9423,7 +9431,8 @@ addEventListener('DOMContentLoaded', async () => {
                         setattr(stream, "close", fail_close)
                     return stream
 
-                with (patch.object(Path, "open", autospec=True, side_effect=open_with_close_error),
+                with (patch.object(rebuild_row.CacheDirectory, "open_text", autospec=True,
+                                   side_effect=open_with_close_error),
                       redirect_stderr(StringIO()) as log):
                     reply = self.request("/console/for-you.json")
                     count = self.request("/console/for-you.json?view=count")
@@ -9443,15 +9452,27 @@ addEventListener('DOMContentLoaded', async () => {
     def test_for_you_route_reports_the_last_observed_mac_system(self) -> None:
         config = conf.path("statusline")
         cache = self.root.parent / "rebuild-cache"
-        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        counts = cache.with_name("counts")
+        _ = counts.write_text("Keep this file.\n", encoding="utf-8")
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\nrebuild.repo=/etc/nixos\nrebuild.ref=main\n"
+                                 + "rebuild.natedev=natedev\nrebuild.mac=MacBook-Pro\nrebuild.ssh=mac\n"
+                                 + "rebuild.interval=60\nrebuild.eval_timeout=120\nrebuild.eval_retry_seconds=600\n"
+                                 + f"rebuild.generations={cache.with_name('generations')}\n")
         expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
                                                "/nix/store/current-natedev", "/nix/store/expected-mac")
         details = comparison_cache_details(expected, {"natedev": expected.natedev},
                                            rebuild_row.RunningSystemProbes(True, False))
-        saved = f"\n9999999999\n{config}\n{details}\n"
-        _ = cache.write_text(saved, encoding="utf-8")
+        write_comparison_fixture(cache, "", details, source=str(config))
+        saved = cache.read_text(encoding="utf-8")
         mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
-        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        mac_need = rebuild_row.observed_need_path(cache, "mac")
+
+        def skip_active_probes(command: list[str], *, timeout: int = 30) -> str:
+            _ = timeout
+            self.assertIn(command[0], ("sh", "ssh"))
+            return ""
+
         with (patch.object(subprocess, "run", side_effect=AssertionError("The count route ran a command.")),
               redirect_stderr(StringIO()) as log):
             reply = self.request("/console/for-you.json")
@@ -9468,6 +9489,26 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((payload.get("available"), payload.get("count"), payload.get("stale")), (True, 1, True))
         entries = cast(list[dict[str, object]], payload["entries"])
         self.assertEqual([entry["key"] for entry in entries], ["rebuild/mac"])
+        self.assertFalse(mac_need.exists())
+        rebuild_row.write_changes(config, skip_active_probes)
+        observed_need = manifest_record_path(cache, "mac")
+        self.assertIs(cast(object, json.loads(observed_need.read_text())), True)
+        self.assertEqual(self.request("/console/for-you.json").status, 200)
+        self.assertIs(cast(object, json.loads(observed_need.read_text())), True)
+
+        def matching_probes(command: list[str], *, timeout: int = 30) -> str:
+            _ = timeout
+            if command[0] == "git":
+                return expected.commit
+            self.assertIn(command[0], ("realpath", "ssh"))
+            return expected.mac if command[0] == "ssh" else expected.natedev
+
+        rebuild_row.write(config, matching_probes, clock=lambda: 10_000_000_000, report_failure=self.fail)
+        cleared = manifest_record_path(cache, "mac")
+        self.assertEqual(cleared.read_text(encoding="utf-8"), "false")
+        self.assertNotEqual(cleared, observed_need)
+        self.assertFalse(mac_need.exists())
+        self.assertEqual(counts.read_text(encoding="utf-8"), "Keep this file.\n")
 
     def test_review_has_the_rebuild_card_named_by_the_stale_for_you_route(self) -> None:
         case = self.review_fixture()
@@ -9478,9 +9519,9 @@ addEventListener('DOMContentLoaded', async () => {
                                                "/nix/store/current-natedev", "/nix/store/expected-mac")
         details = comparison_cache_details(expected, {"natedev": expected.natedev},
                                            rebuild_row.RunningSystemProbes(True, False))
-        _ = cache.write_text(f"\n9999999999\n{config}\n{details}\n", encoding="utf-8")
+        write_comparison_fixture(cache, "", details, source=str(config))
         mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
-        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
         with patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command.")):
             reply = self.request("/console/for-you.json")
             snapshot = review_page.build_snapshot(case.root)
@@ -9501,7 +9542,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                "/nix/store/current-natedev", "/nix/store/expected-mac")
         details = comparison_cache_details(expected, {"natedev": expected.natedev, "mac": "/nix/store/older-mac"},
                                            rebuild_row.RunningSystemProbes(True, True))
-        _ = cache.write_text(f"rebuild mac\n9999999999\n{config}\n{details}\n", encoding="utf-8")
+        write_comparison_fixture(cache, "rebuild mac", details, source=str(config))
         action = ActionStore().add(title="Restore access", command="github-warmup", machine="mac",
                                    cwd="/fixture", requested_by="staff-fixture", reason="Access is required.",
                                    waits="Release", concerns="console", dedupe_key="restore-access")
@@ -9530,14 +9571,14 @@ addEventListener('DOMContentLoaded', async () => {
                                               "/nix/store/current-linux", "/nix/store/configured-mac")
         details = comparison_cache_details(systems, {"natedev": systems.natedev, "mac": running},
                                            rebuild_row.RunningSystemProbes(True, True))
-        _ = cache.write_text(f"rebuild mac\n9999999999\n{configuration}\n{details}\n", encoding="utf-8")
+        write_comparison_fixture(cache, "rebuild mac", details, source=str(configuration))
         at = "2026-11-21T12:00:00Z"
         subject = "Update the editor " + "x" * 65
         commits = (rebuild_row.Change(configured, at, subject, ""),
                    rebuild_row.Change("b" * 40, at, "Update the shell", ""),
                    rebuild_row.Change("c" * 40, at, "Update the terminal", ""))
         comparison = rebuild_row.ComparedChanges(running, "d" * 40, configured, commits)
-        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(comparison)}), encoding="utf-8")
+        _ = manifest_record_path(cache, "changes").write_text(json.dumps({"mac": asdict(comparison)}), encoding="utf-8")
         expected = "Update the editor " + "x" * 38 + "… +2"
         with (patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch.object(rebuild_row, "DEFAULT_CONFIG", configuration),
@@ -12981,6 +13022,9 @@ class ServerCodeRestartTests(unittest.TestCase):
         server_file = checkout / "scripts/review_links/serve.py"
         server_file.parent.mkdir(parents=True)
         _ = server_file.write_text("# The server uses this temporary checkout.\n")
+        other_launcher = checkout / "scripts/lib/py"
+        other_launcher.parent.mkdir()
+        other_launcher.touch()
         module_file = checkout / "review_restart_fixture.py"
         _ = module_file.write_text("VALUE = 'before'\n")
         _ = write_config_fixture(checkout / "review_links.conf", "code_check_seconds=0.05\n")
@@ -12988,7 +13032,7 @@ class ServerCodeRestartTests(unittest.TestCase):
         root.mkdir()
         _ = (root / "answer.txt").write_text("The server answers after the restart.\n")
         driver = checkout / "driver.py"
-        _ = driver.write_text(python_tool_source('''import importlib.util
+        _ = driver.write_text('''import importlib.util
 import os
 import sys
 import time
@@ -12999,6 +13043,7 @@ from scripts.production import record_store
 from scripts.review_links import serve
 
 checkout = Path(__file__).parent
+assert Path(serve.__file__).resolve() == Path.cwd() / "scripts/review_links/serve.py"
 if serve.LISTEN_FD in os.environ:
     # Hold the restart open, so the test sends a request before the new server starts.
     print(f"restarting {os.getpid()}", file=sys.__stdout__, flush=True)
@@ -13022,11 +13067,12 @@ class ObservedServer(serve.ReviewLinksServer):
 serve.ReviewLinksServer = ObservedServer
 with patch.object(record_store, "configured_review_vaults", return_value=()), redirect_stdout(sys.stderr):
     raise SystemExit(serve.main(["--port", os.environ.get("REVIEW_TEST_PORT", "0")]))
-'''))
+''')
         errors_path = checkout / "errors.txt"
         errors = self.enterContext(errors_path.open("w"))
         child: subprocess.Popen[str] = subprocess.Popen(
-            [str(source / "scripts/lib/py"), "-P", "-B", str(driver)],
+            [str(source / "scripts/lib/py"), "--isolated", "-B", "-c",
+             "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')", str(driver)],
             cwd=source, env={**os.environ, "CONF_DIR": str(checkout), "REVIEW_LINKS_ROOT": str(root),
                                "SHOWRUNNER_STATE_DIR": str(checkout / "state"),
                                "STAFF_FILE": str(checkout / "staff.json"),

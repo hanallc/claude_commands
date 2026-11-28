@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import sys
 import syslog
 import time
@@ -17,11 +18,11 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
-from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import Protocol, cast
+from typing import Protocol, TextIO, cast
 from urllib.parse import quote
+from uuid import uuid4
 
 from scripts.lib import atomic_file, conf_reads
 from scripts.rebuild import need
@@ -337,6 +338,11 @@ type RebuildNeedsRead = OpenRebuildNeeds | RebuildNeedsNotRead | RebuildNeedsUna
 
 
 @dataclass(frozen=True)
+class ChangesNotLoaded:
+    """The answer came from a caller without a cache snapshot."""
+
+
+@dataclass(frozen=True)
 class RebuildAnswer:
     """The known rebuild machines and whether the cache needs a refresh.
 
@@ -363,6 +369,7 @@ class RebuildAnswer:
     saved_running_paths: dict[str, str] = field(default_factory=dict)
     unavailable_observed_needs: frozenset[str] = frozenset()
     comparison_cache_stale: bool = False
+    recorded_changes: dict[str, CachedChanges] | ChangesNotLoaded = field(default=ChangesNotLoaded(), compare=False)
 
     def row(self) -> str:
         return rebuild_names(self.machines)
@@ -432,6 +439,18 @@ def cache_path(config: Path) -> Path:
     if path.name in ("", ".."):
         raise ValueError(f"The rebuild cache path must name a file: {configured!r}")
     return path
+
+
+def _resolve_cache(cache: Path, watch: need.SourceWatch | None = None) -> Path:
+    if watch is not None:
+        watch.watch(cache)
+    try:
+        target = cache.resolve()
+    except RuntimeError as error:
+        raise ValueError(f"Cannot resolve the rebuild cache path: {cache}") from error
+    if not target.name or target.is_symlink():
+        raise ValueError(f"Cannot resolve a rebuild cache file: {cache}")
+    return target
 
 
 @dataclass(frozen=True)
@@ -602,7 +621,7 @@ def write_changes(config: Path, run: CommandRunner | None = None) -> None:
 
     try:
         settings = RebuildSettings.read(config)
-        cache = cache_path(config)
+        cache = _resolve_cache(cache_path(config))
         log = config_values(config)["rebuild.generations"]
     except (OSError, ValueError, KeyError):
         return
@@ -616,20 +635,16 @@ def write_changes(config: Path, run: CommandRunner | None = None) -> None:
             known = cast(dict[str, str], json.loads(sessions_path(cache).read_text(encoding="utf-8")))
         except (OSError, ValueError):
             known = {}
-        # A machine that does not answer keeps its last list.
-        previous = _read_changes(cache)
-        answer = read(config)
+        answer = _with_rebuild_needs(_read_resolved_cache(config, cache, time.time))
         configured = answer.configured_revision()
         prefixes = {commit for summary in answer.needs for record in summary.records
                     if need.SHORT_COMMIT.fullmatch(commit := record["nixos_commit"])}
         legacy_commits = {prefix: commit for prefix in sorted(prefixes)
                           if (commit := need.resolve_legacy_commit(prefix, settings.repo, output))}
-        machines: dict[str, object] = {}
+        updates: dict[str, CachedChanges] = {}
         for machine in MACHINES:
             system = need.active_system(output(need.active_probe(machine, log=log, ssh=settings.ssh)))
-            if system is None:
-                changes = previous.get(machine)
-            else:
+            if system is not None:
                 try:
                     need.clear_running_needs(machine, system, settings.repo, output, legacy_commits=legacy_commits)
                 except (OSError, ValueError, KeyError, TypeError) as error:
@@ -637,13 +652,20 @@ def write_changes(config: Path, run: CommandRunner | None = None) -> None:
                 changes = machine_changes(settings, system, known, output, git_output, configured=configured,
                                           compared=machine in answer.compared
                                           and system.path == answer.running_paths.get(machine))
-            if isinstance(changes, ComparedChanges):
-                machines[machine] = asdict(replace(changes, legacy_commits=legacy_commits))
-            elif changes is not None:
-                machines[machine] = [asdict(change) for change in changes]
+                updates[machine] = replace(changes, legacy_commits=legacy_commits)
         atomic_file.write_text_atomic(sessions_path(cache), json.dumps(known))
-        with _lock_observations(cache):
-            atomic_file.write_text_atomic(changes_path(cache), json.dumps(machines))
+        try:
+            with _lock_cache_directory(cache, writable=True) as directory:
+                comparison = _read_comparison_file(config, directory)
+                if comparison.source is not ComparisonSource.MANIFEST:
+                    return
+                committed = _read_committed_records(directory, comparison)
+                current = _decode_comparison(config, cache, comparison, time.time)
+                changes = committed.changes | updates
+                observations = _next_observations(current, committed, current, changes)
+                _ = _publish_cache(config, directory, comparison, committed, observations, changes)
+        except (OSError, ValueError, RecursionError) as error:
+            _report_comparison_failure(f"rebuild cache: {cache}: Could not publish the changes: {error}")
 
 
 def _decode_commits(value: object) -> tuple[Change, ...]:
@@ -657,13 +679,13 @@ def _decode_commits(value: object) -> tuple[Change, ...]:
     return tuple(commits)
 
 
-def _decode_recorded_changes(value: object) -> CachedChanges:
+def _decode_recorded_changes(value: object) -> tuple[CachedChanges, bool]:
     if not isinstance(value, dict):
-        return _decode_commits(value)
+        return _decode_commits(value), True
     fields = cast(dict[str, object], value)
     if "active_revision" not in fields:
         # Older caches did not verify the active generation.
-        return _decode_commits(fields["commits"])
+        return _decode_commits(fields["commits"]), True
     running_path, running, configured = fields["running_path"], fields["active_revision"], fields["configured_revision"]
     if (not isinstance(running_path, str) or not system_path(running_path)
             or not isinstance(running, str) or (running and not REVISION.fullmatch(running.removesuffix("-dirty")))
@@ -676,42 +698,72 @@ def _decode_recorded_changes(value: object) -> CachedChanges:
     aliases = fields.get("legacy_commits", {})
     if not isinstance(compared_paths, bool) or not isinstance(aliases, dict):
         raise ValueError("Invalid comparison details.")
-    legacy_commits = {prefix: commit for prefix, commit in cast(dict[str, object], aliases).items()
+    alias_fields = cast(dict[str, object], aliases)
+    legacy_commits = {prefix: commit for prefix, commit in alias_fields.items()
                       if need.SHORT_COMMIT.fullmatch(prefix) and isinstance(commit, str)
                       and need.FULL_NEED_COMMIT.fullmatch(commit) and commit.startswith(prefix)}
-    return ComparedChanges(running_path, running, configured, _decode_commits(fields["commits"]),
-                           tuple(cast(list[str], paths)), compared_paths, legacy_commits)
+    changes = ComparedChanges(running_path, running, configured, _decode_commits(fields["commits"]),
+                              tuple(cast(list[str], paths)), compared_paths, legacy_commits)
+    return changes, len(legacy_commits) == len(alias_fields)
 
 
-def _read_changes(cache: Path, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
-    path = changes_path(cache)
-    if watch is not None:
-        watch.watch(path)
+@dataclass(frozen=True)
+class ChangesRecord:
+    """The usable changes and whether the entire record decoded."""
+
+    machines: dict[str, CachedChanges]
+    complete: bool
+
+
+def _read_changes(directory: CacheDirectory, filename: str, *, required: bool,
+                  watch: need.SourceWatch | None = None) -> ChangesRecord:
+    return _read_changes_record(directory.cache, directory.open_text, filename, required=required, watch=watch)
+
+
+def _read_changes_record(cache: Path, open_text: Callable[[str], TextIO], filename: str, *,
+                         required: bool, watch: need.SourceWatch | None = None) -> ChangesRecord:
+    path = cache.parent / filename if filename else cache
     try:
-        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if not filename:
+            raise ValueError("Invalid changes reference.")
+        if watch is not None:
+            watch.watch(path)
+        with open_text(filename) as stream:
+            value = cast(object, json.load(stream))
         if not isinstance(value, dict):
-            return {}
+            raise ValueError("Invalid changes record.")
         result: dict[str, CachedChanges] = {}
+        complete = True
         for machine, changes in cast(dict[str, object], value).items():
             try:
-                result[machine] = _decode_recorded_changes(changes)
+                result[machine], decoded_all = _decode_recorded_changes(changes)
+                complete &= decoded_all
             except (ValueError, KeyError, TypeError, RecursionError):
-                if watch is not None:
-                    watch.mark_incomplete()
-        return result
+                complete = False
+        if not complete and watch is not None:
+            watch.mark_incomplete()
+        return ChangesRecord(result, complete)
     except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
+        if watch is not None and (required or not watch.verified_absence(path)):
             watch.mark_incomplete()
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         if watch is not None:
             watch.mark_incomplete()
-    return {}
+    return ChangesRecord({}, False)
 
 
-def read_recorded_changes(config: Path, *, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
-    """Read both the current and legacy forms of the changes cache."""
+def read_recorded_changes(config: Path, *, watch: need.SourceWatch | None = None,
+                          answer: RebuildAnswer | None = None) -> dict[str, CachedChanges]:
+    """Return the changes from the answer's snapshot or read a fresh snapshot."""
+    if answer is not None and isinstance(answer.recorded_changes, dict):
+        return answer.recorded_changes
     try:
-        return _read_changes(cache_path(config), watch)
+        cache = _resolve_cache(cache_path(config), watch)
+        with _lock_cache_directory(cache, watch=watch) as directory:
+            comparison = _read_comparison_file(config, directory, watch)
+            return _read_comparison_changes(directory, comparison, watch).machines
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError, KeyError):
         if watch is not None:
             watch.mark_incomplete()
@@ -753,14 +805,17 @@ def read_compared_changes(config: Path, answer: RebuildAnswer, *,
     """Read change lists that match the two systems compared."""
     if not answer.configured_revision():
         return {}
-    return {machine: changes for machine, cached in read_recorded_changes(config, watch=watch).items()
+    return {machine: changes for machine, cached in read_recorded_changes(config, watch=watch, answer=answer).items()
             if (changes := matched_changes(answer, machine, cached)) is not None}
 
 
 def read(config: Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
          watch: need.SourceWatch | None = None) -> RebuildAnswer:
     """Combine the cached comparison with open rebuild needs."""
-    answer = _read_cache(config, clock, watch=watch)
+    return _with_rebuild_needs(_read_cache(config, clock, watch=watch), watch)
+
+
+def _with_rebuild_needs(answer: RebuildAnswer, watch: need.SourceWatch | None = None) -> RebuildAnswer:
     errors: list[str] = []
     try:
         needs = tuple(need.read_needs(errors) if watch is None else need.read_needs(errors, watch=watch))
@@ -787,30 +842,106 @@ def observed_need_path(cache: Path, machine: str) -> Path:
     return cache.with_name(f"{cache.name}-observed-needs-{machine}.json")
 
 
-def observation_lock_path(cache: Path, machine: str) -> Path:
-    """Use the Review counts directory unless the cache occupies its path."""
-    sibling = cache.with_name(f".{cache.name}-observed-needs-{machine}.lock")
-    if cache.name == "counts":
-        return sibling
-    return cache.parent / "counts" / sibling.name
+@dataclass
+class CacheDirectory:
+    """The directory inode that protects one or more rebuild caches."""
+
+    cache: Path
+    descriptor: int
+    release_failed: bool = False
+
+    def open_text(self, filename: str) -> TextIO:
+        def open_child(name: str, flags: int) -> int:
+            if name == self.cache.name:
+                flags |= os.O_NOFOLLOW
+            return os.open(name, flags | os.O_NONBLOCK, dir_fd=self.descriptor)
+
+        return open(filename, encoding="utf-8", opener=open_child)
 
 
 @contextmanager
-def _observation_lock(path: Path, report_close_failure: Callable[[Exception], None]) -> Generator[None]:
-    """Protect updates to one machine's observed need."""
+def _lock_cache_directory(cache: Path, *, writable: bool = False,
+                          report_failure: Callable[[str], None] = _report_comparison_failure,
+                          watch: need.SourceWatch | None = None) -> Generator[CacheDirectory]:
+    """Lock the existing directory before accessing any cache records."""
     try:
-        lock = path.open("a")
+        descriptor = os.open(cache.parent, os.O_RDONLY | os.O_DIRECTORY)
     except FileNotFoundError:
-        path.parent.mkdir(exist_ok=True)
-        lock = path.open("a")
+        if watch is not None:
+            watch.watch(_watched_source(cache.parent))
+            watch.watch(cache.parent)
+            if not watch.verified_absence(cache.parent):
+                watch.mark_incomplete()
+        raise
+
+    directory = CacheDirectory(cache, descriptor)
+
+    def release_failure(operation: str, error: OSError) -> None:
+        directory.release_failed = True
+        report_failure(f"rebuild cache: {cache}: Could not {operation} the cache directory: {error}")
+        if watch is not None:
+            watch.mark_incomplete()
+
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        fcntl.flock(descriptor, fcntl.LOCK_EX if writable else fcntl.LOCK_SH)
+        try:
+            yield directory
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError as error:
+                release_failure("unlock", error)
     finally:
         try:
-            lock.close()
-        except (OSError, ValueError) as error:
-            report_close_failure(error)
+            os.close(descriptor)
+        except OSError as error:
+            release_failure("close", error)
+
+
+class ComparisonSource(Enum):
+    """The record format or the reason no comparison can be read."""
+
+    ABSENT = "absent"
+    DAMAGED = "damaged"
+    LEGACY = "legacy"
+    MANIFEST = "manifest"
+@dataclass(frozen=True)
+class ComparisonFile:
+    """The comparison fields and age, independent of changes publication."""
+
+    line: str
+    deadline: int
+    evaluated_at_ns: int
+    fields: dict[str, object]
+    source: ComparisonSource
+
+    def reference(self, kind: str) -> str:
+        manifest = self.fields.get("manifest")
+        if isinstance(manifest, dict):
+            fields = cast(dict[str, object], manifest)
+            value = fields.get(kind)
+            if (fields.get("version") == 1 and isinstance(value, str)
+                    and re.fullmatch(rf"\.rebuild-{kind}-[0-9a-f]{{32}}\.json", value)):
+                return value
+        return ""
+
+
+class ObservedNeed(Enum):
+    """The last saved need or the reason it cannot establish a need."""
+
+    MISSING = None
+    NEEDED = True
+    CLEAR = False
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class NeedObservation:
+    """The observed need and the immutable record that proves it."""
+
+    state: ObservedNeed
+    reference: str = ""
+    close_failed: bool = False
 
 
 def _report_observation_failure(cache: Path, machine: str, error: Exception,
@@ -820,38 +951,93 @@ def _report_observation_failure(cache: Path, machine: str, error: Exception,
         watch.mark_incomplete()
 
 
-@contextmanager
-def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _report_comparison_failure,
-                       watch: need.SourceWatch | None = None) -> Generator[set[str]]:
-    """Lock each machine in order and record failures through release."""
-    unavailable: set[str] = set()
+def _read_observed_need(directory: CacheDirectory, comparison: ComparisonFile, machine: str,
+                        report_failure: Callable[[str], None], watch: need.SourceWatch | None) -> NeedObservation:
+    return _read_observation(directory.cache, directory.open_text, comparison.reference(machine), machine, False,
+                             report_failure, watch)
 
-    def report_lock_failure(machine: str, error: Exception) -> None:
-        unavailable.add(machine)
+
+def _read_observation(cache: Path, open_text: Callable[[str], TextIO], filename: str, machine: str,
+                      legacy: bool, report_failure: Callable[[str], None],
+                      watch: need.SourceWatch | None) -> NeedObservation:
+    path = cache.parent / filename if filename else cache
+    state = ObservedNeed.UNKNOWN
+
+    def report(error: Exception) -> None:
         _report_observation_failure(cache, machine, error, report_failure, watch)
 
-    with ExitStack() as resources:
-        for machine in MACHINES:
-            try:
-                resources.enter_context(_observation_lock(
-                    observation_lock_path(cache, machine), partial(report_lock_failure, machine)))
-            except (OSError, ValueError) as error:
-                report_lock_failure(machine, error)
-        yield unavailable
-
-
-def _read_observed_need(path: Path, watch: need.SourceWatch | None) -> bool:
-    if watch is not None:
-        watch.watch(path)
     try:
-        data = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
-            raise
-        return False
-    if data is not True:
-        raise ValueError("Invalid observed rebuild need.")
-    return True
+        if not filename:
+            raise ValueError("Invalid observation reference.")
+        if watch is not None:
+            watch.watch(path)
+        stream = open_text(filename)
+    except FileNotFoundError as error:
+        if legacy and (watch is None or watch.verified_absence(path)):
+            return NeedObservation(ObservedNeed.MISSING)
+        report(error)
+        return NeedObservation(state)
+    except (OSError, ValueError) as error:
+        report(error)
+        return NeedObservation(state)
+
+    reference = ""
+    close_failed = False
+    try:
+        content = stream.read()
+        value = cast(object, json.loads(content)) if content else ""
+        if value is True:
+            state = ObservedNeed.NEEDED
+        elif value is False:
+            state = ObservedNeed.CLEAR
+        elif value == "unknown" and not legacy:
+            state = ObservedNeed.UNKNOWN
+        elif (legacy and not content) or (not legacy and value is None):
+            state = ObservedNeed.MISSING
+        else:
+            raise ValueError("Invalid observed rebuild need.")
+        if not legacy:
+            reference = filename
+        if state is ObservedNeed.UNKNOWN and watch is not None:
+            watch.mark_incomplete()
+    except (OSError, ValueError, RecursionError) as error:
+        report(error)
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError) as error:
+            report(error)
+            close_failed = True
+    return NeedObservation(state, reference, close_failed)
+
+
+@dataclass(frozen=True)
+class CommittedRecords:
+    """The observations and changes read from published records."""
+
+    observations: dict[str, NeedObservation]
+    changes_record: ChangesRecord
+
+    @property
+    def changes(self) -> dict[str, CachedChanges]:
+        return self.changes_record.machines
+
+
+def _read_comparison_changes(directory: CacheDirectory, comparison: ComparisonFile,
+                             watch: need.SourceWatch | None) -> ChangesRecord:
+    if comparison.source is ComparisonSource.MANIFEST:
+        return _read_changes(directory, comparison.reference("changes"), required=True, watch=watch)
+    return ChangesRecord({}, False)
+
+
+def _read_committed_records(directory: CacheDirectory, comparison: ComparisonFile, *,
+                            report_failure: Callable[[str], None] = _report_comparison_failure,
+                            watch: need.SourceWatch | None = None) -> CommittedRecords:
+    if comparison.source is not ComparisonSource.MANIFEST:
+        return CommittedRecords(dict.fromkeys(MACHINES, NeedObservation(ObservedNeed.UNKNOWN)), ChangesRecord({}, False))
+    observations = {machine: _read_observed_need(directory, comparison, machine, report_failure, watch)
+                    for machine in MACHINES}
+    return CommittedRecords(observations, _read_comparison_changes(directory, comparison, watch))
 
 
 def _project_comparison(answer: RebuildAnswer) -> RebuildAnswer:
@@ -859,55 +1045,66 @@ def _project_comparison(answer: RebuildAnswer) -> RebuildAnswer:
     return replace(answer, machines=compared, compared=compared)
 
 
-@dataclass(frozen=True)
-class ObservedMachineNeed:
-    """One machine's projected need and the availability of its saved observation."""
+def _with_committed_records(answer: RebuildAnswer, records: CommittedRecords) -> RebuildAnswer:
+    answer = _with_saved_running_paths(answer, lambda: records.changes)
+    compared = tuple(machine for machine, observation in records.observations.items()
+                     if machine_rebuild_need(answer, machine,
+                                             observed_need=observation.state is ObservedNeed.NEEDED).needed)
+    unavailable = frozenset(machine for machine, observation in records.observations.items()
+                            if observation.state is ObservedNeed.UNKNOWN or observation.close_failed)
+    return replace(answer, machines=compared, compared=compared, recorded_changes=records.changes,
+                   unavailable_observed_needs=unavailable)
 
-    needed: bool
-    unavailable: bool
 
-
-def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
-                          locked: bool, report_failure: Callable[[str], None],
-                          watch: need.SourceWatch | None = None) -> ObservedMachineNeed:
-    comparison = machine_rebuild_need(answer, machine)
-    try:
-        path = observed_need_path(cache, machine)
-        observed = _read_observed_need(path, watch)
-        comparison = machine_rebuild_need(answer, machine, observed_need=observed)
-        if locked and machine not in answer.unreadable_comparisons:
-            if observed and not comparison.needed:
-                path.unlink()
-            elif not observed and comparison.needed and machine not in answer.compared:
-                atomic_file.atomic_sample(path, "true")
-    except (OSError, ValueError, RecursionError) as error:
-        _report_observation_failure(cache, machine, error, report_failure, watch)
-        return ObservedMachineNeed(comparison.needed, True)
-    return ObservedMachineNeed(comparison.needed, not locked)
+def _next_observations(current: RebuildAnswer, committed: CommittedRecords, updated: RebuildAnswer,
+                       changes: dict[str, CachedChanges]) -> dict[str, ObservedNeed]:
+    prior = _with_committed_records(current, committed)
+    updated = _with_saved_running_paths(updated, lambda: changes)
+    observations: dict[str, ObservedNeed] = {}
+    for machine, observation in committed.observations.items():
+        if machine in updated.unreadable_comparisons or not updated.configured_revision():
+            state = observation.state
+        else:
+            need_now = machine_rebuild_need(updated, machine, observed_need=machine in prior.compared)
+            if need_now.needed:
+                state = ObservedNeed.NEEDED
+            elif need_now.evidence is ComparisonEvidence.CURRENT:
+                state = ObservedNeed.CLEAR
+            else:
+                state = observation.state
+        observations[machine] = ObservedNeed.CLEAR if state is ObservedNeed.MISSING else state
+    return observations
 
 
 def _read_cache(config: Path, clock: Callable[[], float], *, watch: need.SourceWatch | None = None) -> RebuildAnswer:
     try:
         if watch is not None:
             watch.watch(config)
-        cache = cache_path(config)
+        cache = _resolve_cache(cache_path(config), watch)
     except (OSError, ValueError, KeyError) as error:
         _report_cache_path_failure(config, config, error)
-        return RebuildAnswer((), False)
-    with _lock_observations(cache, watch=watch) as unavailable:
-        answer = _read_cache_file(config, cache, clock, watch)
-        if answer.configured_revision():
-            answer = _with_saved_running_paths(answer, lambda: _read_changes(cache, watch))
-            compared: list[str] = []
-            for machine in MACHINES:
-                result = _observe_machine_need(cache, machine, answer, locked=machine not in unavailable,
-                                               report_failure=_report_comparison_failure, watch=watch)
-                if result.needed:
-                    compared.append(machine)
-                if result.unavailable:
-                    unavailable.add(machine)
-            answer = replace(answer, machines=tuple(compared), compared=tuple(compared))
-    return replace(answer, unavailable_observed_needs=frozenset(unavailable))
+        return RebuildAnswer((), False, recorded_changes={})
+    return _read_resolved_cache(config, cache, clock, watch=watch)
+
+
+def _read_resolved_cache(config: Path, cache: Path, clock: Callable[[], float], *,
+                         watch: need.SourceWatch | None = None) -> RebuildAnswer:
+    try:
+        with _lock_cache_directory(cache, watch=watch) as directory:
+            comparison = _read_comparison_file(config, directory, watch)
+            answer = _decode_comparison(config, cache, comparison, clock)
+            records = _read_committed_records(directory, comparison, watch=watch)
+            answer = _with_committed_records(answer, records)
+    except FileNotFoundError:
+        return RebuildAnswer((), True, unavailable_observed_needs=frozenset(MACHINES), recorded_changes={})
+    except OSError as error:
+        _report_cache_path_failure(config, cache, error)
+        if watch is not None:
+            watch.mark_incomplete()
+        return RebuildAnswer((), True, unavailable_observed_needs=frozenset(MACHINES), recorded_changes={})
+    if directory.release_failed:
+        return replace(answer, unavailable_observed_needs=frozenset(MACHINES))
+    return answer
 
 
 @dataclass(frozen=True)
@@ -956,31 +1153,61 @@ def _decode_machine_comparison(machine: str, marker: RebuildNeedMarker, *,
     return DecodedMachineComparison(marker is RebuildNeedMarker.VALID, outcome, reading, path)
 
 
-def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
-                     watch: need.SourceWatch | None) -> RebuildAnswer:
-    """Read the comparison cache without evaluating systems."""
+def _read_comparison_file(config: Path, directory: CacheDirectory,
+                          watch: need.SourceWatch | None = None, *,
+                          legacy: bool = False) -> ComparisonFile:
+    cache = directory.cache
     try:
         if watch is not None:
             watch.watch(cache)
-        with cache.open(encoding="utf-8") as stream:
+        with directory.open_text(cache.name) as stream:
             lines = stream.read().splitlines()
-            stamp = os.fstat(stream.fileno())
-        config_stamp = config.stat()
+            stamp = os.fstat(stream.fileno()).st_mtime_ns if legacy else 0
+    except FileNotFoundError as error:
+        if not legacy:
+            _report_cache_path_failure(config, cache, error)
+        if watch is not None and not watch.verified_absence(cache):
+            watch.mark_incomplete()
+        return ComparisonFile("", 0, 0, {}, ComparisonSource.ABSENT)
     except (OSError, ValueError) as error:
         _report_cache_path_failure(config, cache, error)
-        return RebuildAnswer((), True)
+        if watch is not None:
+            watch.mark_incomplete()
+        return ComparisonFile("", 0, 0, {}, ComparisonSource.DAMAGED)
     with _cache_path_failure_lock:
         _ = _cache_path_failures.pop(config, None)
     try:
         if len(lines) < 4 or not lines[1].isascii() or not lines[1].isdecimal():
-            return RebuildAnswer((), True)
+            raise ValueError("Invalid comparison header.")
         deadline = int(lines[1])
-        cache_stale = deadline <= clock() or config_stamp.st_mtime_ns > stamp.st_mtime_ns
-        markers = _read_need_markers(lines[0], cache)
         value = cast(object, json.loads(lines[3]))
         if not isinstance(value, dict):
-            return RebuildAnswer((), True)
-        details = cast(dict[str, object], value)
+            raise ValueError("Invalid comparison fields.")
+        fields = cast(dict[str, object], value)
+        if "manifest" in fields:
+            started = fields.get("comparison_started_ns")
+            age = started if type(started) is int and started >= 0 else 0
+            return ComparisonFile(lines[0], deadline, age, fields, ComparisonSource.MANIFEST)
+        if not legacy or "comparison_started_ns" in fields or not all(
+            isinstance(fields.get(name), dict)
+            for name in ("running_system_probes", "confirmed_running_systems", "evaluated_system_paths")
+        ):
+            raise ValueError("Invalid legacy comparison fields.")
+        return ComparisonFile(lines[0], deadline, stamp, fields, ComparisonSource.LEGACY)
+    except (ValueError, RecursionError):
+        if watch is not None:
+            watch.mark_incomplete()
+        return ComparisonFile("", 0, 0, {}, ComparisonSource.DAMAGED)
+
+
+def _decode_comparison(config: Path, cache: Path, comparison: ComparisonFile,
+                       clock: Callable[[], float]) -> RebuildAnswer:
+    """Validate the comparison fields without opening any sibling files."""
+    details = comparison.fields
+    try:
+        deadline = comparison.deadline
+        cache_stale = deadline <= clock() or config.stat().st_mtime_ns > comparison.evaluated_at_ns
+        markers = _read_need_markers(comparison.line, cache)
         probe_fields = details.get("running_system_probes")
         confirmed = details.get("confirmed_running_systems")
         evaluated = details.get("evaluated_system_paths")
@@ -1041,7 +1268,7 @@ def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
                              configured_subject=configured_subject, confirmed_systems=confirmed_systems,
                              evaluated_system_paths=evaluated_system_paths, unreadable_comparisons=unreadable,
                              comparison_cache_stale=cache_stale)
-    except (ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         return RebuildAnswer((), True)
 
 
@@ -1050,6 +1277,101 @@ def _watched_source(path: Path) -> Path:
     while not path.exists() and path.parent != path:
         path = path.parent
     return path
+
+
+def _write_cache_record(directory: CacheDirectory, kind: str, content: str) -> str:
+    """Create and synchronize a complete sibling record."""
+    filename = f".rebuild-{kind}-{uuid4().hex}.json"
+    descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory.descriptor)
+    try:
+        try:
+            data = content.encode("utf-8")
+            if os.write(descriptor, data) != len(data):
+                raise OSError("Short write in the rebuild cache.")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except BaseException:
+        _remove_cache_record(directory, filename)
+        raise
+    return filename
+
+
+def _changes_fields(changes: Mapping[str, CachedChanges]) -> dict[str, object]:
+    return {machine: asdict(record) if isinstance(record, ComparedChanges)
+            else [asdict(change) for change in record] for machine, record in changes.items()}
+
+
+def _publish_cache(config: Path, directory: CacheDirectory, comparison: ComparisonFile, committed: CommittedRecords,
+                   observations: dict[str, ObservedNeed], changes: dict[str, CachedChanges], *,
+                   next_comparison: ComparisonFile | None = None) -> ComparisonFile:
+    """Publish the comparison, observations, and changes with one replacement."""
+    descriptor = directory.descriptor
+    references: dict[str, str] = {}
+    created: list[str] = []
+    replacement_started = False
+
+    def prepare(kind: str, content: str) -> str:
+        try:
+            name = _write_cache_record(directory, kind, content)
+        except OSError as error:
+            raise OSError(f"{directory.cache}: {kind}: {error}") from error
+        created.append(name)
+        return name
+
+    try:
+        for machine, state in observations.items():
+            previous = committed.observations[machine]
+            if previous.reference and previous.state is state:
+                references[machine] = previous.reference
+            else:
+                content = "true\n" if state is ObservedNeed.NEEDED else json.dumps(state.value)
+                references[machine] = prepare(machine, content)
+        previous_changes = comparison.reference("changes")
+        if previous_changes and committed.changes_record.complete and changes == committed.changes:
+            references["changes"] = previous_changes
+        else:
+            references["changes"] = prepare("changes", json.dumps(_changes_fields(changes)))
+        if not created and next_comparison is None:
+            return comparison
+        os.fsync(descriptor)
+        updated = comparison if next_comparison is None else next_comparison
+        fields = {**updated.fields, "comparison_started_ns": updated.evaluated_at_ns,
+                  "manifest": {"version": 1, **references}}
+        source = str(_watched_source(config))
+        content = f"{updated.line}\n{updated.deadline}\n{source}\n{json.dumps(fields)}\n"
+        staged = prepare("manifest", content)
+        try:
+            current = os.stat(directory.cache.name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(current.st_mode):
+                raise OSError("The resolved rebuild cache became a symlink.")
+        # An interrupt can arrive after the rename and before os.replace returns.
+        replacement_started = True
+        os.replace(staged, directory.cache.name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+        try:
+            os.fsync(descriptor)
+        except OSError as error:
+            raise atomic_file.AtomicDurabilityUnconfirmed(f"New cache is visible. Durability is unconfirmed: {error}") from error
+        superseded = {comparison.reference(kind) for kind in references} - set(references.values()) - {""}
+        for name in superseded:
+            _remove_cache_record(directory, name)
+        return replace(updated, fields=fields, source=ComparisonSource.MANIFEST)
+    finally:
+        if not replacement_started:
+            for name in created:
+                _remove_cache_record(directory, name)
+
+
+def _remove_cache_record(directory: CacheDirectory, filename: str) -> None:
+    try:
+        os.unlink(filename, dir_fd=directory.descriptor)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        _report_comparison_failure(f"rebuild cache: {directory.cache}: Could not remove {filename}: {error}")
 
 
 def write_status_cache(cache: Path, line: str, due: str, sources: list[Path], began: int, details: str = "") -> None:
@@ -1114,7 +1436,7 @@ def write(config: Path, run: CommandRunner = command_output, *, clock: Callable[
           report_failure: Callable[[str], None] = _report_comparison_failure) -> None:
     """Refresh the configured cache without concurrent evaluations."""
     try:
-        cache = cache_path(config)
+        cache = _resolve_cache(cache_path(config))
     except (OSError, ValueError, KeyError):
         return
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -1123,70 +1445,186 @@ def write(config: Path, run: CommandRunner = command_output, *, clock: Callable[
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        answer = _read_cache_file(config, cache, clock, None)
-        if not answer.refresh_due:
-            return
-        began = time.time_ns()
-        due = ""
-        evaluation = answer.failure if isinstance(answer.failure, EvaluationFailure) else answer.expected
-        subject = answer.configured_subject
-        probes = RunningSystemProbes()
-        observed: dict[str, ConfirmedRunningSystem] = {}
-        unreadable: frozenset[str] = answer.unreadable_comparisons
-        confirmed_systems = answer.confirmed_systems.copy()
-        evaluated_system_paths = answer.evaluated_system_paths.copy()
         try:
-            settings = RebuildSettings.read(config)
-            resolved = run(["git", "-C", str(settings.repo), "show", "-s", "--format=%H%x00%s",
-                            "--end-of-options", f"{settings.ref}^{{commit}}"])
-            commit, _, resolved_subject = resolved.partition("\0")
-            if REVISION.fullmatch(commit):
-                evaluation = _refresh_expected_systems(
-                    settings, answer, commit, evaluated_system_paths, run, clock, report_failure)
-                if evaluation is not answer.failure:
-                    subject = resolved_subject
-                observed = _probe_running_systems(settings, run, clock, report_failure)
-                confirmed_systems.update(observed)
-                probes = RunningSystemProbes.from_attempted_probes(observed)
-                unreadable = frozenset()
-            due = str(int(clock()) + settings.interval)
-        except (OSError, ValueError, KeyError):
-            pass
-        details = evaluation.details() if not isinstance(evaluation, NoExpectedSystems) else ""
-        fields = cast(dict[str, object], json.loads(details)) if details else {}
-        fields["configured_subject"] = subject
-        fields["running_system_probes"] = probes.details()
-        fields["confirmed_running_systems"] = {machine: asdict(system) for machine, system in confirmed_systems.items()}
-        fields["evaluated_system_paths"] = {machine: system.details() for machine, system in evaluated_system_paths.items()}
-        with _lock_observations(cache, report_failure=report_failure) as unavailable:
-            prior = _project_comparison(_with_saved_running_paths(answer, lambda: _read_changes(cache)))
-            next_answer = replace(
-                answer, compared=prior.compared, probes=probes, unreadable_comparisons=unreadable,
-                expected=NoExpectedSystems() if isinstance(evaluation, EvaluationFailure) else evaluation,
-                failure=evaluation if isinstance(evaluation, EvaluationFailure) else NoEvaluationFailure(),
-                confirmed_systems=confirmed_systems, evaluated_system_paths=evaluated_system_paths,
-                running_paths={machine: system.path for machine, system in observed.items()},
-            )
-            updated = _project_comparison(_with_saved_running_paths(next_answer, lambda: _read_changes(cache)))
-            try:
-                write_status_cache(cache, updated.row(), due or "0", [config], began, json.dumps(fields))
-            except (OSError, ValueError, RecursionError) as error:
-                report_failure(f"rebuild cache: {cache}: Could not publish the comparison: {error}")
+            with _lock_cache_directory(cache, report_failure=report_failure) as directory:
+                comparison = _read_comparison_file(config, directory)
+                answer = _decode_comparison(config, cache, comparison, clock)
+            if not answer.refresh_due:
                 return
+            began = time.time_ns()
+            due = 0
+            prepared: RebuildAnswer | None = None
+            observed: dict[str, ConfirmedRunningSystem] = {}
+            try:
+                settings = RebuildSettings.read(config)
+                resolved = run(["git", "-C", str(settings.repo), "show", "-s", "--format=%H%x00%s",
+                                "--end-of-options", f"{settings.ref}^{{commit}}"])
+                commit, _, subject = resolved.partition("\0")
+                if REVISION.fullmatch(commit):
+                    evaluated_paths = answer.evaluated_system_paths.copy()
+                    evaluation = _refresh_expected_systems(settings, answer, commit, evaluated_paths, run, clock, report_failure)
+                    observed = _probe_running_systems(settings, run, clock, report_failure)
+                    prepared = replace(
+                        answer, configured_subject=answer.configured_subject if evaluation is answer.failure else subject,
+                        expected=NoExpectedSystems() if isinstance(evaluation, EvaluationFailure) else evaluation,
+                        failure=evaluation if isinstance(evaluation, EvaluationFailure) else NoEvaluationFailure(),
+                        evaluated_system_paths=evaluated_paths, unreadable_comparisons=frozenset(),
+                    )
+                due = int(clock()) + settings.interval
+            except (OSError, ValueError, KeyError):
+                pass
 
-            if updated.configured_revision():
-                for machine in MACHINES:
-                    _ = _observe_machine_need(cache, machine, updated, locked=machine not in unavailable,
-                                              report_failure=report_failure)
+            with _lock_cache_directory(cache, writable=True, report_failure=report_failure) as directory:
+                comparison = _read_comparison_file(config, directory)
+                if prepared is None and comparison.source is not ComparisonSource.MANIFEST:
+                    return
+                committed = _read_committed_records(directory, comparison, report_failure=report_failure)
+                current = _decode_comparison(config, cache, comparison, clock)
+                probes = (RunningSystemProbes() if prepared is None
+                          else RunningSystemProbes.from_attempted_probes(observed))
+                updated = replace(
+                    current if prepared is None else prepared, compared=current.compared, probes=probes,
+                    confirmed_systems=current.confirmed_systems | observed,
+                    running_paths={machine: system.path for machine, system in observed.items()},
+                )
+                fields = _comparison_fields(updated)
+                observations = _next_observations(current, committed, updated, committed.changes)
+                row = _project_comparison(updated).row()
+                next_comparison = ComparisonFile(row, due, began, fields, ComparisonSource.MANIFEST)
+                _ = _publish_cache(config, directory, comparison, committed, observations, committed.changes,
+                                   next_comparison=next_comparison)
+        except (OSError, ValueError, RecursionError) as error:
+            report_failure(f"rebuild cache: {cache}: Could not publish the comparison: {error}")
+
+
+def _comparison_fields(answer: RebuildAnswer) -> dict[str, object]:
+    evaluation = answer.failure if isinstance(answer.failure, EvaluationFailure) else answer.expected
+    fields = cast(dict[str, object], json.loads(evaluation.details())) if not isinstance(evaluation, NoExpectedSystems) else {}
+    fields["configured_subject"] = answer.configured_subject
+    fields["running_system_probes"] = answer.probes.details()
+    fields["confirmed_running_systems"] = {machine: asdict(system) for machine, system in answer.confirmed_systems.items()}
+    fields["evaluated_system_paths"] = {machine: system.details() for machine, system in answer.evaluated_system_paths.items()}
+    return fields
+
+
+def _legacy_sources(target: Path, caches: tuple[Path, ...]) -> CommittedRecords:
+    observations: dict[str, NeedObservation] = dict.fromkeys(MACHINES, NeedObservation(ObservedNeed.MISSING))
+    changes: dict[str, CachedChanges] = {}
+    priority = (ObservedNeed.MISSING, ObservedNeed.CLEAR, ObservedNeed.UNKNOWN, ObservedNeed.NEEDED)
+
+    def open_record(filename: str, flags: int) -> int:
+        return os.open(filename, flags | os.O_NONBLOCK)
+
+    def open_text(filename: str) -> TextIO:
+        return open(filename, encoding="utf-8", opener=open_record)
+
+    def found(path: Path) -> bool:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return False
+        print(f"Legacy record {path}")
+        return True
+
+    for cache in dict.fromkeys(caches):
+        for machine in MACHINES:
+            path = observed_need_path(cache, machine)
+            if found(path):
+                observation = _read_observation(target, open_text, str(path), machine, True,
+                                                _report_comparison_failure, None)
+                if priority.index(observation.state) > priority.index(observations[machine].state):
+                    observations[machine] = observation
+
+        path = changes_path(cache)
+        if found(path):
+            record = _read_changes_record(target, open_text, str(path), required=False)
+            if not record.complete:
+                print(f"Could not read the complete changes record {path}.", file=sys.stderr)
+            changes.update(record.machines)
+    return CommittedRecords(observations, ChangesRecord(changes, True))
+
+
+def _print_migration_plan(target: Path, comparison: ComparisonFile, records: CommittedRecords) -> None:
+    print(f"Manifest for {target}")
+    print(json.dumps({
+        "version": 1,
+        "comparison": comparison.fields,
+        "comparison_started_ns": comparison.evaluated_at_ns,
+        "deadline": comparison.deadline,
+        "row": comparison.line,
+        "observed_needs": {machine: record.state.value for machine, record in records.observations.items()},
+        "changes": _changes_fields(records.changes),
+    }, indent=2))
+
+
+def migrate_legacy(cache: Path, legacy_from: Iterable[Path], *, apply: bool, config: Path) -> int:
+    """Preview or publish legacy records from the named cache paths."""
+    try:
+        sources = tuple(Path.cwd() / path.expanduser() for path in (cache, *legacy_from))
+        if any(path.name in ("", "..") for path in sources):
+            raise ValueError("Each cache path must name a file.")
+        target = _resolve_cache(sources[0])
+        empty_comparison = ComparisonFile("", 0, 0, _comparison_fields(RebuildAnswer((), True)),
+                                          ComparisonSource.ABSENT)
+        records = None
+        with ExitStack() as lock:
+            try:
+                directory = lock.enter_context(_lock_cache_directory(target, writable=apply))
+            except FileNotFoundError:
+                records = _legacy_sources(target, sources)
+                if not apply:
+                    _print_migration_plan(target, empty_comparison, records)
+                    print("Preview complete. --apply creates the cache folder and publishes the manifest.")
+                    return 0
+                target.parent.mkdir(parents=True, exist_ok=True)
+                directory = lock.enter_context(_lock_cache_directory(target, writable=True))
+
+            comparison = _read_comparison_file(config, directory, legacy=True)
+            if comparison.source is ComparisonSource.MANIFEST:
+                print(f"Manifest already exists at {target}.")
+            else:
+                if comparison.source is ComparisonSource.DAMAGED:
+                    raise ValueError(f"Cannot verify that {target} has no manifest.")
+                if comparison.source is ComparisonSource.LEGACY:
+                    print(f"Legacy comparison {target}")
+                else:
+                    comparison = empty_comparison
+
+                if records is None:
+                    records = _legacy_sources(target, sources)
+                _print_migration_plan(target, comparison, records)
+                if apply:
+                    observations = {machine: record.state for machine, record in records.observations.items()}
+                    _ = _publish_cache(config, directory, comparison, records, observations, records.changes)
+                    print(f"Published manifest at {target}.")
+                else:
+                    print("Preview complete. Use --apply to publish the manifest.")
+        return 1 if directory.release_failed else 0
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Cannot migrate the rebuild cache {cache}. {error}", file=sys.stderr)
+        return 1
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("mode", choices=("read", "refresh"))
+    _ = parser.add_argument("mode", choices=("read", "refresh", "migrate-legacy"))
     _ = parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    _ = parser.add_argument("--cache", type=Path, help="Cache to migrate.")
+    _ = parser.add_argument("--legacy-from", type=Path, action="append", default=[],
+                            help="Additional cache path with legacy records.")
+    _ = parser.add_argument("--apply", action="store_true", help="Publish the migrated manifest.")
     args = parser.parse_args(argv)
     config = cast(Path, getattr(args, "config"))
     mode = cast(str, getattr(args, "mode"))
+    cache = cast(Path | None, getattr(args, "cache"))
+    legacy_from = cast(list[Path], getattr(args, "legacy_from"))
+    apply = cast(bool, getattr(args, "apply"))
+    if mode == "migrate-legacy":
+        if cache is None:
+            parser.error("migrate-legacy requires --cache.")
+        return migrate_legacy(cache, legacy_from, apply=apply, config=config)
+    if cache is not None or legacy_from or apply:
+        parser.error("--cache, --legacy-from and --apply require migrate-legacy.")
     if mode == "read":
         for machine in read(config).machines:
             print(machine)
