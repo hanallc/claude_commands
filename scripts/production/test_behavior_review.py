@@ -22,9 +22,9 @@ from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.notify import review
 from scripts.production import (
-    behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
+    behavior_check, behavior_review, nate_turns, record_store, session_staff, staff, the_list, update_registration, worker,
 )
-from scripts.review_links import list_draft, question_record, review_events
+from scripts.review_links import images, list_draft, question_record, reply_proofs, review_events, review_items
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
@@ -52,9 +52,12 @@ MOVE_QUESTION = update_registration.QuestionParts(
 
 class BehaviorReviewTests(ScriptRepositoryTestCase):
     producer: staff.StaffRow = staff.StaffRow(staff.StaffId("e31b40f3-fd25-4c3c-97e3-f80783736401"), "producer",
-                                             "fixture", staff.STAFF_ROOT, current_session=staff.StaffId("claude-fixture"))
+                                             "fixture", staff.STAFF_ROOT,
+                                             current_session=staff.StaffId("8251a203-1684-4dc3-b197-76d352fc34e5"))
+    keeper: staff.StaffRow = staff.StaffRow(staff.StaffId("b4fa4921-ac38-4516-ac9d-c4a0478aca47"), "producer", "morty",
+                                           staff.STAFF_ROOT, current_session=staff.StaffId("ed841238-6636-42b1-b2b7-d68ae37f45fc"))
     identities: update_registration.QuestionStaff = update_registration.QuestionStaff(
-        staff.StaffSnapshot((producer,)), session_staff.MemberSources(()))
+        staff.StaffSnapshot((producer, keeper)), session_staff.MemberSources(()))
     folder: Path = Path()
 
     @override
@@ -62,6 +65,12 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         super().setUp()
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
         self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
+        self.environment["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
+        config = self.root / "config"
+        _ = self.write(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
+        self.environment["CONF_DIR"] = str(config)
+        self.environment["USER_ZONE"] = "UTC"
+        self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))
         self.folder = self.root / "review-run"
         self.folder.mkdir()
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
@@ -70,6 +79,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", return_value=self.identities))
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.identities.record))
         _ = self.enterContext(mock.patch.object(staff, "initial_snapshot", return_value=self.identities.record))
+        _ = self.enterContext(staff.supplied_snapshot(self.identities.record))
         _ = self.enterContext(mock.patch.object(update_registration, "user_zone", return_value=ZoneInfo("UTC")))
         self.seed()
 
@@ -131,10 +141,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         return finding
 
     def new_list_record(self) -> tuple[record_store.NumberedRecords, str]:
-        keeper = replace(self.producer, name="morty")
-        with staff.supplied_snapshot(staff.StaffSnapshot((keeper,))):
-            item = the_list.add(keeper.id, "Set the move timing", owner=keeper.id, source="nate", changes={})
-        return list_draft.list_records(keeper.id), item.id
+        item = the_list.add(self.keeper.id, "Set the move timing", owner=self.producer.id, source="nate", changes={})
+        return list_draft.list_records(self.keeper.id), item.id
 
     def question_file(self, parts: update_registration.QuestionParts) -> Path:
         return self.write(self.root / "question.json", json.dumps(parts))
@@ -148,7 +156,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         runner.assert_not_called()
         self.assertFalse(Path(self.environment["SHOWRUNNER_STATE_DIR"]).exists())
 
-    def test_reviewer_prompt_names_the_read_only_transcript_reader(self) -> None:
+    def test_reviewer_prompt_names_the_prepared_transcript_search(self) -> None:
         args, _ = self.changed_range()
         self.reply(CLEAR_REPLY)
         with mock.patch.object(astra_review, "run_review", return_value=0) as runner:
@@ -156,8 +164,42 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
 
         self.assertEqual(code, 0, output)
         prompt = cast(str, runner.call_args.args[1])
-        self.assertIn("`with contextlib.closing(transcript_lines(Path(path))) as lines:`", prompt)
-        self.assertIn("Import `transcript_lines` from `scripts.lib.transcripts`.", prompt)
+        self.assertIn("`timeout --kill-after=1s 20s ", prompt)
+        self.assertIn("/scripts/lib/py ", prompt)
+        self.assertIn("/scripts/production/nate_turns.py -- 'PATTERN'`", prompt)
+        self.assertIn("Do not write a transcript parser or loop over transcript batches in a tool cell.", prompt)
+        checker_root = Path(behavior_review.__file__).resolve().parents[2]
+        self.assertEqual(runner.call_args.kwargs["cwd"], self.repo)
+        self.assertIn(f"The checker's code root is `{checker_root}`.", prompt)
+        self.assertIn(f"`{checker_root}/scripts/production/update_registration.py`", prompt)
+
+        _ = self.write(self.repo / "scripts/__init__.py", 'raise ImportError("The checked repo supplied scripts.")\n')
+        temp = self.root / "read-only-temp"
+        temp.mkdir()
+        temp.chmod(0o555)
+        self.addCleanup(temp.chmod, 0o755)
+        command = prompt.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        result = self.run_in_repo(
+            "env", f"TMPDIR={temp}", f"TMPPREFIX={temp / 'zsh'}", f"PYTHONPATH={self.repo}", "zsh", "-fc", command,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [str(checker_root / "scripts/lib/transcripts.py"),
+                                                      str(checker_root / "scripts/production/update_registration.py")])
+
+    def test_behavior_check_refreshes_the_index_before_dispatch(self) -> None:
+        args, _ = self.changed_range()
+        source = self.transcript(self.typed_turn(MOVE_QUOTE))
+        self.reply(CLEAR_REPLY)
+
+        def start_reviewer(*_args: object, **_kwargs: object) -> int:
+            snapshot = nate_turns.read_index(Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "nate-turns.json")
+            assert snapshot is not None
+            self.assertEqual([turn.words.text for turn in snapshot[source].turns], [MOVE_QUOTE])
+            return 0
+
+        with mock.patch.object(astra_review, "run_review", side_effect=start_reviewer):
+            code, output = self.cli("run", *args)
+        self.assertEqual(code, 0, output)
 
     def test_reviewer_prompt_requires_a_quote_from_one_source_message(self) -> None:
         args, _ = self.changed_range()
@@ -173,7 +215,9 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def test_clear_requires_a_saved_reply_for_this_patch_and_each_test(self) -> None:
         args, key = self.changed_range()
         self.reply(CLEAR_REPLY)
-        with mock.patch.object(astra_review, "run_review", return_value=0) as runner:
+        review_root = self.root / "review-links"
+        with (mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(review_root)}),
+              mock.patch.object(astra_review, "run_review", return_value=0) as runner):
             code, output = self.cli("run", *args)
             self.assertEqual(code, 0, output)
             self.assertEqual(self.cli("run", *args), (0, output))
@@ -184,8 +228,13 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("Run each shell command to completion in one tool call.", prompt)
         self.assertIn("`timeout --kill-after=1s 20s` and set `yield_time_ms` to 25000", prompt)
         self.assertIn("Never call `write_stdin`.", prompt)
-        self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
-        self.assertIn("Parse only those files for matching user turns.", prompt)
+        self.assertIn("If the transcript search fails or times out, report the blocker.", prompt)
+        self.assertIn(f"Nate's Images page answers in {images.decision_root(review_root)}/*.json.", prompt)
+        self.assertIn('the source is "nate via Images" and `image_answer.signed` is true.', prompt)
+        self.assertIn("Use `image_text` for context. Quote only its approval line, `Image <id>: your image is approved.`", prompt)
+        self.assertNotIn("quote only Nate's feedback", prompt)
+        self.assertIn("Count only a decision whose `answer` is `approved`.", prompt)
+        self.assertIn("You can cite Nate's Images page answer from the store or the List log.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
         self.assertIn("saved question answer.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
@@ -226,7 +275,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def split_range(self, shared_text: str) -> tuple[list[str], str]:
         config = self.root / "config"
         _ = self.write(config / "production.conf", "# whole: 1..\nreview_part_bytes=2400\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(config),
+            "REVIEW_LINKS_ROOT": str(self.root / "review-links"),
+        })))
         first = f"def test_move():\n    assert 'old {'a' * 190}'\n\ndef test_stop():\n    assert 'old {'b' * 190}'\n"
         second = f"def test_start():\n    assert 'old {'c' * 310}'\n"
         _ = self.write(self.repo / "test_first.py", first)
@@ -382,11 +434,41 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("no valid proof", self.cli("check", *args)[1])
         self.assertEqual(self.cli("status", "--key", key)[0], 1)
 
+    def test_split_review_reports_json_blockers_with_and_without_a_source(self) -> None:
+        args, key = self.split_range("VALUE = 'new'\n")
+        blockers = {
+            "test_first.py": {"blocker": "I could not read the transcript."},
+            "test_second.py": {"blocker": "The transcript reader raised ImportError.", "source": "/scripts/lib/transcripts.py"},
+        }
+
+        def review_part(reply: Path, _prompt: str, _log: Path, **_options: object) -> int:
+            test_file = self.part_tests(reply.parent)[0].split("::", 1)[0]
+            payload = json.dumps([blockers[test_file]])
+            _ = self.write(reply, f"```json\n{payload}\n```\nDONE fixture-pass\n")
+            return 0
+
+        with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
+              mock.patch.object(astra_review, "run_review", side_effect=review_part)):
+            code, output = self.cli("run", *args)
+
+        self.assertEqual(code, 1, output)
+        self.assertIn("The reviewer could not complete part 1: I could not read the transcript.\n", output)
+        self.assertIn("The reviewer could not complete part 2: The transcript reader raised ImportError.\n", output)
+        self.assertNotIn("Invalid reviewer reply", output)
+        self.assertIs(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
+
+    def test_json_blocker_rejects_fields_other_than_blocker_and_source(self) -> None:
+        for reply in ('[{"blocker":"cannot read","extra":"value"}]',
+                      '[{"blocker":"cannot read","test":"x","finding":"none"}]'):
+            with self.subTest(reply=reply), self.assertRaisesRegex(behavior_check.BehaviorCheckError, "Invalid reviewer reply"):
+                _ = behavior_review.read_findings(reply)
+
     def test_split_review_indexes_a_large_shared_diff(self) -> None:
         args, key = self.split_range(f"VALUE = '{'new' * 1500}'\n")
 
         def review_part(reply: Path, prompt: str, _log: Path, **_options: object) -> int:
             self.assertIn("Read the diffs for the listed tests and the files those tests exercise.", prompt)
+            self.assertIn(f"Nate's Images page answers in {images.decision_root(self.root / 'review-links')}/*.json.", prompt)
             folder = reply.parent
             index = folder / "diffs" / "index.json"
             paths = cast(dict[str, str], json.loads(index.read_text()))
@@ -736,6 +818,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         records = update_registration.question_records_for_owner(self.producer.id, strict=True)
         self.assertEqual(len(records), 1)
         question = records[0]
+        item, = the_list.records(self.keeper.id)
+        origin = item.native_question
+        assert isinstance(origin, the_list.NativeQuestionItem)
+        self.assertEqual(origin.source_key, review_items.question_record_key(question))
+        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
         self.assertEqual(question.item.get("parts"), parts)
         self.assertIn(finding["quote"], (self.folder / "completed-reply.txt").read_text())
         self.assertNotIn("scripts/direct/assign.py", question.item.get("question", ""))
@@ -1007,10 +1094,33 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         scope = update_registration.ProducerQuestions(self.producer)
         records = update_registration.native_question_records(scope, self.identities, strict=True)
         by_id = {record.item.get("review_id"): record for record in records}
-        self.assertEqual(by_id[first.question_id].item.get("request_key"), key)
-        self.assertEqual(by_id[second.question_id].item.get("request_key"), second_key)
+        for identity, expected in ((first.question_id, key), (second.question_id, second_key)):
+            self.assertNotIn("request_key", by_id[identity].item)
+            proof = reply_proofs.read(reply_proofs.StaffQuestionIdentity(self.producer.id, identity))
+            self.assertEqual(proof.request, expected)
         self.assertEqual(by_id[second.question_id].item["text"], title)
         self.assertTrue(all(record.status == "open" for record in records))
+
+
+    def test_move_restores_staff_question_retry_and_answer(self) -> None:
+        _, key, waiting, question = self.filed_question()
+        clean = question.path.read_text()
+        identity = reply_proofs.StaffQuestionIdentity(question.owner, waiting.question_id)
+        reply_proofs.path_for(identity).unlink()
+        old = clean.replace("registration: {", "registration: {" + json.dumps({"request_key": key})[1:-1] + ", ", 1)
+        _ = question.path.write_text(old)
+        with self.assertRaisesRegex(behavior_check.BehaviorCheckError, "Cannot read the behavior question"):
+            _ = behavior_review.question_answer(key, waiting.owner, waiting.question_id)
+        preview = reply_proofs.ProofMoveRun(True, record_store.configured_review_vaults)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=preview), 1)
+        self.assertTrue(question.path.read_text() == old)
+        self.assertFalse(reply_proofs.path_for(identity).exists())
+        move = reply_proofs.ProofMoveRun(False, record_store.configured_review_vaults)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=move), 1)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=move), 0)
+        self.assertFalse("request_key" in question.path.read_text())
+        self.assertEqual(behavior_review.ask(key, MOVE_QUESTION, self.producer.name), waiting)
+        self.assertEqual(behavior_review.question_answer(key, waiting.owner, waiting.question_id), waiting)
 
 
     def test_yes_requires_the_original_closed_question_and_the_users_yes(self) -> None:
