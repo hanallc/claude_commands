@@ -250,7 +250,7 @@ class ClaudeLauncherTests(unittest.TestCase):
     def test_claude_exec_uses_the_worker_window_from_the_launch_snapshot(self) -> None:
         prompt = self.home / "prompt"
         _ = prompt.write_text("read the task")
-        registry = Path(self.environment["MODELS_CONFIG_FILE"])
+        registry = models_registry.registry_path(self.environment)
         for window in ("", "200000"):
             with self.subTest(window=window):
                 if window:

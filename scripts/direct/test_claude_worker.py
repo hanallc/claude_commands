@@ -145,7 +145,7 @@ class ClaudeStartTests(unittest.TestCase):
             root / "summary", root / "log", "", "", "", "", False, caller)
         for loaded in (nix_env.Loaded({"CONF_DIR": str(root / "envrc-config")}, root / ".envrc"),
                        nix_env.Loaded({}, root / ".envrc"), nix_env.NoEnvrc({})):
-            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded)
+            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, ())
             with (self.subTest(loaded=loaded), patch.object(subprocess, "Popen") as start,
                   patch.object(claude_worker, "_banner_identity", return_value="abcdef12")):
                 _ = claude_worker._start(turn, "fixture-claude", dict(caller), prepared)  # pyright: ignore[reportPrivateUsage]
@@ -391,7 +391,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.clear_worker(row)
 
     def test_fresh_claude_publication_precedes_work_for_each_parent_state(self) -> None:
-        _ = write_registry(Path(self.fixture.environment["MODELS_CONFIG_FILE"]),
+        _ = write_registry(models_registry.registry_path(self.fixture.environment),
                            {"compact_windows": {"worker": "200k"}}, update=True)
         for count, removed in enumerate((False, True), 1):
             with self.subTest(removed=removed):

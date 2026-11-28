@@ -41,7 +41,7 @@ from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI
 from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
-from scripts.lib import operation_deadline, script_prompts
+from scripts.lib import models_registry, operation_deadline, script_prompts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -135,6 +135,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def setUp(self) -> None:
         super().setUp()
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
+        registry = models_registry.registry_path(self.env)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        _ = write_registry(registry)
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
         _ = fixture_member("showrunner", name="top", doc=staff.LiveDoc("natedev", self.doc("top")))

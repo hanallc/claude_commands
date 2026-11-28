@@ -3559,7 +3559,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertFalse(entry["remote_control"])
 
     def test_claude_launches_and_restarts_get_their_role_compact_window(self) -> None:
-        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"compact_windows": {"producer": "300000"}}, update=True)
+        registry = models_registry.registry_path()
+        _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
         row = replace(self.rows[0], kind="producer", unit_type=staff.NotUnit())
         entry = pane_record.launch("w1:p0", str(row.current_session), str(self.root), {},
                                    ["claude", "--resume", str(row.current_session), "--autocompact", "200000"])
@@ -3577,13 +3578,12 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                                   ["claude", "--resume", str(self.rows[1].current_session), "-n", self.rows[1].name])
         self.assertNotIn("--autocompact", restart._saved_launch(unit, str(self.rows[1].current_session),  # pyright: ignore[reportPrivateUsage]
                                                                  self.rows[1].name)[2])
-        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"compact_windows": {"unit": "250k"}}, update=True)
+        _ = write_registry(registry, {"compact_windows": {"unit": "250k"}}, update=True)
         with patch.dict(os.environ, {"HOME": str(self.root)}):
             arguments = restart._saved_launch(unit, str(self.rows[1].current_session),  # pyright: ignore[reportPrivateUsage]
                                               self.rows[1].name)[2]
         self.assertEqual(arguments[arguments.index("--autocompact") + 1], "250k")
 
-        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = write_registry(registry, {"compact_windows": {"producer": "30k"}}, update=True)
         for attempt in range(2):
             with (self.subTest(attempt=attempt), redirect_stderr(io.StringIO()) as errors,

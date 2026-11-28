@@ -10005,8 +10005,7 @@ class PickerTests(unittest.TestCase):
         self.reading("Claude", "third@example.invalid", 25, 2)
         self.store_fable("claude3", 0)
         self.store_fable("claude1", 60)
-        registry = self.home / ".claude/config/models.conf"
-        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry = conf.path("models")
         _ = registry.write_text("[claude.families]\nfable=fable\n[production.claude]\ndirector=fable:high\n")
         with patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")):
             picked = accounts.pick("claude", self.now, family=refusals.FABLE_FAMILY)
@@ -10032,8 +10031,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(picked.label, "claude3")
 
     def test_group_family_reads_the_staff_model_setting(self) -> None:
-        registry = self.home / ".claude/config/models.conf"
-        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry = conf.path("models")
         for producers, expected in (("morty=claude:fable:high\nbob=claude:fable:high\n", refusals.ModelFamily("fable")),
                                     ("morty=claude:fable:high\nbob=claude:opus:high\n", refusals.UNKNOWN_FAMILY)):
             with self.subTest(producers=producers):

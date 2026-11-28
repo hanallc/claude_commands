@@ -2828,8 +2828,7 @@ class RefusalWatchTests(unittest.TestCase):
                 "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}}
 
     def write_models(self) -> None:
-        registry = self.home / ".claude/config/models.conf"
-        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
             "[producers]", "brain=claude:fable:high", "morty=claude:fable:high", "",

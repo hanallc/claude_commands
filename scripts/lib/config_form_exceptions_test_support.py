@@ -217,6 +217,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/quota_requests.py", "MAX_REQUESTED_VCPUS",
         "Validate AWS response counts against both limits in cloud_gate.conf.",
     ),
+    InternalLiteral(
+        "scripts/aws_target/teardown.py", "GATE_BUCKET_DELETE_RETRIES",
+        "Bound retries when teardown finds objects in the gate bucket.",
+    ),
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
