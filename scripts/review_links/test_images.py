@@ -101,6 +101,11 @@ class ImagesFixture(unittest.TestCase):
                  *, look_for: tuple[str, ...] = ()) -> image_store.ImageRecord:
         return images.register(self.shot, title, self.owner_id(), "Phase console-images", look_for=look_for)
 
+    def save_old_delete(self, saved: image_store.ImageAnswers) -> None:
+        directory = images.images_root(self.root)
+        image_store.write_answers(directory, saved)
+        shutil.rmtree(directory / saved["id"])
+
     def list_item(self) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem]:
         self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.temporary / "state")}))
         keeper = fixture_member("producer", name="morty")
@@ -1339,6 +1344,57 @@ class ImagesTests(ImagesFixture):
         self.assertNotIn(identity, page)
         self.assertNotIn('value="retry"', page)
 
+    def test_old_delete_with_a_round_keeps_the_id_out_of_newer_retry(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        owner = self.owner_id()
+        first = "review:" + "a" * 64
+        newer = "review:" + "b" * 64
+        saved = image_store.new_answers(record)
+        saved["deleted_feedback_round"] = images.feedback_round({"Q1"})
+        saved["attempts"] = {
+            first: {"message": "First feedback.", "answered": [], "recipients": [owner], "confirmed": [owner]},
+            newer: {"message": f"Newer feedback.\nImage: /images/{identity}/image.png", "answered": ["Q1"],
+                    "recipients": [owner], "confirmed": []},
+        }
+        self.save_old_delete(saved)
+
+        page = images.render(self.status).decode()
+        self.assertNotIn(identity, page)
+        self.assertIn("Newer feedback.", page)
+        self.assertIn(f'name="retry_key" value="{newer}"', page)
+        self.assertNotIn(first, page)
+
+    def test_old_delete_without_a_round_retries_newer_feedback_only(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        owner = self.owner_id()
+        older = "review:" + "a" * 64
+        completed = "review:" + "b" * 64
+        newer = "review:" + "c" * 64
+        saved = image_store.new_answers(record)
+        saved["attempts"] = {
+            older: {"message": "Older pending feedback.", "answered": [], "recipients": [owner], "confirmed": []},
+            completed: {"message": "First round feedback.", "answered": [], "recipients": [owner], "confirmed": [owner]},
+            newer: {"message": f"Newer feedback for {identity}.", "answered": ["Q1"],
+                    "recipients": [owner], "confirmed": []},
+        }
+        self.save_old_delete(saved)
+
+        page = images.render(self.status).decode()
+        self.assertIn('value="retry"', page)
+        self.assertIn(f'name="retry_key" value="{newer}"', page)
+        self.assertNotIn(identity, page)
+        self.assertNotIn(older, page)
+        retry_page = page.partition("<template")[0]
+        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', retry_page))
+        self.assertNotIn("image", fields)
+        with self.assertRaisesRegex(question_record.AnswerRefused, "the image token does not match"):
+            self.submit(urlencode({**fields, "action": "retry", "token": "0" * 64}))
+        self.submit(urlencode({**fields, "action": "retry"}))
+        self.assertEqual([message for _, _, message in self.sent], [saved["attempts"][newer]["message"]])
+        self.assertNotIn(newer, images.render(self.status).decode())
+
     def test_conflicting_words_leave_the_accepted_request_open_for_the_producer(self) -> None:
         keeper, producer, item = self.list_item()
         record = images.register(self.shot, "Check the rows", self.owner_id(), "Phase check", list_item=item.id)
@@ -2185,6 +2241,44 @@ async (find, whenPageShows, check) => {
 }'''
         fresh = json.dumps(answered).replace("<", r"\u003c")
         script = f"<script>{self.question_probe(probe.replace('ANSWERED_PAGE', fresh))}</script>".encode()
+        self.assertEqual(firefox_probe_results(original.replace(b"</body>", script + b"</body>")), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_old_delete_without_receipts_keeps_the_draft_words_off_the_form(self) -> None:
+        first = self.register("First old picture")
+        second = self.register("Second old picture")
+        original = images.render(self.status)
+        for record, with_round in ((first, False), (second, True)):
+            record["feedback_at"] = datetime.now(UTC).isoformat()
+            root = images.images_root(self.root)
+            image_store.write_record(root / record["id"], record)
+            saved = image_store.new_answers(record)
+            if with_round:
+                saved["deleted_feedback_round"] = images.feedback_round(set())
+            self.save_old_delete(saved)
+        fresh = images.render(self.status).decode()
+        for record in (first, second):
+            self.assertNotIn(record["id"], fresh)
+        probe = r'''
+async (find, whenPageShows, check) => {
+ const realFetch = window.fetch.bind(window);
+ window.fetch = (url, options) => url === location.pathname
+   ? Promise.resolve(new Response(FRESH_PAGE)) : realFetch(url, options);
+ for (const title of ['First old picture', 'Second old picture']) {
+  const field = find(title).querySelector('textarea');
+  field.value = 'Draft for ' + title;
+  field.dispatchEvent(new Event('input', {bubbles: true}));
+ }
+ const list = document.querySelector('[data-images]');
+ document.dispatchEvent(new Event('visibilitychange'));
+ await whenPageShows('the refreshed list', () => !list.isConnected);
+ check(!document.querySelector('[data-images] form'), 'The old deletes have no forms.');
+ const notices = [...document.querySelectorAll('[data-draft-words]')].map(node => node.textContent);
+ check(notices.includes('Draft for First old picture'), 'The first draft stays available.');
+ check(notices.includes('Draft for Second old picture'), 'The second draft stays available.');
+}'''
+        payload = json.dumps(fresh).replace("<", r"\u003c")
+        script = f"<script>{self.question_probe(probe.replace('FRESH_PAGE', payload))}</script>".encode()
         self.assertEqual(firefox_probe_results(original.replace(b"</body>", script + b"</body>")), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")

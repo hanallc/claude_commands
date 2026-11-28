@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
@@ -78,6 +78,7 @@ class ImageAnswers(ImageReference):
     heading: NotRequired[ImageHeading]
     deleted_feedback_round: NotRequired[str]
     feedback_at_deletion: NotRequired[str]
+    unanswered_at_deletion: NotRequired[Literal[True]]
     stale_form_request_keys: NotRequired[list[str]]
     attempts: dict[str, ImageAnswer]
 
@@ -187,6 +188,10 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
         if not isinstance(feedback_at, str):
             raise ValueError(f"{identity}: Invalid feedback time for the removed image.")
         answers["feedback_at_deletion"] = feedback_at
+    if "unanswered_at_deletion" in fields:
+        if fields["unanswered_at_deletion"] is not True:
+            raise ValueError(f"{identity}: Invalid unanswered mark for the removed image.")
+        answers["unanswered_at_deletion"] = True
     if "stale_form_request_keys" in fields:
         answers["stale_form_request_keys"] = _texts(fields["stale_form_request_keys"])
     for key, attempt in cast(dict[str, object], attempts).items():
