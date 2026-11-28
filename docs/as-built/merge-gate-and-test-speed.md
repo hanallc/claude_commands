@@ -206,7 +206,8 @@ After natedev sends the command, only `GuestNotLocked` and `GuestRefusedCommand`
 `GuestCommand` uses the same commit snapshot, Git bundle, arm, run lock and end proof as the gate.
 Before the arm, natedev compares each checked file with its blob in the snapshot tree, and refuses a missing or different blob.
 The request also holds the checkout path of each file that natedev read for an argv word.
-After the checkout and clean of the numbered copy, `command_refusal` checks each argv word; a failed word ends the run before the start.
+`command_refusal` checks each argv word after it prepares the fixed checkout.
+A failed word ends the run before the start.
 The guest then prints a refused line with the attempt, and `wait_for_start` raises `GuestRefusedCommand`.
 A later word that names a `main_folder` fails: python runs a `__main__` file of that folder, such as `__main__.py` or `__main__.pyc`. Natedev uses the same `main_folder`.
 A word with a checked file passes. For another word with a slash, the path from the copy must have no `..` and no symbolic link in a part, and its last part must not exist.
@@ -218,7 +219,8 @@ The check reads PATH outside the limit; the limit `/tmp` and `/dev/shm` start em
 The guest prints a lock line with the attempt to stderr when it has taken the run lock.
 A failed lock step exits with `GUEST_NOT_LOCKED_STATUS`.
 The guest runs the argv under the read limit (`run_limited`), not in the gate sandbox.
-The limit binds the system folders, the shown guest PATH folders, the numbered copy, the Cargo folders of the program environment, and the run temp folder as `/tmp`.
+The limit binds the system folders, the guest PATH folders, the fixed checkout, and the Cargo folders.
+It binds the run temp folder as `/tmp`.
 The program environment puts the run home, `CARGO_HOME`, `RUSTUP_HOME` and `CARGO_TARGET_DIR` in the copy, so the rest of the guest home, the other numbered copies and the main checkout are hidden.
 The limit binds no path that holds the guest home (`Path.home()` of the runner).
 When `bwrap` is missing or does not set up the limit (`setup_failed`), the guest prints the cause and the refused line, so `wait_for_start` raises `GuestRefusedCommand` and the attempt ends as a refusal that names `bwrap`.
@@ -227,7 +229,7 @@ Natedev keeps the end of the guest output, and a cargo failure from offline mode
 `GuestCommand.start` returns at that line, and a stream that ends before it is a start failure with the guest output.
 A stream that ends before the lock line with `GUEST_NOT_LOCKED_STATUS` raises `GuestNotLocked`, and `finish` proves no end.
 The gate route still proves the end after a failed lock step.
-The guest runs the argv in its numbered copy and streams the output to the caller.
+The guest runs the argv in its fixed checkout and streams the output to the caller.
 The stream sends no byte count and no full bundle after a refused delta bundle.
 A current assignment to an unsupported target fails and reports the target.
 
@@ -879,7 +881,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Both gate modes use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
   Worktrees use their output name in place of the copy number.
   The main checkout uses `<build root>/test-runs/<repo>/main`.
-  The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+  The Mac Linux guest gate uses `<guest gate root>/test-runs/<repo>/mac-linux`.
   The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
   A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
   Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
