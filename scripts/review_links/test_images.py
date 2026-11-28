@@ -1399,6 +1399,44 @@ class ImagesTests(ImagesFixture):
         self.assertNotIn(newer, refreshed)
         self.assertIn(f'name="retry_key" value="{older}"', refreshed)
 
+    def test_old_delete_reports_a_delivered_round_and_keeps_another_retry(self) -> None:
+        record = self.register()
+        identity, owner = record["id"], self.owner_id()
+        pending = "review:" + "a" * 64
+        delivered = "review:" + "b" * 64
+        saved = image_store.new_answers(record)
+        saved["deleted_feedback_round"] = images.feedback_round({"Q1"})
+        saved["attempts"] = {
+            pending: {"message": f"Earlier feedback for {identity}.", "answered": [],
+                      "recipients": [owner], "confirmed": []},
+            delivered: {"message": "Feedback after Q1.", "answered": ["Q1"],
+                        "recipients": [owner], "confirmed": [owner]},
+        }
+        self.save_old_delete(saved)
+
+        token = images.console_token(self.root)
+        request_token = images.request_token(token, identity)
+        stale = urlencode({"image": identity, "token": request_token, "action": "feedback",
+                           "feedback": "Unsent words.", "feedback_round": images.feedback_round(set())})
+        with self.assertRaises(question_record.AnswerRefused) as refusal:
+            self.submit(stale)
+        self.assertEqual(str(refusal.exception), images.STALE_ANSWERED_ROUND)
+        self.assertEqual(self.sent, [])
+
+        page = images.render(self.status).decode()
+        key = images.draft_key(token, identity)
+        self.assertIn(f'data-answered-drafts="{key}"', page)
+        self.assertIn(f'name="retry_key" value="{pending}"', page)
+        self.assertNotIn(delivered, page)
+        self.assertNotIn(identity, page)
+        self.assertNotIn("<textarea", page.partition("<template")[0])
+
+        self.submit(urlencode({"token": request_token, "action": "retry", "retry_key": pending}))
+        self.assertEqual([message for _, _, message in self.sent], [saved["attempts"][pending]["message"]])
+        refreshed = images.render(self.status).decode()
+        self.assertIn(f'data-answered-drafts="{key}"', refreshed)
+        self.assertNotIn(pending, refreshed)
+
     def test_old_feedback_saved_after_delete_keeps_retry_without_question_history(self) -> None:
         directory = images.images_root(self.root)
         owner = self.owner_id()
@@ -2520,6 +2558,47 @@ async (find, whenPageShows, check) => {
                 fresh = json.dumps(rendered).replace("<", r"\u003c")
                 script = f"<script>{self.question_probe(probe.replace('ERROR_BODY', error).replace('FRESH_PAGE', fresh))}</script>"
                 self.assertEqual(firefox_probe_results(old_page.replace(b"</body>", script.encode() + b"</body>")), [[]])
+
+    def test_legacy_unsigned_delivery_hides_the_image_until_a_new_round(self) -> None:
+        directory = images.images_root(self.root)
+        owner = self.owner_id()
+        _, producer, item = self.list_item()
+        first_round = images.feedback_round(set())
+        for next_action in ("delete", "answer a question"):
+            with self.subTest(next_action=next_action):
+                record = images.register(self.shot, "Legacy feedback", owner, "Phase check", list_item=item.id)
+                identity = record["id"]
+                editor = f'<textarea id="feedback-{identity}"'
+                key = change_page.review_delivery_key(directory / identity / image_store.RECORD, identity,
+                    json.dumps([record["registered_at"], "feedback", "Older feedback.", first_round]))
+                attempt: image_store.ImageAnswer = {"message": "Older feedback.", "answered": [],
+                                                    "recipients": [owner, producer.id], "confirmed": [owner]}
+                saved = image_store.new_answers(record)
+                saved["attempts"][key] = attempt
+                image_store.write_answers(directory, saved)
+                self.assertTrue(editor in images.render(self.status).decode(), "Partial delivery hid the editor.")
+
+                attempt["confirmed"].append(producer.id)
+                image_store.write_answers(directory, saved)
+                self.assertNotIn("feedback_at", image_store.read_record(directory / identity))
+                with self.subTest(state="live"):
+                    page = images.render(self.status).decode()
+                    self.assertFalse(identity in page, "The completed live image ID is on the page.")
+                    self.assertFalse(editor in page, "The completed live image has an editor.")
+
+                if next_action == "delete":
+                    images.delete(self.root, identity)
+                    archive = image_store.read_answers(directory, identity)
+                    self.assertNotIn("unanswered_at_deletion", archive)
+                    page = images.render(self.status).decode()
+                    self.assertFalse(identity in page, "The deleted image ID is on the page.")
+                    self.assertFalse(editor in page, "The deleted image has an editor.")
+                else:
+                    self.ask(record)
+                    images.answer_question(self.root, identity, "Q1", "The gate passed.")
+                    page = images.render(self.status).decode()
+                    self.assertTrue(editor in page, "The new round has no editor.")
+                    self.assertIn(f'name="feedback_round" value="{images.feedback_round({"Q1"})}"', page)
 
     def test_confirmed_feedback_retry_hides_the_image_after_a_failed_write(self) -> None:
         record = self.register()

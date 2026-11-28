@@ -453,8 +453,15 @@ def _attempt_round(attempt: image_store.ImageAnswer) -> str | _UnrecordedAttempt
 
 
 def _round_delivered(saved: image_store.ImageAnswers, round_id: str) -> bool:
-    return any(_answer_delivered(attempt) and _attempt_round(attempt) == round_id
-               for attempt in saved["attempts"].values())
+    """Check delivery against the round on a live record."""
+    for attempt in saved["attempts"].values():
+        if not _answer_delivered(attempt):
+            continue
+        signed = attempt.get("signed_answer")
+        delivered_round = signed["round_id"] if signed is not None else feedback_round(set(attempt["answered"]))
+        if delivered_round == round_id:
+            return True
+    return False
 
 
 def _image_round_answered(directory: Path, record: image_store.ImageRecord) -> bool:
@@ -487,9 +494,7 @@ def _removed_round_review(saved: image_store.ImageAnswers) -> _RemovedRoundRevie
     retries = tuple(key for key, attempt in attempts.items() if not _answer_delivered(attempt))
     delivered_rounds = {_attempt_round(attempt) for attempt in attempts.values() if _answer_delivered(attempt)}
     if saved.get("deleted_feedback_round") in delivered_rounds:
-        if retries:
-            return _RemovedRoundReview(_RemovedDraftAccess.UNVERIFIED, retries)
-        return _RemovedRoundReview(_RemovedDraftAccess.ANSWERED)
+        return _RemovedRoundReview(_RemovedDraftAccess.ANSWERED, retries)
     if "unanswered_at_deletion" in saved and _UnrecordedAttemptRound.UNRECORDED not in delivered_rounds:
         return _RemovedRoundReview(_RemovedDraftAccess.EDITABLE, retries)
     return _RemovedRoundReview(_RemovedDraftAccess.UNVERIFIED, retries)
@@ -516,7 +521,6 @@ def _removed_image_reviews(root: Path, token: str) -> _RemovedImageReviews:
         round_review = _removed_round_review(saved)
         if round_review.draft_access is _RemovedDraftAccess.ANSWERED:
             reviews.answered_drafts.append(key_for_draft)
-            continue
         editable = round_review.draft_access is _RemovedDraftAccess.EDITABLE
         if editable:
             reviews.restorable_drafts[identity] = key_for_draft
