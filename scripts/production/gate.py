@@ -221,6 +221,7 @@ class WholeMachine:
     module_seconds: dict[str, float] = field(default_factory=dict[str, float])
     module_progress: Callable[[str], None] | None = None
     rerun_failed_modules: bool = False
+    report_pending_jobs: bool = False
 
 
 SHARED_MACHINE = SharedMachine()
@@ -1213,9 +1214,9 @@ def stop_at_time_limit(running: Sequence[RunningGateJob], failed: Sequence[GateJ
                for job in failed if job.returncode]
     details.extend(f"--- {job.suite}/{job.module} stopped ---\n{failure_log_tail(job.log.read_text(errors="replace"))}"
                    for job in running)
-    report = "\n".join([report, *details])
-    print(report, flush=True)
-    return report
+    full_report = "\n".join([report, *details])
+    print(full_report, flush=True)
+    return full_report
 
 
 def one_minute_load() -> float:
@@ -1904,6 +1905,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         memory_stop_reruns = conf.read("gate").whole("memory_stop_reruns") if shared else 0
     except conf.Unusable as error:
         raise GateRefused(str(error)) from error
+    report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
     if named:
@@ -2205,6 +2207,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                          == (result.kind, result.suite, result.module)), len(results))
                         if position == len(results):
                             results.append(result)
+                        elif report_pending_jobs:
+                            print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
+                                  flush=True)
                         executions.append(result)
                     pending.clear()
                 if admission is not None and admission.sample_due(now):
@@ -2328,21 +2333,26 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         if reused:
             print(f"{suite}: OK reused", flush=True)
             continue
-        if suite not in suite_started:
-            print(f"{suite}: skipped (not affected)", flush=True)
-            continue
         suite_results = [result for result in results
                          if result.kind is GateJobKind.TEST_MODULE and result.suite == suite]
-        failed = [module for module in suite_results if module.returncode]
-        print(f"{suite}: {'RED' if failed else 'OK'} {suite_finished[suite] - suite_started[suite]:.2f}s", flush=True)
+        if suite in suite_started:
+            failed = any(module.returncode for module in suite_results)
+            print(f"{suite}: {'RED' if failed else 'OK'} {suite_finished[suite] - suite_started[suite]:.2f}s", flush=True)
+        elif report_pending_jobs and suite_results:
+            print(f"{suite}: RED (did not start)", flush=True)
+        else:
+            print(f"{suite}: skipped (not affected)", flush=True)
+            continue
         for module in suite_results:
             key = (suite, module.module)
-            if key in first_runs:
-                first = first_runs[key]
+            first = first_runs.get(key)
+            if report_pending_jobs and first is module:
+                first = None
+            if first is not None:
                 label = "passed on rerun alone; first run" if module.returncode == 0 else "first run"
                 print(f"--- {suite}/{module.module} {label} exit={first.returncode} ---\n{first.output}", flush=True)
             if module.returncode:
-                label = "rerun alone " if key in first_runs else ""
+                label = "rerun alone " if first is not None else ""
                 print(f"--- {suite}/{module.module} {label}exit={module.returncode} ---\n{module.output}", flush=True)
     for result in results:
         if result.kind is GateJobKind.TYPE_CHECK:
@@ -3929,7 +3939,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 raise GateSettlementPending(f'Mac Linux guest took no run. {outcome.reason}. '
                                             + f'Cannot save the placement refusal. {error}') from error
             raise MacLinuxTookNoRun(f"Mac Linux guest took no run: {outcome.reason}")
-        first_failures = {(job.suite, job.module): job for job in outcome.executions
+        first_failures = {(job.suite, job.module): job for job in reversed(outcome.executions)
                           if job.kind is GateJobKind.TEST_MODULE and job.returncode
                           and not (job.killed_for or job.tripwire_tripped or job.restart)}
         for job in outcome.jobs:
@@ -3943,6 +3953,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 print(outcome.time_limit_report, file=sys.stderr, flush=True)
             for job in outcome.jobs:
                 if job.returncode:
+                    first = first_failures.get((job.suite, job.module))
+                    if first is not None and first != job:
+                        print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n{first.output}",
+                              file=sys.stderr, flush=True)
                     print(f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}",
                           file=sys.stderr, flush=True)
         else:

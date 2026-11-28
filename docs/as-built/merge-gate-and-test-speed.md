@@ -92,6 +92,15 @@ An assignment to `natedev` runs the gate on natedev.
 A prepared gate with an AWS assignment runs the tests in AWS.
 The AWS route reports the result or refusal to the queue.
 An assignment to `mac-linux` runs the whole test selection in the Mac Linux guest when `enabled.mac-linux=on`.
+The guest streams the suite report while the gate runs.
+The guest prints a failure tail when a module fails.
+The final suite report can include that output again.
+natedev prints each line as it arrives and keeps SSH stderr for diagnostics.
+After the stream ends, natedev prints the report from the structured result when it receives one.
+On failure, the report includes the failure line and each red job.
+The report includes the time-limit details when the gate reaches its time limit.
+On success, the report includes the pass summary.
+The structured result determines the verdict, and its report can repeat streamed lines.
 The nightly gate uses the guest for type checks when it finds `basedpyright` and `uv` there.
 If the guest lacks either tool, the nightly gate runs its type checks on natedev.
 For a targeted run, natedev selects the affected modules once, prints the `affected:` line, and sends that module list to the guest.
