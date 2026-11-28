@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -66,13 +67,12 @@ def output_limits(settings: conf.ConfigRead | conf.UseConfiguredValue) -> Nextes
     return NextestOutputLimits(tail, summary)
 
 
-def capture_function(limits: NextestOutputLimits) -> str:
+def capture_function(limits: NextestOutputLimits, start_trim: str = "", *,
+                     launcher: str = '"$HOME/.claude/scripts/lib/py" -B "$HOME/.claude/scripts/mac_test/nextest_log.py"') -> str:
     """Define the remote shell function that executes the log writer."""
-    return (
-        'run_nextest_logged() { '
-        '"$HOME/.claude/scripts/lib/py" -B "$HOME/.claude/scripts/mac_test/nextest_log.py" '
-        f'run {limits.tail_bytes} {limits.summary_bytes} "$@"; }}'
-    )
+    mode = "run-trim" if start_trim else "run"
+    trim_arg = f"{shlex.quote(start_trim)} " if start_trim else ""
+    return f'run_nextest_logged() {{ {launcher} {mode} {limits.tail_bytes} {limits.summary_bytes} {trim_arg}"$@"; }}'
 
 
 class LogAccess(Enum):
@@ -135,7 +135,8 @@ def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimi
             _ = output.write(summary + b"\n")
 
 
-def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: BinaryIO) -> int | None:
+def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: BinaryIO, *,
+               start_trim: str = "") -> int | None:
     """Hold the log lock through dispatch and replay."""
     root = Path.home() / DIRECTORY
     with ExitStack() as files:
@@ -149,8 +150,11 @@ def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: Bina
             try:
                 log = files.enter_context(os.fdopen(descriptor, "w+b", closefd=False))
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
+                leases = floor_claims.inherited_mirror_descriptors()
+                if start_trim:
+                    _ = subprocess.run(["/bin/sh", "-c", start_trim], pass_fds=leases, check=False)
                 status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
-                                        pass_fds=floor_claims.inherited_mirror_descriptors(), check=False).returncode
+                                        pass_fds=leases, check=False).returncode
             except (OSError, ValueError):
                 path.unlink(missing_ok=True)
                 raise
@@ -168,10 +172,17 @@ def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: Bina
     return 128 - status if status < 0 else status
 
 
+def run_capture(arguments: Sequence[str], output: BinaryIO) -> int | None:
+    limits = NextestOutputLimits(int(arguments[1]), int(arguments[2]))
+    if arguments[0] == "run-trim":
+        return run_logged(arguments[4:], limits, output, start_trim=arguments[3])
+    return run_logged(arguments[3:], limits, output)
+
+
 def main(arguments: list[str]) -> int:
-    if arguments[:1] == ["run"] and len(arguments) >= 4:
-        limits = NextestOutputLimits(int(arguments[1]), int(arguments[2]))
-        status = run_logged(arguments[3:], limits, sys.stdout.buffer)
+    if (arguments[:1] == ["run"] and len(arguments) >= 4
+            or arguments[:1] == ["run-trim"] and len(arguments) >= 5):
+        status = run_capture(arguments, sys.stdout.buffer)
         if status is None:
             return 1
         print(f"mac_exit={status}", flush=True)
