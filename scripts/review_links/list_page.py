@@ -4868,7 +4868,10 @@ function bindFeedbackForm(form,view=tableView){
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
-  const edit=()=>{draftStamp++;retain();persistDraft();};
+  const edit=()=>{
+   draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
+   retain();persistDraft();
+  };
   const scheduleEditor=form.querySelector('[data-schedule-template]') ? bindScheduleFields(form,until,zone,draft?.schedule,edit) : null;
   const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
@@ -4877,9 +4880,10 @@ function bindFeedbackForm(form,view=tableView){
   const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
   let retiredDraft=false;
   const retainDraft=()=>{
-   if(retiredDraft) return;
-   drafts.set(key,{words:waitingForm ? draft?.words ?? '' : words.value,
-    stamp:draftStamp,unconfirmed,schedule:waitingForm ? draft?.schedule : scheduleEditor?.draft()});
+   const latest=drafts.get(key);
+   if(retiredDraft || latest?.stamp>draftStamp) return;
+   drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,
+    stamp:draftStamp,unconfirmed,schedule:waitingForm ? latest?.schedule : scheduleEditor?.draft()});
    identity(matching() ?? fresh);
   };
   const retain=()=>{retainDraft();syncTell();};
@@ -4892,6 +4896,27 @@ function bindFeedbackForm(form,view=tableView){
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
    catch(error){showActionFailure(notice,error.message);}
+  };
+  form.clearSentWords=(stamp,sent)=>{
+   if(draftStamp!==stamp || words.value!==sent) return;
+   words.value='';syncTell();
+  };
+  const clearSentDraftFields=(stamp,sent)=>{
+   form.clearSentWords(stamp,sent);
+   for(const row of new Set([item,view.openItem,tableView.openItem,activeListCard?.item])){
+    if(row?.dataset.key!==key) continue;
+    const detail=recordDetails(row);
+    const current=detail?.querySelector('[data-feedback-form]');
+    if(current!==form) current?.clearSentWords?.(stamp,sent);
+    detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+   }
+  };
+  const clearSavedDraft=(stamp,sent)=>{
+   const latest=drafts.get(key);
+   if(latest?.stamp!==stamp || latest.words!==sent) return;
+   drafts.set(key,{...latest,words:''});
+   clearSentDraftFields(stamp,sent);
+   persistDraft();
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
@@ -5084,10 +5109,7 @@ function bindFeedbackForm(form,view=tableView){
         return;
        }
        unconfirmed.delete(attempt);
-       if(drafts.get(key)?.stamp===stampAtSubmit){
-        drafts.set(key,{...drafts.get(key),words:''});
-        if(currentForm?.elements.words.value===attempt.words) currentForm.elements.words.value='';
-       }
+       clearSavedDraft(stampAtSubmit,attempt.words);
        showResult({kind:'success',message:''});
        refreshAfterListSave(true);
       }};
@@ -5103,9 +5125,8 @@ function bindFeedbackForm(form,view=tableView){
      repairDelivered=outcome.delivered;
      saved=true;
      stale=!currentRequest();
+     if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
      if(!latestRequest()) return;
-     if(!stale && outcome.clearDraft && draftStamp===repair.payload.stamp && words.value===repair.payload.words)
-      words.value='';
      return outcome.result;
     }
     const options={method:'POST',body:data,
@@ -5134,12 +5155,7 @@ function bindFeedbackForm(form,view=tableView){
      if(latestRequest()) linkedReviewDrafts.delete(key);
     }
     if(questionRead && !response.ok) throw new Error(result.reason || 'HTTP '+response.status);
-    if(saved && currentRequest() && (usesWords || questionRead) &&
-       draftStamp===stampAtSubmit && words.value===attempt.words){
-     words.value='';
-     retainDraft();
-     persistDraft();
-    }
+    if(saved && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
     stale=!currentRequest();
     if(!latestRequest()) return;
     delete item.dataset.undoPending;
