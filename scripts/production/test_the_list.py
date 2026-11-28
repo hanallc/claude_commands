@@ -493,6 +493,7 @@ class TheListTests(unittest.TestCase):
         root = self.root / case
         list_config = root / self.list_config.relative_to(self.root)
         list_config.parent.mkdir(parents=True)
+        _ = shutil.copyfile(self.list_config.with_name("console.conf"), list_config.with_name("console.conf"))
         _ = list_config.write_text(config)
         sender = root / "send.py"
         sent = root / "sent.jsonl"
