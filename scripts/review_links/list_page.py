@@ -3031,10 +3031,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
         else:
             counts = counts_strip(members, names)
-    picture_row = ('<div class="studio-tab-row">'
-                   + studio_page.tabs(producer_chips, producer_selected)
-                   + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
-                   + '</div>')
+    picture_tabs = studio_page.tabs(producer_chips, producer_selected)
     version_attr = ' data-version-item' if version_item is not None else ''
     content = (STYLE + studio_page.STYLE
                + '<p data-review-refresh-error role="status" hidden></p>'
@@ -3048,15 +3045,16 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_row)
+               + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_tabs)
+               + top_bands(top_items, today, names)
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
+               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + f'<label class="list-unread-switch"><input type="checkbox" role="switch" id="list-unread" value="{UNREAD_VALUE}"{check_unread}>'
                + 'Unread only</label></div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
-               + top_bands(top_items, today, names)
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + '<div data-list-count role="status" aria-live="polite"></div>'
@@ -5747,15 +5745,13 @@ function applyListSnapshot(fresh){
  // Keep the title, status, and actions that the page frame observes.
  const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');
  const controls=top.querySelector('[data-page-top-controls]');
- const filterScroll=controls.scrollTop;
- // Keep the old controls in the old list until the table reads their values.
- top.replaceWith(...controls.childNodes);
- controls.append(...nextTop.querySelector('[data-page-top-controls]').childNodes);
+ const tabScroll=controls.scrollTop;
+ controls.replaceChildren(...nextTop.querySelector('[data-page-top-controls]').childNodes);
  nextTop.replaceWith(top);
  content.replaceWith(fresh);content=fresh;
  closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
  bindListControls();tableView.replace();
- controls.scrollTop=filterScroll;
+ controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard?.item;
  const clearingKey=clearingOverlay?.dataset.key;
  const overlaySnapshot=clearsAwaitingSnapshot.has(clearingKey) && rowIn(content,clearingKey);

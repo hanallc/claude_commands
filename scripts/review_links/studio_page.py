@@ -91,11 +91,7 @@ STYLE = '''<style>
 @media(640px < width <= 960px) and (height <= 500px){
 [data-page-top-controls]{margin-top:8px}
 }
-.studio-tab-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:12px}
-.studio-tab-row>.record-filter-words{margin-block:0}
-.studio-tab-row>.record-filter-words input{display:block}
-@media(max-width:620px){.studio-tab-row>.record-filter-words{width:100%}}
-.studio-tabs{max-width:100%}
+.studio-tabs{margin-bottom:12px}
 .studio-tabs .record-filter-row{display:block;margin-bottom:0}
 .studio-tabs .record-filter-row>span{display:none}
 .studio-tabs .record-filter-row>div{gap:10px}
