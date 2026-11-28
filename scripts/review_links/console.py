@@ -279,13 +279,12 @@ def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.Staf
     routing = review_submissions.new_item_routing(page, settings, members)
     name = next((choice["name"] for choice in routing["assignees"] if choice["id"] == routing["page_assignee"]), "")
     recipient: str | page_frame.OwnerNewItem
-    if name:
-        recipient = name
-    elif (routing["recipients"] or isinstance(owners.route, review_submissions.PageOwnerRoute)
-          or review_submissions.has_recipient_choice(members)):
-        recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
-    else:
+    if not routing["recipients"]:
         recipient = page_frame.OwnerNewItem.UNAVAILABLE
+    elif name:
+        recipient = name
+    else:
+        recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
     shown = owners.shown if isinstance(owners.shown, staff.StaffRow) else page_frame.NoShownOwner()
     return PageOwnerControl(shown, recipient)
 

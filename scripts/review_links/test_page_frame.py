@@ -90,7 +90,9 @@ class PageStatusTests(unittest.TestCase):
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default, wrapped))), parent)
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default))), default)
         self.assertEqual(review_submissions.page_owner("images", settings, rows), default)
-        with (patch.object(staff, "local_snapshot", return_value=rows),
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        with (patch.object(staff, "local_snapshot", return_value=replace(rows, rows=(*rows.rows, producer))),
               patch.dict(os.environ, {"CONF_DIR": str(root)}),
               patch.object(subprocess, "Popen", side_effect=AssertionError("The owner launched a process."))):
             page = serve.owned_document(b'<html><head></head><body><main><h1>The List</h1></main></body></html>', "list")
@@ -101,7 +103,7 @@ class PageStatusTests(unittest.TestCase):
                       + page_frame.HEADING_MEASURE.encode() + b'</main>', page)
         self.assertIn(page_frame.HEADING_STYLE.encode(), page)
         self.assertIn(b'class="staff-name" data-color-text="role.showrunner"', page)
-        self.assertIn(b'aria-label="New item for Current &amp; name" title="New item for Current &amp; name"', page)
+        self.assertIn(b'aria-label="New item" title="New item"', page)
         self.assertEqual(page.count(b'<dialog id="review-new-item"'), 1)
         self.assertEqual(page_frame.with_owner(page, "list", owner, rows, lambda: self.fail("The dialog already exists.")), page)
 
@@ -841,12 +843,13 @@ class PageStatusTests(unittest.TestCase):
         rows = staff.StaffSnapshot((unit, showrunner, producer))
         content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
         cases = (
-            ("unit", unit, rows, unit, showrunner, "role.unit-director"),
-            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner"),
-            ("producer", producer, rows, producer, producer, "role.producer"),
-            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner, "role.showrunner"),
+            ("unit", unit, rows, unit, showrunner, "role.unit-director", "New item for accounts"),
+            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner", "New item for natedev"),
+            ("producer", producer, rows, producer, producer, "role.producer", "New item for producer"),
+            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner,
+             "role.showrunner", "New item"),
         )
-        for case, configured, members, shown, route, color in cases:
+        for case, configured, members, shown, route, color, label in cases:
             with self.subTest(case=case):
                 _ = config.write_text(f"page.accounts.owner={configured.id}\n", encoding="utf-8")
                 settings = conf.read(config)
@@ -857,7 +860,6 @@ class PageStatusTests(unittest.TestCase):
                 self.assertIn('data-page-owner="accounts"', page)
                 self.assertRegex(page, r'<span class="page-owner-name"><span class="staff-name" ' +
                                  rf'data-color-text="{re.escape(color)}" [^>]+>{shown.name}</span></span>')
-                label = f"New item for {route.name}"
                 self.assertIn(f'aria-label="{label}" title="{label}"', page)
 
         _ = config.write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")

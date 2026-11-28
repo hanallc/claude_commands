@@ -1721,11 +1721,6 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
             continue
 
 
-def has_recipient_choice(members: staff.StaffSnapshot) -> bool:
-    """Check whether the dialog has a recipient without reading Proposal folders."""
-    return any(_recipient_choices(members))
-
-
 def recipient_options(members: staff.StaffSnapshot, *,
                       owner: staff.StaffRow | PageOwnerUnavailable = _NO_PAGE_OWNER
                       ) -> list[RecipientOption]:
