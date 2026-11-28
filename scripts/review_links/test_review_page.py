@@ -1172,6 +1172,42 @@ if(parent.studioProof.mode!=='seed') parent.studioProof.loads++;
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_same_words_keep_the_review_failure_when_the_later_value_changes(self) -> None:
+        self.check_not_saved_list(r"""
+  const refusal={outcome:'refused',reason:'The item was locked.',
+   bug:{label:'Bug 21',href:'/console/studio.html#L21'}};
+  form.requestSubmit(form.querySelector('[value="works"]'));
+  await until(()=>requests.length===1,'The first save did not submit.');
+  refuse(0,400,refusal.reason,requestAttempts[0]);
+  await until(()=>filings.length===1,'The receipt check did not start.');
+  filings[0].respond(Response.json(refusal));
+  await until(()=>entry(key)?.querySelector('a'),'The draft did not show the Bug link.');
+  const before=entry(key).textContent;
+  const later=form.elements.later;
+  later.value='2026-12-01T08:00';
+  later.dispatchEvent(new Event('change',{bubbles:true}));
+  check(entry(key).textContent===before && entry(key).querySelector('a').textContent==='Bug 21',
+   'The edit keeps the status, action, and Bug link.');
+  check(reviewDrafts.get(key).failureAttempt===requestAttempts[0],'The displayed failure keeps its attempt.');
+ """, card_key='page-owner/C1')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_draft_action_stays_disabled_without_its_card(self) -> None:
+        self.check_not_saved_list(r"""
+  const item='efficiency/missing',attempt='a'.repeat(32),action='decline';
+  const body=new URLSearchParams({row:item,token:'proof',feedback:words,failure_attempt:attempt});
+  const fields=new URLSearchParams({row:item,token:'proof',feedback:words,outcome:action,revision:'proof'});
+  const draftEdit={draft:{feedback:words}};
+  reviewDrafts.set(item,{edit:draftEdit,cardId:'E5',notice:null,retry:{label:'Decline'}});
+  reviewSaveReports.add(attempt,{...pageSaveReport(body,action),edit:draftEdit,reviewRequest:{fields:fields.toString()}},
+   {outcome:'saved',words_saved:true,send_failure:'The owner is offline.',
+    bug:{label:'Bug 21',href:'/console/studio.html#L21'}});
+  draftButton.click();
+  const button=entry(item).querySelector('button');
+  check(button.textContent==='Decline' && button.disabled,'The action keeps its label and stays disabled.');
+ """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_the_bug_number_on_the_card_line(self) -> None:
         morty = fixture_member('producer', name='morty')
         item = the_list.add(morty.id, 'Review save failed', owner=morty.id, source='nate', changes={}, number=42)
@@ -1700,11 +1736,16 @@ function installCardTransport(view){
 """)
 
     def check_not_saved_snapshot_retry(self, page: str, initial: dict[str, object], fresh: dict[str, object],
-                                       steps: str) -> None:
+                                       steps: str, *, tracked_refusal: bool = False) -> None:
         setup = r"""
   const fetchSnapshot=window.fetch,posts=[],replies=[];
+  const attempt=TRACKED ? 'a'.repeat(32) : undefined;
+  const refusal={reason:'this item changed while Review was open.',failure_attempt:attempt};
   window.fetch=(url,options)=>{
    if(options?.method!=='POST') return fetchSnapshot(url,options);
+   if(url===reviewSaveFailurePath)
+    return Promise.resolve(Response.json({...refusal,outcome:'refused',
+     bug:{label:'Bug 42',href:'/console/studio.html#L42'}}));
    posts.push(new URLSearchParams(options.body));
    return new Promise(resolve=>replies.push(resolve));
   };
@@ -1719,14 +1760,14 @@ function installCardTransport(view){
    await until(()=>posts.length===1,'the first POST');
    await open('page-owner/C2');
    shown='fresh';
-   replies[0](Response.json({reason:'this item changed while Review was open.'},{status:409}));
+   replies[0](Response.json(refusal,{status:409}));
    await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the refreshed index');
    document.querySelector('[data-review-draft-toggle]').click();
    const entry=list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
    await until(()=>entry && !entry.querySelector('button').disabled,'the list action');
    return entry;
   };
-"""
+""".replace('TRACKED', json.dumps(tracked_refusal))
         self.assertEqual(firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, setup+steps)), [[]])
 
@@ -1794,6 +1835,7 @@ function installCardTransport(view){
   }else{
    check(posts.length===1 && action.textContent==='Open the card' && !list.hidden &&
     reviewDrafts.get(key)?.message==='Not saved: this item changed. Open the card to choose again.' &&
+    entry.querySelector('[data-review-choice-notice]').textContent==='Not saved: this item changed. Open the card to choose again.' &&
     entry.querySelector('textarea').value===words,'A changed default recipient requires a new choice.');
    if(action.textContent==='Open the card'){
     action.click();
@@ -1807,7 +1849,7 @@ function installCardTransport(view){
         for assignee in ('', self.fixture.unit.id):
             with self.subTest(assignee=assignee):
                 self.check_not_saved_snapshot_retry(page, initial, fresh, steps.replace(
-                    'KEY', json.dumps(key)).replace('ASSIGNEE', json.dumps(assignee)))
+                    'KEY', json.dumps(key)).replace('ASSIGNEE', json.dumps(assignee)), tracked_refusal=True)
 
     def test_review_draft_retry_refuses_a_recipient_change_after_the_card_loads(self) -> None:
         key = 'page-owner/C1'
@@ -9809,24 +9851,39 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_retries_saved_review_words_without_a_form(self) -> None:
+        self.check_studio_saved_review_words()
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_retries_missing_and_refused_legacy_delivery_without_a_form(self) -> None:
+        self.check_studio_saved_review_words(legacy=True)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_does_not_add_retry_to_a_completed_optional_action(self) -> None:
+        self.check_studio_saved_review_words(hidden=True)
+
+    def check_studio_saved_review_words(self, *, legacy: bool = False, hidden: bool = False) -> None:
         from scripts.review_links import studio_page
         from scripts.review_links.test_page_frame import window_probe_results
 
         seed = r"""<script>
 const reviewPosts=[],reviewReports=[],proofFetch=fetch;
-const targets=[
+const legacy=LEGACY,hidden=HIDDEN;
+const targets=(legacy ? [['efficiency/E1','decline'],['question/Q1','later']] : [
  ['efficiency/E1','decline'],['investigation/I1','read'],['question/Q1','later'],['response/Q2','read']
-].map(([row,action],index)=>{
+]).map(([row,action],index)=>{
  const response=row.startsWith('response/'),attempt=String(index).repeat(32);
  const original=new URLSearchParams({row,token:'proof',outcome:action,
   feedback:'Keep these saved words.',revision:'proof-revision'});
  if(action==='later') original.set('later','2026-12-01T16:00:00.000Z');
  const body=new URLSearchParams({row,token:'proof',
   feedback:original.get('feedback'),reason:'The owner is offline.',failure_attempt:attempt});
- const result={outcome:'saved',words_saved:true,send_failure:'The owner is offline.',
-  retry_delivery:response,bug:{label:'Bug 21',href:'/console/studio.html#L21'}};
+ if(legacy) original.set('feedback_retry','1');
+ const result={...(legacy ? {outcome:index ? 'refused' : 'missing',reason:'The POST did not finish.'} :
+  {outcome:'saved',words_saved:true,send_failure:'The owner is offline.',retry_delivery:response}),
+  bug:{label:'Bug 21',href:'/console/studio.html#L21'}};
  localStorage.setItem('review-save-report:legacy-review:'+attempt,JSON.stringify({body:body.toString(),action,result,
-  reviewDraft:response ? undefined : {feedbackRetry:original.toString()}}));
+  reviewRequest:hidden ? {fields:original.toString()} : undefined,
+  reviewDraft:response || hidden ? undefined : {feedbackRetry:original.toString()}}));
  return {row,response,attempt,original,result};
 });
 const completed=new Set();
@@ -9844,7 +9901,7 @@ window.fetch=(url,options)=>{
  completed.add(target.attempt);
  return Promise.resolve(Response.json({outcome:'saved',answer:'saved',words_saved:true}));
 };
-</script>"""
+</script>""".replace('LEGACY', json.dumps(legacy)).replace('HIDDEN', json.dumps(hidden))
         probe = r"""<script>
 (async()=>{
  const failures=[],root=top.document;
@@ -9856,6 +9913,12 @@ window.fetch=(url,options)=>{
  try{
   for(const target of targets){
    const row=()=>root.querySelector('[data-restored-save-attempt="'+target.attempt+'"]');
+   if(hidden && !target.response){
+    await until(row,'Studio did not restore the report.');
+    if(row().querySelector('p button') || row().querySelector('p').textContent!=='Saved. Delivery failed. Bug 21 is filed.')
+     failures.push('The completed optional action keeps its status without Retry.');
+    continue;
+   }
    await until(()=>row()?.querySelector('p button'),'Studio did not restore Retry for '+target.row+'.');
    row().querySelector('p button').click();
    await until(()=>!row(),'Studio did not clear the delivery for '+target.row+'.');
@@ -9866,7 +9929,7 @@ window.fetch=(url,options)=>{
    if(!correct || !reviewReports.includes(target.attempt))
     failures.push('Retry uses the saved request for '+target.row+'.');
   }
-  if(reviewPosts.length!==targets.length) failures.push('Retry sends each saved delivery once.');
+  if(reviewPosts.length!==(hidden ? 1 : targets.length)) failures.push('Retry sends each permitted delivery once.');
  }catch(error){failures.push(String(error));}
  await proofFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -9889,12 +9952,83 @@ window.fetch=(url,options)=>{
     def test_browser_review_retry_preserves_newer_words(self) -> None:
         self.check_optional_words_retry(missing=False)
 
-    def check_optional_words_retry(self, *, missing: bool, draft_list: bool = False) -> None:
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_first_optional_words_refusal_keeps_its_status_and_controls(self) -> None:
+        self.check_optional_words_retry(missing=False, first_refusal=True)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_delivery_retry_keeps_the_single_card_busy_and_completes(self) -> None:
+        from scripts.review_links.test_page_frame import window_probe_results
+
+        _ = self.decisions()
+        snapshot = review_page.build_snapshot(self.root)
+        entry = next(item for item in snapshot.records.values() if item.type is review_items.ReviewType.EFFICIENCY)
+        card = snapshot.body(entry.key, view=review_page.ReviewBodyView.CARD).decode()
+        setup = r"""<script>
+const realFetch=fetch,proof=frameElement ? parent.proof : {failures:[]};
+const check=(ok,message)=>{if(!ok) proof.failures.push(message);};
+let sendCount=0,finish;
+const failure={outcome:'saved',words_saved:true,send_failure:'The owner is offline.',
+ bug:{label:'Bug 21',href:'/console/studio.html#L21'}};
+window.fetch=(url,options)=>{
+ if(url==='/console/review-save-failure') return Promise.resolve(Response.json(failure));
+ if(options?.method!=='POST') return realFetch(url,options);
+ if(++sendCount===1)
+  return Promise.resolve(Response.json({action_feedback:true,words_saved:true,send_failure:failure.send_failure}));
+ check(options.body.get('feedback_retry')==='1','The second POST sends only the saved words.');
+ return new Promise(resolve=>{finish=resolve;});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const until=async(test,message)=>{
+  const end=performance.now()+1800;
+  while(!test() && performance.now()<end) await new Promise(requestAnimationFrame);
+  if(!test()) throw new Error(message);
+ };
+ const done=()=>realFetch('/results',{method:'POST',body:JSON.stringify(proof.failures)});
+ try{
+  const form=document.querySelector('[data-review-form]'),decline=form.querySelector('[value="decline"]');
+  form.elements.feedback.value='Send these words.';
+  form.requestSubmit(decline);
+  const retry=()=>form.querySelector('[data-review-feedback-retry]:enabled');
+  await until(retry,'The failed send did not offer Retry.');
+  retry().click();
+  await until(()=>finish,'Retry did not start delivery.');
+  check(decline.disabled && form.hasAttribute('data-sending'),'During Retry the normal actions stay disabled.');
+  if(frameElement) check(proof.close.disabled,'During Retry Close stays disabled.');
+  finish(Response.json({action_feedback:true,answer:'declined',state:'Done',detail_closed:true}));
+  if(frameElement) await until(()=>proof.saved,'The linked card did not send its completion event.');
+  else await until(()=>proof.reloaded,'The standalone card did not request a reload after success.');
+  if(frameElement) check(!proof.dialog.open,'The completion event closes the linked card.');
+ }catch(error){proof.failures.push(String(error));}
+ await done();
+})();</script>"""
+        linked = b"""<dialog data-list-review-dialog open><button type="button">Close</button></dialog><script>
+const dialog=document.querySelector('dialog'),close=dialog.querySelector('button');
+window.proof={dialog,close,failures:[],saved:false};
+const card=document.createElement('iframe');
+card.src='/console/review.html';
+card.addEventListener('review-card-busy',()=>{close.disabled=card.hasAttribute('data-saving');});
+card.addEventListener('review-card-saved',()=>{proof.saved=true;dialog.close();});
+dialog.append(card);
+</script>"""
+        card = card.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
+        for standalone in (False, True):
+            with self.subTest(standalone=standalone):
+                start = review_page.PAGE_PATH if standalone else '/linked'
+                markup = card.replace('else location.reload();', 'else proof.reloaded=true;', 1) if standalone else card
+                pages = {review_page.PAGE_PATH: markup.encode(), '/linked': linked}
+                self.assertEqual(window_probe_results(pages, start, 'firefox', standalone=standalone), [[]])
+
+    def check_optional_words_retry(self, *, missing: bool, draft_list: bool = False,
+                                   first_refusal: bool = False) -> None:
         _ = self.decisions()
         setup = r"""<script>
 const realFetch=fetch,posts=[];
 const missing=MISSING;
 const fromDraftList=DRAFT_LIST;
+const firstRefusal=FIRST_REFUSAL;
 let canCheck=false,checks=0,firstAttempt;
 const failure={...(missing ? {outcome:'missing',reason:'The server has no record of this save.'} :
  {outcome:'saved',words_saved:true,send_failure:'The owner is offline.'}),
@@ -9912,6 +10046,7 @@ window.fetch=async(url,options)=>{
  if(posts.length===1){
   firstAttempt=attempt;
   if(missing) throw new TypeError('Connection lost.');
+  if(firstRefusal) return Response.json({failure_attempt:attempt,reason:'The item is locked.'},{status:403});
   return Response.json({action_feedback:true,words_saved:true,send_failure:failure.send_failure});
  }
  return Response.json({action_feedback:true,answer:'declined',state:'Done',detail_closed:true,later:0});
@@ -9935,6 +10070,13 @@ window.fetch=async(url,options)=>{
   const words=form.elements.feedback;
   words.value='Send these words.';
   form.requestSubmit(form.querySelector('[value="decline"]'));
+ if(firstRefusal){
+  await until(()=>form.querySelector('[data-send-status]').textContent==='Not saved: The item is locked.',
+   'The refusal did not show its existing status.');
+  if(form.querySelector('[data-review-feedback-retry]')) failures.push('The first refusal adds no Retry button.');
+  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+  return;
+ }
   const cardRetry=()=>form.querySelector('[data-review-feedback-retry]:not([disabled])');
   await until(cardRetry,'The card did not offer Retry.');
   if(fromDraftList) document.querySelector('[data-review-draft-toggle]').click();
@@ -9953,6 +10095,8 @@ window.fetch=async(url,options)=>{
   await until(()=>checks>before || posts.length>1,'Retry did not check the receipt.');
   if(posts.length!==1) throw new Error('Retry sent the words before it checked the receipt.');
   await until(retry,'The failed receipt check did not finish.');
+  if(form.textContent.includes('The receipt is unavailable. Try again.'))
+   failures.push('The failed check changes no card status.');
   canCheck=true;
   retry().click();
   await until(()=>posts.length===2 && !form.dataset.sending,'Retry did not finish.');
@@ -9960,11 +10104,15 @@ window.fetch=async(url,options)=>{
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
   if(!missing && words.value!=='Keep these new words.') failures.push('Retry cleared the newer words.');
   if(!missing && (!form.getClientRects().length || !recordIsOpen(row))) failures.push('Retry hid the box with the newer words.');
+  if(!missing && form.querySelector('[data-review-feedback-retry]')) failures.push('Success removes Retry.');
+  if(!missing && form.querySelector('[data-send-status]').textContent!=='Sent the original words. Your new words are in the box.')
+   failures.push('The card shows the original success message.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        setup = setup.replace('MISSING', json.dumps(missing)).replace('DRAFT_LIST', json.dumps(draft_list))
+        setup = (setup.replace('MISSING', json.dumps(missing)).replace('DRAFT_LIST', json.dumps(draft_list))
+                 .replace('FIRST_REFUSAL', json.dumps(first_refusal)))
         markup = browser_markup(self.root).replace('<head>', '<head>'+setup, 1)
         markup = markup.replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

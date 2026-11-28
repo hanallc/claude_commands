@@ -77,14 +77,20 @@ Use the normal save operation when the receipt permits a save. A missing optiona
 Use a delivery operation when a receipt confirms a delivery failure and supplies a retry path.
 Register generic page adapters with `savePageAction.registerRestore(page, action, retry)`.
 The handler receives `retry({page, action, item, attempt, words, body}, kind, retrySave)` after a receipt check.
-Return `false` if preparation fails. Keep the draft and show why Retry could not start.
+Return `false` if preparation fails. Keep the draft and the existing status.
 For a Review save retry from Studio, load the current card and check its action and recipients.
 A Review delivery retry uses the saved request and requires no form.
 Send response feedback through `/console/review-delivery-retry`.
 Send optional action words through the original Review route with `feedback_retry=1`.
 Keep the original signed request fields for optional action words, including the revision and applicable Later value.
+Recognize `feedback_retry=1` in stored `reviewDraft.feedbackRetry` when a receipt reports `missing` or `refused`.
+Use the existing card busy, status, and completion callbacks for a delivery retry from a live card.
 
-Serialize retry admission across windows. Store the successor before the new POST.
+Use IndexedDB to serialize retry admission across windows. Store the successor before its POST.
+Response delivery reuses the attempt ID. Store a separate admission ID for each POST.
+Release a Response delivery admission only when its ID matches. Check the stored version before receipt writes and cleanup.
+Restore an attempt from the current stored report or a receipt.
+Keep staged attempts hidden until the POST ends or a receipt confirms their state.
 Keep the earlier draft while the successor is unknown. Check the successor before another native send.
 Use a confirmed result to transfer the draft to the successor. Keep an earlier attempt's unfinished Bug report.
 Apply the same result checks to native replies and receipt replies.
@@ -93,7 +99,7 @@ Check unfinished reports on reload and reconnect. Use a delay of at most 30 seco
 Keep the draft after Undo or a save that leaves its words unsent. Open an unsent draft in its card.
 Send again after Undo as a new attempt.
 End draft retention when a receipt confirms the draft's words or the user discards it.
-Store a Discard marker by draft ID outside the attempt records. Report a failed marker write and keep the draft.
+Store a Discard marker by draft ID outside the attempt records. Keep the draft and the existing status if the write fails.
 Read the marker before restoring words, writing a result, or admitting Retry.
 Tell the attached views about Discard. Keep the marker after report cleanup.
 Continue receipt checks and Bug reporting for discarded drafts. Keep newer edits independent.

@@ -1490,7 +1490,7 @@ const newPageSaveId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function serializeSaveRetry(admit){
  // IndexedDB serializes admission on HTTP origins too.
- const database=saveReportsOwner.saveRetryDatabase ??= new Promise((resolve,reject)=>{
+ const database=saveReportsOwner.saveRetryDatabase ??= new saveReportsOwner.Promise((resolve,reject)=>{
   const open=saveReportsOwner.indexedDB.open('console-save-retry',1);
   open.onupgradeneeded=()=>open.result.createObjectStore('admission');
   open.onsuccess=()=>resolve(open.result);
@@ -1499,7 +1499,7 @@ function serializeSaveRetry(admit){
   delete saveReportsOwner.saveRetryDatabase;
   throw error;
  });
- return database.then(db=>new Promise((resolve,reject)=>{
+ return database.then(db=>new saveReportsOwner.Promise((resolve,reject)=>{
   const transaction=db.transaction('admission','readwrite');
   let accepted;
   transaction.objectStore('admission').get(0).onsuccess=()=>{accepted=admit();};
@@ -1510,12 +1510,13 @@ function serializeSaveRetry(admit){
 function createPageSaveReports(pending,requestSignal,publish,{
  scope,send=(...args)=>fetch(...args),restore=()=>{},forget=()=>{},discardDraft=()=>{},clock=window,isCurrent=()=>true
 }){
- const checks=new Map(),retrying=new Set(),draftIds=new Map();
+ const checks=new Map(),retrying=new Set(),draftIds=new Map(),cleanups=new Set();
  const postDeadline=()=>Date.now()+120000;
  const prefix='review-save-report:'+scope+':';
  const discardKey=id=>'review-save-discard:'+scope+':'+id;
  const successorKey=attempt=>'review-save-successor:'+scope+':'+attempt;
  const storage=key=>{try{return clock.localStorage.getItem(key);}catch{return null;}};
+ const draftIdForAttempt=attempt=>draftIds.get(attempt) ?? attempt;
  function read(attempt){
   if(!/^[0-9a-f]{32}$/.test(attempt ?? '')) return;
   try{
@@ -1527,7 +1528,8 @@ function createPageSaveReports(pending,requestSignal,publish,{
    return {...report,result:finalPageSaveResult(stored.result) ? stored.result : undefined,
     restored:true,discarded:stored.discarded===true,draftId:stored.draftId,
     retryOf:stored.retryOf,recheck:stored.recheck===true,reviewDraft:stored.reviewDraft,
-    reviewRequest:stored.reviewRequest,postingUntil:stored.postingUntil};
+    reviewRequest:stored.reviewRequest,postingUntil:stored.postingUntil,admission:stored.admission,
+    storedValue:value};
   }catch{}
  }
  function draftId(report){
@@ -1573,18 +1575,24 @@ function createPageSaveReports(pending,requestSignal,publish,{
  function persist(report){
   syncDiscard(report);
   try{
-   clock.localStorage.setItem(prefix+report.attempt,JSON.stringify({body:report.body.toString(),action:report.action,
+   const value=JSON.stringify({body:report.body.toString(),action:report.action,
     result:report.result,discarded:report.discarded,draftId:report.draftId,retryOf:report.retryOf,recheck:report.recheck,
-    reviewDraft:report.reviewDraft,reviewRequest:report.reviewRequest,postingUntil:report.postingUntil}));
+    reviewDraft:report.reviewDraft,reviewRequest:report.reviewRequest,postingUntil:report.postingUntil,
+    admission:report.admission});
+   clock.localStorage.setItem(prefix+report.attempt,value);
+   report.storedValue=value;
    return true;
   }catch{return false;}
  }
- function remove(attempt){
-  try{clock.localStorage.removeItem(prefix+attempt);}catch{return false;}
+ function forgetLocal(attempt){
   pending.delete(attempt);
   clock.clearTimeout(checks.get(attempt)?.timer);
   checks.delete(attempt);
   forget(attempt);
+ }
+ function remove(attempt){
+  try{clock.localStorage.removeItem(prefix+attempt);}catch{return false;}
+  forgetLocal(attempt);
   return true;
  }
  function latest(attempt){
@@ -1607,7 +1615,14 @@ function createPageSaveReports(pending,requestSignal,publish,{
  function clean(report){
   if(!retainsDraft(report,report.result)){
    forget(report.attempt);
-   if(complete(report) && !report.inFlight) remove(report.attempt);
+   if(complete(report) && !report.inFlight && !report.postingUntil){
+    const storedValue=report.storedValue;
+    const cleanup=serializeSaveRetry(()=>{
+     if(pending.get(report.attempt)===report && !report.inFlight && storedValue===report.storedValue &&
+        storage(prefix+report.attempt)===(storedValue ?? null)) remove(report.attempt);
+    }).catch(()=>{}).finally(()=>cleanups.delete(cleanup));
+    cleanups.add(cleanup);
+   }
   }
  }
  function settle(report){
@@ -1666,10 +1681,23 @@ function createPageSaveReports(pending,requestSignal,publish,{
   const report=pending.get(attempt);
   if(report) return accept(report,result);
  }
+ function refreshStored(report){
+  const stored=read(report.attempt);
+  if(report.storedValue===undefined || report.storedValue===stored?.storedValue) return report;
+  if(stored){
+   remember(stored);
+   return stored;
+  }
+  forgetLocal(report.attempt);
+ }
+ function restoreCurrent(report){
+  if(!report.postingUntil && retainsDraft(report,report.result) &&
+     (report.restored || report.attached?.()===false)) restore(report);
+ }
  function check(attempt,report,force=false){
   if(report.inFlight || pending.get(attempt)!==report) return;
   let job=checks.get(attempt);
-  if(job?.running){
+  if(job?.running && job.report===report){
    job.force ||= force;
    return job.running;
   }
@@ -1683,36 +1711,44 @@ function createPageSaveReports(pending,requestSignal,publish,{
   job.running=Promise.resolve().then(async()=>{
    try{
     if(!isCurrent()) return;
-    if(!job.restored && retainsDraft(report,report.result) &&
-       (report.restored || report.attached?.()===false)){
-     restore(report);
+    const current=refreshStored(report);
+    if(current!==report) return current && await check(attempt,current,job.force);
+    // Wait for a live POST before asking the server to mark an attempt missing.
+    if(report.postingUntil>Date.now()) return;
+    if(!job.restored){
+     restoreCurrent(report);
      job.restored=true;
     }
     if(complete(report) && !job.force) return;
-    // A window can close before its new attempt reaches the server.
-    // Wait for its POST or its deadline before asking the server to mark it missing.
-    if(read(attempt)?.postingUntil>Date.now()) return;
+    const storedValue=report.storedValue;
     const view=report.attached?.()!==false ? report : {};
     const response=await (view.send ?? send)('/console/review-save-failure',{
      method:'POST',body:report.body,signal:(view.requestSignal ?? requestSignal)()
     });
     if(!response.ok) return;
-    return accept(report,await response.json());
+    const result=await response.json();
+    return await serializeSaveRetry(()=>{
+     if(pending.get(attempt)!==report || report.inFlight || storedValue!==report.storedValue ||
+        storage(prefix+attempt)!==(storedValue ?? null)) return;
+     if(finalPageSaveResult(result)) delete report.postingUntil;
+     return accept(report,result);
+    });
    }catch{}finally{
     job.running=null;
     const current=isCurrent() ? pending.get(attempt) : undefined;
     if(current===report && !complete(report)){
      job.timer=clock.setTimeout(()=>void check(attempt,report),job.delay);
      job.delay=Math.min(job.delay*2,30000);
-    }else if(current && current!==report) void check(attempt,current);
+    }
    }
   });
   return job.running;
  }
- function flush(){
+ async function flush(){
   load();
   for(const report of [...pending.values()]) clean(report);
-  return Promise.all([...pending].map(([attempt,report])=>check(attempt,report)));
+  await Promise.all([...pending].map(([attempt,report])=>check(attempt,report)));
+  await Promise.all(cleanups);
  }
  function stage(report,requireStorage=false){
   const prior=report.retryOf && (pending.get(report.retryOf) ?? read(report.retryOf));
@@ -1744,38 +1780,66 @@ function createPageSaveReports(pending,requestSignal,publish,{
  }
  async function beginDelivery(report,valid){
   return serializeSaveRetry(()=>{
-   if(!valid() || report.inFlight || read(report.attempt)?.postingUntil>Date.now()) return false;
+   const current=read(report.attempt);
+   if(!valid() || report.inFlight || !current || current.storedValue!==report.storedValue ||
+      current.postingUntil>Date.now()) return;
+   const admission=newPageSaveId(),previous=report.admission;
    report.inFlight=true;
+   report.admission=admission;
    report.postingUntil=postDeadline();
    const recheck=report.recheck;
    report.recheck=true;
-   if(persist(report)) return true;
+   if(persist(report)) return admission;
    report.inFlight=false;
    report.recheck=recheck;
+   report.admission=previous;
    delete report.postingUntil;
-   return false;
   });
  }
- function endDelivery(report,result){
-  report.inFlight=false;
-  delete report.postingUntil;
-  if(!accept(report,result)) persist(report);
-  void check(report.attempt,report);
+ async function endDelivery(report,admission,result){
+  try{return await serializeSaveRetry(()=>{
+   report.inFlight=false;
+   const current=read(report.attempt);
+   if(current?.admission!==admission || !current.postingUntil) return;
+   delete report.postingUntil;
+   if(finalPageSaveResult(result)) return accept(report,result);
+   persist(report);
+  });}finally{
+   report.inFlight=false;
+   void check(report.attempt,report);
+  }
  }
  function add(attempt,report,result){
-  const prior=pending.get(attempt);
-  if(prior && prior!==report){
-   report.draftId=prior.draftId;
-   report.result=prior.result;
-   report.recheck=prior.recheck;
-   report.restored=prior.restored;
+  const saveResult=()=>{
+   const prior=pending.get(attempt),current=read(attempt);
+   if(current?.admission || (prior?.inFlight && prior.storedValue && !current)){
+    if(prior?.inFlight){
+     prior.inFlight=false;
+     void check(attempt,prior);
+    }
+    return;
+   }
+   if(prior && prior!==report){
+    report.draftId=prior.draftId;
+    report.result=prior.result;
+    report.recheck=prior.recheck;
+    report.restored=prior.restored;
+   }
+   if(!stage(report)) return;
+   if(finalPageSaveResult(result)) accept(report,result);
+   void check(attempt,report);
+  };
+  if(pending.get(attempt)?.inFlight){
+   let started=false;
+   return serializeSaveRetry(()=>{started=true;saveResult();})
+    .catch(()=>{if(!started) saveResult();}).then(()=>Promise.all(cleanups));
   }
-  if(!stage(report)) return;
-  if(finalPageSaveResult(result)) accept(report,result);
-  void check(attempt,report);
+  saveResult();
+  return Promise.all(cleanups);
  }
  function retryKind(report,result){
-  if(report.reviewRequest?.deliveryOnly && ['refused','missing'].includes(result?.outcome)) return 'delivery';
+  if(['refused','missing'].includes(result?.outcome) && (report.reviewRequest?.deliveryOnly ||
+     new URLSearchParams(report.reviewDraft?.feedbackRetry).get('feedback_retry')==='1')) return 'delivery';
   if(result?.retry!==undefined) return ['save','delivery'].includes(result.retry) ? result.retry : 'unavailable';
   if(!report.body.has('page')){
    if(pageSaveDeliveryFailure(result)) return 'delivery';
@@ -1787,10 +1851,11 @@ function createPageSaveReports(pending,requestSignal,publish,{
   const kind=retryKind(report,result);
   const operation=adapter[kind];
   return operation && (!adapter.supports || adapter.supports(kind,report,result))
-   ? {kind,request:report,operation} : {kind:'unavailable',reason:'The receipt does not permit this retry.'};
+   ? {kind,operation} : {kind:'unavailable'};
  }
- async function retry(attempt,current,adapter,unavailable=()=>{}){
-  const report=pending.get(attempt);
+ async function retry(attempt,current,adapter){
+  const cached=pending.get(attempt);
+  const report=cached && (cached.inFlight ? cached : refreshStored(cached));
   if(!report || syncDiscard(report) || retrying.has(report.draftId) || !current()) return;
   retrying.add(report.draftId);
   try{
@@ -1806,16 +1871,16 @@ function createPageSaveReports(pending,requestSignal,publish,{
    const valid=()=>currentDraft() && pending.get(attempt)===report && !successor(attempt) && !replaced(report);
    valid.afterAdmission=currentDraft;
    if(!valid()) return;
-   if(!result){unavailable('The receipt is unavailable. Try again.');return;}
+   if(!result) return;
    const plan=retryPlan(report,result,adapter);
-   if(plan.kind==='unavailable'){unavailable(plan.reason);return;}
-   const started=await plan.operation(plan.request,valid,result);
-   if(started===false && valid()) unavailable('The retry could not start. Try again.');
-   if(started===false && !valid()){
+   if(plan.kind==='unavailable') return;
+   const resultOfRetry=await plan.operation(report,valid,result);
+   if(resultOfRetry===false && !valid()){
     const active=successor(attempt),pendingNext=active && pending.get(active.attempt);
     if(pendingNext) await check(active.attempt,pendingNext,true);
    }
-  }catch{unavailable('The retry could not start. Try again.');}
+   return resultOfRetry;
+  }catch{}
   finally{retrying.delete(report.draftId);}
  }
  load();
@@ -1826,21 +1891,22 @@ function createPageSaveReports(pending,requestSignal,publish,{
  }
  return {flush,add,stage,beginSave,beginRetry,cancelRetry,beginDelivery,endDelivery,confirm,discard,retry,
   canRetry:(report,result,adapter)=>retryPlan(report,result,adapter).kind!=='unavailable',
-  currentReport:attempt=>pending.get(attempt),
   refreshRestored:()=>{
    load();
-   for(const report of pending.values()){
-    if((report.restored || report.attached?.()===false) && retainsDraft(report,report.result)) restore(report);
+   for(const report of [...pending.values()]){
+    const current=report.inFlight ? report : refreshStored(report);
+    if(current && !current.inFlight) restoreCurrent(current);
    }
   },
   retainsDraft,
-  isDiscarded:attempt=>storage(discardKey(draftIds.get(attempt) ?? attempt))==='1',
+  draftIdForAttempt,
+  isDiscarded:attempt=>storage(discardKey(draftIdForAttempt(attempt)))==='1',
   detach:()=>{
    clock.removeEventListener('storage',storageChanged);
    clock.removeEventListener('page-save-discard',refreshDiscards);
    for(const job of checks.values()) clock.clearTimeout(job.timer);
   },
-  get active(){return [...checks.values()].some(job=>job.running);}};
+  get active(){return [...pending.values()].some(report=>report.inFlight) || [...checks.values()].some(job=>job.running);}};
 }
 window.savePageAction ??= (()=>{
  const header='X-Review-Save-Attempt';
@@ -1926,22 +1992,13 @@ window.savePageAction ??= (()=>{
   });
   notice.append(' ',button);
  }
- function checkBeforeRetry(report,retry,current,reports,unavailable){
+ function checkBeforeRetry(report,retry,current,reports){
   const run=kind=>(source,valid)=>{
    const retrySave=(request,view)=>kind==='save' && valid() && samePageSaveDraft(request,source)
     ? savePageAction(request,view,source.attempt,valid) : false;
    return retry(kind,source.attempt,retrySave);
   };
-  return reports.retry(report.attempt,current,{save:run('save'),delivery:run('delivery')},unavailable);
- }
- function showRetryFailure(notice,reason){
-  let message=notice.querySelector('[data-save-retry-failure]');
-  if(!message){
-   message=notice.ownerDocument.createElement('span');
-   message.dataset.saveRetryFailure='';
-   notice.append(message);
-  }
-  message.textContent=' '+reason;
+  return reports.retry(report.attempt,current,{save:run('save'),delivery:run('delivery')});
  }
  function restoredReports(){
   return owner.restoredPageSaveReports ??= {rows:new Map(),hooks:new Map()};
@@ -1984,7 +2041,7 @@ window.savePageAction ??= (()=>{
    discard.addEventListener('click',()=>{
     const entry=rows.get(attempt);
     const reports=entry?.adapter?.currentQueue?.() ?? entry?.reports;
-    if(entry && !reports.discard(entry.report)) showRetryFailure(notice,'The draft could not be discarded.');
+    if(entry) reports.discard(entry.report);
    });
    row.append(discard);
    list.append(row);
@@ -1999,11 +2056,10 @@ window.savePageAction ??= (()=>{
   const label=entry.row.querySelector('label');
   if(label) label.hidden=result.words_saved===true && !pageSaveDeliveryFailure(report.result);
   const hook=hooks.get(restoreKey(report.page,report.action)),{row,notice}=entry;
-  const unavailable=reason=>showRetryFailure(notice,reason);
-  const retry=adapter ? ()=>(adapter.currentQueue?.() ?? reports).retry(attempt,()=>row.isConnected,adapter,unavailable)
+  const retry=adapter ? ()=>(adapter.currentQueue?.() ?? reports).retry(attempt,()=>row.isConnected,adapter)
    : hook?.current() ? ()=>checkBeforeRetry(report,(kind,_attempt,retrySave)=>
    hook.retry({...report,body:new URLSearchParams(report.body)},kind,retrySave),
-   ()=>row.isConnected && hook.current(),reports,unavailable) : null;
+   ()=>row.isConnected && hook.current(),reports) : null;
   renderSaveNotice(notice,display,retry);
   if(display.outcome==='saved' || display.outcome==='undone'){
    notice.hidden=false;
@@ -2044,10 +2100,10 @@ window.savePageAction ??= (()=>{
    view.onOutcome(result);
    const current=()=>notice?.pageSaveNotice===noticeKey;
    if(current()) renderSaveNotice(notice,result,request.retry ? ()=>checkBeforeRetry(
-    report,request.retry,current,reports,reason=>showRetryFailure(notice,reason)) : null);
+    report,request.retry,current,reports) : null);
   }
   if(!finalPageSaveResult(outcome) && !reports.isDiscarded(attempt)) publish(outcome);
-  reports.add(attempt,report,outcome);
+  await reports.add(attempt,report,outcome);
   return outcome;
  }
  savePageAction.registerRestore=registerRestore;

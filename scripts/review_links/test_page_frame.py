@@ -236,6 +236,7 @@ class PageStatusTests(unittest.TestCase):
  await savePageAction({...request,post:async()=>Response.json(refusal),retry:()=>{retries++;}},view);
  await owner.pageSaveReports.flush();
  const retry=()=>notice.querySelector('button');
+ const before=notice.textContent;
  for(const failed of [
   ()=>Response.json({}, {status:503}),
   ()=>{throw new TypeError('Connection lost.');},
@@ -246,7 +247,7 @@ class PageStatusTests(unittest.TestCase):
   const count=checks;
   retry()?.click();
   await until(()=>checks>count && !retry()?.disabled);
-  check(checks>count && retries===0 && retry() && notice.textContent.startsWith('Not saved.'),
+  check(checks>count && retries===0 && retry() && notice.textContent===before,
    'A failed check keeps the refusal and permits a new check.');
  }
  reply=()=>Response.json({...refusal,bug:closed});
@@ -298,6 +299,7 @@ class PageStatusTests(unittest.TestCase):
  button.click();
  await until(()=>!button.disabled);
  check(localStorage.getItem(key(first)) && !second,'A retry that cannot start leaves the original draft.');
+ check(notice.textContent==='Not saved. Bug 12 is filed. Retry','Preparation keeps the existing status.');
  allowRetry=true;
  const setItem=owner.Storage.prototype.setItem;
  try{
@@ -445,6 +447,119 @@ class PageStatusTests(unittest.TestCase):
 ''')
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check simultaneous retries.')
+    def test_failed_discard_keeps_the_restored_status_and_controls(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),reason='The item was locked.';
+ const body=new URLSearchParams({page:request.page,action:request.action,item:request.item,token:'proof',
+  words_kind:'words',words:request.words.text,failure_attempt:attempt});
+ const result={outcome:'refused',reason,retry:'save',bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ localStorage.setItem('review-save-report:page:'+attempt,JSON.stringify({body:body.toString(),result}));
+ await owner.pageSaveReports.flush();
+ const row=owner.document.querySelector('[data-restored-save-attempt]'),status=row.querySelector('p');
+ const store=owner.Storage.prototype.setItem;
+ try{
+  owner.Storage.prototype.setItem=()=>{throw new DOMException('Storage unavailable.', 'QuotaExceededError');};
+  row.querySelector('section > button').click();
+  check(row.isConnected && status.textContent==='Not saved. Bug 12 is filed.' &&
+   row.querySelector('textarea').value===request.words.text,
+   'A failed Discard adds no message and keeps the words.');
+ }finally{owner.Storage.prototype.setItem=store;}
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check restore during Undo.')
+    def test_restored_save_stays_hidden_until_the_other_window_completes(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),scope='staged-window',key='review-save-report:'+scope+':'+attempt;
+ const frame=document.createElement('iframe');
+ frame.hidden=true;document.body.append(frame);
+ const send=async()=>{throw new Error('The staged save has no receipt yet.');};
+ const original=createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{scope,send});
+ const report=pageSaveReport(new URLSearchParams({row:request.item,token:'proof',
+  failure_attempt:attempt,feedback:request.words.text}),'later');
+ original.beginSave(report);
+ const shown=[];
+ const second=createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),(_report,result)=>shown.push(result),{
+  scope,send,clock:frame.contentWindow,restore:current=>shown.push(current.result ?? 'unknown')
+ });
+ second.refreshRestored();
+ await second.flush();
+ check(shown.length===0,'The second window has no Not saved notice or Discard during Undo.');
+ await original.add(attempt,report,{outcome:'saved',words_saved:true});
+ second.refreshRestored();
+ await second.flush();
+ check(!localStorage.getItem(key) && shown.length===0,'The open window never restores the completed draft.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check delivery admission.')
+    def test_response_retry_keeps_admission_after_a_stale_receipt(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),scope='response-race',key='review-save-report:'+scope+':'+attempt;
+ const failure={outcome:'saved',words_saved:true,send_failure:'The owner is offline.',retry_delivery:true,
+  bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ const makeQueue=send=>createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{scope,send});
+ const one=makeQueue(async()=>Response.json(failure));
+ const report=pageSaveReport(new URLSearchParams({row:request.item,token:'proof',failure_attempt:attempt,
+  feedback:request.words.text}),'read');
+ await one.add(attempt,report,failure);
+ let receiveReceipt,finishDelivery,sends=0;
+ const two=makeQueue(()=>new Promise(resolve=>{receiveReceipt=resolve;}));
+ const adapter=queue=>({delivery:async(source,valid)=>{
+  const admission=await queue.beginDelivery(source,valid);
+  if(!admission) return false;
+  sends++;
+  if(queue===one) await new Promise(resolve=>{finishDelivery=resolve;});
+  return queue.endDelivery(source,admission,{outcome:'saved',words_saved:true});
+ }});
+ const stale=two.retry(attempt,()=>true,adapter(two));
+ if(!await until(()=>receiveReceipt)) throw new Error('The second window did not request a receipt.');
+ const delivery=one.retry(attempt,()=>true,adapter(one));
+ if(!await until(()=>finishDelivery)) throw new Error('The first window did not start delivery.');
+ const stored=localStorage.getItem(key);
+ receiveReceipt(Response.json(failure));
+ await stale;
+ check(sends===1 && localStorage.getItem(key)===stored,'An older receipt cannot erase the current admission.');
+ finishDelivery();
+ await delivery;
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check delivery recovery.')
+    def test_response_retry_protects_the_new_post_from_old_completion_and_cleanup(self) -> None:
+        self.assert_save_report_probe(r'''
+ const attempt='a'.repeat(32),scope='response-recovery',key='review-save-report:'+scope+':'+attempt;
+ const failure={outcome:'saved',words_saved:true,send_failure:'The owner is offline.',retry_delivery:true,
+  bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ const saved={outcome:'saved',words_saved:true};
+ const makeQueue=pending=>createPageSaveReports(pending,()=>AbortSignal.timeout(500),()=>{},{
+  scope,send:async()=>Response.json(failure)
+ });
+ const body=new URLSearchParams({row:request.item,token:'proof',failure_attempt:attempt,feedback:request.words.text});
+ const one=makeQueue(new Map()),report=pageSaveReport(body,'read');
+ await one.add(attempt,report,failure);
+ const old=await one.beginDelivery(report,()=>true);
+ const oldNow=Date.now;
+ try{
+  Date.now=()=>oldNow()+120001;
+  const pending=new Map(),two=makeQueue(pending);
+  await two.flush();
+  const next=pending.get(attempt),admission=await two.beginDelivery(next,()=>true);
+  if(!admission) throw new Error('The second window did not recover the expired admission.');
+  const admitted=localStorage.getItem(key);
+  await one.endDelivery(report,old,saved);
+  check(localStorage.getItem(key)===admitted,'Expired delivery completion cannot release the new admission.');
+  const stalePending=new Map(),stale=makeQueue(stalePending);
+  const cached=stalePending.get(attempt);
+  cached.result=saved;
+  cached.recheck=false;
+  delete cached.postingUntil;
+  cached.storedValue=JSON.stringify({...JSON.parse(admitted),result:saved,postingUntil:undefined});
+  await stale.flush();
+  check(localStorage.getItem(key)===admitted,'Cleanup cannot remove the report for another window’s active POST.');
+  await two.endDelivery(next,admission,saved);
+  check(await until(()=>!localStorage.getItem(key)),'The owner can finish the new admission and clean up.');
+ }finally{Date.now=oldNow;}
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check simultaneous retries.')
     def test_two_save_queues_admit_one_successor(self) -> None:
         self.assert_save_report_probe(r'''
  const original='a'.repeat(32),first='b'.repeat(32),second='c'.repeat(32);
@@ -475,7 +590,7 @@ class PageStatusTests(unittest.TestCase):
    'The successor is durable before the POST starts.');
   sends++;
   successor=attempt;
-  queue.add(attempt,next);
+  await queue.add(attempt,next);
   return true;
  }});
  await Promise.all([one.retry(original,()=>true,adapter(one,first)),two.retry(original,()=>true,adapter(two,second))]);
@@ -1750,8 +1865,9 @@ async function report(){await realFetch('/results',{method:'POST',body:JSON.stri
 '''
 
 
-def window_probe_results(documents: dict[str, bytes], start: str, browser: str) -> list[list[str]]:
-    """Serve the documents, show the start path in a 1100 x 700 frame and return the failure lists of the probe."""
+def window_probe_results(documents: dict[str, bytes], start: str, browser: str,
+                         *, standalone: bool = False) -> list[list[str]]:
+    """Serve the documents and return the failure lists of the probe."""
     results: list[list[str]] = []
     complete = threading.Event()
     outer = (f'<!doctype html><body style="margin:0"><iframe src="{html.escape(start, quote=True)}" '
@@ -1767,6 +1883,8 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 body, kind = outer, 'text/html; charset=utf-8'
             elif path in documents:
                 body = documents[path]
+                if standalone and path == start:
+                    body = body.replace(b'</body>', b'<img hidden src="/complete"></body>')
                 kind = 'image/svg+xml' if path.endswith('.svg') else 'text/html; charset=utf-8'
             else:
                 self.send_response(404)
@@ -1794,7 +1912,7 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
             ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
-        url = f'http://127.0.0.1:{server.server_port}/'
+        url = f'http://127.0.0.1:{server.server_port}' + (start if standalone else '/')
         try:
             # Each browser takes its screenshot after the load event, and /complete holds that event for the results.
             profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
