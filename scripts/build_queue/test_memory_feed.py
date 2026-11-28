@@ -6436,6 +6436,10 @@ class BuildsPageProofTests(unittest.TestCase):
         _, verdict = self.run_page_proof(gate=True, mode="--parent-space")
         self.assertEqual(verdict.get("proof"), "Parent Space")
 
+    def test_builds_shows_the_refusal_after_a_long_queue_drag(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--queue-conflict")
+        self.assertEqual(verdict.get("proof"), "Queue conflict")
+
     def test_both_builds_tables_use_the_same_kill_control(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
         self.assertEqual(verdict.get("proof"), "Kill control")

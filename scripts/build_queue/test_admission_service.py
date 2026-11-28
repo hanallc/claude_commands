@@ -3273,6 +3273,59 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_move_across_four_rows_survives_a_mac_wait_outside_its_span(self) -> None:
+        from scripts.build_queue.test_placement import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            requests = [fixture.request(since=now + index) for index in range(24)]
+            for request in requests:
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            mac = placement_request(fixture, since=now + 19.5)
+            mac = replace(mac, constraints=replace(mac.constraints, selection=placement.MacOnlyHost()))
+            _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(mac)[0], wire.PlacementWait)
+            fixture.server.held_places = (records.HeldPlace("queue", "fixture", "lint", now + 8.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed"),)
+            _ = fixture.run_pass()
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.move_line
+            assert isinstance(before, records.QueueMoveLine)
+            self.assertEqual(len(before.members), 25)
+            self.assertFalse(before.members[20].movable)
+            self.assertEqual(before.kept_runs, ("4242-99",))
+
+            joined = replace(placement_request(fixture, since=now + 1.5), constraints=mac.constraints)
+            _ = publish_candidate(fixture, joined, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(joined)[0], wire.PlacementWait)
+            current = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.move_line
+            assert isinstance(current, records.QueueMoveLine)
+            self.assertNotEqual(current.revision, before.revision)
+            self.assertEqual(current.members[:2] + current.members[3:], before.members)
+            self.assertFalse(current.members[2].movable)
+
+            anchor, moving = before.members[7], before.members[11]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "long-drag", moving.row_id, before.revision, wire.QueueDrop(anchor.row_id, "before")))
+            assert isinstance(moved, wire.QueueMoved), "A Mac wait outside the move must not refuse the drop."
+            expected = list(current.members)
+            expected.remove(moving)
+            expected.insert(expected.index(anchor), moving)
+            self.assertEqual(moved.line.members, tuple(expected))
+            self.assertEqual((moved.old_place, moved.new_place), (13, 9))
+
+            crossed = fixture.request(since=now + 9.5)
+            self.assertIsInstance(fixture.server.handle_request(crossed)[0], wire.Wait)
+            pins = fixture.server.queue_pins
+            with redirect_stderr(io.StringIO()) as journal:
+                conflict, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "changed-span", moving.row_id, moved.line.revision, wire.QueueDrop(before.members[12].row_id, "after")))
+            assert isinstance(conflict, wire.QueueMoveConflict)
+            self.assertEqual(fixture.server.queue_pins, pins)
+            self.assertEqual(len(journal.getvalue().splitlines()), 1)
+            self.assertIn(conflict.reason, journal.getvalue())
+
     def test_view_captures_granted_local_reservations_and_verify_owners(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(need=0, step="test")

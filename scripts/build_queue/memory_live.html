@@ -361,7 +361,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
-.queue-feedback.cancelled { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
+.queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
 .queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
@@ -3255,12 +3255,13 @@ let queueHighlightTimer;
 let queueMessageTimer;
 let queueAction = null;
 
-function queueMessage(text, action = null) {
+function queueMessage(text, action = null, conflict = false) {
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
   feedback.hidden = !text;
   feedback.classList.toggle("cancelled", cancelled);
+  feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
   const button = $("queue-action");
   button.hidden = !action;
@@ -3380,7 +3381,7 @@ async function sendQueueMove(row, reading, request, id = queueRequestId()) {
     const result = await response.json();
     if (response.status === 409) {
       if (result.line.revision !== revision) queueReply = {line:result.line, previousRevisions, conflict:true};
-      queueMessage(result.reason);
+      queueMessage(result.reason, null, true);
     } else if (response.ok) {
       queueReply = {line:result.line, previousRevisions};
       queueHighlight = row.move.row_id;
