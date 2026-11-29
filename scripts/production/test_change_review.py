@@ -23,9 +23,9 @@ import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from datetime import date, datetime
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TextIO, cast, override
+from typing import ClassVar, TextIO, cast, override
 from unittest import mock
 
 
@@ -169,7 +169,34 @@ def producer_rows(root: Path, documents: dict[str, Path], lists: dict[Path, str]
         _ = path.write_text(text)
 
 
+@dataclass(frozen=True)
+class FixtureTemplate:
+    """One built fixture root, copied into each later test root of the same class."""
+    folder: Path
+    built_root: str
+    naming_files: tuple[str, ...]
+    unit: staff.StaffId
+
+    @classmethod
+    def save(cls, root: Path, unit: staff.StaffId) -> FixtureTemplate:
+        folder = Path(tempfile.mkdtemp(prefix="change-review-template-"))
+        _ = subprocess.run(["cp", "-a", f"{root}/.", str(folder)], check=True)
+        # Absolute paths of the build root are in staff.json, the doc, git remotes and clone reflogs.
+        naming = tuple(str(path.relative_to(folder)) for path in folder.rglob("*")
+                       if path.is_file() and not path.is_symlink() and str(root).encode() in path.read_bytes())
+        return cls(folder, str(root), naming, unit)
+
+    def restore(self, root: Path) -> None:
+        _ = subprocess.run(["cp", "-a", f"{self.folder}/.", str(root)], check=True)
+        for name in self.naming_files:
+            path = root / name
+            _ = path.write_bytes(path.read_bytes().replace(self.built_root.encode(), str(root).encode()))
+
+
 class ProducerFixture(unittest.TestCase):
+    # A class that sets no other per-test state before setUp copies the first built fixture.
+    copies_fixture: ClassVar[bool] = False
+    fixture_template: ClassVar[FixtureTemplate | None] = None
     root: Path = Path()
     repo: Path = Path()
     doc: Path = Path()
@@ -192,6 +219,23 @@ class ProducerFixture(unittest.TestCase):
             "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"),
             "NEXT_STATE_DIR": str(self.root / "next"), "UNIT_HISTORY_DIR": str(self.root / "history"),
             "GIT_AUTHOR_DATE": "2026-11-13T12:00:00Z", "GIT_COMMITTER_DATE": "2026-11-13T12:00:00Z"}))
+        # The first test of a class builds the fixture with real git; each later test copies it.
+        template = type(self).__dict__.get("fixture_template")
+        if not self.copies_fixture:
+            self.build_fixture()
+        elif isinstance(template, FixtureTemplate):
+            template.restore(self.root)
+            self.fixture_paths()
+            unit = staff.by_id(template.unit)
+            assert unit is not None
+            self.unit = unit
+        else:
+            self.build_fixture()
+            template = FixtureTemplate.save(self.root, self.unit.id)
+            type(self).addClassCleanup(shutil.rmtree, template.folder)
+            type(self).fixture_template = template
+
+    def build_fixture(self) -> None:
         _ = self.git("init", "-b", "main")
         _ = self.git("config", "user.name", "Producer fixture")
         _ = self.git("config", "user.email", "producer@example.invalid")
@@ -203,6 +247,9 @@ class ProducerFixture(unittest.TestCase):
         self.unit = self.branch_unit("new", "unit", "old-branch", "old-plan.md")
         _ = self.doc.write_text(f"# Top\n- **Repository:** `{self.repo}`\n- **Merge branch:** `main`\n"
             + f"- **Showrunner checkout:** `{self.repo}`\n- **Change review:** `{self.listing}`\n")
+
+    def fixture_paths(self) -> None:
+        """Set the paths that the fixture build moves, after a copy restores the fixture."""
 
     def branch_unit(self, unit: str, folder: str, branch: str, plan: str) -> staff.StaffRow:
         row = recorded_unit("top", unit, self.root / folder, self.doc, plan=plan)
@@ -239,6 +286,7 @@ class ProducerFixture(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
 class ProducerImageRequirementTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     def test_add_refuses_a_visible_row_without_an_image(self) -> None:
         code, output, error = run("add", "--production", "top", "--change", "No image", "--check", "Read", "--see", "Proof")
         self.assertEqual((code, output), (1, ""))
@@ -487,6 +535,7 @@ class NativeVerdictTests(unittest.TestCase):
 
 
 class ProducerWriterTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     def test_output_capture_adds_an_image_to_add_edit_and_batch_rows(self) -> None:
         output = self.root / "output.txt"
         _ = output.write_text("All checks passed\n", encoding="utf-8")
@@ -1594,13 +1643,14 @@ def origin_commits(root: Path) -> tuple[Path, str, str]:
 
 
 class ReadyListTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     repo: Path = Path()
     promotion: Path = Path()
     listing: Path
 
     @override
-    def setUp(self) -> None:
-        super().setUp()
+    def build_fixture(self) -> None:
+        super().build_fixture()
         seed = self.repo
         source = self.root / "source"
         _ = self.git("clone", "--branch", "main", str(self.root / "origin.git"), str(source))
@@ -1613,6 +1663,11 @@ class ReadyListTests(ProducerFixture):
         _ = self.git("checkout", "-b", "integration")
         _ = self.git("push", "origin", "integration")
         _ = self.doc.write_text(self.doc.read_text().replace("`main`", "`integration`"))
+
+    @override
+    def fixture_paths(self) -> None:
+        self.repo = self.root / "source"
+        self.promotion = self.root / "promotion"
 
     def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2026-11-13T12:00:00Z") -> str:
         _ = self.git("checkout", "-b", branch)
