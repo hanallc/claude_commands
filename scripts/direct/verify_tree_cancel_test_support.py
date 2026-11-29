@@ -104,34 +104,98 @@ if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):
 MAC_RUNNER = r'''
 import os
 import signal
-import subprocess
 import sys
+import time
 from pathlib import Path
 
-import json
-import time
+from scripts.lib.process_supervisor import launch
+
 arguments = sys.argv[1:]
 root = Path(os.environ["TEST_CONTROL"])
-result = Path(arguments[arguments.index("--result") + 1])
 ''' + ASSIGNED_RUNNER_SETUP + r'''
-child = subprocess.Popen([sys.executable, "-c", "import os, signal; signal.alarm(int(os.environ[\"TEST_HANG_GUARD_SECS\"])); signal.pause()"])
-(root / "descendant.pid").write_text(str(child.pid))
+with launch([sys.executable, "-c", "import signal; signal.pause()"]) as child:
+    (root / "descendant.pid").write_text(str(child.pid))
+    (root / "mac-attempt").touch()
+    (root / "running").touch()
+    signal.pause()
+'''
 
-def cancel(signum, _frame):
-    global fixture_outcome, fixture_evidence, fixture_cleanup_confirmed
-    child.terminate()
-    child.wait(timeout=int(os.environ["TEST_HANG_GUARD_SECS"]))
-    if "--assignment-file" in arguments:
-        fixture_outcome = placement.AttemptCancelled("the source tree changed")
-        fixture_evidence = execution_identity.ExecutionEvidenceUnavailable("the private child has ended", time.time())
-        fixture_cleanup_confirmed = True
-    (root / "mac-cancelled").write_text(str(signum))
-    raise SystemExit(128 + signum)
+# Keep the built-in wait result. Report the runner's exit before Verify exits.
+MAC_RUNNER_WAIT = r'''
+unset BASH_ENV
 
-signal.signal(signal.SIGTERM, cancel)
-(root / "mac-attempt").touch()
-(root / "running").touch()
-signal.pause()
+wait() {
+    # Use the PID that cancel_tree_run resolved, including its launch fallback.
+    if [[ ${FUNCNAME[2]:-} == cancel_tree_run && ${FUNCNAME[1]:-} == collect_child &&
+          -n ${runner_pid:-} && ${1:-} == "$runner_pid" ]]; then
+        local status=0
+        builtin wait "$@" || status=$?
+        "$PY" "$TEST_MAC_EXIT_RECORDER" "$1" "$status" "$PLACEMENT_ASSIGNMENT_FILE" \
+            > "$TEST_CONTROL/mac-exit-recorder.log" 2>&1
+        return "$status"
+    fi
+    if [[ ${TEST_MAC_UNPUBLISHED_PID:-} == 1 && ${FUNCNAME[1]:-} == try_mac_test &&
+          -n ${MAC_RUNNER_PID:-} && ${1:-} == "$MAC_RUNNER_PID" ]]; then
+        # Give the cancellation trap the PID state from before publication.
+        local MAC_RUNNER_PID="" MAC_RUNNER_LAUNCHING=1
+        : > "$TEST_CONTROL/mac-runner-unpublished"
+    fi
+    builtin wait "$@"
+}
+'''
+
+MAC_EXIT_RECORDER = r'''
+import os
+import signal
+import sys
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement
+from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import process_start
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.mac_test import claim_state, mac_test
+
+pid_text, status, assignment_path = sys.argv[1:]
+runner_pid = int(pid_text)
+signum = int(status) - 128
+if signum != signal.SIGTERM:
+    raise SystemExit(f"Mac runner exited with status {status} before cancellation")
+
+root = Path(os.environ["TEST_CONTROL"])
+descendant_pid = int((root / "descendant.pid").read_text())
+
+def descendant_ended() -> bool:
+    observed = process_start.process_start(descendant_pid)
+    if isinstance(observed, process_start.Unreadable):
+        raise SystemExit(f"Cannot read Mac runner descendant {descendant_pid}: {observed.reason}")
+    return isinstance(observed, (process_start.Gone, process_start.Zombie))
+
+try:
+    wait_until(descendant_ended, root, TEST_HANG_GUARD_SECS, processes=(SimpleNamespace(pid=descendant_pid),))
+except TimeoutError:
+    raise SystemExit(f"Mac runner descendant {descendant_pid} survived cancellation")
+
+assignment = admission_client.read_assignment(Path(assignment_path)).assignment
+paths = claim_state.state_paths(assignment.destination.target)
+with claim_state.locked(paths.lock):
+    held, = [held for held in claim_state.read_claims(paths)
+             if held.record["pid"] == runner_pid and held.record["attempt"] == assignment.attempt]
+identity = claim_state.claim_identity(held.record)
+reference = placement.ProviderClaimReference(assignment.destination.provider, assignment.destination.target,
+    assignment.destination.scope, identity.claim_id, identity.episode, identity.attempt)
+released = mac_test.release_exact_claims(paths, runner_pid, identity, "")
+if not isinstance(released, mac_test.ClaimsReleased) or released.count != 1:
+    raise SystemExit(f"Mac runner claim release failed: {released}")
+reply = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assignment, reference,
+    execution_identity.ExecutionEvidenceUnavailable("the private child has ended", time.time()),
+    placement.AttemptCancelled("the source tree changed"), placement.DispatchPathSettled()))
+if reply.assignment != assignment or reply.state != placement.ClosedAssignment("cancelled"):
+    raise SystemExit(f"Admission did not accept the Mac cancellation report: {reply}")
+(root / "mac-cancelled").write_text(str(signum))
 '''
 
 
@@ -322,6 +386,10 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
     def mac_environment(self, *, local_first: bool = False) -> dict[str, str]:
         runner = self.root / "mac-runner.py"
         self.write_tool(runner, MAC_RUNNER)
+        recorder = self.root / "mac-exit-recorder.py"
+        self.write_tool(recorder, MAC_EXIT_RECORDER)
+        wait_hook = self.root / "mac-runner-wait.sh"
+        _ = wait_hook.write_text(MAC_RUNNER_WAIT)
         self.write_tool(self.root / "stubs/ssh", 'print("free_gib=1000\\nhost=test-mac\\nrc=0")\n')
         settings = self.root / "mac-settings.conf"
         _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.workspace.name}=\n", template="mac_test")
@@ -333,5 +401,5 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),
             "TEST_REAL_RECORD": str(VERIFY.parent.parent / "buildlog/record.py"),
             "TEST_RUNNER_STATE": str(self.control)})
-        return {"VERIFY_MAC_RUNNER": str(runner),
+        return {"VERIFY_MAC_RUNNER": str(runner), "BASH_ENV": str(wait_hook), "TEST_MAC_EXIT_RECORDER": str(recorder),
                 "MAC_TEST_CONFIG": str(settings), "CONF_DIR": str(settings.parent)}
