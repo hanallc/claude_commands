@@ -28,9 +28,8 @@ from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
 from scripts.direct import recorder_state
 from scripts.direct.run_owner import require_ordinary_review_run
-from scripts.lib import conf_reads, transcripts, unit_runs
+from scripts.lib import conf_reads, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.message import session_records
 from scripts.production import staff
 
 def now_epoch() -> float:
@@ -42,6 +41,9 @@ def now_epoch() -> float:
 
 def _director_family(row: staff.StaffRow) -> str:
     """Read the current director's native transcript evidence."""
+    from scripts.lib import transcripts
+    from scripts.message import session_records
+
     extra_homes = (row.home.path,) if isinstance(row.home, staff.SessionHome) else ()
     for home in transcripts.codex_transcript_homes(extra_homes):
         for folder in ("sessions", "archived_sessions"):

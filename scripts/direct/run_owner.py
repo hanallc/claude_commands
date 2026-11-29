@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.agents import remote
 from scripts.direct import recorder_state
 from scripts.lib import unit_runs
 from scripts.production import staff
@@ -36,6 +35,8 @@ def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.S
     owner = resolve_run_owner(session_dir, state, staff.initial_snapshot(), starting_director=starting_director)
     if isinstance(owner, staff.StaffRow) and owner.kind == "showrunner" and isinstance(
             owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        from scripts.agents import remote
+
         if owner.doc.machine != remote.local_machine():
             raise ValueError(f"{owner.name}: the staff document is on {owner.doc.machine}")
     return owner
