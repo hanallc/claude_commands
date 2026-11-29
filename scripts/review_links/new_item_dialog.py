@@ -795,7 +795,10 @@ def read_submission(value: object) -> ReviewSubmission:
     legacy = row.get("reply_token")
     if digest is None and isinstance(legacy, str) and reply_tokens.valid(legacy):
         digest = reply_tokens.digest(legacy)
-    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+    if digest is None and legacy is None:
+        # A note in the moved proof form keeps no token field, so no reply token matches it.
+        digest = ""
+    elif not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise SubmissionError("Invalid reply token hash.")
     nonce = row.get("reply_token_nonce", "")
     if not isinstance(nonce, str) or nonce and not reply_tokens.valid_nonce(nonce):
