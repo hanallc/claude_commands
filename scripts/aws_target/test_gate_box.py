@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -262,9 +263,51 @@ subprocess.run = fail_log_put
         check = session.index('if ! bwrap --ro-bind / / true; then')
         self.assertLess(session.index('stage=tools ready'), check)
         self.assertLess(session.index('runuser -u gate-trial'), check)
-        self.assertLess(session.index('export PATH="$tool_path:$PATH"'), check)
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'), check)
+        # The fixtures expect the natedev layout: /build and /session exist, and tools run from the system profile.
+        self.assertLess(session.index('install -d -m 1775 -o root -g users /build'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('install -d -m 755 -o gate-trial -g users /session'), session.index('runuser -u gate-trial'))
+        profile = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+        self.assertLess(profile, session.index('ln -sf "$tool" "$box_dir/tool-profile/"'))
+        self.assertLess(session.index('ln -sf "$tool" "$box_dir/tool-profile/"'),
+                        session.index('mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin'))
         self.assertLess(check, session.index('stage=bwrap ready'))
         self.assertLess(session.index('stage=bwrap ready'), session.index('exec python3'))
+
+    def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = Path('/nix/store')
+            if not store.is_dir():
+                self.skipTest('requires a Nix store')
+            # The loop reads only /nix/store folders, so the fixture uses two real store bin folders.
+            folders = tuple(dict.fromkeys(Path(os.path.realpath(found)).parent for name in ('sh', 'python3', 'git')
+                                          if (found := shutil.which(name)) and found.startswith('/')))
+            folders = tuple(folder for folder in folders if folder.is_relative_to(store))
+            if len(folders) < 2:
+                self.skipTest('requires two tool folders in the Nix store')
+            script = gate_box.user_data({'production': 'true', 'expires': '1800000000', 'step': 'size',
+                                         'guest': 'https://fixture.invalid/guest.py',
+                                         'result': 'https://fixture.invalid/result.json',
+                                         'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
+            session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+            start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+            loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
+            profile = root / 'tool-profile'
+            profile.mkdir()
+            (profile / 'stale').symlink_to('/nonexistent')
+            # The loop needs ln from a folder outside the store, as on the box.
+            system = os.path.dirname(shutil.which('ln') or '/bin/ln')
+            result = subprocess.run(['sh', '-ec', loop], env={'PATH': ':'.join(map(str, folders)) + ':' + system,
+                                    'box_dir': str(root)}, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+                                    check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = {tool.name: tool for tool in folders[0].iterdir() if os.access(tool, os.X_OK) and not tool.is_dir()}
+            self.assertTrue(first)
+            for name, tool in first.items():
+                with self.subTest(tool=name):
+                    self.assertEqual(os.readlink(profile / name), str(tool))
+            self.assertEqual(os.readlink(profile / 'stale'), '/nonexistent')
 
     def test_full_gate_downloads_program_and_request_without_inlining_modules(self) -> None:
         modules = [f'scripts/fixture/test_module_{index:04d}.py' for index in range(740)]
@@ -624,14 +667,14 @@ elif name == 'loginctl':
 elif name == 'shutdown':
     assert args == ['-h', 'now'], args
     event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git'):
+elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git', 'install'):
     pass
 else:
     print('fixture-version')
 '''
                 for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
                              'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
+                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap', 'install'):
                     command = tools / name
                     _ = command.write_text(stub)
                     command.chmod(0o700)
@@ -653,6 +696,10 @@ else:
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
                 script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
+                profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+                self.assertIn(profile_path, script)
+                script = script.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
                 if failure == 'boot error record':
                     script = script.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     script = script.replace('"$message" "$status" > "$file"',
