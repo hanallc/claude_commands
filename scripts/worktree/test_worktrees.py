@@ -22,10 +22,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from typing import Callable, ClassVar, NamedTuple, TypedDict, cast, override
 import unittest
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -164,18 +165,6 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
             raise AssertionError("the copy bypassed the unit lock")
     except BlockingIOError as error:
         print(error)
-"""
-
-MAKE_LEGACY_FIXTURE = """
-from pathlib import Path
-import sys
-from scripts.lib.build_folders import NewWorktreeBranch
-from scripts.worktree import worktree_records, worktrees
-
-source = Path.cwd()
-owner, branch = worktrees.caller_branch(source, source, worktrees.staff_record())
-worktrees.create_checkout(Path(sys.argv[1]), source, NewWorktreeBranch(sys.argv[2], "HEAD"),
-                          worktree_records.UnassignedOutput(), owner=owner, merge_branch=branch)
 """
 
 END_LANDED = """
@@ -465,7 +454,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def legacy_fixture(self, tree: Path, branch: str) -> subprocess.CompletedProcess[str]:
-        return self.command(self.repository, [sys.executable, "-c", MAKE_LEGACY_FIXTURE, str(tree), branch])
+        """Make a checkout with no output assignment in this process, with the fixture environment and folder."""
+        output, errors = StringIO(), StringIO()
+        code = 0
+        with (patch.dict(os.environ, self.environment, clear=True), chdir(self.repository),
+              redirect_stdout(output), redirect_stderr(errors)):
+            try:
+                source = Path.cwd()
+                owner, merge_branch = worktrees.caller_branch(source, source, worktrees.staff_record())
+                _ = worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                              worktree_records.UnassignedOutput(), owner=owner, merge_branch=merge_branch)
+            except Exception:
+                traceback.print_exc()
+                code = 1
+        return subprocess.CompletedProcess(["create_checkout", str(tree), branch], code,
+                                           output.getvalue(), errors.getvalue())
 
     def layout_fixture(self, mode: str = "enforce") -> None:
         config = Path(self.environment["CONF_DIR"])
