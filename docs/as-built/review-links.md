@@ -702,13 +702,17 @@ Done shows completed For you actions.
 The change leaves Open and its counts when the request starts.
 A failed save restores the row and its counts.
 A Validating change opens from its row in Validating and All.
-The row and card show **With <validator> · Validating for <duration>**.
+The row and card show the validator and the time since the request.
 The validation record stores the validator’s staff ID.
 The page resolves the name from that ID.
 At deploy, the conversion adds the validator’s staff ID to each open validation that needs it.
 The conversion uses the saved message destination or the current showrunner when the log has no destination.
 The browser updates the duration from the saved handoff time.
-When the record has no handoff time, the page shows **With <validator>**.
+The request time comes from the handoff record or the saved validation request in the Review log.
+The card shows the request time in the user's zone.
+The card shows the validator's last reply during this handoff and its time in the user's zone.
+The reply time comes from the Review log or the saved answer when its log entry is pending.
+The card shows **No step yet** when the current handoff has no recorded reply.
 The card shows the item, steps to check it, proof and the log.
 **Ask a question** sends **Your words** to the validator named above the button.
 The card shows **Question for <validator>** and **Answer from <validator>** when the answer arrives.

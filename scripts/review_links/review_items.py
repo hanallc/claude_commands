@@ -241,6 +241,14 @@ def delivery_time(fields: object, field: str) -> datetime | None:
         return None
 
 
+class NoValidationAskTime(StrEnum):
+    NOT_RECORDED = 'Ask time unavailable'
+
+
+class NoValidatorReply(StrEnum):
+    NOT_RECORDED = 'No step yet'
+
+
 @dataclass(frozen=True)
 class ChangeSource:
     path: Path
@@ -249,6 +257,8 @@ class ChangeSource:
     slots: delivery_state.DeliverySlots
     handed_at: datetime | None = None
     validators: tuple[staff.StaffId, ...] = ()
+    validation_asked_at: datetime | NoValidationAskTime = NoValidationAskTime.NOT_RECORDED
+    validator_replied_at: datetime | NoValidatorReply = NoValidatorReply.NOT_RECORDED
 
 
 @dataclass(frozen=True)
@@ -499,6 +509,20 @@ def validation_log_label(words: str, validator: str) -> str:
             return words
 
 
+def latest_validator_reply(log: tuple[ReviewLog, ...], identity: staff.StaffId, validator: str,
+                           asked_at: datetime | NoValidationAskTime,
+                           saved_reply: datetime | NoValidatorReply) -> datetime | NoValidatorReply:
+    """Read the latest reply by the validator during this handoff."""
+    if not identity or isinstance(asked_at, NoValidationAskTime):
+        return NoValidatorReply.NOT_RECORDED
+    replies = [event.time for event in log if event.who in (identity, validator)
+               and event.words.startswith('Answer: ')]
+    if isinstance(saved_reply, datetime):
+        replies.append(saved_reply)
+    latest = max(replies, key=datetime.timestamp, default=asked_at)
+    return latest if latest.timestamp() > asked_at.timestamp() else NoValidatorReply.NOT_RECORDED
+
+
 def change_item(path: Path, row: dict[str, str], assignment: change_routing.ChangeAssignment,
                 members: staff.StaffSnapshot, queue: str, current: Path,
                 slots: delivery_state.DeliverySlots, *, zone: ZoneInfo, handed_at: datetime | None = None,
@@ -583,6 +607,17 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     if row.get('Verdict') and row['Verdict'].casefold() not in words and not any(
             entry.words.startswith('feedback sent:') for entry in saved_log):
         logs.append(ReviewLog(filed, 'nate', row['Verdict']))
+    validation_asked_at: datetime | NoValidationAskTime = NoValidationAskTime.NOT_RECORDED
+    validator_replied_at: datetime | NoValidatorReply = NoValidatorReply.NOT_RECORDED
+    if validating:
+        if handed_at is not None:
+            validation_asked_at = handed_at
+        elif validation_at is not None:
+            validation_asked_at = saved_log[validation_at].time
+        saved_reply = (answered_at if answer_at < 0 and isinstance(answered_at, datetime)
+                       and isinstance(status_time, datetime) and isinstance(request, delivery_state.AnsweredQuestion)
+                       and not isinstance(request, CompletedFeedback) else NoValidatorReply.NOT_RECORDED)
+        validator_replied_at = latest_validator_reply(saved_log, identity, validator_name, validation_asked_at, saved_reply)
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
@@ -599,7 +634,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
         ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
-        ChangeSource(path, row, assignment, slots, handed_at, validators), entry.urgency, after, queue,
+        ChangeSource(path, row, assignment, slots, handed_at, validators, validation_asked_at, validator_replied_at),
+        entry.urgency, after, queue,
         row['#'] if local else prefix+'/'+row['#'], change_review.prerequisite_key(entry.after, path, current),
         entry.value, change_review.describe(row | {'#':shown},record=members),
         review_events.waiting_why(slots.waiting_why), answer_time=status_time,

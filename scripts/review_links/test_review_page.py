@@ -75,6 +75,8 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
+        if len(row) > 16 and isinstance(progress := row[16], str):
+            entry['validationProgress'] = progress
         entries.append(entry)
     return entries
 
@@ -3276,6 +3278,55 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
 
+    def test_validating_progress_uses_the_current_validator_and_handoff(self) -> None:
+        ask = datetime.fromisoformat('2026-11-17T08:00:00+00:00')
+        reply = ask + timedelta(minutes=18)
+        page = self.fixture.page
+
+        class AskClock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                return cls.fromtimestamp(ask.timestamp(), tz)
+
+        for row in ('C1', 'C2', 'C3'):
+            key = 'page-owner/' + row
+            with (patch.object(time, 'time', return_value=ask.timestamp()),
+                  patch.object(change_review, 'datetime', AskClock)):
+                delivery, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
+            change_page.deliver(delivery, self.status)
+            change_review.record_review_log(page.review_list, row, 'Answer: Old answer', page.production,
+                                            'page-owner', event_time=ask - timedelta(seconds=1))
+            change_review.record_review_log(page.review_list, row, 'Answer: Another person', page.production,
+                                            'builder-unit', event_time=reply + timedelta(minutes=1))
+        change_review.record_review_log(page.review_list, 'C1', 'Answer: The build is running.', page.production,
+                                        'page-owner', event_time=reply)
+        change_review.record_review_log(page.review_list, 'C1', 'Marked read', page.production,
+                                        event_time=reply + timedelta(minutes=2))
+        with self.status.locked():
+            slots = self.status.slots(page, 'C3')
+            self.status.write_slots(page, 'C3', replace(slots, question=change_page.AnsweredQuestion(
+                'q3', 'How far did you get?', 'I ran the check.')), answered_at=reply)
+
+        snapshot = review_page.build_snapshot(self.root)
+        entries = {entry['key']: entry for entry in unpack_index(review_page.index_json(snapshot.entries))}
+        for row in ('C1', 'C2', 'C3'):
+            key = 'page-owner/' + row
+            with self.subTest(row=row):
+                entry = entries[key]
+                body = snapshot.body(key).decode()
+                _, marker, progress = body.partition('data-validation-progress>')
+                self.assertTrue(marker, 'The card shows validation progress.')
+                progress = progress.split('</span></span>', 1)[0] + '</span></span>'
+                self.assertTrue(entry.get('validationProgress', '').endswith(progress))
+                self.assertIn('With ' + entry['ownerHtml'], body)
+                self.assertIn('Since <time datetime="2026-11-17T03:00:00-05:00">Nov 17 03:00 EST</time>', progress)
+                if row == 'C2':
+                    self.assertIn('No step yet', progress)
+                else:
+                    self.assertIn('Answered the question · <time datetime="2026-11-17T03:18:00-05:00">'
+                                  + 'Nov 17 03:18 EST</time>', progress)
+
     def test_validating_question_keeps_the_handoff_and_returns_the_answer(self) -> None:
         key = 'page-owner/C1'
         check, _ = review_page.submit(self.root, self.body(key, 'validate', 'Check the queued step.'), self.status)
@@ -3866,6 +3917,10 @@ window.fetch=async(url,options)=>{
    const handoff=row?.querySelector('[data-label="Item"] .review-handoff');
    check(handoff?.textContent==='With page-owner · Validating for 1 h 20 m',
     'The row shows the validator and elapsed time.');
+   const progress=row?.querySelector('[data-label="Item"] [data-validation-progress]');
+   check(progress?.querySelector('time')?.textContent==='Nov 17 03:00 EST' &&
+    progress?.lastElementChild?.textContent==='No step yet' && progress.scrollWidth<=progress.clientWidth,
+    'The row shows the request time and no step without clipping.');
    toggle?.click();
    const form=await readyReviewCard(row);
    check(recordIsOpen(row) && form.textContent.includes('Sends to page-owner') &&
@@ -3912,6 +3967,8 @@ window.fetch=async(url,options)=>{
   const ordinaryForm=await readyReviewCard(ordinary);
   check(ordinary?.dataset.state==='Waiting' && !ordinary.hidden && !ordinaryForm.querySelector('[value="question"]') &&
    !ordinary.querySelector('.review-handoff'), 'An ordinary question stays in Waiting without validation controls.');
+  check(ordinary.querySelector('[data-label="Item"] .review-waiting-why')?.textContent==='Which setup did you use?' &&
+   !ordinary.querySelector('[data-validation-progress]'), 'Waiting keeps its reason line.');
   ordinary?.querySelector('button.list-toggle')?.click();
   chip('Validating')?.focus();chip('Validating')?.click();await flush();await flush();
   check(exactKeys('Validating'),'F020: Validating mounts the exact validation keys');

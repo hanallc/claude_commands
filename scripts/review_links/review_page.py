@@ -89,6 +89,7 @@ class ReviewIndexEntry(TypedDict):
     waitingWhy: NotRequired[str]
     actionStatus: NotRequired[str]
     unreadAnswer: NotRequired[bool]
+    validationProgress: NotRequired[str]
 
 
 def record_revision(item: ReviewItem, assets: Mapping[str, str]) -> str:
@@ -144,7 +145,9 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
              references[(entry['sourceOwner'],entry['sourceName'],entry['sourceHtml'])],
              entry['title'], INDEX_STATES.index(entry['state']), entry['filed'], entry['updated'],
              entry['hiddenUntil'], '' if entry['urgency']=='normal' else entry['urgency'],
-             *([entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
+             *([entry.get('handoff'), None, False, None, entry.get('unreadAnswer'), entry['validationProgress']]
+               if 'validationProgress' in entry
+               else [entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
                 entry.get('actionStatus'), True] if entry.get('unreadAnswer')
                else [None, None, False, entry['actionStatus']] if 'actionStatus' in entry
                else [entry.get('handoff'), entry.get('waitingWhy'), True] if entry['type'] == ReviewType.RESPONSE
@@ -401,6 +404,21 @@ def bug_page_state_box(key: str, state: new_item_dialog.BugPageState, title: str
             f'<dl class="page-state">{fields}</dl>{figure}</section>')
 
 
+REVIEW_STATUS_LINE = '<span class="review-waiting-why">'
+
+
+def review_time_html(time: datetime, zone: ZoneInfo) -> str:
+    local = time.astimezone(zone)
+    return f'<time datetime="{local.isoformat()}">{local:%b %d %H:%M %Z}</time>'
+
+
+def validation_progress_html(source: review_items.ChangeSource, zone: ZoneInfo) -> str:
+    asked, reply = source.validation_asked_at, source.validator_replied_at
+    since = 'Since ' + review_time_html(asked, zone) if isinstance(asked, datetime) else str(asked)
+    step = 'Last step · Answered the question · ' + review_time_html(reply, zone) if isinstance(reply, datetime) else str(reply)
+    return f'<span class="review-validation-progress" data-validation-progress><span>{since}</span><span>{step}</span></span>'
+
+
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
                zone: ZoneInfo) -> ReviewIndexEntry:
     owner = owner_name(item, members)
@@ -416,6 +434,8 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
+    if item.state == ReviewState.VALIDATING and isinstance(item.source, review_items.ChangeSource):
+        entry['validationProgress'] = validation_progress_html(item.source, zone)
     if (item.state == ReviewState.WAITING and item.waiting_why and (
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
@@ -1120,10 +1140,13 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs) -> str:
         if proof.strip() or (validator and inputs.assets.get('image:'+item.key)):
             body += section('Proof', proof)
         question = source.slots.question
-        if validator:
+        if item.state == ReviewState.VALIDATING:
             duration = (' · Validating for <time data-validating-age datetime="'
                         +source.handed_at.isoformat()+'"></time>') if source.handed_at is not None else ''
-            handoff = '<p class="review-handoff">With '+names.html(item.owner, validator)+duration+'</p>'
+            participant = 'With '+names.html(item.owner, validator) if validator else 'Validator unavailable'
+            handoff = ('<p class="review-handoff">'+participant+duration+'</p>'
+                       +REVIEW_STATUS_LINE+validation_progress_html(source, inputs.zone)+'</span>')
+        if validator:
             if isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)) and not isinstance(
                     question, (change_page.OpenFeedback, change_page.CompletedFeedback)):
                 escaped = html.escape(validator)
@@ -1498,6 +1521,9 @@ main:has(>[data-review]){max-width:1124px}
 .review-queue{margin-top:12px}
 .review-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}
+.review-validation-progress{display:block;overflow-wrap:anywhere}
+.review-validation-progress>span{display:block}
+.list-table .review-panel .review-validation-progress{display:none}
 .review-attachments img{max-width:min(240px,100%);max-height:160px;object-fit:contain;margin-inline-end:8px}
 [data-review] .record-filter-row{margin-bottom:12px}
 [data-review] .list-filters:has(>[data-clear-linked-reviews][hidden]){display:none}
@@ -1606,8 +1632,12 @@ function updateHandoffAges(root=document){
 }
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
-const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
- ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
+const reviewStatusLine=''' + json.dumps(REVIEW_STATUS_LINE) + r''';
+function reviewStateLine(entry){
+ const text=entry.state==='Validating' ? entry.validationProgress
+  : entry.state==='Waiting' && entry.waitingWhy ? escapeText(entry.waitingWhy) : '';
+ return text ? reviewStatusLine+text+'</span>' : '';
+}
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
  Object.assign(node.dataset,{listItem:'',key:entry.key,number:entry.id.toLowerCase(),title:entry.title.toLowerCase(),
@@ -1621,13 +1651,14 @@ function reviewCardSummary(entry,titleLimit,icon){
  const handoff=entry.handoff?.[0];
  const age=handoff ? ' · Validating for <time data-validating-age datetime="'+escapeText(handoff)+'">'
   +reviewAge(Date.parse(handoff),true)+'</time>' : '';
- const handoffLine=validating && entry.owner ? '<span class="review-handoff">With '+colored(entry.ownerName,entry.ownerHtml)+age+'</span>' : '';
+ const handoffLine=validating ? '<span class="review-handoff">'
+  +(entry.owner ? 'With '+colored(entry.ownerName,entry.ownerHtml) : 'Validator unavailable')+age+'</span>' : '';
  const urgency=reviewUrgency(entry);
  const cells=['<button type="button" class="list-toggle" aria-expanded="false" aria-controls="'+panel+'">'
   +'<span class="list-chevron" aria-hidden="true">›</span>'+escapeText(entry.id)+'</button>',
   icon+typeLabel,colored(entry.ownerName,entry.ownerHtml)
   +(entry.sourceName!==entry.ownerName ? '<small>· '+colored(entry.sourceName,entry.sourceHtml)+'</small>' : ''),
-  '<strong class="review-title" title="'+escapeText(entry.title)+'">'+escapeText(short===entry.title ? short : short+'…')+'</strong>'+handoffLine+reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<small>'+escapeText(urgency)+'</small>' : ''),
+  '<strong class="review-title" title="'+escapeText(entry.title)+'">'+escapeText(short===entry.title ? short : short+'…')+'</strong>'+handoffLine+reviewStateLine(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<small>'+escapeText(urgency)+'</small>' : ''),
   '<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
  node.innerHTML='<tr class="list-row">'+cells.map((cell,at)=>'<td'+(at===0 ? ' class="record-id"' : '')+' data-label="'+['Id','Type','Owner','Item','State','Age'][at]+'">'+cell+'</td>').join('')
   +'</tr><tr data-detail id="'+panel+'" hidden><td colspan="6"><p data-record-loading role="status">Loading the item…</p></td></tr>';
@@ -1869,7 +1900,7 @@ function mountCard(page,replaceCard=false){
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
   +'<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
   +(entry.filed ? '<time datetime="'+new Date(entry.filed*1000).toISOString()+'">'+reviewAge(entry.filed*1000)+'</time>' : '')
-  +reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
+  +(entry.state==='Waiting' ? reviewStateLine(entry) : '')+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
   +'<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0"><div data-review-detail></div></div>';
  row.openDetails=row.querySelector('[data-review-detail]');
  installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
@@ -1990,7 +2021,8 @@ function indexEntry(payload,row,at){
  return {key:row[0],id:row[1] || row[0],type:row[13]?'response':kinds[row[2]],owner:owner[0],sourceOwner:source[0],
   ownerName:owner[1],sourceName:source[1],title:row[5],state:states[row[6]],filed:row[7],updated:row[8],
    hiddenUntil:row[9],ownerHtml:owner[2],sourceHtml:source[2],urgency:row[10] || 'normal',handoff:row[11],
-   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,order:at+row[6]*payload.r.length};
+   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,validationProgress:row[16],
+   order:at+row[6]*payload.r.length};
 }
 function readIndex(payload){
  return new Map(payload.r.map((row,at)=>[row[0],indexEntry(payload,row,at)]));
