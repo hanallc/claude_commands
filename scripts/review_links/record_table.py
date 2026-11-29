@@ -1539,6 +1539,8 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
  row.style.scrollMarginTop='16px';
+ // The frozen top can change size after its last measure, so measure it before the scroll.
+ if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
  // A header resize can precede its observer callback.
  if(typeof measurePageActions==='function') measurePageActions();

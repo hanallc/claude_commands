@@ -22,10 +22,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from typing import Callable, ClassVar, NamedTuple, TypedDict, cast, override
 import unittest
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -33,6 +34,7 @@ from uuid import uuid4
 
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog.store import host_name
@@ -166,18 +168,6 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
         print(error)
 """
 
-MAKE_LEGACY_FIXTURE = """
-from pathlib import Path
-import sys
-from scripts.lib.build_folders import NewWorktreeBranch
-from scripts.worktree import worktree_records, worktrees
-
-source = Path.cwd()
-owner, branch = worktrees.caller_branch(source, source, worktrees.staff_record())
-worktrees.create_checkout(Path(sys.argv[1]), source, NewWorktreeBranch(sys.argv[2], "HEAD"),
-                          worktree_records.UnassignedOutput(), owner=owner, merge_branch=branch)
-"""
-
 END_LANDED = """
 import json
 from pathlib import Path
@@ -218,8 +208,55 @@ class EndResult(TypedDict):
     detail: str
 
 
+def remove_fixture_tree(root: Path) -> None:
+    """Remove a per-test fixture copy, including folders a test made read-only."""
+    def writable(function: Callable[..., object], path: str, _error: BaseException) -> None:
+        os.chmod(os.path.dirname(path), 0o700)
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, 0o700)
+        _ = function(path)
+    if root.exists():
+        shutil.rmtree(root, onexc=writable)
+
+
+def forked_migration(arguments: list[str], folder: Path, environment: dict[str, str],
+                     timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run MIGRATE_WORKTREES in a forked child instead of a new interpreter.
+
+    The child gets the argv and process folder that MIGRATE_WORKTREES gives.
+    """
+    proc, tail = arguments[4], arguments[5:]
+
+    def prepare() -> None:
+        tmp_sweep.PROC_DIR = proc
+
+    return forked_main(worktrees.main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
+
+
+# setUp patches the process folder; a new interpreter starts with this value.
+NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
+
+
+def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
+                     timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+
+    The child gets the process folder of a new interpreter and the changes of the script's own start.
+    """
+    def prepare() -> None:
+        tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
+        if "--dry-run" in arguments:
+            sys.dont_write_bytecode = True
+            _ = os.environ.pop("CONF_READ_LOG", None)
+
+    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
+    fixture_base: ClassVar[Path]
+    template: ClassVar[Path | None] = None
+    template_base: ClassVar[str] = ""
     root: Path = Path()
     home: Path = Path()
     origin: Path = Path()
@@ -237,28 +274,44 @@ class WorktreeLifecycleTests(unittest.TestCase):
         home = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="worktree-helpers-"))).resolve()
         _ = copy_helpers(home, *COPY_HELPERS, "scripts/worktree", "config")
         cls.helper_tree = home / ".claude"
+        cls.fixture_base = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="worktree-lifecycle-"))).resolve()
+        cls.template = None
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="worktree-lifecycle-"))).resolve()
+        # Each test gets a fresh copy of one fixture built once per class, at the same absolute path,
+        # so the Git worktree links and the staff record paths stay valid in every copy.
+        self.root = self.fixture_base / "root"
+        # A test that calls setUp again for a new subtest starts over from a fresh copy.
+        remove_fixture_tree(self.root)
+        self.addCleanup(remove_fixture_tree, self.root)
         self.proc = self.root / "proc"
-        (self.proc / "self").mkdir(parents=True)
-        _ = (self.proc / "self" / "status").write_text("CapPrm:\t0000000000000000\n")
-        _ = self.enterContext(patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         self.home = self.root / "home"
-        self.home.mkdir()
-        _ = shutil.copytree(self.helper_tree, self.home / ".claude", symlinks=True)
         self.origin = self.root / "origin.git"
         self.repository = self.root / "clone"
         self.merge_tree = self.root / "integration"
         self.trees = self.root / "trees"
-        self.trees.mkdir()
         self.state = self.root / "worktrees-state"
+        template = type(self).template
+        if template is not None:
+            _ = shutil.copytree(template, self.root, symlinks=True)
+            self.base = type(self).template_base
+        else:
+            self.root.mkdir()
+        self.environment = self.fixture_environment()
+        _ = self.enterContext(patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
+        if template is not None:
+            return
+        self.build_fixture()
+        built = self.fixture_base / "template"
+        _ = shutil.copytree(self.root, built, symlinks=True)
+        type(self).template = built
+        type(self).template_base = self.base
+
+    def fixture_environment(self) -> dict[str, str]:
         config = self.root / "staff.conf"
-        _ = config.write_text("# range: 0.001..\noperation_lock_seconds=5\n"
-                              + "# range: 0.001..\nremote_seconds=5\n")
         staff_file = self.root / "staff.json"
-        self.environment = {
+        return {
             **config_environment(self.root / "settings"),
             "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"), "PATH": os.environ.get("PATH", os.defpath),
             "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -267,12 +320,24 @@ class WorktreeLifecycleTests(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
             "CODEX_HOME": str(self.root / "codex"),
             **interpreter_cache_environment(self.root / "cache"), "PYTHONPATH": str(CHECKOUT / "scripts/lib/python_startup"),
+            # Every copy has the same paths, so one bytecode cache serves all tests of the class.
+            "PYTHONPYCACHEPREFIX": str(self.fixture_base / "bytecode"),
             "HERDR_BIN": MISSING_HERDR_BIN,
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(write_fixture_git_config(self.root)),
             "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file",
             "GIT_AUTHOR_NAME": "Worktree fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
             "GIT_COMMITTER_NAME": "Worktree fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
+
+    def build_fixture(self) -> None:
+        (self.proc / "self").mkdir(parents=True)
+        _ = (self.proc / "self" / "status").write_text("CapPrm:\t0000000000000000\n")
+        self.home.mkdir()
+        _ = shutil.copytree(self.helper_tree, self.home / ".claude", symlinks=True)
+        self.trees.mkdir()
+        _ = (self.root / "staff.conf").write_text("# range: 0.001..\noperation_lock_seconds=5\n"
+                                                  + "# range: 0.001..\nremote_seconds=5\n")
+        staff_file = self.root / "staff.json"
         _ = self.git(self.root, "init", "--bare", "--initial-branch=main", str(self.origin))
         _ = self.git(self.root, "clone", str(self.origin), str(self.repository))
         _ = (self.repository / "code.txt").write_text("base\n")
@@ -301,6 +366,11 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}))
 
     def command(self, folder: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        if arguments[:3] == [sys.executable, "-c", MIGRATE_WORKTREES]:
+            return forked_migration(arguments, folder, self.environment, timeout=20)
+        # cleanup_result keeps a real start: it runs worktrees.py through scripts/lib/py.
+        if arguments[:2] == [sys.executable, str(WORKTREES)]:
+            return forked_worktrees(arguments[1:], folder, self.environment, timeout=20)
         return subprocess.run(arguments, cwd=folder, env=self.environment,
                               capture_output=True, text=True, check=False, timeout=20)
 
@@ -310,7 +380,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         return result.stdout.strip()
 
     def migration_command(self, *arguments: Path | str) -> list[str]:
-        return [sys.executable, "-B", "-c", MIGRATE_WORKTREES, str(CHECKOUT), str(self.proc),
+        return [sys.executable, "-c", MIGRATE_WORKTREES, str(CHECKOUT), str(self.proc),
                 "migrate", *map(str, arguments)]
 
     def register_process(self, pid: int) -> None:
@@ -423,7 +493,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def legacy_fixture(self, tree: Path, branch: str) -> subprocess.CompletedProcess[str]:
-        return self.command(self.repository, [sys.executable, "-c", MAKE_LEGACY_FIXTURE, str(tree), branch])
+        """Make a checkout with no output assignment in this process, with the fixture environment and folder."""
+        output, errors = StringIO(), StringIO()
+        code = 0
+        with (patch.dict(os.environ, self.environment, clear=True), chdir(self.repository),
+              redirect_stdout(output), redirect_stderr(errors)):
+            try:
+                source = Path.cwd()
+                owner, merge_branch = worktrees.caller_branch(source, source, worktrees.staff_record())
+                _ = worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                              worktree_records.UnassignedOutput(), owner=owner, merge_branch=merge_branch)
+            except Exception:
+                traceback.print_exc()
+                code = 1
+        return subprocess.CompletedProcess(["create_checkout", str(tree), branch], code,
+                                           output.getvalue(), errors.getvalue())
 
     def layout_fixture(self, mode: str = "enforce") -> None:
         config = Path(self.environment["CONF_DIR"])
@@ -3603,6 +3687,21 @@ raise SystemExit(2)
             self.assertEqual(tree.stat().st_ino, inode)
         self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
         self.assertEqual((tree / "target").readlink(), self.root / "build/origin/demo/probe")
+
+    def test_make_refuses_a_branch_name_that_origin_holds_at_another_commit(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        # rca 261129-3: an old branch with the same name, which the new base does not contain.
+        other = self.git(self.repository, "commit-tree", f"{self.base}^{{tree}}", "-m", "Old branch work")
+        _ = self.git(self.repository, "push", "-q", "origin",
+                     f"{other}:refs/heads/demo-taken", f"{self.base}:refs/heads/demo-kept")
+        with patch.dict(os.environ, self.environment, clear=True):
+            with self.assertRaisesRegex(worktrees.Refused,
+                                        f"make_worktree: branch demo-taken already exists on origin at {other[:10]}"):
+                _ = worktrees.make("origin", "demo", "taken", source)
+            self.assertFalse(os.path.lexists(self.trees / "origin/demo/taken"))
+            kept = worktrees.make("origin", "demo", "kept", source)
+        self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
 
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()

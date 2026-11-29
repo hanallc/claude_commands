@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from scripts.lib import build_folder_lock, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.path_within import path_within
 
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
@@ -984,7 +985,7 @@ def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile) -> Generator[in
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, path.lstat()):
-            raise OSError(f"{path}: the Mac floor lease changed")
+            raise OSError(f"the Mac floor lease changed: {path}")
         yield descriptor
     finally:
         os.close(descriptor)
@@ -1028,7 +1029,7 @@ def _upgrade_mac_floor_lease(mirror: Path, descriptor: int) -> Generator[int]:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not os.path.samestat(os.fstat(descriptor), _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).lstat()):
-                raise OSError(f"{mirror}: the Mac floor lease changed")
+                raise OSError(f"the Mac floor lease changed: {mirror}")
             yield descriptor
         finally:
             # A failed flock conversion can drop the shared hold.
@@ -1124,7 +1125,7 @@ def mac_mirror_hold(
     elif hold is MacMirrorHold.UPGRADE:
         held = shared if isinstance(shared, int) else inherited
         if isinstance(held, NoInheritedMacFloorLease):
-            raise OSError(f"{mirror}: {held.value}")
+            raise OSError(f"{held.value}: {mirror}")
         with _upgrade_mac_floor_lease(mirror, held) as group:
             yield group
     elif isinstance(inherited, int):
@@ -1215,12 +1216,29 @@ class LinuxMount:
 
 
 def _decode_mount_path(value: bytes) -> Path:
+    # The kernel writes each special byte as a backslash and three octal digits.
+    if b"\\" not in value:
+        return Path(os.fsdecode(value))
     return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), value)))
 
 
+# The last mount table text and its parse. A removal reads the table three times, and the text rarely changes.
+_last_mount_table: tuple[bytes, tuple[LinuxMount, ...]] = (b"", ())
+
+
 def linux_mounts() -> tuple[LinuxMount, ...]:
+    global _last_mount_table
+    table = Path("/proc/self/mountinfo").read_bytes()
+    if table and table == _last_mount_table[0]:
+        return _last_mount_table[1]
+    parsed = _parse_linux_mounts(table)
+    _last_mount_table = (table, parsed)
+    return parsed
+
+
+def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
-    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+    for line in table.splitlines():
         fields = line.split()
         if len(fields) < 10 or b"-" not in fields[6:]:
             raise ValueError("invalid Linux mount table entry")
@@ -1239,8 +1257,8 @@ def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
     root = build_root().resolve()
-    if (root.is_relative_to(physical) or physical == Path("/build")
-            or physical.is_relative_to(root / _UNIT_LOCKS) or physical.is_relative_to(root / _CLAIM_LOCKS)):
+    if (path_within(root, physical) or physical == Path("/build")
+            or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
     if physical.parent in (root, Path("/build")):
         try:
@@ -1262,8 +1280,10 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         if Path("/") not in mounts or any(not point.is_absolute() for point in mounts):
             return False
         for path in paths:
-            physical = path.resolve()
-            if path.is_mount() or any(point.is_relative_to(physical) for point in mounts):
+            # A parts prefix gives the is_relative_to answer without a Path for each parent of each mount.
+            physical = path.resolve().parts
+            size = len(physical)
+            if path.is_mount() or any(point.parts[:size] == physical for point in mounts):
                 return False
         return True
     except (OSError, ValueError, RuntimeError):

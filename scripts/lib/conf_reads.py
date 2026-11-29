@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Iterator, Mapping
-from dataclasses import dataclass
 import os
 from contextlib import contextmanager
 import re
 from threading import local
-from typing import final, override
+from typing import NamedTuple, final, override
 
 _open = os.open
 _write = os.write
@@ -84,8 +83,8 @@ def record_shift(filename: str, key: str, original: str, shifted: str) -> None:
         pass
 
 
-@dataclass(frozen=True)
-class ShiftedValue:
+# NamedTuple, not a dataclass: each registry read starts this module, and dataclasses costs about 10 ms.
+class ShiftedValue(NamedTuple):
     """A marker links the current value to its committed value."""
 
     key: str
@@ -117,8 +116,7 @@ def shift_child_environment() -> dict[str, str]:
     return {CONF_SHIFT_READ_LOG: _shift_read_log} if _shift_read_log else {}
 
 
-@dataclass(frozen=True)
-class ShiftedConfigKey:
+class ShiftedConfigKey(NamedTuple):
     """The marked value and the filename that supplied it."""
 
     filename: str

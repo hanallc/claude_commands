@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.buildlog import store
 from scripts.lint import memory_admit as gate
+from scripts.lib.atomic_file import atomic_sample
 from scripts.lint.memory_test_support import admission_policy_fixture, fake_memory_readings, write_config_fixture
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, NotServiceSlice, LiveBuildRun
 
@@ -82,7 +83,7 @@ def write_memory_config(path: Path, **changes: str | None) -> None:
         elif value is not None:
             form = "whole: 1.." if key.startswith("peak_hold_seconds.") else "range: 5e-324..1.6742321987285425e299"
             lines.extend((f"# {form}", f"{key}={value}"))
-    _ = path.write_text("\n".join(lines) + "\n")
+    atomic_sample(path, "\n".join(lines) + "\n")
 
 
 HEAD_NOW = datetime(2026, 10, 30, 11, 0, tzinfo=UTC).timestamp()

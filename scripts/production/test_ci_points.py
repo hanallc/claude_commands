@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import ClassVar, TypedDict, cast, final, override
 
 from scripts.agents import remote
-from scripts.production import ci_points, promotion
+from scripts.production import ci_points, production_lifecycle, promotion
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.merge_checkpoint import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -29,7 +29,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
 SCRIPT = Path(__file__).with_name("ci_points.py")
-LIFECYCLE = SCRIPT.with_name("production_lifecycle.py")
 PUSH_REPO = "github.com/example/example"
 PUSH_URL = f"git@{PUSH_REPO.replace('/', ':', 1)}.git"
 PUSH_URL_443 = "ssh://git@ssh.github.com:443/example/example.git"
@@ -48,32 +47,27 @@ if name in ("send.py", "claude", "systemd-run", "ssh", "nix", "cargo-berth", "no
     raise SystemExit(0)
 raise SystemExit(99)
 '''
-WORKFLOW_PARSER_STUB = r'''#!__PYTHON__
-import json
-import os
-from pathlib import Path
-import sys
-
-state = Path(os.environ["CI_POINTS_TEST_STATE"])
-source = sys.stdin.read()
-with (state / "workflow-sources.jsonl").open("a", encoding="utf-8") as output:
-    output.write(json.dumps(source) + "\n")
-try:
-    print(json.dumps(json.loads(source)))
-except json.JSONDecodeError:
-    sys.exit("Invalid workflow syntax")
+# A shell stub: each ci start runs it once for each workflow, and sh with jq starts fast.
+# The x keeps the last newline of the source.
+WORKFLOW_PARSER_STUB = r'''#!/bin/sh
+source=$(cat; printf x)
+source=${source%x}
+printf '%s' "$source" | jq -Rs . >> "$CI_POINTS_TEST_STATE/workflow-sources.jsonl"
+printf '%s' "$source" | jq -c . 2>/dev/null || { echo "Invalid workflow syntax" >&2; exit 1; }
 '''
-GIT_SSH_STUB = '''#!__PYTHON__
-import os
-import shlex
-import sys
-
-host, request = sys.argv[-2:]
-command, path = shlex.split(request)
-if (host not in ("git@github.com", "git@ssh.github.com") or path.lstrip("/") != "example/example.git"
-        or command not in ("git-receive-pack", "git-upload-pack")):
-    sys.exit("Unexpected Git SSH request")
-os.execvp(command, [command, os.environ["CI_POINTS_TEST_ORIGIN"]])
+# A shell stub: each fetch and push of a test runs it, and sh starts fast. Git quotes the path in single quotes.
+GIT_SSH_STUB = r'''#!/bin/sh
+eval "host=\${$(($# - 1))} request=\${$#}"
+case "$host" in
+    git@github.com|git@ssh.github.com) ;;
+    *) echo "Unexpected Git SSH request" >&2; exit 1 ;;
+esac
+case "$request" in
+    "git-receive-pack 'example/example.git'"|"git-receive-pack '/example/example.git'") command=git-receive-pack ;;
+    "git-upload-pack 'example/example.git'"|"git-upload-pack '/example/example.git'") command=git-upload-pack ;;
+    *) echo "Unexpected Git SSH request" >&2; exit 1 ;;
+esac
+exec "$command" "$CI_POINTS_TEST_ORIGIN"
 '''
 GH_STUB = r'''#!/bin/bash
 set -euo pipefail
@@ -263,7 +257,7 @@ class CiPointsTests(unittest.TestCase):
                      "systemd-run", "ssh", "nix", "cargo-berth"):
             self.stub(self.bin / name)
         parser = self.bin / "uv"
-        self.write(parser, WORKFLOW_PARSER_STUB.replace("__PYTHON__", sys.executable))
+        self.write(parser, WORKFLOW_PARSER_STUB)
         parser.chmod(0o755)
         git_ssh = self.bin / "fixture-git-ssh"
         self.write(git_ssh, GIT_SSH_STUB.replace("__PYTHON__", sys.executable))
@@ -348,6 +342,12 @@ class CiPointsTests(unittest.TestCase):
     def run_ci(self, *args: str, production: str = "example") -> subprocess.CompletedProcess[str]:
         arguments = [*args, "--production", production]
         return invoke_cli(ci_points, ci_points.main, arguments, self.env, self.checkout)
+
+    def promote_main(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # In process, as production_lifecycle_test_support.run_lifecycle runs the lifecycle CLI.
+        return invoke_cli(production_lifecycle, production_lifecycle.main,
+                          ["promote-main", "--production", "example", *args], self.env, self.checkout,
+                          production_state=True)
 
     def calls(self, name: str) -> list[list[str]]:
         path = self.stub_state / "calls.jsonl"
@@ -1375,17 +1375,11 @@ PY
         self.assert_step(collected, "ci collect", True)
         flag, value = collected.stdout.splitlines()[-1].split()
         self.assertEqual((flag, value), ("--ci-green", tip))
-        promoted = subprocess.run([sys.executable, str(LIFECYCLE), "promote-main", "--production",
-                                   "example", flag, value, "--smoke-passed", tip],
-                                  cwd=self.checkout, env=self.env, capture_output=True,
-                                  text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        promoted = self.promote_main(flag, value, "--smoke-passed", tip)
         self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
         self.assertIn("ci: ok", promoted.stdout)
         _ = self.merge(2)
-        held = subprocess.run([sys.executable, str(LIFECYCLE), "promote-main", "--production",
-                               "example", flag, value, "--smoke-passed", tip],
-                              cwd=self.checkout, env=self.env, capture_output=True,
-                              text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        held = self.promote_main(flag, value, "--smoke-passed", tip)
         self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
         self.assertIn("ci: held", held.stdout)
 

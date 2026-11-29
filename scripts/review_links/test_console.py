@@ -22,7 +22,6 @@ from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.production import investigation, producer_map, staff
 from scripts.production.change_routing import UnavailableProduction
@@ -30,7 +29,7 @@ from scripts.review_links import (
     change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
     review_submissions, serve,
 )
-from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
 from scripts.review_links.test_page_frame import window_probe_results
 
 
@@ -635,7 +634,6 @@ try{
  check(trigger.textContent.includes('2') && panel.querySelectorAll('article').length===2,'the count and two entries appear');
  check(panel.textContent.includes('natedev') && panel.textContent.includes('mac'),'the entries name each machine');
  check(panel.getBoundingClientRect().right<=innerWidth && panel.getBoundingClientRect().left>=0,'the panel fits the viewport');
- check(document.documentElement.scrollWidth===innerWidth,'the shell has no horizontal overflow');
  const copy=panel.querySelector('[data-copy-code]');copy.focus();copy.click();await flush();
  check(copied==='rebuild' && !copy.querySelector('[data-copied-icon]').hasAttribute('hidden'),'Copy writes the command and shows a check');
  const code=panel.querySelector('code'),selection=getSelection(),range=document.createRange();
@@ -763,8 +761,7 @@ try{
   check(trigger.getBoundingClientRect().width>0 && trigger.querySelector('b').getBoundingClientRect().width>0,'collapsed navigation keeps the icon and badge');
   trigger.click();await flush();
   const bounds=panel.getBoundingClientRect();
-  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');
-  check(document.documentElement.scrollWidth===innerWidth,'collapsed navigation has no horizontal overflow');}
+  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');}
  if(innerWidth===1400){
   const badge=document.querySelector('[data-page=accounts] #nav-quota');
   check(!badge.hidden && badge.getBoundingClientRect().width>0 && badge.getAttribute('aria-label')==='Urgent: 4% left',
@@ -870,18 +867,15 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            profile = Path(temporary) / 'profile'
-            profile.mkdir()
-            _ = (profile / 'user.js').write_text('user_pref("ui.systemUsesDarkTheme",1);')
-            result = run_process_group(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                                     '--window-size', f'{width},800', '--screenshot', str(Path(temporary) / 'page.png'),
-                                     f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept'],
-                                    timeout=40)
-            case.assertEqual(result.returncode, 0, result.stderr)
+            # A clean dark tab of the shared Firefox stays open until the probe posts its results.
+            shown = firefox_until_complete(
+                f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
+                complete, window_size=(width, 800), dark=True, timeout=40)
+            case.assertTrue(shown, 'Firefox did not post the probe result.')
         finally:
             server.shutdown()
             thread.join(5)

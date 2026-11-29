@@ -35,11 +35,13 @@ from scripts.hooks.context_usage import (
     pending_background_tasks,
     trigger_tokens,
 )
+from scripts.direct.turn_wait import NoTurnWait, declared_turn_wait, turn_wait_reason
 from scripts.hooks.direct_run import active_run
 from scripts.hooks.conversation_pause import DirectorTurn, director_turn
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs import report_anomaly
 from scripts.production import staff
+from scripts.production.stall_watch_config import watch_config
 
 REASON = """\
 {command} run active, {tokens:,} / {trigger:,} tokens ({percent}%).
@@ -152,10 +154,12 @@ def main() -> None:
     # A declared wait is a real stop, including a restated decision after a
     # compaction block. Record before the compaction and background-work guards.
     final_message = payload.get("last_assistant_message", "")
-    from scripts.direct.progress_history import record_turn_wait
+    if not isinstance(declared_turn_wait(final_message), NoTurnWait):
+        # The recorder imports cost more than the rest of the hook; a line without a wait needs none of them.
+        from scripts.direct.progress_history import record_turn_wait
 
-    if record_turn_wait(session_dir, session_id, final_message):
-        return
+        if record_turn_wait(session_dir, session_id, final_message):
+            return
     # Measure first: the window is clamped to the model's own context window, and
     # only the transcript names the model.
     measurement = measure(payload)
@@ -177,10 +181,7 @@ def main() -> None:
         if not isinstance(merge, MergeWorkFound):
             return
 
-    from scripts.production.stall_watch import watch_config
-
-    lines = final_message.strip().splitlines()
-    status = lines[-1].strip().removeprefix("— ") if lines else ""
+    status = turn_wait_reason(final_message)
     if re.search(
         watch_config(status_defaults=True)["paused_status_pattern"].strip(), status, re.IGNORECASE
     ):

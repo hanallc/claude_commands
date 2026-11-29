@@ -18,11 +18,9 @@ import importlib
 import json
 import math
 import os
-import pwd
 import re
 import select
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -40,7 +38,7 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import conf_reads, models_registry, nix_env
+from scripts.lib import conf_reads, installed_tools, models_registry, nix_env
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
@@ -164,17 +162,9 @@ class ReviewerNotResolved:
 
 
 def reviewer_binary() -> ResolvedReviewerBinary | MissingReviewerBinary:
-    on_path = shutil.which("claude")
-    user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
-    candidates = ([Path(on_path)] if on_path else []) + [
-        Path.home() / ".local/bin/claude",
-        Path("/etc/profiles/per-user") / user / "bin/claude",
-        Path("/run/current-system/sw/bin/claude"),
-    ]
-    for path in candidates:
-        if path.is_file() and os.access(path, os.X_OK):
-            return ResolvedReviewerBinary(path.absolute())
-    return MissingReviewerBinary(("PATH: claude", *(str(path) for path in candidates)))
+    if (found := installed_tools.installed_tool("claude")) is not None:
+        return ResolvedReviewerBinary(found.absolute())
+    return MissingReviewerBinary(("PATH: claude", *map(str, installed_tools.profile_tool_paths("claude"))))
 
 
 @dataclass(frozen=True)
