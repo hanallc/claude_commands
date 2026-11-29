@@ -2636,13 +2636,11 @@ def release_exact_claims(
     paths: StatePaths, pid: int, identity: claim_state.ClaimIdentity, settings: str, *,
     provider_lock_held: bool = False, remote_work: EndStoppedWork | KeepRemoteWork = KEEP_REMOTE_WORK,
     finish_wait: bool = False,
-    release_deadline: offload.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+    release_deadline: claim_state.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
     watched_claim: HeldClaim | None = None, watched_idle: bool = False,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
 ) -> ClaimsReleased | ClaimReleaseRefused:
     """Release the claims that pid holds under identity, after their remote start fence settles."""
-    from scripts.mac_test import eligibility, offload
-
     with nullcontext() if provider_lock_held else locked(paths.lock):
         if paths.platform == "macos":
             try:
@@ -2676,6 +2674,7 @@ def release_exact_claims(
         with ExitStack() as cleanup:
             if paths.platform == "macos" and isinstance(remote_work, EndStoppedWork) and "remote_host" in record:
                 from scripts.copies import copies
+                from scripts.mac_test import offload
 
                 try:
                     cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target))
@@ -2688,6 +2687,9 @@ def release_exact_claims(
             count_legacy = (paths.platform == "macos" and isinstance(saved, claim_state.NoSavedMacRepository)
                             and isinstance(remote_work, EndStoppedWork))
             if "remote_host" in record and (fence_pending or count_legacy or watched_claim is not None):
+                # Only remote work loads offload, so a local release starts light.
+                from scripts.mac_test import eligibility, offload
+
                 scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
                     with nullcontext() if provider_lock_held else locked(paths.lock):
@@ -2750,7 +2752,7 @@ def release_exact_claims(
                 if not isinstance(observed.result, offload.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
             with nullcontext() if provider_lock_held else locked(paths.lock):
-                if isinstance(release_deadline, offload.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
+                if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
                     return ClaimReleaseRefused("the claim release deadline expired")
                 # The watcher can update its fields during cleanup.
                 current = read_run(path)
@@ -2784,12 +2786,10 @@ def print_claim_release(released: ClaimsReleased) -> None:
 
 def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held: bool = False,
                     finish_wait: bool = False) -> int:
-    from scripts.mac_test import offload
-
     deadline = args.deadline_monotonic
     if deadline is not None and not math.isfinite(deadline):
         raise ValueError("the claim release deadline must be finite")
-    release_deadline = (offload.ClaimReleaseDeadline(deadline) if deadline is not None
+    release_deadline = (claim_state.ClaimReleaseDeadline(deadline) if deadline is not None
                         else conf.UseConfiguredValue.CURRENT)
     released = release_exact_claims(paths, args.pid, claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt),
                                     args.settings, provider_lock_held=provider_lock_held, finish_wait=finish_wait,

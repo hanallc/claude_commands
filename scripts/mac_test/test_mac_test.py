@@ -2759,6 +2759,23 @@ subprocess.run = expire_gh
         self.assertEqual(command[-1], "watch")
         self.assertEqual(self.block_state()["state"], "pending")
 
+    def test_release_start_does_not_import_offload(self) -> None:
+        child = self.start_child()
+        self.claim(child)
+        claim_file = self.state_directory / "run.json"
+        record = cast(RunState, json.loads(claim_file.read_text()))
+        result = subprocess.run(
+            [sys.executable, "-X", "importtime", str(SCRIPT), "release", "--pid", str(child.pid),
+             "--claim-id", record["claim_id"], "--episode", record["episode"], "--attempt", record["attempt"]],
+            cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, pass_fds=(self.writer_write_fd,))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        imported = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines()
+                    if line.startswith("import time:")}
+        self.assertIn("scripts.mac_test.claim_state", imported)
+        self.assertNotIn("scripts.mac_test.offload", imported)
+        self.assertFalse(claim_file.exists())
+
     def test_missing_systemd_run_warns_without_changing_block_result(self) -> None:
         self.write_config(ci_repo="")
         (self.bin_directory / "systemd-run").unlink()
