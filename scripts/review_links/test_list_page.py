@@ -34,7 +34,6 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -47,9 +46,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
                                   studio_page)
 from scripts.review_links import change_browser, change_page, new_item_dialog, page_question, question_record
 from scripts.review_links import review_items, review_link, review_page, search_fold, send_hold
-from scripts.review_links.browser_test_support import (FIREFOX_MIN_SHARED_WIDTH, UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results,
-                                                       private_firefox_command, shared_firefox)
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
+                                                       assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -445,15 +443,7 @@ class ListPageTests(unittest.TestCase):
     def firefox_view(self, destination: str, path: Path | None, width: int, height: int,
                      complete: threading.Event | None = None, *, dark: bool = False
                      ) -> subprocess.CompletedProcess[str]:
-        if width < FIREFOX_MIN_SHARED_WIDTH:
-            if self._chrome is not None:
-                self._chrome.close()
-            with tempfile.TemporaryDirectory(dir=self.root, prefix="firefox-view-") as temporary:
-                root = Path(temporary)
-                command, environment = private_firefox_command(root / "profile", width, height, dark=dark)
-                screenshot = path if path is not None else root / "page.png"
-                return run_process_group([*command, "--screenshot", str(screenshot), destination],
-                                         timeout=45, env=environment)
+        # The shared Firefox also shows a page narrower than its window.
         try:
             browser = self.firefox()
             with browser.page(destination, width, height, dark=dark):
