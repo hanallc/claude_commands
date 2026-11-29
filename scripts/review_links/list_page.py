@@ -14,9 +14,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
+from threading import Lock
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -24,7 +25,7 @@ from scripts.accounts import accounts
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, list_exchange
+from scripts.production import investigation, list_exchange, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
@@ -292,6 +293,66 @@ def records(*, include_closed: bool = False, sources: list[Path] | None = None,
     found = (ListRecord(row.keeper, row.item)
              for row in the_list.display_list_records(include_closed=include_closed, sources=sources, aliases=aliases))
     return sorted(found, key=lambda entry: the_list.order(entry.item))
+
+
+class StudioListSources(record_store.RecordReadSources):
+    """Stamp each List source before the read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stamps: dict[Path, record_store.FileStamp] = {}
+        self.stamp_failed: bool = False
+
+    @override
+    def append(self, path: Path, /) -> None:
+        super().append(path)
+        if path not in self.stamps:
+            try:
+                self.stamps[path] = record_store.file_stamp(path)
+            except OSError:
+                self.stamp_failed = True
+
+    def unchanged(self) -> bool:
+        if self.stamp_failed or self.read_failed:
+            return False
+        try:
+            return all(record_store.file_stamp(path) == stamp for path, stamp in self.stamps.items())
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class StudioListRead:
+    root: Path
+    zone: ZoneInfo
+    entries: tuple[ListRecord, ...]
+    aliases: dict[Path, list[staff.StaffId]]
+    sources: StudioListSources
+    detail_records: dict[str, ListDetailRecord]
+
+
+class StudioListRecords:
+    """Reuse decoded records while their sources stay unchanged."""
+
+    def __init__(self) -> None:
+        self._lock: Lock = Lock()
+        self._last_read: StudioListRead | None = None
+
+    def read(self) -> StudioListRead:
+        root = record_store.state_root()
+        with self._lock:
+            zone = user_zone()
+            previous = self._last_read
+            if previous is not None and previous.root == root and previous.zone == zone and previous.sources.unchanged():
+                return previous
+            sources = StudioListSources()
+            sources.append(conf.path("the_list"))
+            aliases: dict[Path, list[staff.StaffId]] = {}
+            entries = tuple(records(include_closed=True, aliases=aliases, sources=sources))
+            result = StudioListRead(root, zone, entries, aliases, sources,
+                                    {entry.key: list_detail_record(entry) for entry in entries})
+            self._last_read = result if not sources.read_failed and not sources.stamp_failed else None
+            return result
 
 
 def parked_for_delivery(item: the_list.ListItem) -> bool:
@@ -784,7 +845,7 @@ REPEAT_CHOICES = (
 
 
 def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
-                    members: staff.StaffSnapshot, key: str, zone: ZoneInfo) -> str:
+                    members: staff.StaffSnapshot, key: str, zone: tzinfo) -> str:
     owner = html.escape(owner_name(members, entry.item.owner))
     producer = html.escape(owner_name(members, entry.item.producer))
     options = ''.join(f'<option value="{value}">{label}</option>' for value, label in REPEAT_CHOICES)
@@ -823,6 +884,12 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
             + '<p role="status" data-schedule-status></p></div>')
 
 
+def signed_priority(item: the_list.ListItem, members: staff.StaffSnapshot, mark: TopPriorityMark) -> SignedPriority:
+    producer = members.by_id(item.producer) if mark is TopPriorityMark.TOP_ITEM else None
+    priority = producer.top_item if producer is not None else staff.NoTopItem()
+    return priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT
+
+
 def top_button(mark: TopPriorityMark) -> str:
     """Render the priority button of an item panel."""
     if mark is TopPriorityMark.TOP_ITEM:
@@ -843,19 +910,42 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
 
 
+class NoFeedbackQuestionReceiver(Enum):
+    HIDDEN = "the form has no Ask button"
+
+
+def feedback_question_receiver(entry: ListRecord, schedule: DisplayedSchedule, routing: the_list.ListQuestionRouting
+                               ) -> the_list.ListQuestionReceiver | NoFeedbackQuestionReceiver:
+    item = entry.item
+    question = the_list.question_item(item)
+    if question is not the_list.NoQuestionItem.ORDINARY and item.state is the_list.ItemState.ANSWERED:
+        return (NoFeedbackQuestionReceiver.HIDDEN if isinstance(item.owner, the_list.UnassignedOwner)
+                else routing.followup_receiver(item.owner))
+    if isinstance(schedule, the_list.NoSchedule):
+        return routing.receiver(entry.keeper, item.producer)
+    return NoFeedbackQuestionReceiver.HIDDEN
+
+
+def waits_for_nate_answer(item: the_list.ListItem) -> bool:
+    return (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
+            and item.state is the_list.ItemState.WAITING_FOR_NATE)
+
+
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[the_list.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN) -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    route = feedback_question_receiver(entry, schedule, routing)
     if question and entry.item.state is the_list.ItemState.ANSWERED:
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
         field = "words-" + entry.key.replace("/", "-")
-        route = None if isinstance(owner, the_list.UnassignedOwner) else routing.followup_receiver(owner)
         ask = (page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
-                                      'name="action" value="question" disabled') if route is not None else '')
-        signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
+                                      'name="action" value="question" disabled')
+               if isinstance(route, the_list.ListQuestionReceiver) else '')
+        signature = (route.signature if isinstance(route, the_list.ListQuestionReceiver)
+                     else the_list.ListQuestionRoute.CURRENT)
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
         return (f'<form method="post" data-feedback-form data-question-read data-read-receiver="{receiver}">'
@@ -875,7 +965,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     picker_label = "Edit schedule" if scheduled else "Park"
     start_now = ('<button name="action" value="start-now">Start now</button>'
                  if isinstance(schedule, (the_list.ScheduledRun, UpcomingSeriesRun)) else '')
-    zone = user_zone()
+    zone = today.tzinfo or user_zone()
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     recipient_name = owner_name(members, feedback_recipient(entry.item))
@@ -890,18 +980,15 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         repair = repair_buttons(entry, members, repaired=repaired)
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
-    if not scheduled:
-        route = routing.receiver(entry.keeper, entry.item.producer)
+    if isinstance(route, the_list.ListQuestionReceiver):
         ask_signature = route.signature
         split = entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY and route.name != recipient_name
         if split:
             words_label = "Your words"
         ask = page_frame.send_button("Ask" if split else "Ask question", page_frame.SendTo(route.name),
                                      'name="action" value="question" disabled', show_receiver=split)
-    producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
-    priority = producer.top_item if producer is not None else staff.NoTopItem()
-    revision = priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT
-    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision)
+    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature,
+                                priority=signed_priority(entry.item, members, mark))
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
@@ -1320,7 +1407,8 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
-                 *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "") -> str:
+                 *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
+                 report_evidence: str = "") -> str:
     log = item_log(entry, today, names, unread_answers)
     log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     item = entry.item
@@ -1341,7 +1429,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                              ("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "latest_status" or not duplicate_status) and (field != "next_step" or progress.show_next_step)
         and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
-    report = review_page.list_report_details(item.report) if isinstance(item.report, the_list.ListReport) else ''
+    report = report_evidence or (review_page.list_report_details(item.report)
+                                 if isinstance(item.report, the_list.ListReport) else '')
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers)
     question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
@@ -1392,6 +1481,11 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
                     problem := review_items.validation_problem(review, item.number, item.report.validation_log)):
                 links += review_page.section('Validation result', problem)
     return '<div data-list-review-links>' + links + '</div>'
+
+
+def review_read_marker(started_us: int) -> str:
+    """Mark when a linked Review read started, so the page keeps the newest answer."""
+    return f'<template data-list-review-read="{started_us}"></template>'
 
 
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
@@ -1493,31 +1587,127 @@ def tag_filter(counts: Counter[str], all_count: int, selected: frozenset[str]) -
         chip_classes="list-tag-filter", chip_id="list-tag")
 
 
-def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
-            names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
-            unread_answers: frozenset[the_list.UnreadAnswerId], *, parking_label: str,
-            schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress,
-            routing: the_list.ListQuestionRouting, linked_items: str = "") -> str:
+@dataclass(frozen=True)
+class ListDetailContext:
+    today: datetime
+    secret: str
+    names: staff_names.StaffNames
+    routing: the_list.ListQuestionRouting
+
+    @cached_property
+    def revision(self) -> str:
+        inputs = (self.today.date(), self.today.tzinfo)
+        return hmac.new(self.secret.encode(), repr(inputs).encode(), hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class ListDetailSections:
+    linked_reviews: str
+    report_evidence: str
+    linked_items: str
+
+
+def list_detail_sections(entry: ListRecord, today: datetime, reviews: ReviewDisplay,
+                         linked_items: str = "") -> ListDetailSections:
     item = entry.item
+    report = item.report
+    evidence = (review_page.list_report_details(report)
+                if isinstance(report, the_list.ListReport) and report.evidence_key.startswith("investigation/") else "")
+    links = review_links(item, reviews, today) if item.state is not the_list.ItemState.CLOSED else ""
+    return ListDetailSections(links, evidence, linked_items)
+
+
+def details(entry: ListRecord, context: ListDetailContext, content: ListDetailSections,
+            visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+            unread_answers: frozenset[the_list.UnreadAnswerId], *, parking_label: str,
+            schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress) -> str:
+    item = entry.item
+    today, secret, names = context.today, context.secret, context.names
     if item.state is the_list.ItemState.CLOSED:
-        return '<p data-list-closed-loading role="status">Loading the item…</p>' + linked_items
+        return '<p data-list-closed-loading role="status">Loading the item…</p>' + content.linked_items
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and item.state != the_list.ItemState.REPAIRED
-    sections = review_links(item, reviews, today) + waiting_note(entry, names, hidden=not waiting)
+    sections = content.linked_reviews + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = panel_questions(item, today, unread_answers, failed) if isinstance(schedule, the_list.NoSchedule) else ''
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
-    waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
-                        and item.state is the_list.ItemState.WAITING_FOR_NATE)
-    if waits_for_answer:
+    if waits_for_nate_answer(item):
         form = waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                      mark=TopPriorityMark.HIDDEN) if unread_answers else ''
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
-                             today=today, mark=mark, routing=routing, unread_answers=unread_answers)
+                             today=today, mark=mark, routing=context.routing, unread_answers=unread_answers)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
-        schedule=schedule, linked_items=linked_items)
+        schedule=schedule, linked_items=content.linked_items, report_evidence=content.report_evidence)
+
+
+class ItemBodies(Enum):
+    """Choose when the reader receives each item body."""
+
+    ON_OPEN = "send when an item opens"
+    IN_DOCUMENT = "include in a standalone document"
+
+
+class ListBody(TypedDict):
+    detail_html: str
+    detail_revision: str
+
+
+def item_body(root: Path, entry: ListRecord, status: change_page.DeliveryStatus,
+              review_records: ImmediateReviewRecords) -> ListBody:
+    """Render the body for one Studio item."""
+    item = entry.item
+    today = the_list.now().astimezone(user_zone())
+    members = staff.snapshot()
+    names = staff_names.StaffNames(members)
+    schedule = schedule_display(item)
+    mark = top_priority_mark(TopPriority.SHOWN, members, item)
+    visibility = (the_list.QuestionAttention() if not isinstance(schedule, the_list.NoSchedule)
+                  else the_list.question_visibility(entry.keeper, item, status))
+    unread_answers = the_list.unread_answer_ids(item)
+    parked = the_list.parking_active(item.parked_until, today)
+    parking_label = (field_html("parked_until", item.parked_until, today, names) if parked else "")
+    related: dict[tuple[Path, int], ListRecord] = {}
+    if item.related_to:
+        folder = the_list.list_folder_identity(entry.keeper)
+        for number in item.related_to:
+            try:
+                other = the_list.load(entry.keeper, f"L{number}")
+            except (OSError, ValueError):
+                continue
+            related[folder, number] = ListRecord(entry.keeper, other)
+    reviews: ReviewDisplay = {}
+    if item.state is not the_list.ItemState.CLOSED and linked_review_keys(item):
+        try:
+            reviews = linked_reviews(root, members, review_records, (item,))
+        except (OSError, ValueError, change_review.ChangeReviewError):
+            reviews = LinkedReviewRead.AFTER_RENDER if review_records is LinkedReviewRead.FROM_DISK else review_records
+    secret = form_secret(root)
+    context = ListDetailContext(today, secret, names, the_list.ListQuestionRouting(members))
+    content = list_detail_sections(entry, today, reviews, linked_items_html(entry, related))
+    if item.state is the_list.ItemState.CLOSED:
+        body = closed_detail(entry, today, secret, names, unread_answers, linked_items=content.linked_items,
+                             report_evidence=content.report_evidence)
+    else:
+        body = details(entry, context, content, visibility, unread_answers, parking_label=parking_label,
+                       schedule=schedule, mark=mark, progress=item_progress(item, names, schedule))
+    return {"detail_html": body, "detail_revision": detail_revision(
+        entry, context, content, visibility, mark, parking_label, schedule, list_detail_record(entry))}
+
+
+def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
+                  unread_answers: frozenset[the_list.UnreadAnswerId], *, linked_items: str = "",
+                  report_evidence: str = "") -> str:
+    item = entry.item
+    can_read = the_list.question_can_mark_read(item, unread_answers)
+    sections = ''
+    if can_read:
+        sections = panel_questions(item, today, unread_answers) + waiting_feedback_form(
+            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
+    return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(),
+                        item_progress(item, names, schedule_display(item)), linked_items=linked_items,
+                        report_evidence=report_evidence)
 
 
 def original_request_words(item: the_list.ListItem) -> str:
@@ -1528,12 +1718,14 @@ def original_request_words(item: the_list.ListItem) -> str:
     return ""
 
 
-def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
+def item_rows(entry: ListRecord, context: ListDetailContext, index: int,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
-              schedule: DisplayedSchedule, mark: TopPriorityMark, routing: the_list.ListQuestionRouting, selected_tags: frozenset[str],
-              hidden: bool = False, linked_items: str = "") -> str:
+              schedule: DisplayedSchedule, mark: TopPriorityMark, selected_tags: frozenset[str],
+              hidden: bool = False, linked_items: str = "", bodies: ItemBodies = ItemBodies.IN_DOCUMENT,
+              detail_record: ListDetailRecord) -> str:
+    names, today = context.names, context.today
     item = entry.item
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
@@ -1558,7 +1750,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "open-followup": str(open_followup).lower(),
         "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
         "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
-        "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
+        "sort-values": json.dumps(values, ensure_ascii=False),
     }
     if isinstance(item.report, the_list.ListReport):
         attributes["report"] = item.report.kind.value
@@ -1574,8 +1766,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
-    panel = f'list-detail-{index}'
     row_id = html.escape(key.replace("/", "-"))
+    panel = f'list-detail-{row_id}'
     number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
               + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
@@ -1630,20 +1822,82 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
-    body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
-                   schedule=schedule, mark=mark, progress=progress, routing=routing, linked_items=linked_items)
-    revision = detail_revision(item, body)
-    return (f'<tbody data-list-item{attrs} data-detail-revision="{revision}"{hidden_attr}><tr class="list-row">' + row
+    content = list_detail_sections(entry, today, reviews, linked_items)
+    body = (details(entry, context, content, visibility, unread_answers, parking_label=parking_label,
+                    schedule=schedule, mark=mark, progress=progress) if bodies is ItemBodies.IN_DOCUMENT else '')
+    # The standalone document updates linked Review markup separately.
+    revision_content = replace(content, linked_reviews="") if bodies is ItemBodies.IN_DOCUMENT else content
+    revision = detail_revision(entry, context, revision_content, visibility, mark, parking_label, schedule,
+                               detail_record)
+    row_revision = hashlib.sha256((attrs + row).encode()).hexdigest()
+    return (f'<tbody data-list-item{attrs} data-order="{index}" data-row-revision="{row_revision}"'
+            + f' data-detail-revision="{revision}"{hidden_attr}><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}">'
             + body + '</td></tr></tbody>')
 
 
-def detail_revision(item: the_list.ListItem, body: str) -> str:
-    version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
-    # Keep the unread fingerprint in the detail revision.
-    version = re.sub(r'(name="request" value=")[a-f0-9]{32}', r'\1', version)
-    version = re.sub(r'(name="token" value=")[a-f0-9]{64}', r'\1', version)
-    return hashlib.sha256(f'{item.updated}\0{item.title}\0{version}'.encode()).hexdigest()
+@dataclass(frozen=True)
+class ListDetailRecord:
+    revision: str
+    staff_references: tuple[str, ...]
+    role_labels: tuple[str, ...]
+
+
+def list_detail_record(entry: ListRecord) -> ListDetailRecord:
+    """Find the staff references used by the saved item's body."""
+    item = entry.item
+    references: set[str] = {item.owner, item.producer, feedback_recipient(item)}
+    roles: set[str] = set()
+    for change, fields in zip(item.log, the_list.log_field_changes(item), strict=True):
+        if the_list.is_page_request_receipt(change):
+            continue
+        event = change.what
+        references.add(the_list.source_without_clock(change.source))
+        if isinstance(event, the_list.FieldChange):
+            for field in ("owner", "producer", "unit"):
+                if isinstance(value := fields.get(field), str):
+                    references.add(value)
+                    if field in staff_names.ROLE_GROUPS:
+                        roles.add(field)
+        elif isinstance(event, the_list.PageFeedback) and event.can_deliver():
+            references.update(event.recipient_ids(entry.keeper))
+        elif isinstance(event, (the_list.AskOpened, the_list.GoGiven)):
+            references.add(event.ask.target)
+        elif isinstance(event, the_list.GoNotDelivered):
+            references.add(event.recipient)
+    for question in item.questions:
+        references.add(question.recipient_id(entry.keeper))
+        if question.answer is not None:
+            references.add("nate")
+        elif isinstance(question.recipient, question_record.KeeperForUnavailableProducer):
+            references.add(question.recipient.producer)
+    for exchange in item.filed_exchanges:
+        if exchange.source is not list_exchange.Source.LIST:
+            references.add(exchange.asker)
+            if isinstance(exchange.answer, list_exchange.ExchangeAnswer) and isinstance(exchange.answerer, str):
+                references.add(exchange.answerer)
+    return ListDetailRecord(hashlib.sha256(repr(entry).encode()).hexdigest(),
+                            tuple(sorted(references)), tuple(sorted(roles)))
+
+
+def detail_revision(entry: ListRecord, context: ListDetailContext, content: ListDetailSections,
+                    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention, mark: TopPriorityMark,
+                    parking_label: str, schedule: DisplayedSchedule, record: ListDetailRecord) -> str:
+    """Track the inputs to the body without rendering the form or log."""
+    item = entry.item
+    names = context.names
+    labels = tuple((names.html(ref), owner_name(names.members, staff.StaffId(ref)))
+                   for ref in record.staff_references)
+    roles = tuple(names.label_color(role) for role in record.role_labels)
+    inputs = (record.revision, context.revision, content, labels, roles)
+    if item.state is the_list.ItemState.CLOSED:
+        return hashlib.sha256(repr(inputs).encode()).hexdigest()
+    route = (NoFeedbackQuestionReceiver.HIDDEN if waits_for_nate_answer(item)
+             else feedback_question_receiver(entry, schedule, context.routing))
+    priority = signed_priority(item, names.members, mark)
+    asks = tuple((ask.ask_id, names.html(member.id, member.name), staff_role_html(member, names))
+                 for ask in the_list.open_asks(item) if (member := names.members.by_id(ask.target)) is not None)
+    return hashlib.sha256(repr((*inputs, visibility, mark, priority, parking_label, route, asks)).encode()).hexdigest()
 
 @dataclass(frozen=True)
 class ListQuestionDelivery:
@@ -1862,14 +2116,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["next_step_html"] = progress.next_step_html()
         saved["next_step_sort"] = progress.next_step.casefold()
     if read_closed_detail and saved.get("detail_closed"):
-        entry = ListRecord(owner, item)
-        can_read = the_list.question_can_mark_read(item, unread_answers)
-        sections = ''
-        if can_read:
-            sections = panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
-                entry, form_secret(reading.root), "", members, unread=True, mark=TopPriorityMark.HIDDEN)
-        saved["detail_html"] = detail_panel(entry, sections, local_today, names,
-                                            unread_answers if can_read else frozenset(), progress)
+        saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
+                                             names, unread_answers)
     if has_detail:
         reviews: ReviewRecords = {}
         if linked_review_keys(item):
@@ -1881,14 +2129,17 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                     reviews = review_records
             saved["review_summary_html"] = review_summary(item, reviews, today)
         secret = form_secret(reading.root)
-        body = details(ListRecord(owner, item), local_today, secret, reviews, names,
-                       visibility, unread_answers, parking_label=parked_until,
-                       schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
-                       routing=the_list.ListQuestionRouting(members))
+        mark = top_priority_mark(top_priority, members, item)
+        entry = ListRecord(owner, item)
+        context = ListDetailContext(local_today, secret, names, the_list.ListQuestionRouting(members))
+        content = list_detail_sections(entry, local_today, reviews)
+        body = details(entry, context, content, visibility, unread_answers, parking_label=parked_until,
+                       schedule=schedule, mark=mark, progress=progress)
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
-            revision = "action:" + detail_revision(item, body)
+            revision = "action:" + detail_revision(entry, context, content, visibility, mark, parked_until, schedule,
+                                                   list_detail_record(entry))
             saved.update(detail_html=body, detail_revision=revision)
     return saved
 
@@ -2872,12 +3123,22 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           version_item: ListRecord | None = None) -> bytes:
+           version_item: ListRecord | None = None, bodies: ItemBodies = ItemBodies.IN_DOCUMENT,
+           studio_records: StudioListRecords | None = None, rows_only: bool = False) -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    folder_aliases: dict[Path, list[staff.StaffId]] = {}
-    snapshot = [version_item] if version_item is not None else records(include_closed=True, aliases=folder_aliases)
+    if version_item is None:
+        list_read = (studio_records if studio_records is not None else StudioListRecords()).read()
+        snapshot = list_read.entries
+        folder_aliases = list_read.aliases
+        detail_records = list_read.detail_records
+        zone = list_read.zone
+    else:
+        zone = user_zone()
+        snapshot = (version_item,)
+        folder_aliases = {}
+        detail_records = {version_item.key: list_detail_record(version_item)}
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
@@ -2898,7 +3159,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
                    else linked_reviews(root, members, review_records, (entry.item for entry in items),
                                        defer_missing=include_counts and defer_counts))
-    zone = user_zone()
     today = datetime.fromtimestamp(read_at, zone)
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today),
                       schedule_display(entry.item)) for entry in items]
@@ -2913,7 +3173,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     park_deadline = min((deadline.timestamp() for entry, parked, _ in ordered_items
                          if parked and isinstance(deadline := entry.item.parked_until, datetime)), default=None)
     deadline_attr = f' data-park-deadline="{park_deadline}"' if park_deadline is not None else ''
-    secret = form_secret(root)
+    context = ListDetailContext(today, form_secret(root), names, the_list.ListQuestionRouting(members))
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in items))
     selection = ListQuery.read(query, items, producers, aliases)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
@@ -2926,7 +3186,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deferred_links = False
     shown = 0
     top_items: list[ListRecord] = []
-    routing = the_list.ListQuestionRouting(members)
 
     @cache
     def owner_display(identity: the_list.ItemOwner) -> tuple[str, str, str]:
@@ -2973,10 +3232,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
-        row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
+        row = item_rows(entry, context, index, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, open_question=open_question, open_ask=open_ask, visibility=visibility,
-                        unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
-                        hidden=not (visible or linked), linked_items=linked_items_html(entry, linked_records))
+                        unread_answers=unread_answers, schedule=schedule, mark=mark, selected_tags=selection.tags,
+                        hidden=not (visible or linked), linked_items=linked_items_html(entry, linked_records), bodies=bodies,
+                        detail_record=detail_records[entry.key])
         if linked:
             linked_row = row
         else:
@@ -2985,12 +3245,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         if the_list.destination_key(entry.destination) in linked_records:
             owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
             rows.append(item_rows(
-                entry, names, today, index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
+                entry, context, index, {}, owner_cell=owner_cell, owner_sort=owner_sort,
                 search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
                 open_question=False, open_ask=False, visibility=the_list.QuestionAttention(), unread_answers=frozenset(),
-                schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN, routing=routing,
+                schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN,
                 selected_tags=selection.tags, hidden=True,
-                linked_items=linked_items_html(entry, linked_records)))
+                linked_items=linked_items_html(entry, linked_records), bodies=bodies,
+                detail_record=detail_records[entry.key]))
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
              for chip in ListChip]
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
@@ -3033,9 +3294,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts = counts_strip(members, names)
     picture_tabs = studio_page.tabs(producer_chips, producer_selected)
     version_attr = ' data-version-item' if version_item is not None else ''
-    content = (STYLE + studio_page.STYLE
-               + '<p data-review-refresh-error role="status" hidden></p>'
-               + f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr} data-refresh-seconds="{seconds}"'
+    body_attr = ' data-list-bodies-on-open' if bodies is ItemBodies.ON_OPEN else ''
+    content = (f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr}{body_attr} data-refresh-seconds="{seconds}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
@@ -3045,7 +3305,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_tabs)
+               + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_tabs, include_script=not rows_only)
                + top_bands(top_items, today, names)
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
@@ -3064,7 +3324,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
-               + counts + '</div>'
+               + counts + '</div>')
+    if rows_only:
+        return page_frame.rendered(content.encode(), started, read_at)
+    content = (STYLE + studio_page.STYLE
+               + '<p data-review-refresh-error role="status" hidden></p>' + content
                + tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
                + page_frame.CONSOLE_DIALOG_ASSETS
                + '<dialog data-list-review-dialog aria-labelledby="list-review-title">'
@@ -3817,16 +4081,41 @@ decodeListKeys(content);
 const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
 const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
 const actionPath=content.dataset.listPath || location.pathname;
+const listBodiesOnOpen=content.hasAttribute('data-list-bodies-on-open');
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
+// A row refresh moves focus while it moves the open body, so it keeps the draft hold it found.
+let listRefreshHoldsDraft=false;
 function listRequestSignal(){
  return AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000);
 }
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
 }
+// A focused draft holds only body reads: row refresh keeps the open body and defers its read.
+function listEditInProgress(draft=true){
+ const field=document.activeElement;
+ const focusedDraft=draft && listBodiesOnOpen && (listRefreshHoldsDraft ||
+  field?.matches('textarea:not([readonly]),[data-tag-input]') &&
+  (content.contains(field) || listOverlay.contains(field)) && Boolean(field.value || field.defaultValue));
+ return saving || focusedDraft || Boolean(document.querySelector('.list-schedule-dialog[open]')) ||
+  parkPickerBlocksRefresh() || dateTimePickerOpen(listOverlay);
+}
+function listReadCanApply(saveVersion,draft=true){
+ return listSaveVersion===saveVersion && !listEditInProgress(draft);
+}
+const listEditObserver=new MutationObserver(resumeListReads);
+function watchListEdit(){
+ listEditObserver.observe(document.body,{subtree:true,attributes:true,attributeFilter:['open','hidden']});
+}
+function resumeListReads(){
+ if(listEditInProgress(false)) return;
+ listEditObserver.disconnect();
+ refreshAfterListSave(false);
+}
+document.addEventListener('focusout',()=>queueMicrotask(resumeListReads));
 function clearItemPriorityDisplay(item,keeper){
  const target=keeper+'/L'+item.dataset.number;
  for(const link of content.querySelectorAll('[data-top-band] .list-top-link')){
@@ -3843,7 +4132,12 @@ function listOverlayBlocksRefresh(){
 }
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
- if(saving || listOverlayBlocksRefresh()) return;
+ if(listEditInProgress(false)){
+  if(refreshNeeded || deferredListBodies.size) watchListEdit();
+  return;
+ }
+ readDeferredListBodies();
+ if(listOverlayBlocksRefresh()) return;
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
@@ -4071,10 +4365,90 @@ function syncUnread(item,form,unread,unreadSort){
   else form.querySelector('.list-actions,.list-tell')?.prepend(button);
  }
 }
+// The server stamps each linked Review read with its start time; a newer read keeps its answer.
+function reviewReadOrder(stamp){
+ const order=Number(stamp);
+ return Number.isSafeInteger(order) ? order : -1;
+}
+async function readListBody(key){
+ const query=new URLSearchParams({body:key});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error('The item is unavailable.');
+ const body=await response.json();
+ if(typeof body?.detail_html!=='string' || !body.detail_html.trim() || typeof body.detail_revision!=='string' || !body.detail_revision)
+  throw new Error('The item is unavailable.');
+ return body;
+}
+const listBodyReads=new WeakMap(),deferredListBodies=new Map(),listReviewReads=new WeakMap();
+function readDeferredListBodies(){
+ if(listEditInProgress()) return;
+ for(const [view,{item,session}] of deferredListBodies){
+  deferredListBodies.delete(view);
+  if(view.openItem===item && view.openSession===session) void loadListDetail(item,view);
+ }
+}
+async function loadListDetail(item,view=tableView){
+ const key=item.dataset.key,revision=item.dataset.detailRevision,session=view.openSession;
+ const defer=()=>{
+  deferredListBodies.set(view,{item,session});
+  watchListEdit();
+ };
+ const saveVersion=listSaveVersion;
+ if(!listReadCanApply(saveVersion)){defer();return;}
+ const active=listBodyReads.get(item);
+ if(active && active.revision===revision && active.session===session && active.saveVersion===saveVersion) return;
+ const request={revision,session,saveVersion};
+ listBodyReads.set(item,request);
+ const canInstall=()=>{
+  if(view.openItem!==item || view.openSession!==session || item.dataset.detailRevision!==revision ||
+     listBodyReads.get(item)!==request) return false;
+  if(listReadCanApply(saveVersion)) return true;
+  defer();
+  return false;
+ };
+ const detail=recordDetails(item);
+ const status=detail.querySelector('[data-list-body-status]') || document.createElement('p');
+ status.dataset.listBodyStatus='';status.role='status';
+ status.textContent='Loading the item…';
+ if(!status.isConnected) view.preserveRecordRowTop(()=>detail.prepend(status));
+ try{
+  const body=await readListBody(key);
+  if(!canInstall()) return;
+  view.preserveRecordRowTop(()=>{
+   detail.querySelector('[data-feedback-form]')?.retainDraft?.();
+   view.presentItemRevision(item,body.detail_revision,renderListDetail(body.detail_revision,body.detail_html,
+    {view,reviewOrder:reviewReadOrder(body.review_read)}),{force:true});
+  });
+ }catch(_){
+  if(!canInstall()) return;
+  const retry=document.createElement('button');
+  retry.type='button';retry.textContent='Retry';
+  retry.addEventListener('click',()=>void loadListDetail(item,view));
+  status.replaceChildren('The item could not load. ',retry);
+ }finally{
+  if(listBodyReads.get(item)===request) listBodyReads.delete(item);
+  readDeferredListBodies();
+ }
+}
+function installedListBodyRevision(detail){
+ return detail.querySelector('.list-panel')?.dataset.listBodyRevision;
+}
+function requestListDetail(item,view=tableView,force=false){
+ if(force || installedListBodyRevision(recordDetails(item))!==item.dataset.detailRevision)
+  void loadListDetail(item,view);
+}
 function installListDetail(item,view=tableView){
-  const detail=recordDetails(item),loading=detail.querySelector('[data-list-closed-loading]');
-  if(loading){void loadClosedListDetail(item,loading,view);return;}
-  const form=detail.querySelector('[data-feedback-form]');
+ const detail=recordDetails(item);
+ if(listBodiesOnOpen){
+  requestListDetail(item,view);
+  if(!detail.querySelector('.list-panel')) return;
+ }
+ const loading=detail.querySelector('[data-list-closed-loading]');
+ if(loading){void loadClosedListDetail(item,loading,view);return;}
+ bindListDetail(item,view);
+}
+function bindListDetail(item,view){
+  const detail=recordDetails(item),form=detail.querySelector('[data-feedback-form]');
   mountTagEditor(item);
   if(!form) bindActionWordsRetries(item,form);
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
@@ -4196,16 +4570,24 @@ async function loadClosedListDetail(item,loading,view){
 }
 function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
  const linked=retainLinkedItems ? detail.querySelector('[data-linked-items]') : null;
+ const evidence=new Set([...detail.querySelectorAll('.log-evidence[open]')].map(
+  node=>node.closest('[data-log-index]').dataset.logIndex));
  detail.innerHTML=text;
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
+ if(evidence.size) for(const node of detail.querySelectorAll('.log-evidence'))
+  node.open=evidence.has(node.closest('[data-log-index]').dataset.logIndex);
 }
-function renderListDetail(revision,text,{retainLinks=false,view=tableView}={}){
+function renderListDetail(revision,text,{retainLinks=false,view=tableView,reviewOrder}={}){
  return (row,detail)=>{
   const links=retainLinks ? detail.querySelector('[data-list-review-links]') : null;
-  row.dataset.detailRevision=revision;
   replaceListDetail(detail,text,{retainLinkedItems:revision.startsWith('action:')});
+  if(listBodiesOnOpen){
+   const panel=detail.querySelector('.list-panel');
+   if(panel) panel.dataset.listBodyRevision=revision;
+  }else row.dataset.detailRevision=revision;
   if(links) detail.querySelector('[data-list-review-links]')?.replaceWith(links);
-  installListDetail(row,view);
+  if(reviewOrder!==undefined) installBodyReviewLinks(row,detail,reviewOrder);
+  bindListDetail(row,view);
  };
 }
 function installSavedListDetail(request,revision,text,options,view=tableView){
@@ -4252,6 +4634,8 @@ const tableView=createRecordTable({content:()=>content,
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
  itemRevision:item=>item.dataset.detailRevision,
+ installedItemRevision:listBodiesOnOpen ? installedListBodyRevision : null,
+ requestDetail:listBodiesOnOpen ? (item,force)=>requestListDetail(item,tableView,force) : null,
  retainedDetailSlot:'[data-list-review-links]',
  detailInstalled:installListDetail,
  resolveStoredItem:key=>resolveListKey(content,key),
@@ -5181,13 +5565,18 @@ function bindFeedbackForm(form,view=tableView){
     view.startDeliveryWindow(request,result);
     let revision=result.detail_revision,text=result.detail_html ?? result.waiting_details_html;
     if(typeof text!=='string' && ('delivery_pending' in result || revision || result.detail_unavailable)){
-     const response=await fetch(location.pathname,{cache:'no-store',signal:listRequestSignal()});
-     if(!response.ok) throw new Error('The saved item body is unavailable.');
-     const page=new DOMParser().parseFromString(await response.text(),'text/html');
-     const updated=page.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-     if(!updated) throw new Error('The saved item is unavailable.');
-     revision=updated.dataset.detailRevision;
-     text=recordDetails(updated).innerHTML;
+     if(listBodiesOnOpen){
+      const body=await readListBody(key);
+      revision=body.detail_revision;text=body.detail_html;
+     }else{
+      const response=await fetch(location.pathname,{cache:'no-store',signal:listRequestSignal()});
+      if(!response.ok) throw new Error('The saved item body is unavailable.');
+      const page=new DOMParser().parseFromString(await response.text(),'text/html');
+      const updated=page.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+      if(!updated) throw new Error('The saved item is unavailable.');
+      revision=updated.dataset.detailRevision;
+      text=recordDetails(updated).innerHTML;
+     }
     }
     stale=!currentRequest();
     if(stale) return;
@@ -5614,6 +6003,20 @@ function presentReviewLinks(row,links,view=tableView){
   view.updateItemDetail(row,detail=>detail.querySelector('[data-list-review-links]').replaceChildren(
    ...links.cloneNode(true).childNodes));
 }
+function rememberedReviewLinks(row){
+ const review=listReviewReads.get(row);
+ return review?.keys===row.dataset.listReviewKeys ? review : undefined;
+}
+function rememberReviewLinks(row,links,order){
+ listReviewReads.set(row,{links:links.cloneNode(true),order,keys:row.dataset.listReviewKeys});
+}
+function installBodyReviewLinks(row,detail,order){
+ const links=detail.querySelector('[data-list-review-links]');
+ if(!links || !row.dataset.listReviewKeys) return;
+ const previous=rememberedReviewLinks(row);
+ if(previous && (previous.order>order || !links.childNodes.length)) links.replaceWith(previous.links.cloneNode(true));
+ else if(links.childNodes.length) rememberReviewLinks(row,links,order);
+}
 function rowIn(root,key){
  key=resolveListKey(root,key);
  return root.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
@@ -5641,7 +6044,10 @@ async function refreshListCounts(source){
   const markup=await readListCounts(source);
   if(source!==listCountsSource()) return;
   const rows=pendingRows().filter(wasRequested);
-  tableView.preserveRecordRowTop(()=>updateLinkedRows(rows,fillListCounts(source,markup)));
+  const updates=fillListCounts(source,markup);
+  const order=reviewReadOrder(source.querySelector('template[data-list-review-read]')?.dataset.listReviewRead);
+  source.querySelector('template[data-list-review-read]')?.remove();
+  tableView.preserveRecordRowTop(()=>updateLinkedRows(rows,updates,order));
  }catch(_){}finally{
   listCounts=null;
   if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
@@ -5656,18 +6062,18 @@ function fillListCounts(footer,markup){
  }
  return updates;
 }
-function updateLinkedRows(rows,updates){
+function updateLinkedRows(rows,updates,order){
  const overlay=activeListCard?.item;
  for(const row of rows){
   const version=row.dataset.listReviewVersion;
   if(!version) continue;
   const update=updates.get(row.dataset.key);
-  applyLinkedReviewUpdate(row,update,tableView);
+  applyLinkedReviewUpdate(row,update,tableView,order);
   if(overlay?.dataset.key===row.dataset.key && overlay.dataset.listReviewVersion===version)
-   applyLinkedReviewUpdate(overlay,update,activeListCard.view);
+   applyLinkedReviewUpdate(overlay,update,activeListCard.view,order);
  }
 }
-function applyLinkedReviewUpdate(row,update,view){
+function applyLinkedReviewUpdate(row,update,view,order){
  const summary=row.querySelector('[data-list-review-summary]');
  if(!update || update.dataset.listReviewVersion!==row.dataset.listReviewVersion){
   if(summary) summary.textContent=summary.dataset.listReviewSummary;
@@ -5677,7 +6083,11 @@ function applyLinkedReviewUpdate(row,update,view){
   summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
   summary.dataset.listReviewSummary='';
  }
- presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
+ const links=update.content.querySelector('[data-list-review-links]');
+ if(!listBodiesOnOpen || (rememberedReviewLinks(row)?.order ?? -1)<=order){
+  if(listBodiesOnOpen && links) rememberReviewLinks(row,links,order);
+  presentReviewLinks(row,links,view);
+ }
  delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){
@@ -5689,10 +6099,16 @@ function keepRowBelowHeader(update){
 async function refresh(_supersede=false,current=()=>true){
  if(listOverlayBlocksRefresh()) return;
  if(!_supersede && document.activeElement?.closest('[data-studio-question-card]')) return;
- if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
+ const saveVersion=listSaveVersion;
+ if(!listReadCanApply(saveVersion,false)){
+  refreshNeeded=true;
+  watchListEdit();
+  return;
+ }
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
+ if(listBodiesOnOpen) params.set('rows','1');
  if(delivery) params.set('delivery',delivery.delivery);
  if(versionHost){params.set('item',versionItem);params.set('version-card','1');params.set('reveal','1');}
  const query=params.size ? '?'+params : '';
@@ -5706,9 +6122,16 @@ async function refresh(_supersede=false,current=()=>true){
  const facts=pageRefreshFacts(page);
  decodeListKeys(fresh);
  await tableView.settled();
- if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || !current()) return;
+ if(!current() || listOverlayBlocksRefresh()) return;
+ if(!listReadCanApply(saveVersion,false)){
+  refreshNeeded=true;
+  watchListEdit();
+  return;
+ }
  refreshNeeded=false;
- keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ listRefreshHoldsDraft=listEditInProgress();
+ try{keepRowBelowHeader(()=>applyListSnapshot(fresh));}
+ finally{listRefreshHoldsDraft=false;}
  reviewRefreshError.textContent='';
  reviewRefreshError.hidden=true;
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
@@ -5742,6 +6165,17 @@ function applyListSnapshot(fresh){
  if(key && !nextItem) tableView.closeCard(key);
  const links=nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
+ if(listBodiesOnOpen){
+  const previous=new Map([...content.querySelectorAll('[data-list-item]')].map(row=>[row.dataset.key,row]));
+  for(const next of fresh.querySelectorAll('[data-list-item]')){
+   const row=previous.get(next.dataset.key);
+   if(!row || row.dataset.rowRevision!==next.dataset.rowRevision ||
+      row.dataset.detailRevision!==next.dataset.detailRevision) continue;
+   row.dataset.order=next.dataset.order;
+   if(next.dataset.listReviewVersion) row.dataset.listReviewVersion=next.dataset.listReviewVersion;
+   next.replaceWith(row);
+  }
+ }
  // Keep the title, status, and actions that the page frame observes.
  const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');
  const controls=top.querySelector('[data-page-top-controls]');
@@ -5765,7 +6199,10 @@ function applyListSnapshot(fresh){
  clearsAwaitingSnapshot.clear();
  if(overlaySnapshot){
   const view=activeListCard.view;
-  view.presentItemRevision(clearingOverlay,overlaySnapshot.dataset.detailRevision,
+  if(listBodiesOnOpen){
+   clearingOverlay.dataset.detailRevision=overlaySnapshot.dataset.detailRevision;
+   requestListDetail(clearingOverlay,view,true);
+  }else view.presentItemRevision(clearingOverlay,overlaySnapshot.dataset.detailRevision,
    renderListDetail(overlaySnapshot.dataset.detailRevision,recordDetails(overlaySnapshot).innerHTML,{view}));
  }
  const openItem=tableView.openItem;

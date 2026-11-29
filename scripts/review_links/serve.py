@@ -2879,30 +2879,64 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if path == list_page.PAGE_PATH:
             self.redirect(studio_page.PAGE_PATH + (f"?{query}" if query else ""))
             return
+        if "body" in fields:
+            self.list_item_body(fields["body"])
+            return
         if "tag-fields" in fields:
             self.list_tag_fields(fields)
             return
+        rows_only = fields.get("rows") == ["1"]
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
                 if fields.get("version-card") == ["1"] and server.mode is not ServerMode.LIST_FIXTURE:
-                    self.version_list_document(query, fields.get("item", [""])[0], delivery)
+                    self.version_list_document(query, fields.get("item", [""])[0], delivery, rows_only=rows_only)
                     return
                 live = server.mode is ServerMode.LIVE
                 reviews = server.list_review_records()
                 content = list_page.render(server.root, include_counts=live, defer_counts=True,
-                                           status=server.delivery_status, query=query,
+                                           status=server.delivery_status, query=query, bodies=list_page.ItemBodies.ON_OPEN,
+                                           studio_records=server.studio_records, rows_only=rows_only,
                                            review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                            if live and reviews is list_page.LinkedReviewRead.FROM_DISK
                                                            else reviews))
-                content = owned_document(content, "studio")
+                if not rows_only:
+                    content = owned_document(content, "studio")
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         self.html_response(200, content, delivery_pending=delivery)
 
-    def version_list_document(self, query: str, key: str, delivery: bool) -> None:
+    def list_item_body(self, keys: list[str]) -> None:
+        """Read one body without rendering the Studio page."""
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        if len(keys) != 1:
+            self.send_error(400)
+            return
+        keeper, _, identity = keys[0].partition("/")
+        if not keeper or not identity:
+            self.send_error(404)
+            return
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                owner = staff.StaffId(keeper)
+                entry = list_page.ListRecord(owner, the_list.load(owner, identity))
+                # The page keeps the linked Review answers of the newest read.
+                review_read = time.time_ns() // 1000
+                body = list_page.item_body(server.root, entry, server.delivery_status, server.list_review_records())
+        except the_list.ListError:
+            self.send_error(404)
+        except (OSError, ValueError) as error:
+            print(f"review-links Studio item: {error}", file=sys.stderr)
+            self.send_error(503)
+        else:
+            self.json_response(200, {**body, "review_read": review_read})
+
+    def version_list_document(self, query: str, key: str, delivery: bool, *, rows_only: bool = False) -> None:
         """Serve one List row for the version notice overlay."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
@@ -2920,7 +2954,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
                                    query=query, review_records=server.list_review_records(),
-                                   version_item=entry)
+                                   version_item=entry, bodies=list_page.ItemBodies.ON_OPEN, rows_only=rows_only)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -3597,6 +3631,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
+                    content += list_page.review_read_marker(time.time_ns() // 1000)
                     content += list_page.render_review_updates(server.root, members, server.list_review_records())
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
@@ -4251,6 +4286,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
+        self.studio_records: list_page.StudioListRecords = list_page.StudioListRecords()
         self._item_deliveries: dict[str, threading.Event] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
         self._studio_notice_retries: set[review_actions.StudioNoticeDelivery] = set()
@@ -4315,6 +4351,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover("List Go", partial(recover_goes, self.store_folder))
                 recover("List feedback", partial(recover_list, self.store_folder, send_notice=self.deliver_list_notice))
                 recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root))
+                if mode is ServerMode.LIVE:
+                    try:
+                        _ = self.studio_records.read()
+                    except (OSError, ValueError) as error:
+                        print(f"review-links Studio startup: {error}", file=sys.stderr)
         threading.Thread(target=recover_pending, daemon=True).start()
         self.review_cache.start()
         try:

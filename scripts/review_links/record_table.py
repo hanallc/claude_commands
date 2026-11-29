@@ -980,7 +980,7 @@ function syncOpenItem(){
   }else{
   if(openItem) returnItemDetail();
   viewDetail.replaceChildren(...children);
-  shownRevision=options.itemRevision?.(item);
+  shownRevision=options.installedItemRevision ? options.installedItemRevision(viewDetail) : options.itemRevision?.(item);
  }
  incoming.replaceChildren(inlineView);
  openItem=item;item.openDetails=viewDetail;
@@ -990,6 +990,10 @@ function syncOpenItem(){
  drawDetailStatus();
 }
 function presentNewDetail(item,children,wasMissing){
+ if(options.requestDetail && !children.length){
+  options.requestDetail(item,wasMissing);
+  return;
+ }
  presentItemRevision(item,options.itemRevision(item),(row,detail)=>{
   const slot=options.retainedDetailSlot;
   const retained=slot && detail.querySelector(slot);

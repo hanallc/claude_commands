@@ -2501,6 +2501,8 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
         try:
             return load(keeper, identity)
         except OSError as error:
+            if isinstance(sources, record_store.RecordReadSources):
+                sources.mark_read_failed()
             print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
             return None
 
@@ -2543,6 +2545,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     except FileNotFoundError:
         return found
     except OSError as error:
+        if isinstance(sources, record_store.RecordReadSources):
+            sources.mark_read_failed()
         print(f"List folders {root}: {error}", file=sys.stderr)
         return found
     for owner in owners:
@@ -2563,6 +2567,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 continue
             items = records(keeper, include_closed=include_closed, sources=sources)
         except OSError as error:
+            if isinstance(sources, record_store.RecordReadSources):
+                sources.mark_read_failed()
             print(f"List folder {path}: {error}", file=sys.stderr)
             continue
         seen.add(physical)

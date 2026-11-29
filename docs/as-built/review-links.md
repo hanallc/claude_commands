@@ -1776,6 +1776,24 @@ Periodic and console visibility refreshes skip a pending List action.
 A refused List action restores the confirmed row and shows the reason.
 A refresh for a saved Review change or a new item waits until pending List actions end.
 An explicit item target joins the linked selection and opens its card.
+The Studio document and each refresh send the List rows with empty detail cells.
+The refresh request sends the rows, filters, and status. It omits the page scripts and shared styles.
+The server caches complete List reads while the source stamps and user time zone stay the same.
+A scan that skips a read error can show the available rows. The next read tries the scan again.
+Startup prepares the first read after it recovers pending List actions.
+Opening an item reads its body from `GET /console/studio.html?body=<item key>`.
+Direct links use the same body read.
+A failed body read shows the item error and a Retry button.
+Refresh keeps unchanged row nodes.
+If the open item revision changes, the Studio reads its body again and keeps the draft, focus, and scroll position.
+The body revision includes the staff labels, signed controls, time zone, and evidence for that item.
+A linked Review answer can change the body revision while the List record stays the same.
+The Studio records the installed revision when it replaces the body.
+If an item closes before the new body arrives, the next open requests the new body.
+Row refresh and body reads wait during a save or an open Park or schedule editor.
+A focused draft holds only the body read; row refresh keeps the open body and reads it after focus leaves the draft.
+The server stamps each linked Review read with its start time, and the page keeps the answer of the newest read.
+The Studio discards replies from before the save. A later Review read keeps its links when an older body arrives.
 The shared table names each linked key that the page cannot find.
 It keeps the found cards when another linked key is missing.
 Linked counts use only the selected cards, including selected parked cards.

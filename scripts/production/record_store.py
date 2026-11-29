@@ -173,6 +173,17 @@ def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
     return root / folder
 
 
+class RecordReadSources(list[Path]):
+    """Collect record sources and retain whether the scan skipped a read error."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_failed: bool = False
+
+    def mark_read_failed(self) -> None:
+        self.read_failed = True
+
+
 FileStamp = tuple[int, int, int, int, int, int]
 MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
 
@@ -1237,5 +1248,7 @@ class NumberedRecords:
                 if not states or self.field(path.stem, "state") in states:
                     items.append(load(path.stem))
             except self.error_type as error:
+                if isinstance(sources, RecordReadSources):
+                    sources.mark_read_failed()
                 print(f"{self.noun}: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         return items

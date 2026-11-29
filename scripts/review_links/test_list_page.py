@@ -10144,6 +10144,494 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_reads_the_linked_body_and_refreshes_only_changed_rows(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        opened = self.add("The linked item", number=1)
+        other = self.add("The next item", number=2)
+        _ = self.add("The unchanged item", number=3)
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN).decode()
+        initial_rows = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN, rows_only=True).decode()
+        body = list_page.item_body(root, list_page.ListRecord(MORTY.id, opened), status, {})
+        opened = the_list.update(MORTY.id, opened.id, {"latest_status": "The updated body."}, source="morty")
+        _ = the_list.update(MORTY.id, other.id, {"title": "The changed row"}, source="morty")
+        fresh = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN, rows_only=True).decode()
+        updated = list_page.item_body(root, list_page.ListRecord(MORTY.id, opened), status, {})
+        key = f"{MORTY.id}/{opened.id}"
+        fixture = json.dumps({"key": key, "initial": initial_rows, "fresh": fresh, "body": body, "updated": updated})
+        setup = '<script>const fixture=' + fixture.replace('</', '<\\/') + r''';
+history.replaceState(null,'','#'+new URLSearchParams({item:fixture.key}));
+let rows=fixture.initial,body=fixture.body;
+const reads=[];
+window.fetch=async url=>{
+ const query=new URL(url,location.href).searchParams,key=query.get('body');
+ if(key===null) return query.get('rows')==='1' ? new Response(rows) : new Response(null,{status:400});
+ reads.push(key);
+ return reads.length===1 ? new Response(null,{status:503}) : Response.json(body);
+};
+</script>'''
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const until=async test=>{
+  const deadline=performance.now()+2500;
+  while(!test()){
+   if(performance.now()>deadline) throw new Error('The item did not finish loading.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const detail=()=>recordDetails(row(1));
+ const refresh=async()=>{
+  const before=document.querySelector('[data-list]');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await until(()=>document.querySelector('[data-list]')!==before);
+ };
+ try{
+  const opened=row(1),changed=row(2),unchanged=row(3);
+  await until(()=>detail().textContent.includes('The item could not load.'));
+  check(recordIsOpen(opened) && reads.length===1,'The direct link requests one body.');
+  check(!detail().querySelector('form'),'The failed read leaves a Retry control.');
+  detail().querySelector('button').click();
+  await until(()=>detail().querySelector('[data-feedback-form]'));
+  const form=detail().querySelector('[data-feedback-form]'),words=form.elements.words;
+  words.value='Keep this draft';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  await refresh();
+  check(reads.length===2 && detail().querySelector('[data-feedback-form]')===form,
+   'An unchanged refresh keeps the body.');
+  check(row(2)===changed && row(3)===unchanged,'An unchanged refresh keeps the row nodes.');
+  rows=fixture.fresh;body=fixture.updated;
+  words.focus();
+  await refresh();
+  check(row(2)!==changed && row(3)===unchanged,'A focused draft does not hold the row refresh.');
+  check(reads.length===2 && document.activeElement===words,'A focused draft holds only the body read.');
+  words.blur();
+  await until(()=>detail().textContent.includes('The updated body.'));
+  const draft=detail().querySelector('[name="words"]');
+  check(row(1)===opened && recordIsOpen(opened),'The updated item stays open.');
+  check(row(2)!==changed && row(3)===unchanged,'The refresh replaces only the changed row.');
+  check(reads.length===3 && reads.every(key=>key===fixture.key),'Only the open item requests its changed body.');
+  check(draft.value==='Keep this draft','The refresh keeps the draft.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>'''
+        self.browser_actions(initial, setup, probe, reduced_motion=True)
+
+    def test_detail_revision_tracks_the_body_inputs(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Check the current body inputs")
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OTHER.id,
+                               what="Check the result.", why="The review needs a decision.",
+                               config=False, requester=MORTY.id, source="morty")
+        item = the_list.load(MORTY.id, item.id)
+        revision = staff.PriorityRevision("1" * 32)
+        producer = replace(DWIGHT, top_item=staff.TopItem(item.number, revision))
+        role = accounts.ROLE_COLOR_KEYS["producers"]
+        cache = list_page.StudioListRecords()
+
+        def read(*, members: tuple[staff.StaffRow, ...] = (MORTY, producer, OWNER, OTHER),
+                 color: str = "#ff0000", zone: str = "America/New_York", available: bool = True,
+                 secret: str = "fixture-secret", moment: datetime = NOW) -> list_page.ListBody:
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(members)),
+                  patch.object(accounts, "role_colors", return_value={role: color}),
+                  patch.dict(os.environ, {"USER_ZONE": zone}),
+                  patch.object(the_list.ListQuestionRouting, "_available", return_value=available),
+                  patch.object(list_page, "form_secret", return_value=secret),
+                  patch.object(the_list, "now", return_value=moment),
+                  patch.object(time, "time", return_value=moment.timestamp()),
+                  patch.object(list_page, "details", wraps=list_page.details) as details):
+                rows = list_page.render(root, include_counts=False, status=status,
+                                        bodies=list_page.ItemBodies.ON_OPEN, studio_records=cache, rows_only=True)
+                details.assert_not_called()
+                body = list_page.item_body(root, list_page.ListRecord(MORTY.id, item), status, {})
+                details.assert_called_once()
+            revisions = dict(re.findall(rb'data-key="([^"]+)"[^>]*data-detail-revision="([^"]+)"', rows))
+            self.assertEqual(revisions.get(f"{MORTY.id}/{item.id}".encode()), body["detail_revision"].encode())
+            return body
+
+        before = read()
+        self.assertEqual(read()["detail_revision"], before["detail_revision"])
+        self.assertIn(f'data-ask="{ask.ask_id}"', before["detail_html"])
+        for name, body, expected in (
+            ("staff name", read(members=(MORTY, replace(producer, name="new producer"), OWNER, OTHER)), "new producer"),
+            ("role color", read(color="#00ff00"), "color:#00ff00"),
+            ("ask eligibility", read(members=(MORTY, producer, OWNER)), ""),
+            ("question routing", read(available=False), 'data-send-receiver="morty"'),
+            ("priority signature", read(members=(MORTY, replace(
+                producer, top_item=staff.TopItem(item.number, staff.PriorityRevision("2" * 32))), OWNER, OTHER)),
+             "^" + "2" * 32),
+            ("time zone", read(zone="America/Los_Angeles"), "PST"),
+            ("local date", read(moment=NOW + timedelta(days=1)), "2026-11-16"),
+            ("form secret", read(secret="changed-secret"), ""),
+        ):
+            with self.subTest(input=name):
+                self.assertNotEqual(body["detail_revision"], before["detail_revision"])
+                if expected:
+                    self.assertIn(expected, body["detail_html"])
+                if name == "ask eligibility":
+                    self.assertNotIn(f'data-ask="{ask.ask_id}"', body["detail_html"])
+
+        with patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer()):
+            waiting = read()
+        self.assertNotEqual(waiting["detail_revision"], before["detail_revision"])
+        self.assertIn("data-waiting-questions", waiting["detail_html"])
+
+        deadline = NOW + timedelta(hours=1)
+        item = the_list.park(MORTY.id, item.id, deadline, source="nate")
+        parked = read(moment=deadline - timedelta(seconds=1))
+        expired = read(moment=deadline)
+        self.assertNotEqual(parked["detail_revision"], expired["detail_revision"])
+        self.assertIn("Parked until", parked["detail_html"])
+        self.assertNotIn('<p data-parked-detail>Parked until', expired["detail_html"])
+
+        related = self.add("Check the related result")
+        item = the_list.update(MORTY.id, item.id, {"related_to": (related.number,)}, source="morty")
+        before_link = read()
+        _ = the_list.update(MORTY.id, related.id, {"title": "The new related result"}, source="morty")
+        after_link = read()
+        self.assertNotEqual(before_link["detail_revision"], after_link["detail_revision"])
+        self.assertIn("The new related result", after_link["detail_html"])
+
+        native = investigation.file(OWNER.id, "Check the evidence", "The page hides its controls.",
+                                     waiting_why="sdlc checks the page.")
+        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        dest = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
+                                    unit="", source="nate")
+        item = the_list.load(dest.keeper, f"L{dest.number}")
+        before_evidence = read()
+        with patch.object(investigation, "list_evidence_record",
+                          return_value=replace(native, answer="The source has new evidence.")):
+            after_evidence = read()
+        self.assertEqual(the_list.load(dest.keeper, item.id), item)
+        self.assertNotEqual(before_evidence["detail_revision"], after_evidence["detail_revision"])
+        self.assertIn("The source has new evidence.", after_evidence["detail_html"])
+
+    def linked_review_answer_fixture(self) -> tuple[list_page.ListRecord, list_page.ReviewRecords, list_page.ReviewRecords]:
+        key = "sdlc/C1"
+        assignment = change_routing.ChangeAssignment(
+            change_routing.ShowrunnerOwnChange(OWNER.id, OWNER.name), self.root / "sdlc.md")
+        review_source = review_items.ChangeSource(
+            self.root / "changes.md", {"#": "C1"}, assignment,
+            delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery(),
+                                         question=delivery_state.AnsweredQuestion("Q1", "What changed?", "First answer.")))
+        review = review_items.ReviewItem(key, "C1", review_items.ReviewType.CHANGE, OWNER.id, OWNER.id,
+                                        "Check the change", review_items.ReviewState.OPEN,
+                                        review_items.ReviewTimes(NOW, NOW), (), (), review_source)
+        report = the_list.ListReport(the_list.ReportKind.BUG, key, "Check the linked Review answer.")
+        dest = the_list.file_report(MORTY.id, report, "Review report", owner=OWNER.id, producer=MORTY.id,
+                                    unit="", source="nate")
+        entry = list_page.ListRecord(dest.keeper, the_list.load(dest.keeper, f"L{dest.number}"))
+        changed_source = replace(review_source, slots=replace(
+            review_source.slots, question=delivery_state.AnsweredQuestion("Q1", "What changed?", "New answer.")))
+        return entry, {key: review}, {key: replace(review, source=changed_source)}
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_updates_a_linked_review_answer_in_the_open_body(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        entry, first, updated = self.linked_review_answer_fixture()
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                   review_records=first).decode()
+        fresh = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                 rows_only=True, review_records=updated).decode()
+        bodies = [list_page.item_body(root, entry, status, records) for records in (first, updated)]
+        self.assertEqual(re.findall(r'data-row-revision="([^"]+)"', initial),
+                         re.findall(r'data-row-revision="([^"]+)"', fresh))
+        fixture = json.dumps({"rows": fresh, "bodies": bodies}).replace("</", "<\\/")
+        setup = '<script>const fixture=' + fixture + r''';
+let reads=0;
+window.fetch=async url=>new URL(url,location.href).searchParams.has('body')
+ ? Response.json(fixture.bodies[reads++]) : new Response(fixture.rows);
+</script>'''
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ const row=document.querySelector('[data-list-item]'),detail=()=>recordDetails(row);
+ const until=async text=>{
+  const deadline=performance.now()+2500;
+  while(!detail().querySelector('[data-list-review-links]')?.textContent.includes(text)){
+   if(performance.now()>deadline) throw new Error('The body did not show '+text);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  row.querySelector('.list-toggle').click();
+  await until('First answer.');
+  const words=detail().querySelector('[name="words"]');
+  words.value='Keep my draft';words.dispatchEvent(new Event('input',{bubbles:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await until('New answer.');
+  const draft=detail().querySelector('[name="words"]');
+  if(!recordIsOpen(row) || reads!==2 || draft.value!=='Keep my draft')
+   failures.push('The Review refresh keeps the open item and its draft.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>'''
+        self.browser_actions(initial, setup, probe, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_body_read_waits_for_a_pending_go(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Send a Go while the item refreshes")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OTHER.id,
+                               what="Continue.", why="The review is ready.", config=False,
+                               requester=MORTY.id, source="morty")
+        entry = list_page.ListRecord(MORTY.id, the_list.load(MORTY.id, item.id))
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN).decode()
+        body = list_page.item_body(root, entry, status, {})
+        updated = the_list.update(MORTY.id, item.id, {"latest_status": "A refresh started."}, source="morty")
+        old_body = list_page.item_body(root, list_page.ListRecord(MORTY.id, updated), status, {})
+        pending_rows = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                        rows_only=True).decode()
+        saved_item = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
+        saved_body = list_page.item_body(root, list_page.ListRecord(MORTY.id, saved_item), status, {})
+        saved_rows = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                      rows_only=True).decode()
+        fixture = json.dumps({"initial": body, "old": old_body, "saved": saved_body,
+                              "pendingRows": pending_rows, "savedRows": saved_rows}).replace("</", "<\\/")
+        setup = '<script>const fixture=' + fixture + r''';
+let reads=0,finishRead,finishGo,rows=fixture.pendingRows;
+window.fetch=async(url,options)=>{
+ if(options?.method==='POST') return new Promise(resolve=>{
+  finishGo=()=>{rows=fixture.savedRows;resolve(Response.json({item_state:'Working',open_ask:'false'}));};
+ });
+ const query=new URL(url,location.href).searchParams;
+ if(query.has('body')){
+  if(++reads===1) return Response.json(fixture.initial);
+  if(reads===2) return new Promise(resolve=>{finishRead=()=>resolve({ok:true,json:async()=>fixture.old});});
+  return Response.json(fixture.saved);
+ }
+ return query.has('rows') ? new Response(rows) : Response.json({words_retries:[]});
+};
+</script>'''
+        probe = r'''<script>
+(async()=>{
+ const failures=[],row=document.querySelector('[data-list-item]'),detail=()=>recordDetails(row);
+ const until=async(test,message)=>{
+  const deadline=performance.now()+2500;
+  while(!test()){
+   if(performance.now()>deadline) throw new Error(message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  row.querySelector('.list-toggle').click();
+  await until(()=>detail().querySelector('[data-go-form]'),'The Go form did not load.');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await until(()=>finishRead,'The refresh did not request a new body.');
+  const form=detail().querySelector('[data-go-form]'),feedback=detail().querySelector('[data-feedback-form]');
+  form.requestSubmit();
+  await until(()=>finishGo,'The Go POST did not start.');
+  finishRead();
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(detail().querySelector('[data-go-form]')!==form || detail().querySelector('[data-feedback-form]')!==feedback)
+   failures.push('The body read replaced a form while the Go POST was pending.');
+  finishGo();
+  await until(()=>reads>=3 && !detail().querySelector('[data-go-form]') && row.dataset.openAsk==='false',
+   'The saved Go did not refresh the body.');
+  if(document.body.innerText.includes('Not sent:')) failures.push('The saved Go showed a send failure.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>'''
+        self.browser_actions(initial, setup, probe, reduced_motion=True)
+
+    def studio_body_probe(self, markup: str, fixture: Mapping[str, object], fetch_script: str, steps: str) -> None:
+        data = json.dumps(fixture).replace("</", "<\\/")
+        setup = '<script>const fixture=' + data + ';\n' + fetch_script + '</script>'
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
+ const row=document.querySelector('[data-list-item]'),detail=()=>recordDetails(row);
+ const toggle=()=>row.querySelector('.list-toggle').click();
+ const refresh=()=>dispatchEvent(new MessageEvent('message',
+  {source:parent,origin:location.origin,data:'console-shown'}));
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+ const until=async(test,message)=>{
+  const deadline=performance.now()+2500;
+  while(!test()){
+   if(performance.now()>deadline) throw new Error(message);
+   await paint();
+  }
+ };
+ try{
+''' + steps + r'''
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>'''
+        self.browser_actions(markup, setup, probe, reduced_motion=True)
+
+    def changed_studio_body_fixture(self) -> tuple[str, dict[str, object]]:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Read the current item")
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN).decode()
+        body = list_page.item_body(root, list_page.ListRecord(MORTY.id, item), status, {})
+        updated = the_list.update(MORTY.id, item.id, {"latest_status": "The current body."}, source="morty")
+        fresh = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN, rows_only=True).decode()
+        latest = list_page.item_body(root, list_page.ListRecord(MORTY.id, updated), status, {})
+        return initial, {"initial": body, "rows": fresh, "latest": latest}
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_reopens_an_item_with_a_stale_body(self) -> None:
+        initial, fixture = self.changed_studio_body_fixture()
+        self.studio_body_probe(initial, fixture, r'''
+let reads=0,finishOld;
+window.fetch=async url=>{
+ if(!new URL(url,location.href).searchParams.has('body')) return new Response(fixture.rows);
+ if(++reads===1) return Response.json(fixture.initial);
+ if(reads===2) return new Promise(resolve=>{finishOld=()=>resolve(Response.json(fixture.initial));});
+ if(reads===3) return new Response(null,{status:503});
+ return Response.json(fixture.latest);
+};
+''', r'''
+  toggle();
+  await until(()=>detail().querySelector('form'),'The first body did not load.');
+  refresh();
+  await until(()=>finishOld,'The changed row did not request its body.');
+  toggle();toggle();
+  await until(()=>detail().textContent.includes('The item could not load.'),'Reopening did not request the stale body.');
+  check(detail().querySelector('.list-panel').dataset.listBodyRevision===fixture.initial.detail_revision,
+   'A failed read leaves the installed revision in place.');
+  toggle();toggle();
+  await until(()=>detail().textContent.includes('The current body.'),'Reopening after a failure did not load the new body.');
+  finishOld();
+  await paint();await paint();
+  check(reads===4 && detail().querySelector('.list-panel').dataset.listBodyRevision===fixture.latest.detail_revision &&
+   detail().textContent.includes('The current body.'),'The late reply leaves the installed body in place.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_body_reads_and_row_refresh_wait_for_editors(self) -> None:
+        initial, fixture = self.changed_studio_body_fixture()
+        for editor in ("draft", "park", "schedule"):
+            with self.subTest(editor=editor):
+                self.studio_body_probe(initial, {**fixture, "editor": editor}, r'''
+let reads=0,rowReads=0,finishBody,finishRows;
+window.fetch=async url=>{
+ if(new URL(url,location.href).searchParams.has('body')){
+  if(++reads===1) return Response.json(fixture.initial);
+  if(reads===2) return new Promise(resolve=>{finishBody=()=>resolve(Response.json(fixture.latest));});
+  return Response.json(fixture.latest);
+ }
+ if(++rowReads===2) return new Promise(resolve=>{finishRows=()=>resolve(new Response(fixture.rows));});
+ return new Response(fixture.rows);
+};
+''', r'''
+  toggle();
+  await until(()=>detail().querySelector('form'),'The first body did not load.');
+  refresh();
+  await until(()=>finishBody,'The changed body request did not start.');
+  refresh();
+  await until(()=>finishRows,'The second row request did not start.');
+  const list=document.querySelector('[data-list]'),form=detail().querySelector('form');
+  const words=form.elements.words,togglePark=form.querySelector('[data-later-toggle]');
+  let close;
+  if(fixture.editor==='draft'){
+   words.value='Keep these words';words.dispatchEvent(new Event('input'));words.focus();
+   close=()=>words.blur();
+  }else if(fixture.editor==='park'){
+   togglePark.click();
+   const menu=form.querySelector('[data-later-menu]');
+   check(!menu.hidden,'The Park editor opens.');
+   close=()=>togglePark.click();
+  }else{
+   const dialog=document.querySelector('#list-custom-repeat').content.firstElementChild.cloneNode(true);
+   detail().append(dialog);dialog.showModal();
+   close=()=>{dialog.close();dialog.remove();};
+  }
+  finishBody();finishRows();
+  await paint();await paint();
+  // A focused draft holds only the body read; the Park and schedule editors also hold the rows.
+  const rowsHeld=fixture.editor!=='draft';
+  check(detail().querySelector('form')===form && !detail().textContent.includes('The current body.') &&
+   (document.querySelector('[data-list]')===list)===rowsHeld,'The pending reads leave the editor in place.');
+  if(fixture.editor==='draft') check(document.activeElement===words,'The draft keeps its focus.');
+  close();
+  await until(()=>detail().textContent.includes('The current body.') && document.querySelector('[data-list]')!==list,
+   'The deferred reads did not resume.');
+  if(fixture.editor==='draft') check(detail().querySelector('[name="words"]').value==='Keep these words','The draft stays.');
+''')
+
+    def late_review_answer_probe(self, *, body_first: bool) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        entry, first, updated = self.linked_review_answer_fixture()
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                   review_records=first).decode()
+        body = {**list_page.item_body(root, entry, status, first), "review_read": 100}
+        item = the_list.update(entry.keeper, entry.item.id, {"latest_status": "The delayed body."}, source="morty")
+        fresh = list_page.render(root, defer_counts=True, bodies=list_page.ItemBodies.ON_OPEN,
+                                 rows_only=True, review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
+        # The body read starts before the counts read, so it holds the older Review answer.
+        delayed = {**list_page.item_body(root, list_page.ListRecord(entry.keeper, item), status, first), "review_read": 150}
+        counts = list_page.review_read_marker(200) + list_page.render_review_updates(root, staff.snapshot(), updated)
+        first_reply, second_reply = ("finishBody", "finishCounts") if body_first else ("finishCounts", "finishBody")
+        self.studio_body_probe(initial, {"initial": body, "rows": fresh, "delayed": delayed, "counts": counts}, r'''
+let reads=0,finishBody,finishCounts;
+window.fetch=async url=>{
+ const query=new URL(url,location.href).searchParams;
+ if(query.has('counts')) return new Promise(resolve=>{finishCounts=()=>resolve(new Response(fixture.counts));});
+ if(!query.has('body')) return new Response(fixture.rows);
+ if(++reads===1) return Response.json(fixture.initial);
+ return new Promise(resolve=>{finishBody=()=>resolve(Response.json(fixture.delayed));});
+};
+''', r'''
+  const links=()=>detail().querySelector('[data-list-review-links]')?.textContent;
+  toggle();
+  await until(()=>links()?.includes('First answer.'),'The first Review answer did not load.');
+  refresh();
+  await until(()=>finishBody && finishCounts,'The body and linked Review requests did not start.');
+  ''' + first_reply + r'''();
+  await new Promise(resolve=>setTimeout(resolve,50));
+  ''' + second_reply + r'''();
+  await until(()=>detail().textContent.includes('The delayed body.'),'The delayed body did not arrive.');
+  await until(()=>links()?.includes('New answer.'),'The newer Review read did not show the new answer.');
+  check(!links().includes('First answer.'),'The older Review read does not replace the new answer.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_late_body_preserves_the_newer_linked_review_answer(self) -> None:
+        self.late_review_answer_probe(body_first=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_newer_review_read_wins_when_the_body_arrives_first(self) -> None:
+        self.late_review_answer_probe(body_first=True)
+
+    def test_priority_revision_changes_only_the_item_with_that_priority(self) -> None:
+        root = self.root / "reviews"
+        target = self.add("The top priority item")
+        _ = the_list.update(MORTY.id, target.id, {"producer": DWIGHT.id}, source="morty")
+        unrelated = self.add("A different producer's item")
+        same_producer = self.add("The same producer's other item")
+        _ = the_list.update(MORTY.id, same_producer.id, {"producer": DWIGHT.id}, source="morty")
+        cache = list_page.StudioListRecords()
+
+        def revisions(signature: str) -> dict[bytes, bytes]:
+            producer = replace(DWIGHT, top_item=staff.TopItem(target.number, staff.PriorityRevision(signature)))
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, producer, OWNER, OTHER))),
+                  patch.object(the_list.ListQuestionRouting, "_available", return_value=True)):
+                rows = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN,
+                                        studio_records=cache, rows_only=True)
+            return dict(re.findall(rb'data-key="([^"]+)"[^>]*data-detail-revision="([^"]+)"', rows))
+
+        prior, current = revisions("1" * 32), revisions("2" * 32)
+        self.assertEqual(set(prior), {f"{MORTY.id}/{item.id}".encode()
+                                     for item in (target, unrelated, same_producer)})
+        self.assertEqual({key for key in current if prior[key] != current[key]}, {f"{MORTY.id}/{target.id}".encode()})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_preserves_unpark_focus_during_periodic_refresh(self) -> None:
         item = self.add("Parked item", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
