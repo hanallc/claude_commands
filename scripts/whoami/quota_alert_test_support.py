@@ -83,32 +83,33 @@ class WorkerModeRequests(list[list[str]]):
         self.account_cleanups.clear()
 
 
+    def record_command(self, arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if "--no-block" in arguments:
+            script = arguments.index("--") + 2
+            if Path(arguments[script]).name == "send.py":
+                self.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
+            elif "--from" in arguments:
+                self.append(arguments[arguments.index("--from"):])
+            else:
+                self.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
+                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
+                                   for argument in arguments[:script] if argument.startswith("--setenv="))
+                if token := environment.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
+                    self.account_cleanups.append((Path(environment[codex_hard_stop.CLEANUP_HOME_ENV]), token))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        return run(arguments, **options)
+
+
 @contextmanager
 def worker_mode_broadcasts() -> Generator[WorkerModeRequests]:
     """Record notice and worker stop requests without starting transient units."""
     sent = WorkerModeRequests()
 
-    def record(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-        if "--no-block" in arguments:
-            script = arguments.index("--") + 2
-            if Path(arguments[script]).name == "send.py":
-                sent.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
-            elif "--from" in arguments:
-                sent.append(arguments[arguments.index("--from"):])
-            else:
-                sent.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
-                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
-                                   for argument in arguments[:script] if argument.startswith("--setenv="))
-                if token := environment.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
-                    sent.account_cleanups.append((Path(environment[codex_hard_stop.CLEANUP_HOME_ENV]), token))
-            return subprocess.CompletedProcess(arguments, 0, "", "")
-        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        return run(arguments, **options)
-
     class NoticeProcesses:
         @staticmethod
         def run(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            return record(arguments, **options)
+            return sent.record_command(arguments, **options)
 
         def __getattr__(self, name: str) -> object:
             return cast(object, getattr(subprocess, name))

@@ -166,10 +166,13 @@ class CodexHardStopTests(unittest.TestCase):
             if sent is signal.SIGSTOP:
                 _ = (thread / "status").write_text("State:\tT (stopped)\n")
 
+        register = mock.Mock()
+        unregister = mock.Mock()
+        observer = mock.Mock(spec=select.poll, register=register, unregister=unregister,
+                             poll=mock.Mock(return_value=[(descriptor, select.POLLIN)]))
         with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin) as pins,
               mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
-              mock.patch.object(select, "poll") as poll):
-            poll.return_value.poll.return_value = [(descriptor, select.POLLIN)]
+              mock.patch.object(select, "poll", return_value=observer)):
             report = codex_hard_stop.stop_live(home, before_signal=received.append)
 
         pins.assert_called_once_with(pinned)
@@ -178,5 +181,5 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(report.failures, ())
         self.assertEqual(report.awaiting_exit, ())
         self.assertEqual(received, [(pinned,)])
-        poll.return_value.register.assert_called_once_with(descriptor, select.POLLIN)
-        poll.return_value.unregister.assert_called_once_with(descriptor)
+        register.assert_called_once_with(descriptor, select.POLLIN)
+        unregister.assert_called_once_with(descriptor)

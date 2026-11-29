@@ -95,7 +95,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
     def test_exhausted_accounts_retry_stops_and_record_each_new_cleanup(self) -> None:
         proc = self.enterContext(isolated_hard_stop())
-        _ = self.enterContext(mock.patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": ""}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": "",
+        })))
         _ = self.enterContext(mock.patch.object(worker_panes, "parent_run_roots", return_value=()))
         account_home = self.root / ".codex1"
         parent = fixture_member("showrunner", name="cleanup-parent")
@@ -105,7 +107,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         target = codex_hard_stop.WorkerCleanupTarget(worker=worker.id, session=worker.current_session,
                                                    run=str(run), open_pass="active-pass")
         scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
-        launch = cast(Callable[..., subprocess.CompletedProcess[str]], quota_alert.subprocess.run)
+        launch = self.broadcasts.record_command
         for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
             (1, "off", 0, False, 0, 0, False, ""),
             (0, "on", 0, False, 0, 0, False, ""),
@@ -171,7 +173,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(progress_history, "active_dispatch",
                                         return_value=progress_history.ActiveDispatch("active-pass", ("fixture",))),
-                      mock.patch.object(quota_alert.subprocess, "run", side_effect=launch_cleanup) as launched):
+                      mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
                     for minute in ((0, 2, 4) if cleanup_failed else (0, 2)):
                         remaining = 100 if minute and cleanup_failed == "recovered" else left
                         with (worker_panes.worker_id_lock(worker.id) if cleanup_failed == "busy worker" else nullcontext(),

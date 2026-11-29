@@ -86,7 +86,7 @@ class StopAllWorkers(Enum):
 
 class StopSweep:
     def __init__(self, scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_WORKER_MODE) -> None:
-        self.scope = scope
+        self.scope: ExhaustedAccountCleanup | StopAllWorkers = scope
         self.mode_ended: Event = Event()
 
     def active(self) -> bool:

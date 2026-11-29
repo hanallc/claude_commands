@@ -253,7 +253,7 @@ def unconfirmed_exits(processes: set[ProcessLifetime]) -> tuple[ProcessLifetime,
 
 
 def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[ProcessLifetime, ...]:
-    remaining = []
+    remaining: list[ProcessLifetime] = []
     for process in sorted(processes, key=lambda process: process.pid):
         start = process_start.proc_table_start(process.pid, root)
         if isinstance(start, process_start.Unreadable) or start == process_start.Started(process.start):
