@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 import math
 import os
 from pathlib import Path
@@ -422,17 +423,27 @@ def _repository_path(stem: str) -> Path:
     return Path(__file__).resolve().parents[2] / "config" / f"{stem}.conf"
 
 
+# A comment starts with "#" at the start of a line or after white space.
+_COMMENT = re.compile(r"(?:^|\s)#")
+
+
 def _parse(source: str) -> dict[str, Setting]:
+    return dict(_parsed(source))
+
+
+@lru_cache(maxsize=256)
+def _parsed(source: str) -> tuple[tuple[str, Setting], ...]:
+    """Parse each config text one time; the service and the tests read the same files again and again."""
     settings: dict[str, Setting] = {}
     previous = ""
     for index, raw in enumerate(source.splitlines()):
-        line = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].strip()
+        line = (_COMMENT.split(raw, maxsplit=1)[0] if "#" in raw else raw).strip()
         if line and not line.startswith("["):
             key, separator, value = line.partition("=")
             if separator:
                 _ = settings.setdefault(key.strip(), Setting(value.strip(), previous, index))
         previous = raw.strip()
-    return settings
+    return tuple(settings.items())
 
 
 def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
