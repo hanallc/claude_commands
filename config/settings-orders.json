@@ -13,6 +13,7 @@
     "notices.mac": 32
   },
   "cloud_gate": {
+    "enabled": 33,
     "hana_gpu_route_enabled": 3
   },
   "console": {
