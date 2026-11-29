@@ -683,9 +683,13 @@ The whole-window rate needs a reading at or before the lookback start and a newe
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
-An empty account with a current reading shows a dash and the tooltip **The weekly quota is used up.**
+For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
+The credit rate includes the balance from the usage store at its recorded time.
+A zero credit balance shows a dash and the tooltip **The paid credits are used up.**
+If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
-If the quota lasts until the reset, **empty at** shows a dash with that explanation.
+If the forecast reaches or passes the weekly reset, **empty at** shows the date.
+The tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
 The Claude expiry push still uses the whole-window rate.
 
