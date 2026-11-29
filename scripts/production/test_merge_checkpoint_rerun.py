@@ -25,7 +25,7 @@ from scripts.production import land_runs, staff, unit_lookup
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import (
-    DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment,
+    DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, invoke_checkpoint,
 )
 
 
@@ -167,7 +167,9 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 if beta_already_published:
                     self.push = "git"
                     self.production_doc()
-                    landed = self.invoke(["--production", "example", *batch_items["beta"]])
+                    # Only the interrupted run needs its own process: the kill stops it.
+                    landed = invoke_checkpoint(["--production", "example", *batch_items["beta"]],
+                                               self.env, self.checkout, self.root)
                     self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
                     start = self.git("rev-parse", "HEAD")
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
@@ -234,7 +236,10 @@ raise SystemExit(1)
                     self.assertIn(beta, batch_record.read_text())
                 with patch.dict("os.environ", self.env):
                     results_before = land_runs.last_results()
-                result = self.invoke(args)
+                if partial:
+                    # The git wrapper only stops the first run; the rerun runs in the test process.
+                    (self.bin / "git").unlink()
+                result = invoke_checkpoint(args, self.env, self.checkout, self.root)
                 push_log = self.state / f"merge_{alpha[:7]}_push.log"
                 if published:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
