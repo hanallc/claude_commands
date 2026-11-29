@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Self, cast, override
 import unittest
@@ -524,6 +525,9 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'py').write_text('#!/bin/sh\nexec python3 "$@"\n')
                 self.assertFalse((library / 'python_startup/sitecustomize.py').exists())
                 _ = (library / 'cancellation.py').write_bytes((ROOT / 'scripts/lib/cancellation.py').read_bytes())
+                for name in ('conf.py', 'conf_reads.py'):
+                    _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
+                _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
@@ -712,6 +716,10 @@ else:
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
                 if failure == 'paired request download':
                     links['paired'] = 'true'
+                if failure == 'transient result upload':
+                    # With no history limit and a near box expiry, the box life less the result margin sets the limit.
+                    del links['gate_time_limit_s']
+                    links['expires'] = str(int(time.time()) + 90)
                 if failure == 'timings download':
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
                 if failure == 'source rejection upload':
@@ -831,7 +839,12 @@ else:
                 else:
                     self.assertTrue(all(row['retries'] == 2 for row in uploads))
                 if failure in ('', 'transient result upload') and candidate_change not in ('missing', 'old transfer'):
-                    self.assertEqual((root / 'received-limit').read_text(), '2.5')
+                    limit = float((root / 'received-limit').read_text())
+                    if failure == 'transient result upload':
+                        self.assertGreater(limit, 0)
+                        self.assertLessEqual(limit, 30)
+                    else:
+                        self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
