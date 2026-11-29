@@ -45,7 +45,7 @@ from scripts.herdr import herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.message import session_records, sessions
-from scripts.production import unit_lookup
+from scripts.production import stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.whoami import agent_accounts
@@ -110,6 +110,8 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.enterContext(patch.object(staff, "initial_snapshot", side_effect=self.current_staff))
         _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.home / "panes"))
         _ = self.enterContext(patch.object(hook_pane_record, "RECORD_DIR", self.home / "panes"))
+        # A stop publishes a prompt cancellation; keep it in the fixture home even when stall_watch was imported first.
+        _ = self.enterContext(patch.object(stall_watch, "STATE_DIR", self.home / "stall-watch"))
         _ = self.enterContext(patch.object(stop_resume, "resume", side_effect=self.resume))
         _ = self.enterContext(patch.object(sessions, "session_liveness", side_effect=self.session_liveness))
         _ = self.enterContext(patch.object(unit_lookup, "runs_dir", return_value=self.runs))
