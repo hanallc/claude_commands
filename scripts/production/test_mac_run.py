@@ -361,6 +361,8 @@ class MacRunTests(unittest.TestCase):
         }
 
         _ = self.environment.pop("CLAUDE_PYTHON", None)
+        # A copies.py run names its lease descriptors here; the fixture children do not hold them.
+        _ = self.environment.pop("COPIES_COMMAND_LEASE_FDS", None)
         _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
 
     def write_production_config(self, **overrides: str) -> None:
