@@ -69,7 +69,6 @@ def snapshot_fields(schema: type) -> dict[str, object]:
 
 
 @lru_cache(maxsize=None)
-@lru_cache(maxsize=None)
 def record_field_names(schema: type) -> tuple[str, ...]:
     return tuple(member.name for member in fields(schema))
 
