@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
@@ -416,7 +416,93 @@ class CargoFolderTests(unittest.TestCase):
                     self.assertEqual(wire.parse_request(wire.encode_request(decoded)), decoded)
 
 
+class ManualSpendingReader(service.InProcessScalerReader):
+    """Hold each AWS spending check until the test gives its answer."""
+
+    def __init__(self) -> None:
+        self.checks: list[tuple[tuple[aws_ledger.GateDispatchBinding, ...],
+                                Future[placement.AllowedHost | placement.TemporaryExclusion]]] = []
+
+    @override
+    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+        check: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        check.add_done_callback(lambda _done: wake())
+        self.checks.append((bindings, check))
+        return check
+
+
 class AwsGatePlacementTests(unittest.TestCase):
+    def test_an_aws_grant_needs_a_spending_answer_for_the_current_grants(self) -> None:
+        """The pass never waits for the check, and a new grant makes the earlier answer unusable."""
+        with PlacementFixture() as fixture:
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                fixture.configure(cloud_gate_slots=2)
+                reader = ManualSpendingReader()
+                fixture.server.scaler_reader = reader
+                first = aws_gate_request(fixture)
+                _ = read_aws_gate_evidence(fixture, first)
+                second = aws_gate_request(fixture)
+                _ = read_aws_gate_evidence(fixture, second)
+                for request in (first, second):
+                    waiting, = fixture.server.handle_request(request)
+                    self.assertIsInstance(waiting, wire.PlacementWait)
+                (bindings, check), = reader.checks
+                self.assertEqual(bindings, ())
+                self.assertEqual(fixture.server.current_assignments, {})
+
+                check.set_result(ALLOWED_HOST)
+                _ = fixture.run_pass()
+                self.assertIn(first.episode, fixture.server.current_assignments)
+                self.assertNotIn(second.episode, fixture.server.current_assignments)
+                granted = fixture.server.assignments[fixture.server.current_assignments[first.episode]].assignment
+                (_, _), (bindings, check) = reader.checks
+                self.assertEqual([binding.claim for binding in bindings], [placement.assigned_claim_reference(granted)])
+
+                _ = fixture.run_pass()
+                self.assertNotIn(second.episode, fixture.server.current_assignments)
+                check.set_result(placement.TemporaryExclusion("AWS spending evidence is unavailable. ended"))
+                _ = fixture.run_pass()
+                self.assertNotIn(second.episode, fixture.server.current_assignments)
+                self.assertEqual(len(reader.checks), 2)
+
+                fixture.clock.advance(fixture.server._waiting_pass_interval())  # pyright: ignore[reportPrivateUsage]
+                _ = fixture.run_pass()
+                _, check = reader.checks[2]
+                check.set_result(ALLOWED_HOST)
+                _ = fixture.run_pass()
+                self.assertIn(second.episode, fixture.server.current_assignments)
+
+    def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
+        from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
+
+        for daily_room in (True, False):
+            with self.subTest(daily_room=daily_room), PlacementFixture() as fixture:
+                with mock.patch.dict(os.environ, {
+                        "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                        "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                    _ = aws_gate_request(fixture, daily_room=daily_room)
+                    now = int(fixture.clock.now())
+                    expected = aws_gate_spending((), now)
+                    self.assertEqual(isinstance(expected, placement.AllowedHost), daily_room)
+                    child = ScalerChild()
+                    try:
+                        woken = threading.Event()
+                        self.assertEqual(child.spending((), now, woken.set).result(timeout=TEST_HANG_GUARD_SECS),
+                                         expected)
+                        self.assertTrue(woken.wait(TEST_HANG_GUARD_SECS))
+                    finally:
+                        child.close()
+        # A child that ends before its answer refuses the AWS gate.
+        dead = ScalerChild("scripts.build_queue.no_such_provider")
+        try:
+            failed = dead.spending((), 0, lambda: None).result(timeout=TEST_HANG_GUARD_SECS)
+        finally:
+            dead.close()
+        assert isinstance(failed, placement.TemporaryExclusion), failed
+        self.assertTrue(failed.reason.startswith(SPENDING_UNAVAILABLE), failed)
+
     def test_absent_scaler_grants_no_aws_place_and_makes_no_aws_call(self) -> None:
         with PlacementFixture() as fixture:
             request = aws_gate_request(fixture)
