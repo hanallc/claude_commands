@@ -130,7 +130,7 @@ class ConsoleTests(unittest.TestCase):
                 for surface, route_page in (("unavailable", page), ("document", "list" if page == "studio" else page)):
                     with self.subTest(page=page, surface=surface):
                         routing = review_submissions.new_item_routing(route_page, settings, members)
-                        self.assertEqual(routing["page_assignee"], "" if route_page == "list" else owner.id)
+                        self.assertEqual(routing["page_assignee"], "" if route_page in ("list", "studio") else owner.id)
                         assignee = next((choice["name"] for choice in routing["assignees"]
                                          if choice["id"] == routing["page_assignee"]), "")
                         if surface == "document":
@@ -239,13 +239,15 @@ class ConsoleTests(unittest.TestCase):
   check(!control.getClientRects().length && listOwner.getClientRects().length,
         'The owner changes with the selected unavailable page.');
   const listButton=listOwner.querySelector('[data-owner-new]');
-  check(listButton.title==='New item for morty', 'The Studio tooltip names its owner.');
+  check(listButton.title==='New item', 'The Studio tooltip shows New item.');
   const listOptions=loaded();
   listButton.click();
   await listOptions;
   check(requests.join()==='?page=aws_machines,?page=studio' &&
         recipients.querySelector('input:checked')?.value==='morty-staff',
-        'The Studio dialog selects its owner.');
+        'The Studio dialog selects its producer.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
+        'The Studio dialog lets the producer assign the item.');
   check(choices()==='dwight,morty', 'The Studio dialog offers both producers.');
  } catch(error) {failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -267,10 +269,10 @@ class ConsoleTests(unittest.TestCase):
         markup = ConsoleMarkup()
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio",
-                                        "review", "placement_disk"])
+                                        "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        # Each page has its own icon and a hidden new mark; the menu button has one more mark.
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 27)
+        # Settings has an icon. Each other page has an icon and a new mark.
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
@@ -463,7 +465,7 @@ addEventListener('load', async () => {
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
         self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "disks", "builds", "aws_machines",
-                                        "aws", "accounts"])
+                                        "aws", "accounts", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -874,7 +876,7 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # A clean dark tab of the shared Firefox stays open until the probe posts its results.
+            # Keep the shared Firefox tab open until the probe posts its results.
             shown = firefox_until_complete(
                 f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
                 complete, window_size=(width, 800), dark=True, timeout=40)

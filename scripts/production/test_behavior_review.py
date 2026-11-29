@@ -24,7 +24,7 @@ from scripts.notify import review
 from scripts.production import (
     behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
 )
-from scripts.review_links import list_draft, question_record, review_events, review_items
+from scripts.review_links import list_draft, question_record, reply_proofs, review_events, review_items
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
@@ -72,6 +72,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))
         self.folder = self.root / "review-run"
         self.folder.mkdir()
+        # These tests prove the review path, so the switch stays on for them.
+        _ = self.enterContext(mock.patch.object(behavior_check, "enabled", return_value=True))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         _ = self.enterContext(mock.patch.object(astra_review, "review_attempt_folder", return_value=self.folder))
@@ -125,6 +127,12 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def typed_turn(self, text: str) -> dict[str, object]:
         return {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
                 "timestamp": "2026-11-25T23:30:00-08:00", "message": {"role": "user", "content": text}}
+
+    def queued_turn(self, prompt: str | list[dict[str, object]], **attachment_fields: object) -> dict[str, object]:
+        return {"type": "attachment", "timestamp": "2026-11-28T00:00:00Z", "isSidechain": False,
+                "attachment": {"type": "queued_command", "prompt": prompt, "origin": {"kind": "human"},
+                               "humanTurn": True, "commandMode": "prompt", "timestamp": "2026-11-27T17:47:57.687Z",
+                               "source_uuid": "fixture-source", "delivery_id": "fixture-delivery", **attachment_fields}}
 
     def queued_prompt(self, text: str, **attachment: object) -> dict[str, object]:
         """Return the attachment row Claude Code writes for a prompt typed while the session works."""
@@ -201,7 +209,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("rg --search-zip --files-with-matches --hidden --no-ignore", prompt)
         self.assertIn("Parse only those files for matching user turns.", prompt)
         self.assertIn("Find Nate's newest words that set each affected behavior.", prompt)
-        self.assertIn("saved question answer.", prompt)
+        self.assertIn("saved question answer or feedback.", prompt)
         self.assertIn('Use "specified" when you find words to assess', prompt)
         self.assertIn('Use "against" only when the change removes or changes behavior Nate explicitly asked for.', prompt)
         self.assertIn('A refinement of a term Nate did not define, such as "history", does not warrant "against".', prompt)
@@ -477,6 +485,88 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
                 finding = self.verify_requested(self.transcript(turn), quote)
                 self.assertIsInstance(finding, expected)
 
+    def test_queued_human_command_verifies_a_quote_and_uses_attachment_time(self) -> None:
+        prompts: tuple[str | list[dict[str, object]], ...] = (MOVE_REQUEST, [{"type": "text", "text": MOVE_REQUEST}])
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                finding = self.verify_requested(self.transcript(self.queued_turn(prompt)), MOVE_REQUEST)
+                self.assertIsInstance(finding, behavior_review.NateRequest)
+                assert isinstance(finding, behavior_review.NateRequest)
+                self.assertEqual(finding.day, date(2026, 11, 27))
+
+    def test_typed_turn_with_an_image_verifies_the_text_quote(self) -> None:
+        content = [{"type": "text", "text": MOVE_REQUEST},
+                   {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]
+        turn = {**self.typed_turn(MOVE_REQUEST), "message": {"role": "user", "content": content}}
+        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateRequest)
+
+    def test_queued_command_with_an_image_verifies_the_text_quote(self) -> None:
+        queued = self.queued_turn([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+            {"type": "text", "text": MOVE_REQUEST},
+        ])
+        self.assertIsInstance(self.verify_requested(self.transcript(queued), MOVE_REQUEST), behavior_review.NateRequest)
+
+    def test_queued_peer_command_does_not_verify(self) -> None:
+        turn = self.queued_turn(MOVE_REQUEST, origin={"kind": "peer", "from": "fixture-peer"})
+        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+
+    def test_queued_meta_or_sidechain_command_does_not_verify(self) -> None:
+        queued = self.queued_turn(MOVE_REQUEST)
+        for turn in ({**queued, "isMeta": True}, {**queued, "isSidechain": True},
+                     self.queued_turn(MOVE_REQUEST, isMeta=True)):
+            with self.subTest(turn=turn):
+                finding = self.verify_requested(self.transcript(turn), MOVE_REQUEST)
+                self.assertIsInstance(finding, behavior_review.NateSpecified)
+
+    def test_queued_synthetic_command_does_not_verify(self) -> None:
+        turn = {**self.queued_turn(MOVE_REQUEST), "isSynthetic": True}
+        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+
+    def test_queued_compact_summary_command_does_not_verify(self) -> None:
+        turn = self.queued_turn(MOVE_REQUEST, isCompactSummary=True)
+        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+
+    def test_queued_command_with_bad_time_does_not_hide_a_later_quote(self) -> None:
+        invalid = self.queued_turn(MOVE_REQUEST, timestamp="invalid")
+        valid_quote = "Keep the item open."
+        source = self.transcript(invalid, self.queued_turn(valid_quote))
+        self.assertIsInstance(self.verify_requested(source, MOVE_REQUEST), behavior_review.NateSpecified)
+        self.assertIsInstance(self.verify_requested(source, valid_quote), behavior_review.NateRequest)
+
+    def test_queued_command_requires_exact_provenance_text_and_time(self) -> None:
+        for case, turn in (
+            ("unknown attachment", self.queued_turn(MOVE_REQUEST, type="note")),
+            ("extra origin field", self.queued_turn(MOVE_REQUEST, origin={"kind": "human", "extra": True})),
+            ("numeric human turn", self.queued_turn(MOVE_REQUEST, humanTurn=1)),
+            ("non-prompt mode", self.queued_turn(MOVE_REQUEST, commandMode="task-notification")),
+            ("extra text field", self.queued_turn([{"type": "text", "text": MOVE_REQUEST, "extra": True}])),
+            ("malformed image", self.queued_turn([
+                {"type": "text", "text": MOVE_REQUEST}, {"type": "image", "source": "invalid"},
+            ])),
+            ("naive time", self.queued_turn(MOVE_REQUEST, timestamp="2026-11-27T17:47:57")),
+            ("invalid time", self.queued_turn(MOVE_REQUEST, timestamp="invalid")),
+            ("paste", self.queued_turn(f"<pasted_content>\n{MOVE_REQUEST}\n</pasted_content>")),
+            ("generated tag", self.queued_turn(f'<system-reminder source="script">\n{MOVE_REQUEST}\n</system-reminder>')),
+            ("generated prefix", self.queued_turn(f"Another Claude session sent a message.\n{MOVE_REQUEST}")),
+        ):
+            with self.subTest(case=case):
+                finding = self.verify_requested(self.transcript(turn), MOVE_REQUEST)
+                self.assertIsInstance(finding, behavior_review.NateSpecified)
+
+    def test_typed_turn_with_a_tool_result_or_malformed_image_does_not_verify(self) -> None:
+        invalid_parts: tuple[dict[str, object], ...] = (
+            {"type": "tool_result", "tool_use_id": "fixture-tool", "content": "Fixture tool result."},
+            {"type": "image", "source": "invalid"},
+            {"type": "image", "source": {}, "text": "extra"},
+        )
+        for part in invalid_parts:
+            with self.subTest(part=part):
+                content = [{"type": "text", "text": MOVE_REQUEST}, part]
+                turn = {**self.typed_turn(MOVE_REQUEST), "message": {"role": "user", "content": content}}
+                finding = self.verify_requested(self.transcript(turn), MOVE_REQUEST)
+                self.assertIsInstance(finding, behavior_review.NateSpecified)
+
     def test_only_sent_list_tell_feedback_from_nate_verifies(self) -> None:
         store, item = self.new_list_record()
         fields, body = store.read(item)
@@ -578,7 +668,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("The land waits", output)
         self.assertIsInstance(behavior_check.read_record(key), behavior_check.Waiting)
 
-    def test_only_nates_answer_in_a_registered_question_verifies_a_request(self) -> None:
+    def test_only_nates_answer_or_feedback_in_a_registered_question_verifies_a_request(self) -> None:
         args, key = self.changed_range()
         source = self.root / "configured-questions" / "question-fixture.md"
         moment = datetime.fromisoformat("2026-11-26T10:00:00-08:00")
@@ -596,12 +686,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         question.item["review_log"] = review_events.encode((replace(answer, who="nate"), replace(feedback, who="nate")))
         update_registration.write_question_record(question)
         self.assertIsInstance(self.verify_requested(source, MOVE_REQUEST), behavior_review.NateRequest)
-        self.assertIsInstance(self.verify_requested(source, feedback_quote), behavior_review.NateSpecified)
         copy = self.write(self.root / "question-copy.md", source.read_text())
-        self.assertIsInstance(self.verify_requested(copy, MOVE_REQUEST), behavior_review.NateSpecified)
-        self.reply(json.dumps([self.requested(source, MOVE_REQUEST)]))
+        self.assertIsInstance(self.verify_requested(copy, feedback_quote), behavior_review.NateSpecified)
+        self.reply(json.dumps([self.requested(source, feedback_quote)]))
         with mock.patch.object(astra_review, "run_review", return_value=0):
-            output = f"{key} clear\ntest_fixture.py::test_move\nNate's request (2026-11-26, {source}): {MOVE_REQUEST}\n"
+            output = f"{key} clear\ntest_fixture.py::test_move\nNate's request (2026-11-26, {source}): {feedback_quote}\n"
             self.assertEqual(self.cli("run", *args), (0, output))
         self.assertEqual(self.cli("check", *args), (0, ""))
 
@@ -1041,11 +1130,33 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         scope = update_registration.ProducerQuestions(self.producer)
         records = update_registration.native_question_records(scope, self.identities, strict=True)
         by_id = {record.item.get("review_id"): record for record in records}
-        self.assertEqual(by_id[first.question_id].item.get("request_key"), key)
-        self.assertEqual(by_id[second.question_id].item.get("request_key"), second_key)
+        for identity, expected in ((first.question_id, key), (second.question_id, second_key)):
+            self.assertNotIn("request_key", by_id[identity].item)
+            proof = reply_proofs.read(reply_proofs.StaffQuestionIdentity(self.producer.id, identity))
+            self.assertEqual(proof.request, expected)
         self.assertEqual(by_id[second.question_id].item["text"], title)
         self.assertTrue(all(record.status == "open" for record in records))
 
+
+    def test_move_restores_staff_question_retry_and_answer(self) -> None:
+        _, key, waiting, question = self.filed_question()
+        clean = question.path.read_text()
+        identity = reply_proofs.StaffQuestionIdentity(question.owner, waiting.question_id)
+        reply_proofs.path_for(identity).unlink()
+        old = clean.replace("registration: {", "registration: {" + json.dumps({"request_key": key})[1:-1] + ", ", 1)
+        _ = question.path.write_text(old)
+        with self.assertRaisesRegex(behavior_check.BehaviorCheckError, "Cannot read the behavior question"):
+            _ = behavior_review.question_answer(key, waiting.owner, waiting.question_id)
+        preview = reply_proofs.ProofMoveRun(True, record_store.configured_review_vaults)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=preview), 1)
+        self.assertTrue(question.path.read_text() == old)
+        self.assertFalse(reply_proofs.path_for(identity).exists())
+        move = reply_proofs.ProofMoveRun(False, record_store.configured_review_vaults)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=move), 1)
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=move), 0)
+        self.assertFalse("request_key" in question.path.read_text())
+        self.assertEqual(behavior_review.ask(key, MOVE_QUESTION, self.producer.name), waiting)
+        self.assertEqual(behavior_review.question_answer(key, waiting.owner, waiting.question_id), waiting)
 
     def test_yes_requires_the_original_closed_question_and_the_users_yes(self) -> None:
         args, key, waiting, question = self.filed_question()

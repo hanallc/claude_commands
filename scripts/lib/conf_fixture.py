@@ -86,6 +86,7 @@ TEST_CONFIG_DEFAULTS = {
         "scaler_user_name=build-scaler\n"
         "admin_secret_file=~/.config/aws-build/admin.gpg\n"
     ),
+    "behavior_check.conf": "enabled=true\n",
     "build_admission.conf": (
         "min_pass_gap_seconds=0\n"
         "running_pass_seconds=5\n"
@@ -330,11 +331,6 @@ TEST_CONFIG_DEFAULTS = {
         "page.images.url=python:scripts.review_links.images:page_url\n"
         "page.images.items=python:scripts.review_links.images:waiting_images\n"
         "page.images.owner=20b0427d-945b-4c40-bb24-a6bec83dd648\n"
-        "page.list.label=List\n"
-        "page.list.icon=list-checks\n"
-        "page.list.title=The List\n"
-        "page.list.url=python:scripts.review_links.list_page:page_url\n"
-        "page.list.items=python:scripts.review_links.list_page:waiting_updates\n"
         "page.list.owner=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
         "page.studio.label=Studio\n"
         "page.studio.icon=clapperboard\n"
