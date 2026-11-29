@@ -6138,6 +6138,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             posted_on=options.scope.host if isinstance(options.scope, NamedMachine) else machine())
     log_route: Route = NO_CLAUDE_ROUTE
     review_session = ""
+    # Resolved once, so a /clear during this send cannot move the review to other files and locks.
+    review_key = ""
     review_route: review_hold.OpenReview | review_hold.AlreadyKeptForReview | review_hold.ReleasedMessages
     review_route = review_hold.ReleasedMessages(())
     review_error = ""
@@ -6152,8 +6154,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             review_session = claude_worker_session
         if review_session:
             try:
+                review_key = review_hold.review_key(review_session)
                 review_route = review_access.enter_context(review_hold.route(
-                    review_session, review_message, urgent=options.urgent,
+                    review_key, review_message, urgent=options.urgent,
                     record_keys=record_released_acceptances, include_new=isinstance(claim_result, ClaimGranted)))
             except (OSError, ValueError) as error:
                 review_error = f"review hold for {destination}: {error}"
@@ -6197,11 +6200,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             new_message_result = Result("failed", f"review hold for {destination}: {error}")
         else:
             new_message_result = Result("kept", f"{options.to} is in a review; held in "
-                                        + f"{review_hold.held_file(review_session)}, delivered at its end")
+                                        + f"{review_hold.held_file(review_key)}, delivered at its end")
 
     def review_transport(batch: review_hold.ReleasedMessages, *, batch_only: bool) -> Message:
         """Write the held part to the held messages file; the body names the file."""
-        body = review_hold.file_release(review_session, batch, now().timestamp(), batch_only=batch_only)
+        body = review_hold.file_release(review_key, batch, now().timestamp(), batch_only=batch_only)
         if not batch_only and isinstance(batch.new_message, review_hold.ReviewMessage):
             body += "\n\n" + review_hold.numbered_entries((batch.new_message,))
         return replace(message, summary="Messages from the review", text=body, review_batch=True,

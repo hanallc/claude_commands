@@ -40,24 +40,30 @@ class ReviewHoldTests(unittest.TestCase):
         review_hold.set_count(session, 3, at, self.fail, record_keys=review_hold_delivery.record_keys)
 
     def test_a_clear_keeps_the_count_and_the_held_messages(self) -> None:
-        native, later = "native-before-staff-keys", "native-after-clear"
-        self.open_review(native, RELEASE_AT - 60)
+        rows = {"before-clear": SimpleNamespace(id="fixed-staff-id")}
         message = review_hold.ReviewMessage("Sender", RELEASE_AT - 30, "Kept message.")
-        self.assertTrue(review_hold.keep_native_message(native, message))
-        rows = {native: SimpleNamespace(id="fixed-staff-id"), later: SimpleNamespace(id="fixed-staff-id")}
+        root = Path(os.environ["HOME"]) / ".local/state/adhoc_review"
         with mock.patch("scripts.production.staff.local_by_current_session", side_effect=rows.get):
-            root = Path(os.environ["HOME"]) / ".local/state/adhoc_review"
-            # The review that began under the native id keeps its files; nothing moves.
-            self.assertEqual(review_hold.count_file(native), root / native)
-            self.assertEqual(review_hold.item_count(native), 3)
-            # After a /clear, a new review starts under the staff id and every later id finds it.
-            self.open_review(later, RELEASE_AT - 20)
-            self.assertTrue(review_hold.keep_native_message(later, message))
+            self.open_review("before-clear", RELEASE_AT - 60)
+            self.assertTrue(review_hold.keep_native_message("before-clear", message))
+            # The /clear moves the row to a new native id; the staff id still maps to itself.
+            rows.clear()
+            rows["after-clear"] = SimpleNamespace(id="fixed-staff-id")
+            for session in ("after-clear", "fixed-staff-id"):
+                with self.subTest(session=session):
+                    self.assertEqual(review_hold.count_file(session), root / "fixed-staff-id")
+                    self.assertEqual(review_hold.item_count(session), 3)
             self.assertIn("Kept message.", (root / ".holds" / "fixed-staff-id.json").read_text(encoding="utf-8"))
-            rows["after-second-clear"] = SimpleNamespace(id="fixed-staff-id")
-            self.assertEqual(review_hold.count_file("after-second-clear"), root / "fixed-staff-id")
-            self.assertEqual(review_hold.item_count("after-second-clear"), 3)
             self.assertEqual(review_hold.count_file("other-session"), root / "other-session")
+
+    def test_an_unreadable_staff_record_opens_no_review_under_the_native_id(self) -> None:
+        from scripts.production import staff
+
+        with mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffRefused("bad row")):
+            with self.assertRaisesRegex(OSError, "staff record: bad row"):
+                self.open_review("before-clear", RELEASE_AT - 60)
+            self.assertEqual(review_hold.item_count("before-clear"), 0)
+        self.assertFalse((Path(os.environ["HOME"]) / ".local/state/adhoc_review" / "before-clear").exists())
 
     def test_end_now_uses_the_idle_release(self) -> None:
         idle_session = "idle-review"

@@ -175,38 +175,32 @@ def _review_root() -> Path:
     return Path.home() / ".local/state/adhoc_review"
 
 
-def _staff_key(session: str) -> str:
-    """The fixed staff id of a native session id, so a /clear keeps the count and the holds."""
+def review_key(session: str) -> str:
+    """The fixed staff id of a session, so a /clear keeps the count and the holds; a staff id maps to itself."""
     from scripts.production import staff
 
+    if not session or Path(session).name != session or session.startswith("."):
+        raise ValueError("invalid review session ID")
     try:
         row = staff.local_by_current_session(session)
-    except (OSError, ValueError, staff.StaffRefused):
+    except (FileNotFoundError, staff.StaffAbsent):
+        # A machine with no staff record has only native ids.
         return session
+    except staff.StaffRefused as error:
+        # Never fall back to the native id: a review must keep one key for its whole life.
+        raise OSError(f"staff record: {error}") from error
     return session if row is None else str(row.id)
 
 
 def count_file(session: str) -> Path:
     """The count file of a review, named by the staff id of the session."""
-    if not session or Path(session).name != session or session.startswith("."):
-        raise ValueError("invalid review session ID")
-    root = _review_root()
-    key = _staff_key(session)
-    if key == session:
-        return root / key
-    # A review that began before staff keys keeps its native files until a /clear; nothing moves, so no lock splits.
-    native = root / session
-    started = (root / key).exists() or (root / ".holds" / (key + ".json")).exists()
-    if not started and (native.exists() or (root / ".holds" / (session + ".json")).exists()):
-        return native
-    return root / key
-
+    return _review_root() / review_key(session)
 
 
 def item_count(session: str) -> int:
     try:
         return _read_count(count_file(session))
-    except ValueError:
+    except (OSError, ValueError):
         return 0
 
 

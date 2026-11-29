@@ -115,11 +115,14 @@ def read_adhoc(session_id: str) -> RenderRead[str]:
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
+        from scripts.message import review_hold
         from scripts.statusline import adhoc_items
 
-        from scripts.message import review_hold
-
-        path = review_hold.count_file(session_id)
+        try:
+            path = review_hold.count_file(session_id)
+        except (OSError, ValueError):
+            sources.complete = False
+            return RenderRead(value, sources)
         sources.watch(path)
         try:
             value = adhoc_items.read_row(path)
