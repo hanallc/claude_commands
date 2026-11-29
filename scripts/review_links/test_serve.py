@@ -85,7 +85,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
-from scripts.whoami import usage_store
+from scripts.whoami import agent_accounts, usage_store
 
 
 ROLE_COLOR_CONFIG = (
@@ -639,7 +639,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(configuration),
                                       "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
                                       "XDG_STATE_HOME": str(self.root.parent / "state")}),
-              patch.object(accounts_page, "TUNE", (sys.executable, "-c", "pass")),
+              patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()),
+              patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root.parent / "agents")}),
               patch.object(self.server, "RequestHandlerClass", StaffCacheFixtureHandler),
               patch.object(self.server, "verified_tailscale_address", self.server.bound_address)):
             cache = self.server.review_cache
@@ -11200,24 +11201,39 @@ addEventListener('DOMContentLoaded', async () => {
         _ = change_page.finish_verdict_cleanup(first, case.status)
         _ = feature_log.drop_review('page-owner/C3', 'The proposal was dropped.')
         alerts: list[tuple[staff.StaffId, str]] = []
-        refused_states: list[str] = []
+        refused: list[tuple[staff.StaffId, str, str]] = []
+        intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
+        save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '') -> None:
             if 'feature log failed' in message:
-                alerts.append((owner, message))
                 if 'already dropped' in message:
-                    intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
-                    refused_states.append(intent.load(intent.intent, intent.path.parent).feature_review)
-                    raise RuntimeError('The fixture refused the closeout alert.')
+                    self.assertTrue(key)
+                    if not refused:
+                        refused.append((owner, message, key))
+                        raise RuntimeError('The fixture refused the closeout alert.')
+                    self.assertEqual((owner, message, key), refused[0])
+                alerts.append((owner, message))
+
+        def fail_cleanup_after_confirmation(cleanup: change_review.PendingVerdictCleanup) -> None:
+            if cleanup.row == 'C3' and not cleanup.feature_review:
+                raise OSError('The fixture could not clear the feature review.')
+            save_cleanup(cleanup)
 
         with patch.object(change_page, 'send_to_staff', side_effect=send), redirect_stderr(StringIO()) as errors:
+            change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertEqual(intent.load(intent.intent).feature_review, 'page-owner/C3')
+            with patch.object(change_review.PendingVerdictCleanup, 'save', new=fail_cleanup_after_confirmation):
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertEqual(intent.load(intent.intent).feature_review, 'page-owner/C3')
             for _ in range(2):
                 change_page.recover_pending(change_page.DeliveryStatus(case.root))
         self.assertEqual(case.fixture.proposal('page-owner/C1')['status'], 'landed')
         self.assertEqual(case.fixture.proposal('page-owner/C2')['status'], 'open')
         self.assertEqual(case.fixture.proposal('page-owner/C3')['status'], 'dropped')
-        self.assertEqual(refused_states, [''])
+        self.assertEqual(len(refused), 1)
         self.assertEqual(errors.getvalue().count('The fixture refused the closeout alert.'), 1)
+        self.assertEqual(errors.getvalue().count('The fixture could not clear the feature review.'), 1)
         self.assertEqual(list(case.root.glob('.review-link-scratch-*')), [])
         self.assertEqual(len(alerts), 2)
         assert isinstance(case.fixture.unit.parent, staff.ReportsTo)
@@ -14602,13 +14618,41 @@ addEventListener('DOMContentLoaded', async () => {
                 status, content = self.post(accounts_page.PAGE_PATH, "group=producers&clear=first")
             self.assertEqual((status, json.loads(content)), (400, {"reason": "The group has no next move."}))
 
+    def test_accounts_post_calls_the_credit_save_with_both_fields(self) -> None:
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "save_credit_use", return_value=accounts_page.Saved()) as save):
+            status, content = self.post(accounts_page.PAGE_PATH, "credit_account=codex2&credit_use=off")
+        self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+        save.assert_called_once_with("codex2", "off")
+
+    def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for live, expected in (
+                (agent_accounts.CreditsOn(), {"credit_use": True}),
+                (agent_accounts.CreditsOff(), {"credit_use": False}),
+                (conf.UnavailableValue("The setting is unavailable."), {}),
+            ):
+                with (self.subTest(live=live), patch.object(accounts_page, "save_credit_use",
+                        return_value=accounts_page.CreditUseSaveFailed("Fixture failure.", live))):
+                    status, content = self.post(accounts_page.PAGE_PATH, "credit_account=codex2&credit_use=on")
+                    self.assertEqual((status, json.loads(content)), (503, {"reason": "Fixture failure.", **expected}))
+
+    def test_accounts_post_refuses_a_mixed_credit_and_color_request(self) -> None:
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "save_credit_use") as credit, patch.object(accounts_page, "save_color") as color):
+            status, content = self.post(accounts_page.PAGE_PATH,
+                "credit_account=codex2&credit_use=off&key=account.codex2&value=%23123456")
+        self.assertEqual((status, json.loads(content)), (400, {"reason": "Send one Accounts action with its required fields."}))
+        credit.assert_not_called()
+        color.assert_not_called()
+
     def test_accounts_color_rejects_an_unpublished_host_before_tune(self) -> None:
         tune = Mock(return_value=subprocess.CompletedProcess((), 0, "", ""))
         body = "key=role.worker&value=%23af875f"
         host = f"other.invalid:{self.port}"
         with (patch.object(self.server, "verified_tailscale_address", self.server.bound_address),
               patch.dict(os.environ, {"REVIEW_LINKS_HOST": ""}),
-              patch.object(accounts_page, "subprocess", Mock(wraps=subprocess, run=tune))):
+              patch.object(console_tune, "subprocess", Mock(wraps=subprocess, run=tune))):
             status, _ = self.post(accounts_page.PAGE_PATH, body, headers={"Host": host, "Origin": f"http://{host}"})
             self.assertEqual(status, 403)
             tune.assert_not_called()
@@ -14879,7 +14923,7 @@ addEventListener('DOMContentLoaded', async () => {
         form = {"page": "aws_machines", "key": key, "value": "1.50"}
         with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console_tune, "run") as publish):
+              patch.object(subprocess, "run") as publish):
             token_reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(token_reply.status, 200)
             token = cast(dict[str, str], json.loads(token_reply.body))["token"]
@@ -14911,7 +14955,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console_tune, "run", side_effect=fail_after_change) as publish):
+              patch.object(subprocess, "run", side_effect=fail_after_change) as publish):
             for page, field, value, reason, live in (
                 ("aws", key, "1.50", "This page cannot change that setting.", None),
                 ("aws_machines", "other", "1.50", "This page cannot change that setting.", None),
@@ -14927,7 +14971,7 @@ addEventListener('DOMContentLoaded', async () => {
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
             self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
-            publish.assert_called_once_with((*accounts_page.TUNE, document, key, "1.50",
+            publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
                 "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page"),
                 capture_output=True, text=True, check=False)
