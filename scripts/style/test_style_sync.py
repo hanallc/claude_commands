@@ -92,10 +92,15 @@ CLEAN_LINT = ''.join(f"style-lint: {tool} start\nstyle-lint: {tool} passed\n"
                      for tool in ("mend", "rustfmt", "clippy"))
 
 TEST_CHILD_STOP_SECONDS = 0.5
+# A stop signal ends the lint and its verifier processes well before the 300 s sleep of the fixture verifier.
+STOP_BOUND_SECS = 30
 
 # Runs the lint in its own process, so a signal takes the real path through style_sync.
-LINT_DRIVER = f'''import sys
+# A caller started with SIGINT ignored passes that on; the driver starts with Python's own SIGINT handler.
+LINT_DRIVER = f'''import signal
+import sys
 from pathlib import Path
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from scripts.style import style_sync
 style_sync.VERIFY = Path(sys.argv[1])
 style_sync.LINT_TEMP_PARENT = Path(sys.argv[2])
@@ -1317,8 +1322,9 @@ subprocess.Popen = launch_keeper_fixture
                     self.addCleanup(kill_group, os.getpgid(child))
                     self.assertEqual(build_folders.build_folder_state(self.standing_target().parent), "held")
                     process.send_signal(signum)
-                    _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(process.wait(timeout=STOP_BOUND_SECS), -signum)
                 self.assert_stopped_lint_releases_resources(original_worktrees)
+                self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), STOP_BOUND_SECS))
                 self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), TEST_HANG_GUARD_SECS))
 
     def test_a_stopped_verifier_is_killed_after_the_term_grace_period(self) -> None:
@@ -1355,7 +1361,8 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
             group = os.getpgid(verifier)
             self.addCleanup(kill_group, group)
             os.kill(verifier, signal.SIGSTOP)
-            self.assertTrue(wait_until(lambda: process_state(verifier).startswith("T"), TEST_HANG_GUARD_SECS))
+            # A traced process shows its stop as "t".
+            self.assertTrue(wait_until(lambda: process_state(verifier) in ("T", "t"), TEST_HANG_GUARD_SECS))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
         self.assert_stopped_lint_releases_resources(original_worktrees)
