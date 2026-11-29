@@ -14598,6 +14598,9 @@ addEventListener('DOMContentLoaded', async () => {
             status, content = self.post(accounts_page.PAGE_PATH, "group=producers&clear=first")
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
             clear.assert_called_once_with("producers", next_moves.FIRST_GROUP_POSITION)
+            with patch.object(next_moves, "read_next_moves", return_value=()):
+                status, content = self.post(accounts_page.PAGE_PATH, "group=producers&clear=first")
+            self.assertEqual((status, json.loads(content)), (400, {"reason": "The group has no next move."}))
 
     def test_accounts_color_rejects_an_unpublished_host_before_tune(self) -> None:
         tune = Mock(return_value=subprocess.CompletedProcess((), 0, "", ""))
