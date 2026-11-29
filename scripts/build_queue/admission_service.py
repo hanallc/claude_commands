@@ -48,6 +48,7 @@ from scripts.build_queue import ci_job_start
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
+from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
 from scripts.build_queue import person_actions, queue_snapshot
@@ -173,6 +174,14 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
     return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
+
+
+@dataclass(frozen=True)
+class ScalerReading:
+    """One AWS availability reading that every scaler key of the same target and gate mode shares."""
+    started_at: float
+    finished_at: float
+    eligibility: placement.AllowedHost | placement.TemporaryExclusion
 
 
 class GuestSettlementProvider(Protocol):
@@ -2206,7 +2215,7 @@ class ServiceStateWrites:
         if record.sidecar:
             sidecar = Path(record.sidecar)
             targets.extend((sidecar, progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                            Path(str(sidecar) + ".cloud.json")))
+                            remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json")))
         self.require(*targets)
 
 
@@ -2391,6 +2400,7 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
+        self.scaler_readings: dict[tuple[str, SuiteMode], ScalerReading] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -4223,9 +4233,10 @@ class AdmissionServer:
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
-            counter = (progress.read_counter(Path(local.sidecar))
-                       if (guest or scaler) and consumed and isinstance(local, wire.LocalAdmissionContext) and local.sidecar
-                       else progress.NoCounter())
+            sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
+                       and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
+            counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
+            use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -4236,7 +4247,7 @@ class AdmissionServer:
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target if guest else "",
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
-                confirmed_guest_run=confirmed, counter=counter,
+                confirmed_guest_run=confirmed, counter=counter, remote_use=use,
                 route=request.route if guest else records.DIRECT_CARGO, job=identity.job if guest else GATE_JOB_NOT_RECORDED,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
@@ -4771,8 +4782,12 @@ class AdmissionServer:
             request.constraints.command_kind)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
-        if key.destination.provider in ("local", "scaler"):
+        if key.destination.provider == "local":
             return 0.0
+        if key.destination.provider == "scaler":
+            # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
+            with conf.report_key_changes():
+                return _provider_configuration().read("cloud_gate").number("api_timeout_s")
         if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
@@ -4955,6 +4970,20 @@ class AdmissionServer:
                 # A cached reading has no monotonic probe time.
                 reader.publish(previous, None)
         return self.host_readers[key]
+
+    def _scaler_reading(self, target: str, mode: SuiteMode) -> ScalerReading:
+        """Read AWS availability at most once in each waiting pass for all scaler keys of the target and gate mode.
+
+        Each key of a waiting AWS run has its own probe. One reading costs seconds of CPU, so the keys share it.
+        A shared reading keeps its start time, so its evidence expires as if each key had read it.
+        """
+        reading = self.scaler_readings.get((target, mode))
+        if reading is None or self.clock.now() - reading.finished_at >= self._waiting_pass_interval():
+            started_at = self.clock.now()
+            eligibility = scaler_availability(mode)
+            reading = ScalerReading(started_at, self.clock.now(), eligibility)
+            self.scaler_readings[(target, mode)] = reading
+        return reading
 
     def read_provider_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
         """Read provider evidence without replacing the transport hook."""
@@ -5163,10 +5192,12 @@ class AdmissionServer:
                                else placement.FixedExclusion("The scaler differs from the configured target"))
             except conf.Unusable as error:
                 eligibility = placement.FixedExclusion(str(error))
+            observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
-                eligibility = scaler_availability(mode)
-            return placement.FreshHostEvidence(key, self.clock.now(), key.configuration_generation, eligibility)
+                reading = self._scaler_reading(destination.target, mode)
+                eligibility, observed_at = reading.eligibility, reading.started_at
+            return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
             return self._read_mac_linux_guest(key)
         request = self.host_requests.get(key)

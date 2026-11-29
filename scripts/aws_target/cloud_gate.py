@@ -34,7 +34,8 @@ from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, 
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
-from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile, queue_place, snapshot_codec
+from scripts.build_queue import (admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile,
+    queue_place, remote_use, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
 from scripts.lib import cancellation, git_index
@@ -614,6 +615,15 @@ class GateWorker:
             progress_profile.publish_counter(self.sidecar, counter)
         cloud_progress.publish(self.sidecar, replace(log_cloud_progress(text, self.size_vcpus, self.clock()),
             region=self.box_region, zone=self.box_zone))
+        self.publish_use()
+
+    def publish_use(self) -> None:
+        """Give the Builds page row the box vCPU count, as a natedev row has its own.
+
+        The box does not report its memory use or its gate pid while it runs.
+        """
+        vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, remote_use.UnknownUse(), remote_use.PidNotReported(), self.clock()))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
@@ -1071,6 +1081,7 @@ class GateWorker:
                         if retry == 0:
                             cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
                                 'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
+                            self.publish_use()
                         with self._launch_access(request, deployment):
                             permission = self.launch_switch(request)
                             if isinstance(permission, CloudDeclined):
@@ -1230,6 +1241,7 @@ class GateWorker:
                 self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
                     stage='launch', region=self.box_region, zone=self.box_zone))
+                self.publish_use()
                 limit = float(str(read(folder / 'launch.json').get('gate_time_limit_s', 0)))
                 if not limit and request.get('task') != 'paired':
                     print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
@@ -1620,6 +1632,20 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
             raise GateRefused('selected modules are absent from the tested tree')
         modules = [name for name in modules if name in paths]
     return sorted(modules, key=lambda name: Path(name).parts)
+
+
+def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
+    """Give the Builds page row a module count from the start, as a natedev run has.
+
+    A retry keeps the count that the earlier box published. A failed write does not stop the run.
+    """
+    modules = request.get('modules')
+    if not isinstance(modules, list) or not modules or not isinstance(progress_profile.read_counter(sidecar), progress_profile.NoCounter):
+        return
+    try:
+        progress_profile.publish_counter(sidecar, progress_profile.ProgressCounter('modules', 0, len(cast(list[str], modules))))
+    except OSError as error:
+        print('Cloud gate module count was not written: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
 
 
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
@@ -2062,6 +2088,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['retry_launch'] = retry_launch
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
+                    publish_first_counter(reservation.sidecar, request)
                     save(folder / 'request.json', request)
                     save(saved_deployment, attempt_deployment)
                     if isinstance(dispatch, AssignedCloudGate):
