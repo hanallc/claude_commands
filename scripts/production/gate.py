@@ -52,6 +52,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
@@ -61,6 +62,7 @@ import json
 import math
 import os
 from pathlib import Path
+import py_compile
 import re
 from secrets import token_hex
 import select
@@ -1291,6 +1293,25 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+# compileall skips each path that this pattern finds. One process imports each test module.
+_TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
+
+
+def compile_bytecode(repo: Path, folder: Path) -> None:
+    """Compile the modules of the checkout one time into the private bytecode folder of this gate.
+
+    Test processes write no bytecode. Without this folder, each process compiles each module that it imports.
+    The gate interpreter runs each module, so the files match its cache tag.
+    Each file checks the hash of its source at import, so a changed source compiles again.
+    A file that does not compile stays out of the folder, and its import reports the error.
+    """
+    previous = sys.pycache_prefix
+    sys.pycache_prefix = str(folder)
+    try:
+        _ = compileall.compile_dir(repo / "scripts", quiet=2, rx=_TEST_MODULE_PATH,
+                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    finally:
+        sys.pycache_prefix = previous
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
@@ -2101,6 +2122,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
+        bytecode = temporary / "bytecode"
+        compile_bytecode(repo, bytecode)
+        environment["PYTHONPYCACHEPREFIX"] = str(bytecode)
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
