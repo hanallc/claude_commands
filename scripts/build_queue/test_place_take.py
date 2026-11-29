@@ -11,7 +11,7 @@ from scripts.build_queue import admission_wire as status_wire, placement, execut
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
-from scripts.build_queue.test_placement import (PlacementFixture, adopt_assignment, assignment_for,
+from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, placement_request, publish_candidate)
 from scripts.mac_test.claim_state import WholeMacScope
 from scripts.lint import memory_admit as gate

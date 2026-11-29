@@ -766,15 +766,17 @@ import subprocess
 tip = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 (state / "tested-tip").write_text(tip)
 ''')
-                    self.executable(self.bin / "git", f'''#!/usr/bin/env python3
-import os
-from pathlib import Path
-import sys
-state = Path(os.environ["CHECKPOINT_TEST_STATE"])
-if sys.argv[-3:] == ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"] and (state / "tested-tip").exists():
-    print("fixture final fetch failed", file=sys.stderr)
-    raise SystemExit(1)
-os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+                    assert real_git is not None
+                    # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
+                    self.executable(self.bin / "git", f'''#!/bin/sh
+if [ "$#" -ge 3 ] && [ -e "$CHECKPOINT_TEST_STATE/tested-tip" ]; then
+    eval "first=\\${{$(($# - 2))}} second=\\${{$(($# - 1))}} third=\\${{$#}}"
+    if [ "$first" = fetch ] && [ "$second" = origin ] && [ "$third" = +refs/heads/main:refs/remotes/origin/main ]; then
+        echo "fixture final fetch failed" >&2
+        exit 1
+    fi
+fi
+exec {shlex.quote(real_git)} "$@"
 ''')
                 result = self.run_checkpoint(checkpoint)
                 self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)

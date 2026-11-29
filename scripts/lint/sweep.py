@@ -4395,9 +4395,34 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
     return outputs
 
 
+class MacOutputDirectories:
+    """Open each directory below one Mac root once, for every entry that one removal checks."""
+
+    def __init__(self, root: Path, opened: ExitStack) -> None:
+        self.root: Path = root
+        self.opened: ExitStack = opened
+        self.descriptors: dict[tuple[str, ...], int] = {}
+
+    def open(self, components: tuple[str, ...]) -> int:
+        """Give the descriptor of the root, or of the directory these components name below it."""
+        if (descriptor := self.descriptors.get(components)) is not None:
+            return descriptor
+        if components:
+            descriptor = os.open(components[-1], removal_guard.DIRECTORY_FLAGS, dir_fd=self.open(components[:-1]))
+        else:
+            descriptor = os.open(self.root, removal_guard.DIRECTORY_FLAGS)
+        _ = self.opened.callback(os.close, descriptor)
+        self.descriptors[components] = descriptor
+        return descriptor
+
+
 @contextmanager
-def check_mac_output_entry(output: MacBuildOutput, path: Path) -> Generator[removal_guard.CheckedEntry]:
-    """Pin the approved root and each directory to the selected output entry."""
+def check_mac_output_entry(output: MacBuildOutput, path: Path, directories: MacOutputDirectories | None = None,
+                           ) -> Generator[removal_guard.CheckedEntry]:
+    """Pin the approved root and each directory to the selected output entry.
+
+    Shared directories open each directory once, so a large group stays under the Mac limit of 256 open files.
+    """
     home = Path.home().resolve(strict=True)
     root = output.root
     if (not path.is_relative_to(output.path) or not output.path.is_relative_to(root)
@@ -4410,16 +4435,15 @@ def check_mac_output_entry(output: MacBuildOutput, path: Path) -> Generator[remo
         raise removal_guard.ChangedEntry("the output belongs to a source folder")
     components = path.relative_to(root).parts
     with ExitStack() as opened:
-        parent = os.open(root, removal_guard.DIRECTORY_FLAGS)
-        _ = opened.callback(os.close, parent)
+        directories = directories or MacOutputDirectories(root, opened)
+        parent = directories.open(())
         root_identity = removal_guard.identity(os.fstat(parent))
         if root_identity[0] != home.stat().st_dev:
             raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(root))
         mount = removal_guard.mount_id(parent)
         ancestors: list[tuple[int, str, removal_guard.Identity]] = []
-        for component in components[:-1]:
-            child = os.open(component, removal_guard.DIRECTORY_FLAGS, dir_fd=parent)
-            _ = opened.callback(os.close, child)
+        for depth, component in enumerate(components[:-1], start=1):
+            child = directories.open(components[:depth])
             identity = removal_guard.identity(os.fstat(child))
             if identity[0] != root_identity[0] or removal_guard.mount_id(child) != mount:
                 raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
@@ -4539,10 +4563,11 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
     """Verify every entry in the group before the shared guard removes any entry."""
     removed = freed = failures = 0
     with ExitStack() as opened:
-        target = opened.enter_context(check_mac_output_entry(output, output.path))
+        directories = MacOutputDirectories(output.root, opened)
+        target = opened.enter_context(check_mac_output_entry(output, output.path, directories))
         if removal_guard.identity(target.info) != observed.identity:
             raise removal_guard.ChangedEntry("the target changed after the scan")
-        checked = [opened.enter_context(check_mac_output_entry(output, path)) for path in paths]
+        checked = [opened.enter_context(check_mac_output_entry(output, path, directories)) for path in paths]
         for entry in checked:
             _ = removal_guard.fingerprint(entry.path, entry)
         target.recheck()

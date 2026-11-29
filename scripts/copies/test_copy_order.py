@@ -1,7 +1,7 @@
 """A copy run waits for memory before it holds a numbered copy."""
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import replace
 import json
 import os
@@ -17,11 +17,12 @@ import tempfile
 from textwrap import dedent
 import threading
 import time
-from typing import ClassVar, NotRequired, TypedDict, cast, override
+from typing import ClassVar, NotRequired, TextIO, TypedDict, cast, override
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import unittest
 from unittest import mock
+import warnings
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
@@ -30,13 +31,16 @@ from scripts.buildlog import repository, treekey
 from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
 from scripts.build_targets import target_config
 from scripts.copies import copies
-from scripts.copies.copies_test_support import AdmissionWaitReached, copies_environment, stop_before_copy
+from scripts.copies.copies_test_support import (
+    CALLER_RUN_VARIABLES, AdmissionWaitReached, copies_environment, stop_before_copy,
+)
 from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
+from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -50,6 +54,113 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
+type Launcher = subprocess.Popen[str] | ForkedLauncher
+CHILD_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2)
+
+
+def run_forked_launcher(argv: list[str], since_age: float, streams: tuple[int, int, int]) -> int:
+    """Run the copies launcher in a fork child as a new interpreter runs it with three pipes."""
+    for target, descriptor in enumerate(streams):
+        _ = os.dup2(descriptor, target)
+    keep = {0, 1, 2, sys.stdout.fileno(), sys.stderr.fileno()}
+    for name in os.listdir("/dev/fd"):
+        if int(name) not in keep:
+            with suppress(OSError):
+                os.close(int(name))
+    # The admission fixture patches os.environ.clear and update in this process; a new interpreter has neither patch.
+    for name in ("clear", "update"):
+        if name in vars(os.environ):
+            delattr(os.environ, name)
+    # A new interpreter starts with the default handlers, not the handlers of the test runner.
+    for number in CHILD_SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:
+            _ = signal.signal(number, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+    sys.stdin = open(0, encoding="utf-8", closefd=False)
+    sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+    sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
+    tempfile.tempdir = None
+    warnings.resetwarnings()
+    # The filters are a list at run time; the type stubs give a Sequence.
+    cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
+    os.chdir(CHECKOUT)
+    sys.argv = ["copies", *argv]
+    code = 1
+    try:
+        if since_age:
+            clock = SimpleNamespace(time=lambda: time.time() - since_age)
+            with mock.patch.object(first_step, "time", clock):
+                code = copies.main(argv)
+        else:
+            code = copies.main(argv)
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
+        if isinstance(stop.code, str):
+            print(stop.code, file=sys.stderr)
+    finally:
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and not thread.daemon:
+                thread.join()
+        with suppress(OSError, ValueError):
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+    return code
+
+
+class ForkedLauncher:
+    """A forked copies launcher with the pipes and Popen calls these tests use."""
+
+    def __init__(self, child: ForkChild, stdin: int, stdout: int, stderr: int) -> None:
+        self.child: ForkChild = child
+        self.pid: int = child.pid
+        self.stdin: TextIO = open(stdin, "w", encoding="utf-8")
+        self.stdout: TextIO = open(stdout, encoding="utf-8")
+        self.stderr: TextIO = open(stderr, encoding="utf-8")
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None and not self.child.is_alive():
+            self.returncode = self.child.result(0).returncode
+        return self.returncode
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def send_signal(self, number: int) -> None:
+        if self.poll() is None:
+            os.kill(self.pid, number)
+
+    def communicate(self, timeout: float = TEST_HANG_GUARD_SECS) -> tuple[str, str]:
+        """Close the input, read both outputs to their end and wait, as Popen.communicate does."""
+        if not self.stdin.closed:
+            with suppress(BrokenPipeError):
+                self.stdin.close()
+        read = {stream.fileno(): bytearray() for stream in (self.stdout, self.stderr) if not stream.closed}
+        open_streams = set(read)
+        deadline = time.monotonic() + timeout
+        while open_streams:
+            ready = select.select(list(open_streams), [], [], max(0.0, deadline - time.monotonic()))[0]
+            if not ready:
+                raise subprocess.TimeoutExpired(["copies"], timeout)
+            for descriptor in ready:
+                block = os.read(descriptor, 65536)
+                read[descriptor] += block
+                if not block:
+                    open_streams.remove(descriptor)
+        try:
+            self.returncode = self.child.result(max(0.0, deadline - time.monotonic())).returncode
+        except TimeoutError:
+            raise subprocess.TimeoutExpired(["copies"], timeout) from None
+        # Text mode Popen gives universal newlines.
+        output, errors = ((read.get(stream.fileno(), bytearray()).decode() if not stream.closed else "")
+                          .replace("\r\n", "\n").replace("\r", "\n") for stream in (self.stdout, self.stderr))
+        self.stdout.close()
+        self.stderr.close()
+        return output, errors
 GATE_COMMAND = """from pathlib import Path
 import json, os, sys, time
 sys.path.insert(0, os.environ['COPY_ORDER_CHECKOUT'])
@@ -121,7 +232,8 @@ class CopyOrderTests(unittest.TestCase):
     owner: str = ""
     build_sessions: dict[str, str] = {}
     queue: AdmissionFixture = cast(AdmissionFixture, cast(object, None))
-    processes: list[subprocess.Popen[str]] = []
+    processes: list[Launcher] = []
+    children: ForkChildren = ForkChildren()
     requests: list[wire.Request] = []
     request_times: list[tuple[wire.Request, float]] = []
     replies: list[wire.Reply] = []
@@ -145,6 +257,10 @@ class CopyOrderTests(unittest.TestCase):
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        # An outer copies.py run --targets gives BUILDLOG_GATE_TARGETS: the launcher then takes a copy
+        # before admission, and the peer gets the next copy.
+        for key in CALLER_RUN_VARIABLES:
+            _ = os.environ.pop(key, None)
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
         server = self.queue.server
         provider_probe = server.host_probe
@@ -193,6 +309,7 @@ class CopyOrderTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(self.queue.server, "handle_request", new=observe_request))
         _ = self.enterContext(mock.patch.object(self.queue.server, "reply_filter", new=observe_reply))
         _ = self.enterContext(self.queue.serving())
+        self.children = self.enterContext(ForkChildren())
         self.addCleanup(self.stop_processes)
 
     def stop_processes(self) -> None:
@@ -202,22 +319,37 @@ class CopyOrderTests(unittest.TestCase):
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def start(self, command: tuple[str, ...], *options: str, since_age: float = 0,
-              separate_command: bool = True) -> subprocess.Popen[str]:
-        launcher = [sys.executable, "-m", "scripts.copies.copies"]
-        if since_age:
-            program = ("import sys,time; from types import SimpleNamespace; from unittest.mock import patch; "
-                + "from scripts.copies import copies; from scripts.build_queue import first_step; "
-                + f"clock=SimpleNamespace(time=lambda: time.time()-{since_age!r})\n"
-                + "with patch.object(first_step, 'time', clock): raise SystemExit(copies.main(sys.argv[1:]))\n")
-            launcher = [sys.executable, "-c", program]
+              separate_command: bool = True, real: bool = False) -> Launcher:
+        """Fork the copies launcher from this process; it needs no new Python with its imports.
+
+        real=True starts the real command line `python3 -m scripts.copies.copies` with its three pipes.
+        """
         separator = ["--"] if separate_command else []
-        process = subprocess.Popen([*launcher, "run", "--repo", str(self.source),
-            "--commit", "HEAD", *options, *separator, *command], cwd=CHECKOUT, env=dict(os.environ),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        argv = ["run", "--repo", str(self.source), "--commit", "HEAD", *options, *separator, *command]
+        if real:
+            assert not since_age, "the real launcher has no clock patch"
+            launched = subprocess.Popen([sys.executable, "-m", "scripts.copies.copies", *argv], cwd=CHECKOUT,
+                env=dict(os.environ), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.processes.append(launched)
+            return launched
+        (stdin_read, stdin_write), (stdout_read, stdout_write), (stderr_read, stderr_write) = (
+            os.pipe(), os.pipe(), os.pipe())
+        child_ends = (stdin_read, stdout_write, stderr_write)
+        try:
+            # The private admission loop waits at its turn, so it holds no lock at the fork, and the
+            # warning about a fork with threads names no risk here.
+            with self.queue.loop_turn(), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
+                child = self.children.start(lambda: run_forked_launcher(argv, since_age, child_ends),
+                                            close_fds=(stdin_write, stdout_read, stderr_read))
+        finally:
+            for descriptor in child_ends:
+                os.close(descriptor)
+        process = ForkedLauncher(child, stdin_write, stdout_read, stderr_read)
         self.processes.append(process)
         return process
 
-    def next_step(self, process: subprocess.Popen[str]) -> StartedStep:
+    def next_step(self, process: Launcher) -> StartedStep:
         assert process.stdout is not None
         self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
             "the command did not reach its admitted step")
@@ -227,16 +359,16 @@ class CopyOrderTests(unittest.TestCase):
             self.fail("the command exited before its admitted step: " + output + errors)
         return cast(StartedStep, json.loads(line))
 
-    def finish_step(self, process: subprocess.Popen[str]) -> None:
+    def finish_step(self, process: Launcher) -> None:
         assert process.stdin is not None
         _ = process.stdin.write("x")
         process.stdin.flush()
 
-    def finish(self, process: subprocess.Popen[str]) -> None:
+    def finish(self, process: Launcher) -> None:
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def start_shell_cargo(self, runtime: Path) -> subprocess.Popen[str]:
+    def start_shell_cargo(self, runtime: Path) -> Launcher:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         _ = config.write_text(config.read_text().replace("folders.check=report", "folders.check=enforce"))
         self.assertEqual(conf.read("build_folders").text("folders.check"), "enforce")
@@ -278,7 +410,7 @@ class CopyOrderTests(unittest.TestCase):
             return self.start(("bash", "-c", 'cargo build --manifest-path "$PWD/Cargo.toml" && ./target/debug/app'),
                               "--publish", "target/debug/app")
 
-    def assert_shell_cargo_finishes(self, process: subprocess.Popen[str], checkout: Path) -> None:
+    def assert_shell_cargo_finishes(self, process: Launcher, checkout: Path) -> None:
         self.finish_step(process)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -620,6 +752,9 @@ placement_once
         self.assertFalse(self.copy_root.exists())
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
         with self.queue.loop_turn():
+            # The launcher itself waited in the queue. Read the disconnect its exit left first:
+            # a forked launcher exits at once after it closes its socket.
+            self.queue.server.run_once(0)
             self.assertFalse(self.queue.server.waiters)
             self.assertFalse(self.queue.caller_reservations())
 
@@ -632,7 +767,6 @@ placement_once
         self.queue.allow_next_start()
         request_offset = len(self.requests)
         granted, deliver = threading.Event(), threading.Event()
-        self.addCleanup(deliver.set)
         observe_reply = self.queue.server.reply_filter
 
         def pause_grant(reply: wire.Reply) -> wire.Reply:
@@ -642,7 +776,10 @@ placement_once
                     raise AssertionError("the test did not release the admission reply")
             return observe_reply(reply)
 
-        with mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+        # A failure before the release must not leave the admission loop in pause_grant: the next
+        # subtest waits for a loop turn, and a held loop hangs it to the hang guard.
+        with ExitStack() as release, mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+            _ = release.callback(deliver.set)
             started_at = time.time()
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"), since_age=since_age)
             self.assertTrue(granted.wait(TEST_HANG_GUARD_SECS))
@@ -716,7 +853,8 @@ placement_once
     def test_other_commands_use_a_numbered_copy_without_a_queue_request(self) -> None:
         self.queue.hold_starts()
         program = "import json,os,sys; print(json.dumps({'phase':0,'cwd':os.getcwd(),'run':os.environ.get('BUILDLOG_RUN','')}),flush=True); sys.stdin.read(1)"
-        process = self.start((sys.executable, "-c", program))
+        # This test starts the real command line, so one test proves the launcher start with its pipes.
+        process = self.start((sys.executable, "-c", program), real=True)
         started = self.next_step(process)
         checkout = Path(started["cwd"])
         self.assertEqual(checkout, self.copy_root / "origin/copy-order/1")
@@ -967,7 +1105,7 @@ placement_once
                     errors[number] += output
             return f"Callers: {statuses}. Output: {errors}. Waits: {memory_waiters}, {hold_waiters}, {mac_waiters}."
 
-        def start_caller(variant: str) -> subprocess.Popen[str]:
+        def start_caller(variant: str) -> Launcher:
             caller = len(self.processes)
             board = self.root / f"board-{caller}"
             temporary = self.root / f"caller-{caller}-tmp"
@@ -1006,7 +1144,7 @@ placement_once
             listener.listen()
             listener.settimeout(60)
 
-            def next_running_step() -> tuple[Path, tuple[socket.socket, subprocess.Popen[str]]]:
+            def next_running_step() -> tuple[Path, tuple[socket.socket, Launcher]]:
                 try:
                     connection = steps.enter_context(listener.accept()[0])
                 except TimeoutError:
@@ -1086,7 +1224,7 @@ placement_once
             self.assertNotIn(verify_checkout, wrapper_folders)
             self.assertEqual(build_copies.source_checkout(verify_checkout), tools.root)
 
-            def finish_caller(process: subprocess.Popen[str]) -> None:
+            def finish_caller(process: Launcher) -> None:
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(process.returncode, 0, output + errors)
                 if process is env_caller:

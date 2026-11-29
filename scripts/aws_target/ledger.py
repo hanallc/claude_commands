@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time as day_time, timedelta
 from decimal import Decimal
@@ -22,10 +22,8 @@ from uuid import uuid4
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
-from scripts.lib.atomic_file import create_text_atomic, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf
-from scripts.lib.file_lock import LockResult, exclusive
-from scripts.build_queue import placement, snapshot_codec
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -226,149 +224,6 @@ def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) 
 def gate_is_open(reservation: GateReservation) -> bool:
     """Keep pending and running reservations open until AWS confirms closure."""
     return isinstance(reservation.state, (GateLaunchPending, GateRunning))
-
-
-def gate_dispatch_binding_path(sidecar: Path) -> Path:
-    """Locate the queue's AWS binding beside the placement progress file."""
-    return sidecar.with_name(sidecar.name + '.aws-dispatch.json')
-
-
-@dataclass(frozen=True)
-class GateDispatchBinding:
-    """Identify the queue journal and AWS accounting directory for one claim."""
-    claim: placement.ProviderClaimReference
-    journal: Path
-    directory: Path
-    registry: Path
-    account_settings: Path
-
-    def publish(self, path: Path) -> None:
-        content = json.dumps(snapshot_codec.snapshot_value(self)) + '\n'
-        try:
-            saved = self.read(path)
-        except FileNotFoundError:
-            if create_text_atomic(path, content):
-                return
-            saved = self.read(path)
-        if saved == self:
-            return
-        if (saved.claim.episode != self.claim.episode or saved.claim.attempt == self.claim.attempt
-                or saved.journal.parent != self.journal.parent
-                or not GateDispatchJournal(saved.journal).previous_dispatch_closed(saved)):
-            raise LedgerUnavailable('The AWS placement binding differs from the queue assignment')
-        write_text_atomic(path, content)
-
-    @staticmethod
-    def read(path: Path) -> GateDispatchBinding:
-        return cast(GateDispatchBinding, snapshot_codec.parse_snapshot_value(
-            cast(object, json.loads(path.read_text())), GateDispatchBinding))
-
-
-GateDispatchSettlement = Literal["no launch", "launch ended"]
-
-
-@dataclass(frozen=True)
-class GateDispatchRecord:
-    """Bind the service folders to the exact queue claim and caller."""
-    binding: GateDispatchBinding
-    holder: placement.ClaimHolderIdentity
-    state: Literal["prelaunch"] | GateDispatchSettlement = "prelaunch"
-    folders: tuple[Path, ...] = ()
-
-
-def _gate_dispatch_text(record: GateDispatchRecord) -> str:
-    return json.dumps(snapshot_codec.snapshot_value(record), sort_keys=True) + '\n'
-
-
-@dataclass(frozen=True)
-class GateDispatchJournal:
-    """Use the path the queue assigned to this gate."""
-    path: Path
-
-    def read(self) -> GateDispatchRecord:
-        return cast(GateDispatchRecord, snapshot_codec.parse_snapshot_value(
-            cast(object, json.loads(self.path.read_text())), GateDispatchRecord))
-
-    def begin(self, binding: GateDispatchBinding, holder: placement.ClaimHolderIdentity) -> None:
-        """Persist the caller before it requests launch permission."""
-        fresh = GateDispatchRecord(binding, holder)
-        if not create_text_atomic(self.path, _gate_dispatch_text(fresh)):
-            saved = self.require_open(binding.claim, holder)
-            if saved.binding != binding:
-                raise LedgerUnavailable('The AWS journal names a different binding')
-            sync_folder(self.path.parent)
-
-    def require_open(self, claim: placement.ProviderClaimReference,
-                     holder: placement.ClaimHolderIdentity) -> GateDispatchRecord:
-        record = self.read()
-        if (record.binding.claim, record.holder) != (claim, holder):
-            raise LedgerUnavailable('The AWS journal names a different claim or caller')
-        if record.state != "prelaunch":
-            raise LedgerUnavailable('The AWS dispatch is closed')
-        return record
-
-    def lock(self, *, wait: bool = True) -> AbstractContextManager[LockResult]:
-        return exclusive(self.path.with_suffix('.lock'), wait=wait)
-
-    def register(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity,
-                 folder: Path) -> None:
-        """Persist a service folder before the service can start."""
-        with self.lock():
-            record = self.require_open(claim, holder)
-            if folder not in record.folders:
-                write_text_atomic(self.path, _gate_dispatch_text(replace(record, folders=(*record.folders, folder))))
-
-    def previous_dispatch_closed(self, binding: GateDispatchBinding) -> bool:
-        record = self.read()
-        if record.binding != binding:
-            raise LedgerUnavailable('The saved AWS request names a different dispatch')
-        if record.state == "prelaunch":
-            return False
-        sync_folder(self.path.parent)
-        return True
-
-    def settle(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity) -> GateDispatchSettlement | placement.DispatchPathPending:
-        """Use only local evidence to close a dispatch and fence its workers."""
-        try:
-            with self.lock(wait=False) as access:
-                if access is LockResult.BUSY:
-                    return placement.DispatchPathPending('The AWS worker holds the dispatch lock')
-                record = self.read()
-                if (record.binding.claim, record.holder) != (claim, holder):
-                    raise LedgerUnavailable('The AWS journal names a different claim or caller')
-                if record.state != "prelaunch":
-                    sync_folder(self.path.parent)
-                    return record.state
-                state: GateDispatchSettlement = "no launch"
-                if record.folders:
-                    book = CostLedger(record.binding.directory)
-                    reservations = ({row.attempt: row for row in book.read_snapshot().gate_reservations}
-                                    if book.path.exists() else {})
-                    for folder in record.folders:
-                        reservation = reservations.get(folder.name)
-                        try:
-                            launch = mapping(cast(object, json.loads((folder / 'launch.json').read_text())))
-                        except FileNotFoundError:
-                            launch = {}
-                        if reservation is not None and gate_is_open(reservation):
-                            if not isinstance(reservation.state, GateLaunchPending) or 'arguments' in launch or 'instance' in launch:
-                                return placement.DispatchPathPending(f'AWS launch {folder.name} remains open')
-                            request = mapping(cast(object, json.loads((folder / 'request.json').read_text())))
-                            if request.get('attempt') != folder.name:
-                                raise LedgerUnavailable('The AWS service folder names a different attempt')
-                            book.resolve_gate(folder.name, GateAbsent(int(time.time())))
-                        if reservation is not None and isinstance(reservation.state, GateTerminated):
-                            state = "launch ended"
-                        if 'instance' in launch:
-                            state = "launch ended"
-                        if reservation is None and ('arguments' in launch or 'instance' in launch):
-                            return placement.DispatchPathPending(f'AWS launch {folder.name} has no confirmed end')
-                    if book.path.exists():
-                        sync_folder(book.directory)
-                write_text_atomic(self.path, _gate_dispatch_text(replace(record, state=state)))
-                return state
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            return placement.DispatchPathPending(f'Local AWS dispatch evidence is unavailable. {error}')
 
 
 @dataclass(frozen=True)
@@ -1515,7 +1370,9 @@ def costs_from_evidence(state: LedgerEvidence, settings: SpendingSettings, now: 
 
 def period_cost(intervals: Sequence[ChargedInterval] | Iterator[ChargedInterval], start: int, end: int) -> Decimal:
     """Return the sum of charges inside the requested period."""
-    return sum((_overlap(charge, start, end) for charge in intervals), Decimal(0))
+    # A charge outside the period adds zero, so the integer test skips its Decimal arithmetic.
+    return sum((_overlap(charge, start, end) for charge in intervals
+                if charge.start < end and (charge.end > start or charge.start == charge.end >= start)), Decimal(0))
 
 
 def _complete_day_adjustments(complete_days: Sequence[CompleteDayAmount], intervals: Sequence[ChargedInterval],
@@ -1862,14 +1719,6 @@ class _AllowanceRatesUnavailable:
 
 
 @dataclass(frozen=True)
-class _GateCountsNotRead:
-    """This lookup requests compute rates without S3 allocation."""
-
-
-_GATE_COUNTS_NOT_READ = _GateCountsNotRead()
-
-
-@dataclass(frozen=True)
 class _AllowanceRate:
     usd_per_hour: Decimal
     usd_per_gate: Decimal | _GateCountUnavailable
@@ -1909,16 +1758,17 @@ def usage_region(usage_type: str, usage: str) -> str | None:
     return next((region for region, codes in REGION_USAGE_PREFIXES.items() if code in codes), None)
 
 
-def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, region: str = '', *,
-                root_gib: int = 0,
-                gate_counts: Mapping[str, int] | _GateCountsNotRead = _GATE_COUNTS_NOT_READ) -> _BillRates:
+def _billed_readings(readings: Sequence[ChargeRead], now: int) -> list[ChargeRead]:
+    """Completed bills in read order, so a later read of a day replaces an earlier one."""
+    return [reading for reading in sorted(readings, key=lambda row: row.at)
+            if is_billed_day(reading) and reading.period_end <= now]
+
+
+def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, region: str = '') -> _BillRates:
     """Index completed bills once for one type and region."""
     prefixes = REGION_USAGE_PREFIXES
     rates: dict[str, BoxRate] = {}
-    allowances: dict[str, _AllowanceRate | _AllowanceRatesUnavailable] = {}
-    for reading in sorted(readings, key=lambda row: row.at):
-        if not is_billed_day(reading) or reading.period_end > now:
-            continue
+    for reading in _billed_readings(readings, now):
         rows_for_type = [row for row in reading.usage_types
                          if row.usage_type.partition('SpotUsage:')[2] == instance_type and instance_type
                          and (not region or row.usage_type.partition('SpotUsage:')[0].removesuffix('-')
@@ -1927,8 +1777,16 @@ def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, re
         usd = sum((row.usd for row in rows_for_type), Decimal(0))
         if hours > 0 and usd > 0:
             rates[reading.day] = BoxRate(usd / hours, 'AWS bill ' + reading.day)
-        if isinstance(gate_counts, _GateCountsNotRead):
-            continue
+    days = tuple(sorted(rates))
+    return _BillRates(days, tuple(rates[day] for day in days))
+
+
+def _bill_allowances(readings: Sequence[ChargeRead], now: int, region: str, *, root_gib: int,
+                     gate_counts: Mapping[str, int]) -> _BillRates:
+    """Index the non-compute bill rates once for one region; they do not depend on the box type."""
+    prefixes = REGION_USAGE_PREFIXES
+    allowances: dict[str, _AllowanceRate | _AllowanceRatesUnavailable] = {}
+    for reading in _billed_readings(readings, now):
         def matches(row: UsageTypeCost, usage: str, *, regional: bool = True) -> bool:
             return row.usage_type.endswith(usage) and (not regional or not region
                 or row.usage_type.removesuffix(usage).removesuffix('-') in prefixes.get(region, ()))
@@ -1951,10 +1809,8 @@ def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, re
             share = s3_usd / count if count else Decimal(0) if not s3_usd else _GateCountUnavailable()
             allowances[reading.day] = _AllowanceRate(hourly, share,
                                                     'AWS bill ' + reading.day)
-    days = tuple(sorted(rates))
     allowance_days = tuple(sorted(allowances))
-    return _BillRates(days, tuple(rates[day] for day in days), allowance_days,
-                      tuple(allowances[day] for day in allowance_days))
+    return _BillRates((), (), allowance_days, tuple(allowances[day] for day in allowance_days))
 
 
 def gate_allowance(reservation: GateReservation) -> GateAllowance:
@@ -2554,6 +2410,7 @@ class CostLedger:
             day = datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat()
             gate_counts[day] = gate_counts.get(day, 0) + 1
         indexes: dict[tuple[str, str, int], _BillRates] = {}
+        allowance_indexes: dict[tuple[str, int], _BillRates] = {}
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
@@ -2573,7 +2430,12 @@ class CostLedger:
             for region in regions:
                 key = (size, region, reservation.root_gib or root_gib)
                 if key not in indexes:
-                    indexes[key] = _bill_rates(readings, size, now, region, root_gib=key[2], gate_counts=gate_counts)
+                    if (region, key[2]) not in allowance_indexes:
+                        allowance_indexes[(region, key[2])] = _bill_allowances(
+                            readings, now, region, root_gib=key[2], gate_counts=gate_counts)
+                    allowance = allowance_indexes[(region, key[2])]
+                    indexes[key] = replace(_bill_rates(readings, size, now, region),
+                                           allowance_days=allowance.allowance_days, allowances=allowance.allowances)
             rates = tuple((day, max((indexes[(size, region, reservation.root_gib or root_gib)].for_day(day, reservation.usd_per_hour) for region in regions),
                                    key=lambda rate: rate.usd_per_hour,
                                    default=BoxRate(reservation.usd_per_hour, 'spot_max_usd_per_hour'))) for day in days)

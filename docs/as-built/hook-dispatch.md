@@ -18,13 +18,20 @@ The decisions, the text to Claude and the user, and the exit codes stay the same
 
 Each row is a hook file in `scripts/hooks/`, the tool-name matcher it had in
 `settings.json`, and its timeout (600 s unless stated). The retained hooks keep their order.
-push-alone denies a Bash call that holds `git push` with any other command
-(rca 261114-1). An ask rule such as `Bash(git push * -f *)` matches across
-the whole compound command, so the deny comes before the user gets a prompt.
+git-guard (`scripts/hooks/git_guard.py`) has two checks:
+
+1. It denies a Bash call that holds `git push` with any other command
+   (rca 261114-1). An ask rule such as `Bash(git push * -f *)` matches across
+   the whole compound command, so the deny comes before the user gets a prompt.
+2. It denies a new branch (`checkout -b`, `switch -c`, `branch`, `branch -m`,
+   `worktree add -b`) whose name origin holds at a commit that the start does not
+   contain (rca 261129-3). The first push of that branch fails, so the deny comes
+   before the first commit. `make_worktree.sh` makes the same check.
+   `config/origin_branches.conf` sets the time for the origin reads; a slower origin allows the branch.
 
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
-| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, push-alone (10 s) | `Bash` |
+| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |

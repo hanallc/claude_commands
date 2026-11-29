@@ -26,6 +26,10 @@ def private_notes_state(root: Path) -> Generator[None]:
             (codex_pacer, "STATE_FILE", pacer / "state.json"),
             (codex_pacer, "PLAN_FILE", pacer / "plan.json"),
             (codex_pacer, "TIER_FILE", pacer / "tier"),
+            # The pacer sources: the live rollouts, the live registry and the live Codex config.
+            (codex_pacer, "SESSIONS", root / ".codex/sessions"),
+            (codex_pacer, "MODELS_CONF", root / "models.conf"),
+            (codex_pacer, "CODEX_CONFIG", root / ".codex/config.toml"),
         ):
             _ = stack.enter_context(patch.object(module, name, path))
         yield

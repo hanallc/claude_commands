@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.production.cli_fixture import process_boundary
 
 import json
+import shlex
 import shutil
 import unittest
 from pathlib import Path
@@ -110,11 +111,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         real_git = shutil.which("git")
         if real_git is None:
             self.fail("git is required for the checkpoint fixture")
+        # A shell wrapper: each git call of the hand-off passes through it, and sh starts fast.
         self.executable(self.bin / "git", "\n".join([
-            "#!/usr/bin/env python3", "import os,sys", "from pathlib import Path",
-            "if 'push' in sys.argv[1:]:",
-            f" Path({str(self.state / 'unexpected-push')!r}).touch()",
-            " raise SystemExit(91)", f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])", "",
+            "#!/bin/sh", 'for word in "$@"; do', '    if [ "$word" = push ]; then',
+            f"        : > {shlex.quote(str(self.state / 'unexpected-push'))}", "        exit 91", "    fi", "done",
+            f'exec {shlex.quote(real_git)} "$@"', "",
         ]))
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
