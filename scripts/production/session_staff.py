@@ -1000,8 +1000,12 @@ class LabeledProductions:
 
     @property
     def failures(self) -> tuple[str, ...]:
-        # An unassigned pane has no staff candidate, so it cannot hide any unit. It is reported, not a failure.
+        """Failures that can prevent a unit's absence proof."""
         return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists))
+
+    @property
+    def report_failures(self) -> tuple[str, ...]:
+        return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
@@ -1009,6 +1013,13 @@ class LabeledProductions:
             return owner
         registered = self.registry_owners.get(production_name, {}).get(name)
         return registered if registered is not None else owner
+
+    def reported_unit(self, production_name: str, name: str) -> UnitOwner:
+        """Keep failed pane observations visible in the report."""
+        owner = self.checked_unit(production_name, name)
+        if isinstance(owner, ProvedAbsentUnit) and (failures := self.report_failures):
+            return UnknownUnit(failures[0])
+        return owner
 
     def status_units(self, production_name: str) -> dict[str, LabeledSession]:
         """Return pane details only when the enumeration is complete."""

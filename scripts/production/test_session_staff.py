@@ -274,6 +274,7 @@ class StatusDiscoveryTests(StaffTestCase):
         self.assertEqual(lines, [f"anomaly: {labels.place_text(place)}: cannot assign the pane to a unit: {reason}"])
         self.assertEqual(report.failures, ())
         self.assertIsInstance(report.checked_unit("show", row.name), labels.ProvedAbsentUnit)
+        self.assertEqual(report.reported_unit("show", row.name), labels.UnknownUnit(reason))
         unreadable = replace(report, unreadable_pane_lists=(labels.UnreadablePaneList("agents", "pane list unreadable"),))
         self.assertEqual(unreadable.checked_unit("show", row.name), labels.UnknownUnit("pane list unreadable"))
 

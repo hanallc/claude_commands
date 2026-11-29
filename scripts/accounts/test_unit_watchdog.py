@@ -826,6 +826,8 @@ class UnitWatchdogTests(unittest.TestCase):
 
     def test_idle_real_watcher_and_watchdog_share_the_report_scan(self) -> None:
         owner = self.add_unit("unit", label="claude2")
+        # The unit already runs on the units group account, so the pass has no move to start.
+        _ = self.fixture.groups(units="claude2")
         fresh = herdr.HerdrProcess(owner["pid"], herdr.HerdrPlace("agents", "pane"),
             {('' + 'SHOWRUNNER_' + 'UNIT'): "fixture", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "unit"}, "claude", str(self.home))
         def observed() -> unit_lookup.LabeledProductions:

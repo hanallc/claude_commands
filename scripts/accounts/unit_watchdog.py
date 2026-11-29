@@ -176,12 +176,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
 
     record = staff.initial_snapshot()
     sources: dict[tuple[str, str], RecoverySource | NoRecovery] = {}
-    try:
-        # A restart follows the account selected for the units group, never the account of the old launch.
-        label = accounts.role_account("unit").label
-    except accounts.AccountsError as error:
-        report_failure(f"watchdog: {error}")
-        return sources
+    label = ""
     for member in staff.active(record, "unit"):
         if not isinstance(member.worktree, staff.PresentWorktree) or member.worktree.machine != local_machine():
             continue
@@ -195,6 +190,12 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
         if entry is None or entry.get("ended", False):
             sources[(production, member.name)] = NoRecovery(member.current_session)
             continue
+        if not label:
+            try:
+                label = accounts.role_account("unit").label
+            except accounts.AccountsError as error:
+                report_failure(f"watchdog: {error}")
+                return {}
         owner = RecoverableUnit(session_id=member.current_session, name=member.name,
             cwd=str(member.worktree.path), unit=member.name, production=production)
         sources[(production, member.name)] = RecoverySource(owner, label, member.id)
