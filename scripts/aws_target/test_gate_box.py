@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -568,8 +569,8 @@ def run_guest(root, links, result):
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode,
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
-                stub = '#!' + sys.executable + '\n' + r'''import json, os, pathlib, shutil, signal, subprocess, sys
-from urllib.parse import urlsplit
+                # Isolated mode, no site import and late imports keep each stub start small.
+                stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def event(value):
@@ -579,6 +580,7 @@ def fail(stage, url=''):
     if os.environ['FAIL_STAGE'] == stage and not marker.exists():
         marker.touch()
         if url:
+            from urllib.parse import urlsplit
             parsed = urlsplit(url)
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
@@ -591,12 +593,14 @@ if name == 'nix' and 'path-info' in args:
     sys.exit(0)
 event(name)
 if name == 'nix':
+    import subprocess
     command = args[args.index('--command') + 1:]
     event('tools shell')
     if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
     fail('tools shell')
     sys.exit(subprocess.call(command))
 elif name == 'curl':
+    import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
     url = json.loads(config.read_text().partition('= ')[2])
@@ -649,6 +653,7 @@ elif name == 'curl':
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
+    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
@@ -667,6 +672,7 @@ elif name == 'useradd':
 elif name == 'git' and args[0] == 'clone':
     fail('source ready')
     print('Cloning the fixture repository.')
+    import shutil
     shutil.copytree(root / 'repo', args[-1])
 elif name == 'git' and 'fetch' in args:
     event('fetch ' + args[-1])
@@ -679,16 +685,21 @@ elif name == 'loginctl':
 elif name == 'shutdown':
     assert args == ['-h', 'now'], args
     event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git', 'install'):
+elif name == 'git':
     pass
 else:
     print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
-                             'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap', 'install'):
+                for name in ('nix', 'runuser', 'loginctl', 'useradd', 'curl', 'ps', 'id', 'git', 'shutdown', 'cargo',
+                             'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
                     command = tools / name
                     _ = command.write_text(stub)
+                    command.chmod(0o700)
+                # The boot links each tool of each Nix store folder on PATH. On the AWS box PATH holds hundreds,
+                # and a Python stub for each call took about 25 s for each boot. These stubs only note the call.
+                for name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'):
+                    command = tools / name
+                    _ = command.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} >> "$FIXTURE/trace"\n')
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -723,10 +734,13 @@ else:
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
                 _ = environment.pop('PYTHONPATH', None)
+                # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
+                coreutils = Path(os.path.realpath(shutil.which('ls') or '/')).parent
+                store_tools = [coreutils] if coreutils.is_relative_to('/nix/store') else []
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+                    'PATH': os.pathsep.join([str(tools), os.environ['PATH'], *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -737,6 +751,8 @@ else:
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
                 if failure == '' and not candidate_change:
+                    linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
+                    self.assertGreaterEqual(trace.count('ln'), len(linked))
                     fonts = (box / 'fonts.conf').read_text()
                     self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
                     self.assertNotIn('tool-package', fonts)
@@ -990,6 +1006,17 @@ else:
                     _ = gate_box.decode_run(row)
         with self.assertRaises(KeyError):
             _ = gate_box.decode_run({})
+
+    def test_log_push_line_gives_the_memory_use_and_the_guest_notes_the_gate_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / 'meminfo'
+            _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
+            used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+        self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
+        loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
+        self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
 
 class GateResourcesTests(unittest.TestCase):

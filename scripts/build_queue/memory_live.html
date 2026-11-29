@@ -390,6 +390,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
+/* A row that keeps the place of a failed run is dim. */
+.wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
@@ -2074,7 +2076,9 @@ function stepTooltip(key, data) {
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
-  const runningLocation = [machineField('Runs on', machine), ...folderFields];
+  // A run on an AWS machine names its region below Runs on.
+  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');

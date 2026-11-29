@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
-from typing import TypedDict, cast
+import tempfile
+from typing import ClassVar, TypedDict, cast, override
 import unittest
 from unittest import mock
 
@@ -36,9 +38,14 @@ class RunProbe(TypedDict):
 
 
 class VerifyRunPlaceTests(unittest.TestCase):
-    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
-        """Execute startup and detachment without the command guard."""
-        scripts = fixture.root / "scripts"
+    runtime_template: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Build the copied runtime one time; each test copies it to its own root."""
+        template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="verify-run-place-")))
+        scripts = template / "scripts"
         direct = scripts / "direct"
         direct.mkdir(parents=True)
         (direct / "file_lock.sh").symlink_to(VERIFY.with_name("file_lock.sh"))
@@ -55,7 +62,14 @@ class VerifyRunPlaceTests(unittest.TestCase):
         lint = scripts / "lint"
         lint.mkdir()
         _ = (lint / "invoke.sh").write_text("return 0\n")
-        _ = copy_helpers(fixture.root, *VERIFY_HELPERS)
+        _ = copy_helpers(template, *VERIFY_HELPERS)
+        copy_runtime(template)
+        cls.runtime_template = template
+
+    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
+        """Execute startup and detachment without the command guard."""
+        _ = shutil.copytree(self.runtime_template, fixture.root, symlinks=True, dirs_exist_ok=True)
+        direct = fixture.root / "scripts/direct"
         probe = direct / "probe.py"
         _ = probe.write_text('''import json, os, sys
 print(json.dumps({"pid": int(sys.argv[1]), "run": os.environ.get("BUILDLOG_RUN", ""), "name": sys.argv[2],
@@ -94,7 +108,6 @@ fi
 :
 '''
         _ = script.write_text(source)
-        copy_runtime(fixture.root)
         return script
 
     def start(self, script: Path, name: str, *words: str,
