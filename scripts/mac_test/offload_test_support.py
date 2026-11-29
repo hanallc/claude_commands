@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import os
@@ -32,10 +32,11 @@ from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
 from scripts.lib import test_hang_guard
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
+from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import claim_state
@@ -272,6 +273,20 @@ if __name__ == "__main__":
 __file__ = os.environ["MAC_TEST_REAL_STATE"]
 exec(compile(Path(__file__).read_text(), __file__, "exec"), globals())
 '''
+
+
+def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mapping[str, str], cwd: Path, *,
+               combined_output: bool, timeout: float, admission: AdmissionFixture) -> subprocess.CompletedProcess[str]:
+    """Run the launcher as `lib/py offload.py` would, in a forked child without its cold imports.
+
+    The child has its own pid and exits, so a claim it holds outlives its launcher.
+    The fork happens in a turn of the private admission loop, so the loop thread holds no lock at the fork.
+    """
+    startup = str(SCRIPT.resolve().parents[1] / "lib/python_startup")
+    child_environment = {**environment, "PYTHONPATH": startup + (
+        ":" + environment["PYTHONPATH"] if "PYTHONPATH" in environment else "")}
+    return forked_main(main, [str(SCRIPT), *arguments], child_environment, cwd,
+                       timeout=timeout, combined_output=combined_output, fork_guard=admission.loop_turn())
 
 
 class OffloadCommandFixture(unittest.TestCase):
@@ -564,22 +579,12 @@ class OffloadCommandFixture(unittest.TestCase):
             self.repository if repository is None else repository, verb, settings, runner_options, source=source))
         arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
         arguments.extend(nextest_arguments)
-        if assigned_adapter:
-            if not subprocess_cli:
-                return invoke_cli(offload, assigned_adapter_main, arguments[2:], self.environment, self.root,
-                                  combined_output=not separate_stderr,
-                                  environment_lock=caller_admission(self, self.root, self.environment).loop_access)
-            entry = self.root / "assigned-adapter.py"
-            _ = entry.write_text(
-                f"import sys\nsys.path.insert(0, {str(SCRIPT.resolve().parents[2])!r})\n"
-                + "from scripts.mac_test.offload_test_support import assigned_adapter_main\n"
-                + "raise SystemExit(assigned_adapter_main())\n")
-            arguments[1] = str(entry)
+        main = assigned_adapter_main if assigned_adapter else offload.main
         if subprocess_cli:
-            return subprocess.run(arguments, cwd=self.root, env=self.environment, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
-                                  text=True, check=False, timeout=timeout)
-        return invoke_cli(offload, offload.main, arguments[2:], self.environment, self.root,
+            return forked_cli(main, arguments[2:], self.environment, self.root,
+                              combined_output=not separate_stderr, timeout=timeout,
+                              admission=caller_admission(self, self.root, self.environment))
+        return invoke_cli(offload, main, arguments[2:], self.environment, self.root,
                           combined_output=not separate_stderr,
                           environment_lock=caller_admission(self, self.root, self.environment).loop_access)
 
@@ -587,7 +592,7 @@ class OffloadCommandFixture(unittest.TestCase):
                         last_decline: str = "", assigned_adapter: bool = False,
                         runner_options: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         # These cases inspect a claim owned by an exited launcher. Its lifetime
-        # is part of the assertion, so use a real child rather than this process.
+        # is part of the assertion, so use a child process rather than this process.
         return self.command(*arguments, separate_stderr=separate_stderr,
                             last_decline=last_decline, subprocess_cli=True, assigned_adapter=assigned_adapter,
                             runner_options=runner_options)
@@ -639,14 +644,16 @@ offload.ProcessController.stream_mac_run = stream
 subprocess.run = run
 raise SystemExit(offload.main())
 '''
-        return subprocess.run(
-            [str(SCRIPT.resolve().parents[1] / "lib/py"), "-c", program, "run",
-             "--repo-root", str(self.repository), "--package", "hana",
-             "--call-id", "call-17", "--result", str(self.result_path), "--"],
-            cwd=Path(__file__).resolve().parents[2], env=self.environment, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
-            text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
-        )
+
+        def clocked() -> int:
+            exec(compile(program, "<string>", "exec"), {"__name__": "__main__"})
+            return 0
+
+        return forked_cli(clocked, ["run", "--repo-root", str(self.repository), "--package", "hana",
+                                    "--call-id", "call-17", "--result", str(self.result_path), "--"],
+                          self.environment, Path(__file__).resolve().parents[2],
+                          combined_output=not separate_stderr, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                          admission=caller_admission(self, self.root, self.environment))
 
     def start_command(
         self,

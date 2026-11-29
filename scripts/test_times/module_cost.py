@@ -93,7 +93,8 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
 
 def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, command_rows: bool) -> ModuleCost:
     command = runner_command(tree, module)
-    with build_folders.tool_folder("module-cost") as temporary:
+    # Each module gets its folder under the gate root, as in a gate. A session caller's TMPDIR is a protected root.
+    with build_folders.tool_folder("module-cost", build_folders.tmpfs_temporary_parent()) as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
