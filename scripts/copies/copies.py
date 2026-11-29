@@ -2328,13 +2328,12 @@ def _remote_lease_holder(path: Path) -> str:
         return "holder unavailable"
 
     from scripts.build_hold import owning_session
+    from scripts.herdr import herdr
 
-    # Read the holder's environment directly; herdr's reader brings imports that the guest image does not ship.
     try:
-        entries = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+        environment = herdr.process_environment(pid)
     except OSError:
-        entries = []
-    environment = dict(entry.split("=", 1) for entry in entries if "=" in entry)
+        environment = {}
     owner = owning_session.owning_session(environment)
     session = owner.session_id if isinstance(owner, owning_session.OwningSession) else environment.get("CODEX_THREAD_ID", "")
     if file_lock.lock_holder(str(path)) != pid:
