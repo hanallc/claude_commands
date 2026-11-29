@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import multiprocessing
 import os
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
@@ -23,7 +25,6 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 
 
-REPOSITORY = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("agents_log.py")
 AT = datetime(2026, 10, 11, 17, 30, tzinfo=timezone.utc)
 ARCHIVED_THREAD = fixture_runtime_id("archived-thread")
@@ -51,15 +52,13 @@ class AgentsLogTests(unittest.TestCase):
         }))
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [str(Path(__file__).resolve().parents[1] / "lib/py"), str(SCRIPT), *arguments],
-            cwd=REPOSITORY,
-            env=os.environ.copy(),
-            capture_output=True,
-            text=True,
-            timeout=TEST_HANG_GUARD_SECS,
-            check=False,
-        )
+        # The CLI runs in the test process with the same environment, so a call starts no Python.
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            try:
+                code = agents_log.main(list(arguments))
+            except SystemExit as exit_status:
+                code = exit_status.code if isinstance(exit_status.code, int) else 1
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], code, output.getvalue(), errors.getvalue())
 
     def records(self) -> list[dict[str, object]]:
         return [cast("dict[str, object]", json.loads(line))
