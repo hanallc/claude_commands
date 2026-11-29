@@ -116,8 +116,11 @@ class UnitStatusFixture(unittest.TestCase):
             _ = shutil.copy2(SCRIPT.parents[1] / "agents" / name, root / "scripts/agents" / name)
         _ = shutil.copytree(SCRIPT.parents[1] / "lib", root / "scripts/lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        # Each case is a new copy at the same path, so the children of all tests share one bytecode folder.
+        bytecode = cls.fixture_parent / "bytecode"
         _write_executable(root / "scripts/lib/py",
-                          f"#!/bin/sh\nPYTHONPATH={shlex.quote(str(root))} exec {shlex.quote(sys.executable)} "
+                          f"#!/bin/sh\nPYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX={shlex.quote(str(bytecode))} "
+                          + f"PYTHONPATH={shlex.quote(str(root))} exec {shlex.quote(sys.executable)} "
                           + '-PS -m scripts.production.unit_status_fixture_child "$@"\n')
         for name in ("sessions",):
             (root / name).mkdir()
