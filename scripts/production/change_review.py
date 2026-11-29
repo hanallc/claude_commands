@@ -732,7 +732,7 @@ class JoinedLists:
     text: str
     names: change_routing.ListRowRemap
     renumbered: frozenset[str]
-    verdicts_carried: int
+    held: int
 
 
 def _join_frontmatter(path: Path, lines: list[str], incoming: list[str]) -> None:
@@ -799,17 +799,6 @@ def _remap_prerequisite(row: dict[str, str], names: change_routing.ListRowRemap,
     row[URGENCY] = ",".join(parts)
 
 
-def _later_review_date(incoming: str, saved: str) -> bool:
-    try:
-        new_time, old_time = (datetime.fromisoformat(value) for value in (incoming, saved))
-    except ValueError:
-        return False
-    if new_time.tzinfo is None and old_time.tzinfo is None:
-        return new_time > old_time
-    return (new_time.replace(tzinfo=new_time.tzinfo or user_zone())
-            > old_time.replace(tzinfo=old_time.tzinfo or user_zone()))
-
-
 def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str]) -> JoinedLists:
     lines = old.splitlines(keepends=True)
     incoming = new.splitlines(keepends=True) if new is not None else []
@@ -823,8 +812,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     for rows in base.values():
         for row in rows:
             _ = by_change.setdefault(_plain(row["Change"]), row)
-    reviewed_ids = {row["#"] for row in base[REVIEWED]}
-    carried: set[str] = set()
+    held = 0
     incoming_ids: dict[str, str] = {}
     renumbered: set[str] = set()
     additions: dict[str, list[dict[str, str]]] = {SECTION: [], REVIEWED: []}
@@ -832,36 +820,26 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     numbered = ((section, row) for section, rows in added.items() for row in rows)
     for section, row in sorted(numbered, key=lambda entry: _number(entry[1]["#"])):
         previous = row["#"]
-        if (duplicate := by_change.get(_plain(row["Change"]))) is not None:
-            kept = incoming_ids[previous] = duplicate["#"]
+        duplicate = by_change.get(_plain(row["Change"]))
+        verdict = _plain(row.get("Verdict", ""))
+        if duplicate is not None and not verdict:
+            incoming_ids[previous] = duplicate["#"]
             if log := row.get("Review log"):
                 before = review_events.decode(_plain(duplicate.get("Review log", "")))
                 events = dict.fromkeys((*before, *review_events.decode(_plain(log))))
                 duplicate["Review log"] = _cell(review_events.encode(tuple(sorted(events, key=lambda event: event.time.timestamp()))))
-            if section != REVIEWED:
-                continue
-            if kept not in reviewed_ids:
-                duplicate.update({column: value for column, value in row.items() if column not in duplicate})
-                base[REVIEWED].append(duplicate)
-                reviewed_ids.add(kept)
-            elif row.get("Verdict", "") != duplicate.get("Verdict", ""):
-                incoming_wins = _later_review_date(row.get("Date", ""), duplicate.get("Date", ""))
-                old_key, new_key = f"{_owner(source)}/{kept}", f"{_owner(destination)}/{previous}"
-                winner = "incoming" if incoming_wins else "current"
-                report.append(f"Verdict conflict for {old_key} and {new_key}. Kept the {winner} verdict.")
-                if not incoming_wins:
-                    continue
-            else:
-                continue
-            duplicate.update({column: row[column] for column in ("Verdict", "Date") if column in row})
-            if row.get("Verdict"):
-                carried.add(kept)
         else:
             row["#"] = incoming_ids[previous] = f"C{number}"
             renumbered.add(row["#"])
             additions[section].append(row)
             number += 1
-    base[SECTION] = [row for row in base[SECTION] if row["#"] not in reviewed_ids]
+            if duplicate is not None:
+                source_name, destination_name = _owner(source), _owner(destination)
+                saved = json.dumps(_plain(duplicate.get("Verdict", "")), ensure_ascii=False)
+                incoming_verdict = json.dumps(verdict, ensure_ascii=False)
+                report.append(f"held {source_name}/{duplicate['#']} ({saved}) and "
+                              + f"{destination_name}/{previous} ({incoming_verdict}) -> {destination_name}/{row['#']}")
+                held += 1
     old_ids = {row["#"]: row["#"] for rows in base.values() for row in rows}
     names = change_routing.ListRowRemap(destination, {source: old_ids, destination: incoming_ids}, producers)
     for section in (SECTION, REVIEWED):
@@ -880,7 +858,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
         lines[first - 2:first] = [_join_cells(columns) + "\n", _join_cells("---" for _ in columns) + "\n"]
         lines[first:end] = [_join_cells(row.get(column, "") for column in columns) + "\n" for row in joined]
     _join_frontmatter(destination, lines, incoming)
-    return JoinedLists("".join(lines), names, frozenset(renumbered), len(carried))
+    return JoinedLists("".join(lines), names, frozenset(renumbered), held)
 
 
 def _joined_queue_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
@@ -1153,8 +1131,8 @@ def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
                  for row, moved in incoming.items())
     lines.extend(report)
     lines.extend(f"{'remove' if value is None else 'write'} {path}" for path, value in updates.items())
-    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(incoming) - len(renumbered)}. Renumbered: {len(renumbered)}.")
-    lines.append(f"Verdicts carried: {joined.verdicts_carried}.")
+    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(incoming) - len(renumbered)}. "
+                 + f"Renumbered: {len(renumbered)}. Held: {joined.held}.")
     return lines
 
 

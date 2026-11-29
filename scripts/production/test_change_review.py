@@ -2809,7 +2809,7 @@ showrunner: after
         old_bytes = self.source.read_bytes()
         code, output, error = run("join-lists", "--from", "before", "--to", "after")
         self.assertEqual((code, error), (0, ""))
-        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2.", output)
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.", output)
         self.assertFalse(self.source.exists())
         self.assertEqual([path.read_bytes() for path in self.root.glob(self.source.name + ".backup-*")], [old_bytes])
 
@@ -2861,13 +2861,21 @@ showrunner: after
         before = {path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}
         code, output, error = run("join-lists", "--from", "before", "--to", "after", "--dry-run")
         self.assertEqual((code, error), (0, ""))
-        for line in ("keep before/C1 -> after/C1", "drop after/C2 -> after/C9", "renumber after/C1 -> after/C41",
-                     "Rows kept: 3. Dropped: 3. Renumbered: 2."):
-            self.assertIn(line + "\n", output)
+        self.assertEqual([line for line in output.splitlines() if line.startswith(("keep ", "drop ", "renumber "))], [
+            "keep before/C1 -> after/C1",
+            "keep before/C9 -> after/C9",
+            "keep before/C40 -> after/C40",
+            "renumber after/C1 -> after/C41",
+            "drop after/C2 -> after/C9",
+            "renumber after/C3 -> after/C42",
+            "drop after/C4 -> after/C40",
+            "drop after/C41 -> after/C9",
+        ])
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.\n", output)
         self.assertIn(str(change_routing.delivery_path(self.links, self.target, "C41")), output)
         self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}, before)
 
-    def test_join_moves_a_reviewed_duplicate_and_its_intents_to_the_old_number(self) -> None:
+    def test_join_holds_a_reviewed_duplicate_and_keeps_the_original_open(self) -> None:
         _ = change_review.record_verdict(self.target, "C2", "fine", date(2026, 11, 5), self.root / "new.md")
         cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C2")
         replace(cleanup, verdict="fine").save()
@@ -2875,44 +2883,42 @@ showrunner: after
         intent: change_page.StoredDeliveryIntent = {"attempt": "verdict-attempt", "state": "pending", "recipients": []}
         self.save_json(delivery, {"verdict": intent})
 
-        code, output, error = run("join-lists", "--from", "before", "--to", "after")
-        self.assertEqual((code, error), (0, ""))
-        self.assertIn("Verdicts carried: 1.\n", output)
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn('held before/C9 ("") and after/C2 ("fine") -> after/C42\n', output)
+            self.assertIn("renumber after/C2 -> after/C42\n", output)
+            self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 3. Held: 1.\n", output)
         snapshot = change_review.review_snapshot(self.target)
-        self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C41"])
-        row = next(row for row in snapshot.reviewed if row["#"] == "C9")
-        self.assertEqual((row["Verdict"], row["Date"], row["How to check"]), ("fine", "2026-11-05", "Old check"))
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
+        self.assertEqual(snapshot.pending[1]["How to check"], "Old check")
+        self.assertEqual(snapshot.pending[1]["Review log"], "")
+        row = next(row for row in snapshot.reviewed if row["#"] == "C42")
+        self.assertEqual((row["Change"], row["Verdict"], row["Date"]), ("Same | words", "fine", "2026-11-05"))
         self.assertIn("Read the new check", row["Review log"])
         self.assertFalse(delivery.exists())
         self.assertFalse(cleanup.intent.exists())
-        carried = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C9")
-        self.assertEqual(change_review.PendingVerdictCleanup.load(carried.intent), replace(carried, verdict="fine"))
-        slots = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C9"), strict=True)
+        moved = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C42")
+        self.assertEqual(change_review.PendingVerdictCleanup.load(moved.intent), replace(moved, verdict="fine"))
+        slots = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C42"), strict=True)
         self.assertEqual([item.attempt for item in slots.intents()], ["verdict-attempt"])
 
-    def test_join_keeps_the_later_verdict_and_reports_each_conflict(self) -> None:
-        with self.source.open("a") as source:
-            _ = source.write("| C39 | Old verdict wins | works | 2026-11-05 |\n")
-        with self.target.open("a") as target:
-            _ = target.write("| C5 | Old verdict wins | still broken | 2026-11-04 |\n")
+    def test_join_holds_a_reviewed_duplicate_and_keeps_both_verdicts(self) -> None:
         _ = change_review.record_verdict(self.target, "C4", "still broken", date(2026, 11, 6), self.root / "new.md")
 
         code, output, error = run("join-lists", "--from", "before", "--to", "after")
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual([line for line in output.splitlines() if line.startswith("Verdict conflict")], [
-            "Verdict conflict for before/C40 and after/C4. Kept the incoming verdict.",
-            "Verdict conflict for before/C39 and after/C5. Kept the current verdict.",
-        ])
-        self.assertIn("Verdicts carried: 1.\n", output)
-        verdicts = {row["#"]: (row["Verdict"], row["Date"]) for row in change_review.review_snapshot(self.target).reviewed}
-        self.assertEqual(verdicts["C40"], ("still broken", "2026-11-06"))
-        self.assertEqual(verdicts["C39"], ("works", "2026-11-05"))
+        self.assertIn('held before/C40 ("works") and after/C4 ("still broken") -> after/C43\n', output)
+        self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 3. Held: 1.\n", output)
+        verdicts = [(row["#"], row["Verdict"], row["Date"]) for row in change_review.review_snapshot(self.target).reviewed
+                    if row["Change"] == "Closed duplicate"]
+        self.assertEqual(verdicts, [("C40", "works", "2026-11-03"), ("C43", "still broken", "2026-11-06")])
 
     def test_join_drops_a_duplicate_that_is_still_to_review(self) -> None:
         code, output, error = run("join-lists", "--from", "before", "--to", "after")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("drop after/C2 -> after/C9\n", output)
-        self.assertIn("Verdicts carried: 0.\n", output)
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.\n", output)
         snapshot = change_review.review_snapshot(self.target)
         self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
         self.assertEqual([row["#"] for row in snapshot.reviewed], ["C40", "C42"])
