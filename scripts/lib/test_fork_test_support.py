@@ -1,13 +1,15 @@
-"""Forked test children release their resources after interrupted startup."""
+"""Check forked test child startup, output, exit, and cleanup."""
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable
@@ -15,6 +17,7 @@ from contextlib import ExitStack
 from multiprocessing.context import ForkProcess
 from pathlib import Path
 from types import FrameType
+from typing import cast
 from unittest.mock import patch
 
 from scripts.lib import fork_test_support
@@ -79,15 +82,24 @@ class ForkChildrenTests(unittest.TestCase):
 
     def test_a_failed_start_closes_the_ready_pipe_and_output_files(self) -> None:
         before = set(os.listdir("/proc/self/fd"))
-        with fork_test_support.ForkChildren() as children:
-            reader, writer = children.pipe()
-            with (self.assertRaisesRegex(OSError, "start interrupted"),
-                  patch.object(ForkProcess, "start", side_effect=OSError("start interrupted"))):
-                _ = children.start(lambda: 0, pass_fds=(writer,))
-        for descriptor in (reader, writer):
-            with self.assertRaises(OSError):
-                _ = os.fstat(descriptor)
-        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        cases = (
+            ("process", ForkProcess, "start", OSError("start interrupted"), "start interrupted"),
+            ("session", os, "setsid", OSError(errno.EPERM, "setsid failed"), "setsid"),
+        )
+        for phase, owner, method, failure, message in cases:
+            with self.subTest(phase=phase):
+                with fork_test_support.ForkChildren() as children:
+                    reader, writer = children.pipe()
+                    with (self.assertRaisesRegex(OSError, message),
+                          patch.object(owner, method, side_effect=failure)):
+                        if phase == "process":
+                            _ = children.start(lambda: 0, pass_fds=(writer,))
+                        else:
+                            _ = children.start_main(lambda: 0, ["tool"], {}, Path.cwd(), new_session=True)
+                for descriptor in (reader, writer):
+                    with self.assertRaises(OSError):
+                        _ = os.fstat(descriptor)
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
 
 def process_gone(pid: int) -> bool:
@@ -108,17 +120,19 @@ def wait_for(condition: Callable[[], bool], what: str) -> None:
 
 
 def session_tool() -> int:
-    """Start a helper in the own process group, then wait for SIGTERM and report the argv and environment."""
+    """Start a helper in the child group and report the argv and environment on SIGTERM."""
     def stop(number: int, frame: FrameType | None) -> None:
         del number, frame
         print("stopped", os.environ["FORK_TEST_VALUE"], sys.argv[1], flush=True)
         raise SystemExit(7)
 
     _ = signal.signal(signal.SIGTERM, stop)
-    # The helper does not hold the output pipes, so communicate reads end of file at the child exit.
+    # The helper uses its own output streams.
     helper = subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _ = Path("helper").write_text(str(helper.pid))
-    print("error line", file=sys.stderr)
+    print("error line", file=sys.stderr, flush=True)
+    marker = Path("helper.tmp")
+    _ = marker.write_text(str(helper.pid))
+    _ = marker.rename("helper")
     while True:
         signal.pause()
 
@@ -144,7 +158,7 @@ class LiveMainTests(unittest.TestCase):
                                             combined_output=True, new_session=True)
                 self.assertEqual(os.getsid(child.pid), child.pid)
                 self.assertEqual(os.getpgid(child.pid), child.pid)
-                wait_for((folder / "helper").exists, "the helper pid")
+                wait_for((folder / "helper").exists, "the helper pid and output")
                 helper = int((folder / "helper").read_text())
                 self.assertIsNone(child.poll())
                 child.terminate()
@@ -166,13 +180,88 @@ class LiveMainTests(unittest.TestCase):
                 self.assertEqual(os.read(child.stdout.fileno(), 4096), b"first line\n")
                 _ = (folder / "continue").write_text("continue\n")
                 wait_for((folder / "ready").exists, "the child to write")
-                with self.assertRaises(subprocess.TimeoutExpired):
+                with self.assertRaises(subprocess.TimeoutExpired) as timed_out:
                     _ = child.communicate(timeout=0.05)
+                self.assertEqual(cast(bytes, timed_out.exception.output), b"output line\n")
+                self.assertEqual(timed_out.exception.stderr, b"error line\n")
                 child.kill()
+                wait_for(lambda: process_gone(child.pid), "the group leader to end")
+                self.assertIsNone(child.returncode)
                 self.assertEqual(child.communicate(), ("output line\n", "error line\n"))
                 self.assertEqual(child.returncode, -signal.SIGKILL)
                 child.terminate()
                 self.assertEqual(child.returncode, -signal.SIGKILL)
+
+    def test_wait_uses_the_leaders_exit_after_output_closes(self) -> None:
+        def replace() -> int:
+            os.execv(sys.executable, [sys.executable, "-c", "import os,time; os.closerange(1,3); time.sleep(1)"])
+
+        def leave_helper() -> int:
+            if os.fork() == 0:
+                os.closerange(1, 3)
+                signal.pause()
+                os._exit(0)
+            os.closerange(1, 3)
+            time.sleep(0.1)
+            return 0
+
+        cases = (("exec", replace), ("descendant", leave_helper))
+        for command, main in cases:
+            with (self.subTest(command=command), tempfile.TemporaryDirectory() as directory,
+                  fork_test_support.ForkChildren() as children):
+                child = children.start_main(main, ["tool"], {}, Path(directory))
+                if command == "exec":
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _ = child.communicate(timeout=0.05)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _ = child.wait(timeout=0.05)
+                    child.kill()
+                    self.assertEqual(child.wait(), -signal.SIGKILL)
+                else:
+                    self.assertEqual(child.communicate(timeout=0.5), ("", ""))
+                    self.assertEqual(child.wait(timeout=0), 0)
+
+    def test_a_live_command_uses_interpreter_signal_handlers(self) -> None:
+        def parent_handler(number: int, frame: FrameType | None) -> None:
+            del number, frame
+            os._exit(37)
+
+        def send_winch() -> int:
+            signal.raise_signal(signal.SIGWINCH)
+            return 0
+
+        setpgid = os.setpgid
+
+        def send_term_at_setup(pid: int, group: int) -> None:
+            if pid == 0:
+                signal.raise_signal(signal.SIGTERM)
+            setpgid(pid, group)
+
+        cases: tuple[tuple[signal.Signals, Callable[[], int], Callable[[int, int], None], int], ...] = (
+            (signal.SIGTERM, lambda: 0, send_term_at_setup, -signal.SIGTERM),
+            (signal.SIGWINCH, send_winch, setpgid, 0),
+        )
+        for number, main, set_group, status in cases:
+            with (self.subTest(signal=number), tempfile.TemporaryDirectory() as directory,
+                  fork_test_support.ForkChildren() as children, patch.object(os, "setpgid", set_group)):
+                previous = signal.signal(number, parent_handler)
+                try:
+                    child = children.start_main(main, ["tool"], {}, Path(directory))
+                    self.assertEqual(child.wait(), status)
+                finally:
+                    _ = signal.signal(number, previous)
+
+    def test_a_live_command_refuses_to_fork_with_another_thread(self) -> None:
+        stop = threading.Event()
+        worker = threading.Thread(target=stop.wait)
+        worker.start()
+        try:
+            with (fork_test_support.ForkChildren() as children,
+                  self.assertRaisesRegex(RuntimeError, "multithreaded test")):
+                _ = children.start_main(lambda: 0, ["tool"], {}, Path.cwd())
+        finally:
+            stop.set()
+            worker.join()
 
 
 if __name__ == "__main__":

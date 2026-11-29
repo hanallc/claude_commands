@@ -31,8 +31,8 @@ from scripts.mac_test import eligibility, offload, mac_test
 from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
-from scripts.lib import test_hang_guard
-from scripts.lib.fork_test_support import ForkChild, ForkChildren, forked_main
+from scripts.lib import conf_reads, test_hang_guard
+from scripts.lib.fork_test_support import ForkChild, ForkChildren, can_fork_main, forked_main
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
@@ -669,9 +669,10 @@ raise SystemExit(offload.main())
         runner_options: tuple[str, ...] = (),
         call_id: str = "call-signal",
     ) -> subprocess.Popen[str] | ForkChild:
-        """Start the launcher while the test runs; offload.py runs in a live forked child, as forked_cli runs it.
+        """Start the launcher while the test runs.
 
-        A copied runner script, an ignored interrupt or a startup path of the test needs a new interpreter.
+        Start a new interpreter for a copied script, an ignored interrupt, or a custom startup path.
+        Start a new interpreter if the parent has other threads or the tracing state differs.
         """
         self.result_path.unlink(missing_ok=True)
         arguments = [
@@ -693,7 +694,11 @@ raise SystemExit(offload.main())
             *nextest_arguments,
         ]
         environment = {**self.environment, **(extra or {})}
-        if script == SCRIPT and not ignore_interrupt and "PYTHONPATH" not in (extra or {}):
+        shift_log = conf_reads.CONF_SHIFT_READ_LOG
+        needs_fresh_tracing = environment.get(shift_log, "") != conf_reads.shift_child_environment().get(shift_log, "")
+        multithreaded_parent = not can_fork_main()
+        if (script == SCRIPT and not ignore_interrupt and "PYTHONPATH" not in (extra or {})
+                and not needs_fresh_tracing and not multithreaded_parent):
             children = self.enterContext(ForkChildren())
             return children.start_main(offload.main, [str(SCRIPT), *arguments[2:]], launcher_environment(environment),
                                        self.root, combined_output=True, new_session=start_new_session,
