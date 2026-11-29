@@ -1906,7 +1906,7 @@ Fit with the phase 97 test rules: one place for each rule, no copies.
 **Workers:** 1 writer, 1 reviewer.
 
 ### Phase 108 — Config names are lower case  · status: in progress
-**Depends on:** builds 355 on main (about 18:35 EST 2026-11-21) to start; builds' Mac rows (45f part 1, 45r, 45s part 2, split gate 46c, about 20:30 EST) on main and merged in before the full test
+**Depends on:** builds 355 on main (done). Builds withdrew its Mac rows (sdlc, 07:03 EST 2026-11-22), so no wait remains. The work runs as phase id `item184` in `~/worktrees/claude/phases/item184`.
 
 #### Work Order
 

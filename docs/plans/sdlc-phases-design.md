@@ -812,6 +812,11 @@ Contract route decisions remain with the current owners.
    2026-11-13. The context size after a recorded reload fell about 19% in
    cargo-liner-handler. A worker-mode re-measure, after the worker model is
    recorded, settles this step (Step log, After sample).
+   Phase 30 result (2026-11-20): inconclusive. In worker mode, cargo-liner-handler
+   fell 42.90% (n=2 before, n=6 after) and unit-board rose 16.10% (n=1, n=18).
+   The worker model changed in cargo-liner-handler and is NotRecorded before in
+   unit-board, so no row matches. The frozen before sample cannot match a later
+   window; the next step goes to the showrunner (Step log, Worker-mode after sample).
 
 2. **B — Reuse closeout facts. Needs the user.** Keep both commits, notice,
    plan review and completion in their current order. Add B's recording calls
@@ -2023,3 +2028,74 @@ There are two causes:
 So NoReload does not mean that the director worked with no contract text.
 It means that the measure did not see a `Read` of the contract.
 The trial keeps its frozen measurement version, so Phase 30 reports NoReload with this cause and does not change the measure.
+
+### Worker-mode after sample (Phase 30)
+
+The after sample uses phase starts in `[2026-11-15T18:18:29Z, 2026-11-20T21:50:00Z)`.
+The bounds are `[2026-11-15 13:18:29 EST, 2026-11-20 16:50:00 EST)`.
+The start is the main time of Phase 29 (`be8afc2845`), the worker-model recording. The end is the collection time.
+The measurement version is the frozen one: `git archive 96c882a1e scripts config`, `phase_process.py` blob `98bef1370ee83586a43f1b0e12cd16b92b30876e`.
+Each of the nine before-sample units ran once as a summary and once with `--detail trial`, with `--exposure after --route-revision 7733bee4cdb9d75cd9680482809eff05c1a788e3`.
+All 18 invocations exited 0, and each reported zero source-record read problems.
+The output is `/tmp/claude/unit/29fc6964-2d74-4547-8edd-8764df425c44/phases/30/after_measure.log`.
+The worker model of each row comes from the `pass_started` events of its run record (`after_models.txt` in the same folder).
+
+#### Exposure and exclusions
+
+| Unit | AfterChange | ExposureNotRecorded | NoFollowingPhase | SharedDirector | Open unmixed | Eligible | Weighted known | Worker mode with a recorded model |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cargo-liner-handler | 20 | 3 | 2 | 4 | 3 | 16 | 15 (1 `Unweighted`) | 6 |
+| claude-natedev-builds-natest | 61 | 19 | 0 | 80 | 20 | 0 | 0 | 0 |
+| claude-natedev-builds-resources | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| claude-natedev-efficiency | 10 | 2, plus 1 where the next phase starts with a different hash | 0 | 10 | 2 | 1 | 1 | 0 (no worker pass) |
+| claude-natedev-unit-board | 109 | 11, plus 1 where the next phase starts with a different hash | 0 | 97 | 11 | 21 | 21 | 18 |
+| devtools | 54 | 0 | 0 | 54 | 0 | 0 | 0 | 0 |
+| hana_catalyst-build-speed-tests | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| remove-running-section-handler | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sdlc-devtools | 93 | 17 | 0 | 110 | 12 | 0 | 0 | 0 |
+
+Mixed is n=0 for every unit. The exclusion states can overlap.
+The data gate holds: 24 eligible worker-mode phases with a recorded model, from two before-sample units.
+13 more eligible rows with known weights have no worker pass (cargo-liner-handler 9, efficiency 1, unit-board 3). They do not match a before row with a recorded worker model, so they are outside the measure.
+
+#### Weighted director tokens, phase plus gap, worker mode (primary measure)
+
+| Unit | Before n | Before median | After n | After median | After p90 | Median change |
+| --- | --- | --- | --- | --- | --- | --- |
+| cargo-liner-handler | 2 | 4768147.750000002 | 6 | 2722472.700000001 | 3480591.1000000034 | −42.90% |
+| claude-natedev-unit-board | 1 | 1078853.7000000002 | 18 | 1252513.7000000002 | 2310123.4 | +16.10% |
+
+The two units move in opposite directions.
+A pooled median is not reported as a result: unit-board gives 18 of 24 after rows and 1 of 3 before rows, so the pool shows the unit mix, not the route.
+
+#### Matching result
+
+| Control | Before | After | Match |
+| --- | --- | --- | --- |
+| Worker model | cargo-liner-handler: `codex / gpt-6.1-sol / high`; unit-board: NotRecorded | cargo-liner-handler: `codex / gpt-6.2-sol / high` (5 rows), mixed 6.1 and 6.2 (1 row); unit-board: `codex / gpt-6.1-sol / high` | No. The cargo-liner-handler model changed; the unit-board control is NotRecorded before |
+| Mode | NotRecorded | NotRecorded | Not a control; a limit in both windows |
+
+The result is **inconclusive**. It is not a pass and not a failure.
+The before sample is frozen and older than the worker-model recording.
+No later after sample can match it on worker model, so a third measure against it cannot settle cheap A.
+
+#### Compactions, context size after reload and phase time (reported, no target)
+
+| Unit | After compactions n / median / total | After reload requests n / median / p90 | Before phase time n / median / p90 | After phase time n / median / p90 |
+| --- | --- | --- | --- | --- |
+| cargo-liner-handler | 16 / 1 / 20 | 7 / 105,221 / 117,247 (NoReload n=13) | 2 / 101.9 min / 114.9 min | 16 / 99.1 min / 6.9 h |
+| claude-natedev-unit-board | 21 / 0 / 7 | 0 (NoReload n=7) | 1 / 16.8 min / 16.8 min | 21 / 694.6 s / 43.6 min |
+
+The phase times cover all eligible rows of the unit, worker mode or not.
+In both units the median fell and the p90 rose, so the quality-held condition does not hold.
+NoReload keeps the cause that Phase 29 found: the measure counts only a `Read` of `direct.md`.
+
+#### Next step (to the showrunner)
+
+1. Keep cheap A. No measure shows harm, and the one unit with a worker model in both windows fell 42.90%.
+2. Close the cheap A trial as inconclusive. Its frozen before sample cannot give a matched worker model.
+3. Lift the hold on the next step (B, full A, G or I). Each new step takes its own before sample, with the worker model recorded in both windows.
+
+The showrunner settled it on 2026-11-20 at 16:59 EST: keep cheap A and close its trial as inconclusive.
+B, full A, G and I stay parked here. Each needs the user's own answer, and the showrunner does not ask now.
+Each one, when it starts, takes its own before sample with the worker model recorded in both windows.
