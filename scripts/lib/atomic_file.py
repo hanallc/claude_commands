@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
 import sys
-import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,6 +56,9 @@ def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o6
     """Keep a complete, private sibling file until publication finishes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     remove_dead_temporary_files(path)
+    # Most importers of this module never write, so tempfile loads only for a write.
+    import tempfile
+
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.{os.getpid()}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
@@ -108,6 +109,8 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> N
 
 def _default_permissions(path: Path) -> int:
     """Read kernel-selected permissions from an empty sibling without changing the process umask."""
+    import secrets
+
     while True:
         probe = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         try:
