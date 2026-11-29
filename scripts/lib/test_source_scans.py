@@ -13,6 +13,7 @@ import unittest
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
+from scripts.lib.test_process_failure import scans_stream_fallbacks, tree_stream_fallbacks
 from scripts.lib.test_process_group import group_signal_findings, scans_group_signals
 from scripts.lib.test_transcript_reader_guard import (ALLOW_LIST, DirectTranscriptEnumeration, direct_enumerations,
                                                       guard_failures)
@@ -106,6 +107,7 @@ class SourceScanTests(unittest.TestCase):
     mirror_lease_uses: ClassVar[list[str]] = []
     mirror_unheld_readers: ClassVar[list[str]] = []
     origin_mutations: ClassVar[list[str]] = []
+    stream_fallbacks: ClassVar[list[str]] = []
     transcript_readers: ClassVar[list[DirectTranscriptEnumeration]] = []
     transcript_files: ClassVar[int] = 0
     transcript_seconds: ClassVar[float] = 0.0
@@ -117,7 +119,7 @@ class SourceScanTests(unittest.TestCase):
         version = floor()
         cls.floor_failures, cls.group_signals, cls.launches, cls.transcript_readers = [], [], [], []
         cls.hang_guard_copies, cls.origin_mutations = [], []
-        cls.mirror_lease_uses, cls.mirror_unheld_readers = [], []
+        cls.mirror_lease_uses, cls.mirror_unheld_readers, cls.stream_fallbacks = [], [], []
         cls.transcript_files, cls.transcript_seconds = 0, 0.0
         for path in sorted(scripts.rglob("*")):
             if not path.is_file():
@@ -139,6 +141,9 @@ class SourceScanTests(unittest.TestCase):
                 if scans_origin_mutations(path, Path(relative)):
                     cls.origin_mutations.extend(scan_tree(relative, source, tree, lambda parsed: origin_faults(
                         Path(relative), python_tree_mutations(parsed))))
+                if scans_stream_fallbacks(path):
+                    cls.stream_fallbacks.extend(scan_tree(relative, source, tree, lambda parsed: [
+                        f"{relative}:{line}" for line in tree_stream_fallbacks(parsed)]))
                 if not path.name.startswith("test_") and not path.stem.endswith("_test_support"):
                     if relative != "scripts/lib/build_folders.py" and may_name_a_lease(source):
                         cls.mirror_lease_uses.extend(scan_tree(relative, source, tree,
@@ -186,6 +191,9 @@ class SourceScanTests(unittest.TestCase):
 
     def test_each_mirror_root_reader_holds_the_mirror(self) -> None:
         self.assertEqual(self.mirror_unheld_readers, [])
+
+    def test_callers_never_discard_a_failure_stream(self) -> None:
+        self.assertEqual(self.stream_fallbacks, [])
 
     def test_repository_launches_go_through_nix_env(self) -> None:
         self.assertEqual(self.launches, [])
