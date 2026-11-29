@@ -4879,7 +4879,7 @@ class StatusReading:
 
 @dataclass(frozen=True)
 class _RecordedRoleSelection:
-    role: str
+    role: role_map.Role
     account: note_file.NumberedAccountLabel
     at: datetime
     source: note_file.NumberedAccountLabel | run_out.UnknownMoveSource
@@ -4911,6 +4911,11 @@ def _role_selections(lines: Sequence[str]) -> tuple[_RecordedRoleSelection, ...]
             source = note_file.parse_account_label(source_field) if isinstance(source_field, str) else run_out.UnknownMoveSource()
             if not isinstance(source, note_file.NumberedAccountLabel) or source.tool != account.tool:
                 source = run_out.UnknownMoveSource()
+                cause, reason = fields.get("cause"), fields.get("why")
+                if isinstance(cause, str) and isinstance(reason, str):
+                    named = role_map.named_move_source(role, cause, reason)
+                    if isinstance(named, note_file.NumberedAccountLabel) and named.tool == account.tool and named != account:
+                        source = named
             selections.append(_RecordedRoleSelection(role, account, at, source))
     # Stable sorting keeps journal order when selections have the same time.
     return tuple(sorted(selections, key=lambda selection: selection.at))
@@ -4922,11 +4927,9 @@ def _recorded_move_source(
     """Use the first valid source from a matching batch in the selection window."""
     for move in history:
         if move.group == selection.role and move.target == selection.account.label and selection.at <= move.started:
-            label, _, reason = move.reason.partition(" ")
-            if move.cause in ("auto", "refusal") and reason.startswith(("at ", "refused: ")):
-                source = note_file.parse_account_label(label)
-                if isinstance(source, note_file.NumberedAccountLabel) and source != selection.account:
-                    return source
+            source = role_map.named_move_source(selection.role, move.cause, move.reason)
+            if isinstance(source, note_file.NumberedAccountLabel) and source != selection.account:
+                return source
     return run_out.UnknownMoveSource()
 
 
@@ -5053,7 +5056,7 @@ def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
                 groups = group_accounts()
         except role_map.RoleMapUnavailable:
             groups = GroupAccounts()
-        directories = _claude_role_directories(groups, report_problem=lambda _problem: None)
+        directories = _claude_role_directories(groups, report_problem=lambda _: None)
     return tuple(
         replace(_status_row(status, usage.get(usage_store.key("Claude", status.login)), now, (),
                             account_config=account_config),

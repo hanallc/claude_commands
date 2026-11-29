@@ -662,14 +662,15 @@ def _selected_source(
     return _numbered_source(previous, role)
 
 
-def _named_move_source(change: RoleMapChange) -> SelectionSource:
-    if change.cause == "refusal":
-        label, separator, _ = change.why.partition(" refused: ")
-    elif change.cause == "auto":
-        label, separator, _ = change.why.partition(" at ")
+def named_move_source(role: Role, cause: str, reason: str) -> SelectionSource:
+    """Read the source account named in a move reason."""
+    if cause == "refusal":
+        label, separator, _ = reason.partition(" refused: ")
+    elif cause == "auto":
+        label, separator, _ = reason.partition(" at ")
     else:
         return UnrecordedSelectionSource()
-    return _numbered_source(label, change.role) if separator else UnrecordedSelectionSource()
+    return _numbered_source(label, role) if separator else UnrecordedSelectionSource()
 
 
 def _stored_group_selection(change: RoleMapChange, source: SelectionSource) -> StoredGroupSelection:
@@ -716,7 +717,7 @@ def write_role_map(
     if isinstance(change, WorkersClaudeRouteChange):
         _write_workers_claude_route(change)
         return
-    source = _named_move_source(change)
+    source = named_move_source(change.role, change.cause, change.why)
     if not is_role_map_host():
         try:
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))

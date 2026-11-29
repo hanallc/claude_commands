@@ -750,7 +750,7 @@ When rows for one account are next to each other, the first row shows the accoun
 When sorting separates those rows, the account details appear at the start of each group.
 An account without a role has an empty role cell.
 The page uses the remaining quota from the displayed weekly reading.
-The key \`rate.lookback_minutes\` in \`config/accounts.conf\` sets the lookback to 60 minutes by default.
+The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
 The page measures from the later of the weekly window start and the newest role selection that changed the account.
 The role history sets the time even if the role has no members or the members fail to restart.
 A later member move does not change that time.
@@ -760,7 +760,8 @@ Otherwise, the role map uses the previous selection, including a resolved legacy
 The group selection also stores the source label for history recovery.
 Recovery uses the original selection time when the group selection has it.
 The page uses the journal's source label first.
-For an older entry with no source label, the page uses the first valid source account from a matching batch.
+For an older entry with no source label, the page checks the journal's move reason for the source account.
+Then it checks the first valid source account from a matching batch.
 The batch must start at or after the selection and before the next selection of the same role.
 Otherwise, the previous role selection supplies the source account.
 For the first explicit producers selection, the fallback is the showrunners account before that journal entry.
@@ -776,6 +777,7 @@ The weight of the measured rate is the minutes that count divided by the lookbac
 The last known good rate is the sum of the rates on the accounts that recent roles left.
 Each prior rate uses the lookback that ends at the move.
 Its readings must belong to the weekly window that contains the move.
+If that window starts during the lookback, the prior rate uses the valid spans after the reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.

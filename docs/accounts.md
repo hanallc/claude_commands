@@ -715,7 +715,7 @@ After a weekly reset or an account move, the rate can use the readings since tha
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push still uses the whole-window rate.
-The hold uses the 40-minute default when no rate is available.
+The hold uses the 40-minute default when no positive rate is available.
 One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
 The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.
 The Mac uses the list that natedev renders from its selection and readings.
