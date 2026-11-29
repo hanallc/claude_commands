@@ -2031,6 +2031,8 @@ class RefillContext:
         self.rule_texts: dict[tuple[str, str], bool] = {}
         self.current_held_texts: dict[tuple[str, str], bool] = {}
         self.blobs: dict[tuple[str, str], str] = {}
+        # Paths deleted on the unit tip since the synced tip, by (synced tip, unit tip).
+        self.deleted: dict[tuple[str, str], frozenset[str]] = {}
         self.reader: style_proposals.GitProposalReader = style_proposals.GitProposalReader(ledger)
 
     def observe(self) -> None:
@@ -2044,6 +2046,7 @@ class RefillContext:
             self.rule_texts.clear()
             self.current_held_texts.clear()
             self.blobs.clear()
+            self.deleted.clear()
             self.held.clear()
             for finding in self.ledger.held_findings(style_ledger.AllHeldFindings()):
                 if not isinstance(finding.state, style_ledger.Waived | style_ledger.Built | style_ledger.Withdrawn):
@@ -2167,10 +2170,13 @@ def _refill_cells(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, .
     own = (cell for cell in result if _unit_tickets(family, cell) and crate_in_scope(scope, cell.crate))
     if not isinstance(base, UnitBranchTip):
         return RefillCells(result, frozenset(), frozenset(), waits)
-    # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
-    absent = git(ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D",
-                 f"{synced_tip(ledger)}...{base.commit}").split("\0")
-    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), frozenset(filter(None, absent)), waits)
+    commits = (synced_tip(ledger), base.commit)
+    absent = context.deleted.get(commits)
+    if absent is None:
+        # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
+        absent = context.deleted[commits] = frozenset(filter(None, git(
+            ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D", "...".join(commits)).split("\0")))
+    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), absent, waits)
 
 
 def candidate_tickets(repo: Path, ledger: style_ledger.Ledger, busy: BusyFiles,
