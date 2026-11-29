@@ -794,7 +794,8 @@ class RefusalWatchTests(unittest.TestCase):
                 self.next_entries(entry)
                 self.reading(SOURCE_LOGIN, 1)
                 with (patch.object(run_out, "READINGS_LOG", self.home / "missing-pace"),
-                      patch.object(run_out, "read_readings", return_value={"claude1": readings})):
+                      patch.object(run_out, "read_account_history",
+                                   return_value=run_out.AccountReadingHistory({"claude1": readings}, {}))):
                     self.assertEqual(self.cli()[0], 0)
                 held = refusal_watch._load_state().get("auto_move_holds", {})[entry.id]  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(held.duration, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))

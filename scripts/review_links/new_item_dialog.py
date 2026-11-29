@@ -408,6 +408,10 @@ class NewItemRequest:
     assignment: Assignment = ProducerAssigns()
 
 
+# The reply_token_sha256 of a submission whose proof was lost; no reply token matches it.
+MISSING_REPLY_PROOF = ""
+
+
 @dataclass(frozen=True)
 class NoReviewSubmission:
     """The item came from its native filing path."""
@@ -836,6 +840,8 @@ def stored_submission(details: ReviewSubmission) -> dict[str, object]:
         }
     else:
         _ = fields.pop("capture_intent")
+    if details.reply_token_sha256 == MISSING_REPLY_PROOF:
+        _ = fields.pop("reply_token_sha256")
     return fields
 
 
@@ -871,7 +877,10 @@ def read_submission(value: object) -> ReviewSubmission:
     legacy = row.get("reply_token")
     if digest is None and isinstance(legacy, str) and reply_tokens.valid(legacy):
         digest = reply_tokens.digest(legacy)
-    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+    if digest is None and legacy is None:
+        # A note whose proof was lost keeps a missing proof, which matches no reply token.
+        digest = MISSING_REPLY_PROOF
+    elif not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise SubmissionError("Invalid reply token hash.")
     nonce = row.get("reply_token_nonce", "")
     if not isinstance(nonce, str) or nonce and not reply_tokens.valid_nonce(nonce):

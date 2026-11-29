@@ -657,8 +657,12 @@ class NextMovesTests(unittest.TestCase):
         return accounts.AccountStatus("~/.claude1", self.home / ".claude1", True, True, True,
                                       "claude1", login, "", (), (), accounts.McpServerDifferences())
 
+    def save_pace_history(self, samples: list[tuple[str, int, float]]) -> None:
+        _ = run_out.READINGS_LOG.write_text("\n".join(json.dumps({"account": label,
+            "at": (NOW - timedelta(minutes=age)).isoformat(), "remaining": left})
+            for label, age, left in samples), encoding="utf-8")
+
     def test_half_point_duration_uses_selected_accounts_recent_rate(self) -> None:
-        path = self.home / "pace.jsonl"
         lookback = 45
         pace_minutes = 41
         config = conf.path("accounts")
@@ -670,9 +674,7 @@ class NextMovesTests(unittest.TestCase):
                 samples = [("claude1", age, 51 - recent * (lookback - age) / 60) for age in ages]
                 samples += [("claude2", age, 80 - (lookback - age) / 3) for age in ages]
                 samples.append(("claude1", lookback + 15, 91))
-                _ = path.write_text("\n".join(json.dumps({"account": label,
-                    "at": (NOW - timedelta(minutes=age)).isoformat(), "remaining": left})
-                    for label, age, left in samples))
+                self.save_pace_history(samples)
                 status = self.save_weekly_pace_reading(51 - recent * lookback / 60, NOW + timedelta(days=1))
                 with patch.object(accounts, "account_statuses", return_value=[status]):
                     resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -687,14 +689,13 @@ class NextMovesTests(unittest.TestCase):
         lookback = 60
         _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
         status = self.save_weekly_pace_reading(60, NOW + timedelta(days=1))
-        readings = [run_out.Reading(NOW - timedelta(minutes=5), 39), run_out.Reading(NOW, 40)]
         with patch.object(accounts, "account_statuses", return_value=[status]):
             self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
                              next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
-            with patch.object(run_out, "read_readings", return_value={"claude1": readings}):
-                self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
-                                 next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
-        with patch.object(run_out, "read_readings", side_effect=AssertionError("fixed hold read pace")):
+            self.save_pace_history([("claude1", 5, 61), ("claude1", 0, 60)])
+            self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
+                             next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+        with patch.object(run_out, "read_account_history", side_effect=AssertionError("fixed hold read pace")):
             self.assertEqual(next_moves.resolve_hold(next_moves.FixedHold(7.5), "claude1", NOW),
                              next_moves.ResolvedHold(7.5, next_moves.FixedHold(7.5)))
 
@@ -708,9 +709,8 @@ class NextMovesTests(unittest.TestCase):
         row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
                                  accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
                                  accounts.StatusUnavailable(), stored_weekly_reset=reset)
-        history = [run_out.Reading(NOW - timedelta(minutes=5), 39), run_out.Reading(NOW, 40)]
-        with (patch.object(accounts, "account_statuses", return_value=[status]),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+        self.save_pace_history([("claude1", 5, 61), ("claude1", 0, 60)])
+        with patch.object(accounts, "account_statuses", return_value=[status]):
             inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
             rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
@@ -728,9 +728,8 @@ class NextMovesTests(unittest.TestCase):
         row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
                                  accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
                                  accounts.StatusUnavailable(), stored_weekly_reset=reset)
-        history = [run_out.Reading(NOW - timedelta(minutes=5), 40), run_out.Reading(NOW, 40)]
-        with (patch.object(accounts, "account_statuses", return_value=[status]),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+        self.save_pace_history([("claude1", 5, 60), ("claude1", 0, 60)])
+        with patch.object(accounts, "account_statuses", return_value=[status]):
             inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
             rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)

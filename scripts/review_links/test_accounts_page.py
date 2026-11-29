@@ -1942,15 +1942,15 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                      "claude4": history(40, 10, 16),
                      "codex1": history(40, 15), "codex2": history(40, 5)}
         reading = accounts.StatusReading(rows, (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_readings", return_value=histories) as read,
+        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
               patch.object(accounts, "read_status", return_value=reading)):
             markup = accounts_page.page().decode()
         read.assert_called_once_with(run_out.READINGS_LOG)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        expected = (("10.0%", "Sun 11-15 16:00 EST"), ("10.0%", "—"), ("—", "—"), ("—", "—"),
-                    ("15.0%", "Sun 11-15 14:00 EST"), ("5.0%", "—"))
+        expected = (("10.0%", "Sun 11-15 16:00 EST"), ("10.0%", "Sun 11-15 16:00 EST"), ("—", "—"), ("—", "—"),
+                    ("15.0%", "Sun 11-15 14:00 EST"), ("5.0%", "Sun 11-15 22:00 EST"))
         for row, line, (rate, empty) in zip(rows, lines, expected, strict=True):
             with self.subTest(account=row.label):
                 cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
@@ -1960,7 +1960,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 if row.label == "claude1":
                     self.assertIn('title="Whole last hour: readings from Sun 11-15 09:10 EST to Sun 11-15 10:00 EST."', line)
                 if row.label == "claude2":
-                    self.assertIn('title="Quota lasts until the weekly reset."', cells[6])
+                    self.assertIn('title="At this rate, quota lasts until the weekly reset."', cells[6])
                 if row.label == "codex2":
                     self.assertIn('title="The weekly reset time is unavailable."', cells[6])
                 if rate == "—":
@@ -1968,7 +1968,77 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                         self.assertIn('title="No usage rate is available."', cell)
         order = rendered_sort_orders(markup, "accounts")
         self.assertEqual(order["used / hour"], [5, 0, 1, 4, 2, 3])
-        self.assertEqual(order["empty at"], [4, 0, 1, 2, 3, 5])
+        self.assertEqual(order["empty at"], [4, 0, 1, 5, 2, 3])
+
+    def test_claude_account_shows_a_projection_past_its_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), login="someone@example.com", weekly_left_percent=30,
+                      resets_at=AT + timedelta(hours=9))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 30 + age // 30}
+                   for age in range(60, -1, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" '
+                      + 'title="At this rate, quota lasts until the weekly reset.">Mon 11-16 06:00 UTC</time>', claude1)
+
+    def test_empty_codex_account_projects_its_paid_credits(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\ncodex_credit_accounts=codex2\n")
+        rows = tuple(replace(status_row(label), tool="codex", login="someone@example.com", weekly_left_percent=0,
+                             credits=1200, credit_read_at=AT,
+                             use_credits=isinstance(agent_accounts.codex_credits_setting(label),
+                                                                 agent_accounts.CreditsOn))
+                     for label in ("codex1", "codex2"))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 0, "credits": 1200 + age * 10}
+                   for row in rows for age in range(60, -1, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        codex1 = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="The weekly quota is used up."', codex1)
+        self.assertNotIn("<time", codex1)
+        self.assertIn("600.0 credits</td>", codex2)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}">Sun 11-15 17:00 UTC</time>', codex2)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_credit_rate_uses_the_store_time_and_shows_the_date_past_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
+                      credits=1100, credit_read_at=AT - timedelta(minutes=5), resets_at=AT + timedelta(hours=1))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 0, "credits": 1200} for age in range(60, 0, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read):
+            markup = accounts_page.page().decode()
+
+        read.assert_called_once_with(run_out.READINGS_LOG)
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('to Sun 11-15 14:55 UTC.">109.1 credits</td>', codex2)
+        empty_at = AT + timedelta(hours=10, minutes=5)
+        self.assertIn(f'<time datetime="{empty_at.isoformat()}" '
+                      + 'title="At this rate, paid credits last until the weekly reset.">Mon 11-16 01:05 UTC</time>', codex2)
+
+    def test_zero_paid_credits_show_an_empty_balance_tooltip(self) -> None:
+        row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
+                      credits=0, credit_read_at=AT)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="The paid credits are used up."><span class="next-muted">—</span>', codex2)
+        self.assertNotIn("<time", codex2)
 
     def _write_rate_role_selections(self, *selections: tuple[str, str, datetime],
                                     cause: moves.MoveCause = "by hand") -> None:
@@ -1993,7 +2063,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row(destination), weekly_left_percent=96 if partial else 100, selected_roles=("units",),
                       login="", read_at=read_at, role_counts=(accounts.RoleSessionCounts(member_count, 0, 0, 0),))
         reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_readings", return_value=readings),
+        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(readings, {})),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=history) as read_moves):
             markup = accounts_page.page().decode()
@@ -2013,7 +2083,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         exhausted_at = moved_at + timedelta(minutes=5)
         self._write_rate_role_selections(("units", "claude2", moved_at))
         histories = {"claude2": [run_out.Reading(moved_at, 98), run_out.Reading(exhausted_at, 100)]}
-        with patch.object(run_out, "read_readings", return_value=histories):
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
             for checked_at in (exhausted_at, AT):
                 with self.subTest(checked_at=checked_at):
                     row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=0,
@@ -2053,7 +2123,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         history = [run_out.Reading(moved_at - timedelta(minutes=age), 98 - age / 5) for age in reversed(ages)]
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC."', markup)
         self.assertIn(">Sun 11-15 23:20 UTC</time>", markup)
@@ -2081,7 +2151,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(automatic, console)),
-              patch.object(run_out, "read_readings", return_value=histories)):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -2105,7 +2175,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         self.assertEqual(moves.read_move_progress(), ())
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_readings", return_value=histories)):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
                       markup)
@@ -2131,7 +2201,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)) as read_moves,
-              patch.object(run_out, "read_readings", return_value={"claude1": readings}),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
               patch.object(accounts, "roles_history_file", return_value=path) as history_path):
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
@@ -2178,7 +2248,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(later,)),
-              patch.object(run_out, "read_readings", return_value=histories)):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -2206,7 +2276,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=58, read_at=read_at)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_readings", return_value=histories)):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Partial data: 5 min of readings since Sun 11-15 14:34 UTC, '
@@ -2229,7 +2299,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         destination = replace(status_row("claude2"), login="", selected_roles=("units",), weekly_left_percent=100)
         reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             for offset in (timedelta(minutes=-2), timedelta(minutes=2)):
                 with self.subTest(offset=offset):
                     moved_at = reset + offset
@@ -2259,7 +2329,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((destination,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -2284,7 +2354,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_readings", return_value=histories)):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -2308,7 +2378,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         newer = moves.MoveProgress("a" * 32, "producers", "claude2", "claude3 refused: weekly limit",
                                    moves.MoveInitiator.AUTOMATIC, AT, (), "refusal")
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_readings", return_value={"claude1": history})):
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             for batches in ((), (newer,)):
                 with self.subTest(batches=batches), patch.object(moves, "read_move_progress", return_value=batches):
                     markup = accounts_page.page().decode()
@@ -2326,7 +2396,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         history = [run_out.Reading(AT - timedelta(minutes=2 + 10 * step), 99 - step)
                    for step in range(12, -1, -1)]
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_readings", return_value={row.label: history for row in rows}):
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({row.label: history for row in rows}, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
