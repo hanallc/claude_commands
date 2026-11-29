@@ -113,7 +113,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
         return invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, dict(os.environ), self.checkout)
 
     def assert_moved(self, backend: FolderSessionFixture) -> None:
-        self.assertFalse(self.source.exists())
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(self.source))
         self.assertTrue((self.destination / ".git").is_file())
         self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-source")
         self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=self.destination), str(self.destination))
@@ -150,6 +151,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
             worktrees.write_record(prior)
             result = self.move_folder(destination)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(self.source))
             moved = worktrees.checkout_record(destination)
             self.assertIsNotNone(moved)
             assert moved is not None
@@ -173,6 +176,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assertIsNone(worktrees.checkout_record(self.source))
             result = self.move_folder(destination)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(self.source))
             moved = staff.by_id(owner.id)
             assert moved is not None and isinstance(moved.worktree, staff.PresentWorktree)
             self.assertEqual(moved.worktree.path, destination)
@@ -238,14 +243,30 @@ class UnitFolderMoveTests(FolderRenameFixture):
         destination.parent.mkdir(parents=True)
         saved_entry = unit_move.checkout_folders(self.source).git_dir
         _ = self.git("worktree", "move", str(self.source), str(destination))
-        self.source.symlink_to(destination, target_is_directory=True)
-        layout = unit_move.worktree_destination(self.source.resolve(), destination)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(self.source))
+        layout = unit_move.worktree_destination(destination, destination)
         api = mock.Mock(return_value=destination)
         with mock.patch.object(unit_move, "managed_move_api", return_value=api):
             retry = unit_move.prepare_checkout_move(self.source, destination, destination, layout)
             self.assertEqual(retry(), destination)
         api.assert_called_once_with(self.source, repo, self.old_name, "edit")
         self.assertEqual(unit_move.checkout_folders(destination).git_dir, saved_entry)
+
+    def test_running_work_translates_the_detached_commands_saved_folder(self) -> None:
+        from scripts.agents import detached_run_process
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        supervisor = self.root / "supervisor.json"
+        _ = supervisor.write_text(json.dumps({"pid": 123, "label": "saved run", "cwd": str(old)}))
+        runs = unit_move.FolderMoveRuns((), (), (supervisor,), ())
+        record = staff.StaffSnapshot((self.owner,))
+        with (mock.patch.object(worktree_records, "resolve_saved_path", return_value=self.source) as resolve,
+              mock.patch.object(detached_run_process, "supervises", return_value=True) as supervises):
+            self.assertEqual(unit_move.running_work(self.owner, record, self.source, runs, ()), ("saved run",))
+        resolve.assert_called_once_with(old)
+        supervises.assert_called_once_with(123, supervisor)
 
     def test_managed_rename_moves_the_existing_output_with_the_unit(self) -> None:
         workspace = self.root / "worktrees"
@@ -794,7 +815,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
                         self.assertEqual(staff.by_id(self.owner.id), self.owner)
                     else:
                         self.assertEqual(result.stderr, "")
-                        self.assertFalse(self.source.exists())
+                        # Nate: "i don't want links at the old path".
+                        self.assertFalse(os.path.lexists(self.source))
                         self.assertTrue(self.destination.is_dir())
                         stop.assert_not_called()
                         start.assert_not_called()
@@ -943,7 +965,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     stop.assert_not_called()
                     start.assert_not_called()
                     killed.assert_not_called()
-                    self.assertFalse(self.source.exists())
+                    # Nate: "i don't want links at the old path".
+                    self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.exists())
                     self.assertEqual(staff.by_id(self.owner.id), replace(current,
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
@@ -1273,7 +1296,8 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             result = self.command()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(unit_move.pending_rename(row.id))
-        self.assertFalse(self.source.exists())
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(self.source))
         self.assertTrue(self.destination.is_dir())
         self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
         self.assertEqual(staff.by_id(row.id), replace(row,
@@ -1330,7 +1354,8 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     _ = self.command()
             result = self.command()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(self.source.exists())
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(self.source))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
@@ -1944,7 +1969,8 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
                     result = rename_command()
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertFalse(self.source.exists())
+                    # Nate: "i don't want links at the old path".
+                    self.assertFalse(os.path.lexists(self.source))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "cargo-liner-destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
@@ -2016,7 +2042,8 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertEqual(staff.by_id(workers[0].id), workers[0])
                     self.assertIn("folder and branch kept", result.stdout)
                 else:
-                    self.assertFalse(self.source.exists())
+                    # Nate: "i don't want links at the old path".
+                    self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.is_dir())
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",

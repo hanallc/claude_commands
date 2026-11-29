@@ -51,7 +51,9 @@ A new unit or style production uses `worktree` as its main short name. The branc
 - `worktrees.py move <path> <unit> <short-name>` gets the repo word from origin and prints the new path.
   The move keeps the Git worktree entry and branch.
   It refuses a numbered build copy before it reads the move record.
-  It updates the worktree and staff records, adds a link at the old path, and links the Claude transcript folders.
+  It updates the worktree and staff records and leaves the old worktree path absent.
+  A resume can use the staff worktree or follow the move journal to the new path.
+  Claude can still read its transcripts through the link under its projects folder.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
@@ -111,14 +113,14 @@ A new unit or style production uses `worktree` as its main short name. The branc
   It also reports each older `.saved-target-XXXXXXXX` folder beside such a checkout. That form names no checkout, so a run reports each folder once, also when many checkouts share the parent folder.
   A held or changed build-folder lock keeps the checkout as `kept: <output>: the build folder lock is held. Rerun when idle`.
   In each case migration goes on with the next checkout.
-- `worktrees.py old-links` lists recorded links and the live sessions that use them.
+- `worktrees.py old-links` lists legacy links and the live sessions that use them.
   `--remove-unused` removes a link only after a completed move with a verified destination and no possible live user.
   Unreadable session evidence or an earlier link through that path keeps the link.
 
 While `/build/claude/scratch` exists, `move_worktree` and migration defer the new build output link for live `claude` units.
 Migration also defers the `~/.claude` main output link to `/build/claude/main` while `/build/claude/scratch` exists.
 Both publish the checkout and its record at the new path.
-They write the checkout record before they record the move as `linked`.
+They write the checkout record before they record the move as `relocated`.
 Cleanup keeps a branch that Git registers in any worktree.
 The move record stays open and the tool prints `defer output <new>: archive the old build root first`.
 Until the move finishes, `make` reports the moved destination as occupied.

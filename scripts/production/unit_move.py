@@ -915,6 +915,8 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
 def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
                  runs: FolderMoveRuns, processes: Iterable[int]) -> tuple[str, ...]:
     """Name running processes and detached commands for moves and renames."""
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     workers = record.find(kind="worker", parent=row.id)
     names: list[str] = []
     members = {row.id, *(member.id for member in workers)}
@@ -938,7 +940,8 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
             and any(isinstance(argument, str) and folder_path.search(argument) is not None
                     for argument in cast(list[object], command)))
         cwd = fields.get("cwd")
-        cwd_inside = isinstance(cwd, str) and bool(cwd) and Path(cwd).expanduser().resolve().is_relative_to(canonical)
+        cwd_inside = (isinstance(cwd, str) and bool(cwd)
+                      and resolve_saved_path(Path(cwd).expanduser()).resolve().is_relative_to(canonical))
         if (isinstance(pid, int)
                 and (path.parent.parent.resolve() in runs.unit_run_folders
                      or isinstance(member, str) and member in members or command_inside or cwd_inside)
