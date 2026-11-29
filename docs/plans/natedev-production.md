@@ -7,7 +7,7 @@
 - **Formerly:** `build-followups`
 - **Source plans:** `docs/plans/build-followups.md` (now `docs/as-built/build-followups.md`), `docs/plans/build-followups-stalls.md` (now `docs/as-built/buildlog-memory-stalls.md`), `docs/plans/build-followups-ratio.md` (now `docs/as-built/buildlog-tests-per-edit-rust-release.md`), `docs/plans/build-followups-memory.md` (the user, 2026-10-04 11:46 PDT; now `docs/as-built/build-memory-admission.md`), `docs/plans/build-followups-notifier.md` (now `docs/as-built/validate-and-push-cancel-prior.md`), `docs/plans/build-followups-screen-record.md` (the user, 2026-10-06; now `docs/as-built/screen-record.md`), `docs/as-built/build-followups-fn-length-hook.md (run done; as-built 4ab5e4c)` (the user, 2026-10-06), `docs/plans/build-followups-mul-add.md` (now `docs/as-built/build-followups-mul-add.md`) (the user, 2026-10-06 08:2x PDT), `docs/plans/build-followups-screenshot.md` and `docs/plans/build-followups-enh-showrunner.md` (the user, 2026-10-06; now `docs/as-built/showrunner-automation.md`), and `docs/plans/build-followups-kill-order.md` (natedev, 2026-10-06, after earlyoom killed CI compilers before a hung 15 GB test; now `docs/as-built/build-memory-admission.md`), and `docs/plans/build-followups-test-speed.md` (the user, 2026-10-13; now `docs/as-built/merge-gate-and-test-speed.md`) — written 2026-10-04 by natedev from the adhoc review's five follow-up tasks (user: "launch it as a plan for a unit director to execute"; "you must use /showrunner:produce for this and start running dailies")
 - **Repository:** `/home/natepiano/.claude`
-- **Merge branch:** `natedev` — every unit merges here; only the showrunner pushes it
+- **Merge branch:** `natedev-2` — every unit merges here; only the showrunner pushes it. It started from main 2026-11-29; the old `natedev` branch holds 95 commits that never reached main, red when joined with main.
 - **Showrunner checkout:** `/home/natepiano/worktrees/claude-natedev-trunk`
 - **Showrunner session:** natedev
 - **Log:** `docs/plans/natedev-log.md` — git-excluded; one line per event
@@ -16,7 +16,7 @@
 - **User zone:** read it with `python3 ~/.claude/scripts/lib/user_zone.py`. user_zone.conf is the one setting, and every time a report gives is in that zone. This doc stores no zone, because a stored copy goes stale when the user moves (it read AST after the move to EST).
 - **Updates:** Use `/showrunner:units` for unit status on request.
   Dailies were retired on 2026-11-11.
-- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py --checkout . --tests-only`. Run it in the showrunner checkout. The nightly run checks types. The gate includes every test module, including buildlog and accounts.
+- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ./scripts/production/gate.py --checkout . --tests-only`. Run it in the showrunner checkout. The nightly run checks types. The gate includes every test module, including buildlog and accounts.
 - **Push:** git
 - **Promote:** ~/.claude, mac ~/.claude
 - **Capacity:** five units; `report.py` is shared, and whoever lands second resolves conflicts; its seats share natedev's build slots (steve)
