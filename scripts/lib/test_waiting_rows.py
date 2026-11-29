@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts.lib import conf, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import pending_rows
 from scripts.agents import remote
@@ -604,7 +605,7 @@ waiting_rows.write_text_atomic = stop_at_write
 waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
 '''
         return subprocess.run([sys.executable, "-c", child, target, step], cwd=self.checkout, capture_output=True,
-                              env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+                              env={**os.environ, "PYTHONPATH": startup_pythonpath(str(Path(__file__).resolve().parents[2]))},
                               check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def test_a_stop_after_update_ref_restores_the_unregistered_value_and_incoming_key(self) -> None:
@@ -678,7 +679,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
                     command = main_publish.mac_pull_command(PurePosixPath(self.checkout), self.root / "absent.git")
                     environment = {**os.environ, "FIXTURE_TIP": target, "FIXTURE_PLAN": str(recovery),
                                    "FIXTURE_LOCK": str(waiting_rows.journal_path().with_suffix(".lock")),
-                                   "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+                                   "PYTHONPATH": startup_pythonpath(str(Path(__file__).resolve().parents[2]))}
                     done = subprocess.run(["sh", "-c", command], env=environment, capture_output=True, check=True,
                                           text=True, timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(done.stdout, "rc=7\n", done.stderr)
