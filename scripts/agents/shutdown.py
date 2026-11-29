@@ -91,7 +91,7 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRE
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import origin_deletion
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
-from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import purge, worktree_records, worktrees
 from scripts.agents import (
     producer_lifecycle,
     producer_transfer,
@@ -1427,7 +1427,7 @@ def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.find(kind="worker", parent=unit.staff_member.id)]
 
-def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[str]:
+def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead, remove_checkout: bool = True) -> list[str]:
     if not unit.branch and not os.path.lexists(unit.worktree):
         return []
     try:
@@ -1437,7 +1437,8 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
     failed: list[str] = []
     try:
         layout = worktrees.worktree_output(unit.worktree)
-        worktrees.remove_git_checkout(unit.worktree, unit.production.checkout, force=True, retain_record=True)
+        if remove_checkout:
+            worktrees.remove_git_checkout(unit.worktree, unit.production.checkout, force=True, retain_record=True)
         if isinstance(layout, worktree_records.RecordedWorktreeOutput) or worktrees.enforce_build_folders():
             worktrees.retire(unit.name)
     except (OSError, ValueError, worktree_records.Refused) as error:
@@ -1804,12 +1805,15 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         print(f"anomaly: {error}".replace("\n", " "))
         if require_cleanup:
             return 1
-    if (not isinstance(row.worktree, staff.WorktreeUnfilled)
+    ended = purge.end_finished_worktrees(purge.Retirement(
+        unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
+    if (ended.mode is purge.PurgeMode.REPORT and not isinstance(row.worktree, staff.WorktreeUnfilled)
             and not require_cleanup and unit_machine_is_local(row.worktree.machine) and unit.branch):
         retained = staff.set_worktree(row.id, staff.RemovedWorktree(row.worktree.machine, unit.worktree,
                                                                   staff.ParkedBranch(unit.branch)), expected=row.worktree)
         unit = replace(unit, staff_member=retained)
-    failed = retirement_remove(unit, settings=settings)
+    failed = (retirement_remove(unit, settings=settings) if ended.mode is purge.PurgeMode.REPORT
+              else retirement_remove(unit, settings=settings, remove_checkout=False))
     if failed:
         if (isinstance(row.worktree, staff.PresentWorktree) and unit.worktree.is_dir()
                 and isinstance(unit.staff_member.worktree, staff.RemovedWorktree)):
@@ -1847,7 +1851,10 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
             if refused:
                 print("\n".join(f"refused: {reason}" for reason in refused))
                 return 1
-            failed = retirement_remove(unit, settings=settings)
+            ended = purge.end_finished_worktrees(purge.Retirement(
+                unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
+            failed = (retirement_remove(unit, settings=settings) if ended.mode is purge.PurgeMode.REPORT
+                      else retirement_remove(unit, settings=settings, remove_checkout=False))
             if failed:
                 print("\n".join(f"anomaly: {reason}" for reason in failed))
                 return 1

@@ -26,6 +26,7 @@ import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -37,7 +38,7 @@ from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, promotion
-from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import purge, worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
@@ -197,7 +198,26 @@ class MergeRequest(NamedTuple):
         return self.production if isinstance(self.staff_parent, StaffParentIsDestination) else self.staff_parent
 
 
-def end_pushed_worktrees(production: ProductionDocument) -> None:
+_CHECKPOINT_SOURCES: ContextVar[tuple[purge.CheckpointSource, ...]] = ContextVar("checkpoint_sources", default=())
+
+
+@contextmanager
+def checkpoint_sources(requests: tuple[MergeRequest, ...]) -> Generator[None]:
+    sources = tuple(purge.CheckpointSource(item.unit.worktree, item.unit.branch, item.commit, item.unit.staff_id)
+                    for item in requests)
+    token = _CHECKPOINT_SOURCES.set(sources)
+    try:
+        yield
+    finally:
+        _CHECKPOINT_SOURCES.reset(token)
+
+
+def end_pushed_worktrees(production: ProductionDocument, tip: str, previous: str = "") -> None:
+    branch = production.merge_branch.removeprefix("refs/heads/")
+    ended = purge.end_finished_worktrees(purge.CheckpointPublication(
+        production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous))
+    if ended.mode is purge.PurgeMode.REMOVE:
+        return
     for result in worktrees.end_landed(production.checkout, production.merge_branch):
         if isinstance(result, worktrees.Ended):
             checkpoint_gate.report("worktrees", "ended", f"{result.path}; branch {result.branch}")
@@ -1096,6 +1116,7 @@ def require_tested_tip(production: ProductionDocument, tested_tip: str, *, resto
 @dataclass
 class PushRollback:
     expected_tip: str
+    previous: str = ""
 
 
 @contextmanager
@@ -1111,6 +1132,7 @@ def push_rollback(production: ProductionDocument, before_merge_tip: str, *,
     try:
         _ = good(git(production.checkout, "fetch", "origin", f"+refs/heads/{production.merge_branch}:{ref}"), "push")
         old_origin = good(git(production.checkout, "rev-parse", ref), "push")
+        rollback.previous = old_origin
         if isinstance(batch_checkout, ResetBatchCheckout):
             batch_checkout.published_tip = old_origin
         yield rollback
@@ -1166,11 +1188,11 @@ def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
                                            "complete the behavior check and send the checkpoint again") from error
         return good(git(source, *args), "push")
 
-    with push_rollback(production, before_merge_tip, expected_tip=tip):
+    with push_rollback(production, before_merge_tip, expected_tip=tip) as rollback:
         require_live_files_clear(checkout, tip, "push")
         promotion.push_checkpoint(production, tip, run_push=run_push)
     checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
-    end_pushed_worktrees(production)
+    end_pushed_worktrees(production, tip, rollback.previous)
     return tip
 
 
@@ -1444,7 +1466,7 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
                 raise
             tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
-    end_pushed_worktrees(production)
+    end_pushed_worktrees(production, tip, rollback.previous)
     return tip
 
 
@@ -1500,6 +1522,7 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
         except land_main.LandError as error:
             raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
         hook = landed.hook
+        _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
         checkpoint_gate.report("post-push", "warning" if isinstance(hook, land_main.HookFailed) else "ok",
                                land_main.hook_report(hook))
         if head != tip:
@@ -1608,6 +1631,7 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
                 raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
             checkpoint_gate.report("post-push", "warning" if isinstance(landed.hook, land_main.HookFailed) else "ok",
                                    land_main.hook_report(landed.hook))
+            _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
         for checkout in destinations.checkouts:
             if enrolled_main is not None and checkout.resolve() == enrolled_main:
                 result = promote_local_checkout(checkout, branch, approved, integration=source)
@@ -1924,14 +1948,16 @@ def check_publication_sources(request: MergeRequest, commits: list[change_review
                    "The staff record is unreadable; nothing was pushed; repair the staff record and send the checkpoint again.") from error
 
 
-def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str) -> str:
+def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str, *,
+                       batch: tuple[MergeRequest, ...] = ()) -> str:
     """Publish the tested tip through the production's selected push command."""
-    if isinstance(request.push, GitPush):
-        return push_git(request.production, tested_tip)
-    return push_validate(request.production,
-                         f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
-                         False, log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
-                         tested_tip=tested_tip)
+    with checkpoint_sources((request, *batch)):
+        if isinstance(request.push, GitPush):
+            return push_git(request.production, tested_tip)
+        return push_validate(request.production,
+                             f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
+                             False, log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
+                             tested_tip=tested_tip)
 
 
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) -> None:
@@ -2114,16 +2140,18 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         batch_checkout = KEEP_BATCH_CHECKOUT
                         if isinstance(pushed, PushedTip):
                             tip = pushed.tip
-                            if tested_tip != tip:
-                                tip = push_git(request.production, tested_tip)
+                            with checkpoint_sources((request, *batch_rows)):
+                                if tested_tip != tip:
+                                    tip = push_git(request.production, tested_tip)
+                                else:
+                                    end_pushed_worktrees(request.production, tip)
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
-                            end_pushed_worktrees(request.production)
                         else:
                             push_base = before_merge_tip if not already else ""
                             if isinstance(push_scope, ResumedBatchPush):
                                 push_base = push_scope.before_batch_tip
                             with push_rollback(request.production, push_base, expected_tip=tested_tip):
-                                tip = publish_checkpoint(request, request.scratch, tested_tip)
+                                tip = publish_checkpoint(request, request.scratch, tested_tip, batch=batch_rows)
                         if request.bump:
                             paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
                                                    before_merge_tip, tip), "test").splitlines())
@@ -2418,7 +2446,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                                       batch_checkout=batch_checkout) as tested_tip:
                     with push_rollback(shared.production, start_tip, expected_tip=tested_tip):
                         publication_started = True
-                        tip = publish_checkpoint(shared, log.parent, tested_tip)
+                        tip = publish_checkpoint(shared, log.parent, tested_tip, batch=requests[1:])
                     resume_record.retire()
                     published = promote(shared, tip, local_only=True)
                     for item in items:

@@ -2682,6 +2682,7 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
     from scripts.lib import land_main
     from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
+    from scripts.worktree import purge
 
     main_repo = Path(str(args.main_repo)).expanduser().resolve()
     source = Path(args.repo).expanduser().resolve() if args.enrolled else main_repo
@@ -2735,6 +2736,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
                 published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
         except (Stop, change_review.ChangeReviewError, land_main.LandError, ValueError) as error:
             raise GateRefused(str(error)) from error
+    _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+        source, purge.PublishedCheckpoint("main", published.sha)))
     promote_mac(args, main_repo, published)
 
 
@@ -3017,6 +3020,11 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             promotion.push_integration(repo, merged, args.merge_branch)
         except Stop as error:
             raise GateRefused(error.detail) from error
+    from scripts.worktree import purge
+
+    _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+        repo, purge.PublishedCheckpoint("main" if args.legacy_direct_main else str(args.merge_branch), merged),
+        previous=baseline))
     notify_style(repo, str(args.merge_branch), merged)
     print(f"Pushed {args.merge_branch}: {checked_git(repo, 'rev-parse', '--short', merged)}", flush=True)
     if args.promote:
@@ -4250,23 +4258,29 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
+    from scripts.worktree import purge
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":
+                _ = purge.end_finished_worktrees(purge.Nightly())
                 if sweep.main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
             else:
                 scripts = Path(__file__).resolve().parents[1]
                 caller, lifetime = os.pipe()
                 with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
-                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
+                    report = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
                                         sys.executable, str(scripts / "mac_test/mac_queue_run.py"),
                                         "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
                                         # The queue requires a repository. Nightly runs from the home directory.
                                         "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
+                                        'cd "$HOME/.claude" && scripts/lib/py -m scripts.worktree.purge && '
+                                        + 'scripts/lib/py scripts/lint/sweep.py --unused-folders'],
                                        check=True, capture_output=True, text=True,
                                        pass_fds=(caller,), start_new_session=True)
+                    for line in report.stdout.splitlines():
+                        if line.startswith("Worktree purge: "):
+                            print(line, flush=True)
         except (Exception, KeyboardInterrupt) as error:
             detail = f"Nightly build folder sweep on {machine} failed: " + " ".join(str(error).splitlines())
             if isinstance(error, subprocess.CalledProcessError):

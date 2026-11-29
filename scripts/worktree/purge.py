@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, field, replace
+from enum import Enum
+import fcntl
 import hashlib
 import json
 import os
@@ -11,16 +13,18 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import cast
 
 from scripts.agents import remote
 from scripts.disks import cleanup_old_folders as cleanup
-from scripts.lib import build_folder_lock, build_folders, git_files, main_sync, removal_guard, scratch
+from scripts.lib import build_folder_lock, build_folders, conf, git_files, main_sync, removal_guard, scratch
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
+from scripts.message import send_budget, session_send
 from scripts.production import production_doc, staff
 from scripts.worktree import worktrees
-from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, state_folder
+from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, read_record, state_folder
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,8 @@ class PublishedCheckpoint:
 
     destination: str
     tip: str
+    unit: str = ""
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -38,27 +44,43 @@ class UnitRetirement:
     unit: str
 
 
+class PurgeMode(Enum):
+    REPORT = "report"
+    REMOVE = "remove"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CommitStatus:
+    outside_main: int | None = field(default=None, compare=False)
+    on_destination: bool = field(default=False, compare=False)
+
+
 @dataclass(frozen=True)
-class PurgedWorktree:
+class PurgedWorktree(_CommitStatus):
     checkout: Path
     output: Path
     registration: Path
 
 
 @dataclass(frozen=True)
-class WorktreeInUse:
+class WorktreeWouldPurge(PurgedWorktree):
+    """The checks permit removal in report mode."""
+
+
+@dataclass(frozen=True)
+class WorktreeInUse(_CommitStatus):
     kept: tuple[Path, ...]
     reasons: tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class WorktreeNeedsReview:
+class WorktreeNeedsReview(_CommitStatus):
     kept: tuple[Path, ...]
     reasons: tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class WorktreePurgePending:
+class WorktreePurgePending(_CommitStatus):
     kept: tuple[Path, ...]
     reasons: tuple[str, ...]
     removed: tuple[Path, ...] = ()
@@ -273,6 +295,18 @@ def _read_registration(path: Path, common: Path, entry: Path,
     return git_files.Checkout(path, entry, common, entry.lstat(), common.lstat())
 
 
+def _unit_owner(record: WorktreeRecord, membership: staff.StaffSnapshot,
+                proven_owner: str = "") -> staff.StaffRow | None:
+    if not record.owner:
+        owner = membership.by_id(staff.StaffId(proven_owner)) if proven_owner else None
+        return owner if owner is not None and owner.kind == "unit" else None
+    owner = membership.owner_of(record.owner)
+    if owner is not None:
+        return owner if owner.kind == "unit" else None
+    legacy = [row for row in membership.find(kind="unit") if row.name == record.owner]
+    return legacy[0] if len(legacy) == 1 else None
+
+
 def _staff_findings(record: WorktreeRecord, layout: RecordedWorktreeOutput, reason: EndReason,
                     paths: tuple[Path, ...], findings: _Findings) -> None:
     try:
@@ -283,15 +317,14 @@ def _staff_findings(record: WorktreeRecord, layout: RecordedWorktreeOutput, reas
         return
     if isinstance(lock, staff.StaffWorktreeWriteLockHeld):
         findings.busy.append(f"staff lock held: {lock.lock}")
-    owner = membership.owner_of(record.owner)
-    if owner is None:
-        legacy = [row for row in membership.find(kind="unit") if row.name == record.owner]
-        if len(legacy) == 1:
-            owner = legacy[0]
-    if (owner is None or owner.kind != "unit" or owner.name != layout.unit or
-            isinstance(reason, UnitRetirement) and reason.unit not in (owner.id, owner.name)):
+    owner = _unit_owner(record, membership, reason.unit if isinstance(reason, PublishedCheckpoint) else "")
+    if (owner is None or owner.name != layout.unit or
+            reason.unit and reason.unit not in (owner.id, owner.name)):
         findings.review.append("the end event does not match the recorded owning unit")
     machine = remote.local_machine()
+    if (owner is not None and isinstance(owner.worktree, staff.PresentWorktree)
+            and owner.worktree.machine.casefold() != machine.casefold()):
+        findings.busy.append(f"staff row {owner.name} has a worktree on {owner.worktree.machine}")
     for row in membership.all_rows:
         location = row.worktree
         if (isinstance(location, staff.PresentWorktree) and location.machine.casefold() == machine.casefold()
@@ -308,6 +341,11 @@ def _git_locks(checkout: git_files.Checkout, findings: _Findings) -> None:
         findings.busy.append("git worktree locked")
     for folder in dict.fromkeys((entry, checkout.common_dir)):
         for lock in sorted(folder.glob("*.lock")):
+            # These application locks stay on disk after publication.
+            if folder == checkout.common_dir and (
+                    lock.name in ("main-push.lock", "production-live-paths.lock", "build-copy-config.lock")
+                    or lock.name.startswith("showrunner-merge-")):
+                continue
             findings.busy.append(f"Git lock held: {lock}")
     for lock in sorted((checkout.common_dir / "refs").rglob("*.lock")):
         findings.busy.append(f"Git lock held: {lock}")
@@ -347,13 +385,15 @@ def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings
                            if item and (item[0] == "S" or item[0].islower()))
 
 
-def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings: _Findings) -> str:
+def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings: _Findings,
+                 status: list[_CommitStatus]) -> str:
     head = _git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}").strip()
     if not _oid(head) or _git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
         raise _Unsafe("cannot verify complete Git history")
     tips = _origin_tips(repo, reason)
     main = tips["refs/heads/main"]
     commits = _git(repo, "rev-list", head, "--not", main).splitlines()
+    status.append(_CommitStatus(outside_main=len(commits)))
     findings.review.extend(f"commit not on origin/main: {commit}" for commit in commits)
     if isinstance(reason, PublishedCheckpoint):
         if not _oid(reason.tip) or not _oid(base):
@@ -361,9 +401,22 @@ def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings
         if not _git(repo, "rev-list", "-n", "1", head, "--not", base).strip():
             findings.review.append("the worktree has no commit of its own")
         destination = tips[f"refs/heads/{reason.destination}"]
-        if _git(repo, "rev-list", "-n", "1", reason.tip, "--not", destination).strip():
+        published = not _git(repo, "rev-list", "-n", "1", reason.tip, "--not", destination).strip()
+        if not published:
             findings.review.append("the checkpoint commit is absent from its origin branch")
-        if (not commits or reason.destination != "main") and _git(
+        if commits and published and reason.destination != "main" and not _git(
+                repo, "rev-list", "-n", "1", head, "--not", destination).strip():
+            status[-1] = replace(status[-1], on_destination=True)
+        if reason.source:
+            if not _oid(reason.source) or _git(repo, "rev-list", "-n", "1", reason.source,
+                                               "--not", reason.tip).strip():
+                findings.review.append("the checkpoint does not contain the recorded source commit")
+            if _git(repo, "rev-list", "-n", "1", reason.source, "--not", head).strip():
+                findings.review.append("the branch no longer contains the recorded source commit")
+            if reason.destination != "main" and _git(
+                    repo, "rev-list", "-n", "1", head, "--not", destination).strip():
+                findings.review.append("worktree commits are absent from the destination branch")
+        elif (not commits or reason.destination != "main") and _git(
                 repo, "rev-list", "-n", "1", head, "--not", reason.tip).strip():
             findings.review.append("the published checkpoint does not contain the worktree on the destination branch")
     return head
@@ -515,7 +568,8 @@ def _pending_result(paths: tuple[Path, ...], reasons: tuple[str, ...],
 
 
 def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
-           layout: RecordedWorktreeOutput, stack: ExitStack) -> PurgeResult:
+           layout: RecordedWorktreeOutput, stack: ExitStack, mode: PurgeMode,
+           status: list[_CommitStatus]) -> PurgeResult:
     repo = Path(record.repo)
     output = layout.output
     findings = _Findings()
@@ -565,6 +619,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         paths = checkout, output, pending.registration
         if any(_present(path) for path in paths):
             raise _Unsafe("a replacement occupies a completed purge path")
+        status.append(_CommitStatus(outside_main=0))
         return PurgedWorktree(*paths)
 
     initial = {path: removal_guard.identity(path.lstat()) for path in (checkout, output) if _present(path)}
@@ -596,7 +651,8 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         findings.busy.append(f"{checkout}: a busy mark is held or unreadable")
     claim: int | None = None
     try:
-        claim = stack.enter_context(build_folders.build_folder_claim_lock(output, root, exclusive=True))
+        claim = stack.enter_context(build_folders.build_folder_claim_lock(
+            output, root, exclusive=True, create=mode is PurgeMode.REMOVE))
         if claim is not None:
             fds.append(claim)
     except build_folders.BuildFolderClaimHeld as error:
@@ -667,7 +723,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             if check == "changes" and registration is not None:
                 _git_changes(registration, repo, record.branch, findings)
             if check == "landing":
-                head = _git_landing(repo, record.branch, record.base, reason, findings)
+                head = _git_landing(repo, record.branch, record.base, reason, findings, status)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             findings.review.append(str(error))
     if result := findings.result(tuple(path for path in paths if _present(path))):
@@ -741,6 +797,12 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             armed = True
 
     try:
+        if mode is PurgeMode.REPORT:
+            cleanup.check_protected_masks()
+            for target in targets:
+                target.checked.recheck()
+            before_delete()
+            return WorktreeWouldPurge(*paths)
         if targets:
             first, *additional = targets
             cleanup.remove_reviewed_entries(first.checked, first.approval, *additional, before_delete=arm)
@@ -759,17 +821,339 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         return WorktreeNeedsReview(paths, (str(error),))
 
 
-def purge_finished_worktree(record: WorktreeRecord, reason: EndReason) -> PurgeResult:
-    """Remove a finished pair or return the reasons that keep it."""
+def purge_finished_worktree(record: WorktreeRecord, reason: EndReason, mode: PurgeMode) -> PurgeResult:
+    """Check a finished pair and remove it in remove mode."""
     checkout = Path(record.path)
     if not isinstance(layout := record.layout, RecordedWorktreeOutput):
         return WorktreeNeedsReview((checkout,), ("the worktree has no assigned output",))
     paths = checkout, layout.output
+    status: list[_CommitStatus] = []
+    result: PurgeResult
     try:
-        with worktrees.move_lock(), ExitStack() as stack:
-            return _purge(record, reason, checkout, layout, stack)
+        with worktrees.move_lock(create=mode is PurgeMode.REMOVE), ExitStack() as stack:
+            result = _purge(record, reason, checkout, layout, stack, mode, status)
     except worktrees.WorktreeMoveLockHeld as error:
-        return WorktreeInUse(paths, (str(error),))
+        result = WorktreeInUse(paths, (str(error),))
     except (OSError, ValueError, RuntimeError, removal_guard.Refused,
             production_doc.ProductionPathsError, worktrees.Refused, subprocess.SubprocessError) as error:
-        return WorktreeNeedsReview(paths, (str(error),))
+        result = WorktreeNeedsReview(paths, (str(error),))
+    return replace(result, outside_main=status[-1].outside_main, on_destination=status[-1].on_destination) if status else result
+
+
+@dataclass(frozen=True)
+class CheckpointSource:
+    checkout: Path
+    branch: str
+    commit: str
+    unit: staff.StaffId
+
+
+@dataclass(frozen=True)
+class CheckpointPublication:
+    repo: Path
+    reason: PublishedCheckpoint
+    sources: tuple[CheckpointSource, ...] = ()
+    previous: str = ""
+
+
+@dataclass(frozen=True)
+class Retirement:
+    repo: Path
+    reason: UnitRetirement
+    primary: Path
+
+
+@dataclass(frozen=True)
+class Nightly:
+    """Retry the end records on this machine."""
+
+
+type EndEvent = CheckpointPublication | Retirement | Nightly
+
+
+@dataclass(frozen=True)
+class EndResults:
+    mode: PurgeMode
+    results: dict[Path, PurgeResult]
+
+
+@dataclass(frozen=True)
+class _PendingEnd:
+    record: WorktreeRecord
+    reason: EndReason
+    saved_at: float
+    notices: tuple[str, ...] = ()
+
+
+def _end_folder() -> Path:
+    return state_folder().parent / "ends"
+
+
+def _end_file(record: WorktreeRecord) -> Path:
+    return _end_folder() / f"{_record_key(record)}.json"
+
+
+def _read_end(path: Path) -> _PendingEnd:
+    _canonical(path)
+    record = read_record(path)
+    if _end_file(record) != path:
+        raise _Unsafe(f"{path}: the end record identity does not match")
+    decoded = cast(object, json.loads(path.read_text()))
+    if isinstance(decoded, dict):
+        fields = cast(dict[str, object], decoded)
+        saved_at, notices, end = fields.get("saved_at"), fields.get("notices"), fields.get("end")
+        if isinstance(saved_at, (int, float)) and isinstance(notices, list) and isinstance(end, dict):
+            entries = cast(list[object], notices)
+            signatures = tuple(item for item in entries if isinstance(item, str) and _oid(item))
+            if len(signatures) == len(entries) and 0 < saved_at < float("inf"):
+                reason = cast(dict[str, object], end)
+                match reason:
+                    case {"destination": str(destination), "tip": str(tip), "unit": str(unit), "source": str(source)}:
+                        if _oid(tip) and (not source or _oid(source)):
+                            return _PendingEnd(record, PublishedCheckpoint(destination, tip, unit, source),
+                                               saved_at, signatures)
+                    case {"unit": str(unit)} if unit and len(reason) == 1:
+                        return _PendingEnd(record, UnitRetirement(unit), saved_at, signatures)
+                    case _:
+                        pass
+    raise _Unsafe(f"{path}: invalid end record")
+
+
+def _write_end(path: Path, pending: _PendingEnd) -> None:
+    fields = asdict(pending.record)
+    fields["stage"] = pending.record.stage.value
+    del fields["layout"]
+    if isinstance(layout := pending.record.layout, RecordedWorktreeOutput):
+        fields.update(unit=layout.unit, short_name=layout.short_name, output=str(layout.output))
+    fields.update(end=asdict(pending.reason), saved_at=pending.saved_at, notices=pending.notices)
+    write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+
+
+def _pending_ends(repo: Path | None) -> dict[Path, _PendingEnd]:
+    pending: dict[Path, _PendingEnd] = {}
+    for path in sorted(_end_folder().glob("*.json")):
+        try:
+            saved = _read_end(path)
+        except (OSError, ValueError) as error:
+            _end_report(path, "", None, f"kept the end record: {error}")
+            continue
+        if repo is None or Path(saved.record.repo) == repo:
+            pending[path] = saved
+    return pending
+
+
+def _published_source(repo: Path, record: WorktreeRecord, event: CheckpointPublication) -> PublishedCheckpoint | None:
+    tip = event.reason.tip
+    if event.sources:
+        for source in event.sources:
+            if (source.checkout == Path(record.path) and source.branch == record.branch and _oid(source.commit)
+                    and not _git(repo, "rev-list", "-n", "1", source.commit, "--not", tip).strip()):
+                return replace(event.reason, unit=source.unit, source=source.commit)
+        return None
+    if not _oid(event.previous) or event.previous == tip or not _oid(record.base):
+        return None
+    head = _git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{record.branch}^{{commit}}").strip()
+    if (not _git(repo, "rev-list", "-n", "1", head, "--not", tip).strip()
+            and _git(repo, "rev-list", "-n", "1", head, "--not", event.previous, record.base).strip()):
+        return replace(event.reason, source=head)
+    return None
+
+
+def _new_ends(repo: Path, event: CheckpointPublication | Retirement) -> dict[Path, _PendingEnd]:
+    if isinstance(event, CheckpointPublication) and not (event.sources or _oid(event.previous)):
+        return {}
+    membership = staff.authority_snapshot() if isinstance(event, Retirement) else None
+    pending: dict[Path, _PendingEnd] = {}
+    for file in sorted(state_folder().glob("*.json")):
+        path = file
+        branch = ""
+        try:
+            record = read_record(file)
+            path, branch = Path(record.path), record.branch
+            if file != worktrees.record_file(path) or Path(record.repo) != repo or record.stage is not MakeStage.DONE:
+                continue
+            if isinstance(event, Retirement):
+                assert membership is not None
+                owner = _unit_owner(record, membership)
+                if path != event.primary and (owner is None or event.reason.unit not in (owner.id, owner.name)):
+                    continue
+                reason = event.reason
+            elif (reason := _published_source(repo, record, event)) is None:
+                continue
+            pending[_end_file(record)] = _PendingEnd(record, reason, time.time())
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            _end_report(path, branch, None, f"kept the worktree record: {error}")
+    return pending
+
+
+def _end_heading(path: Path, branch: str, count: int | None) -> str:
+    branch = " ".join(branch.splitlines()) or "unknown"
+    folder = " ".join(str(path).splitlines())
+    return f"{folder} (branch {branch}, {count if count is not None else 'unknown'} commits not on origin/main)"
+
+
+def _end_report(path: Path, branch: str, count: int | None, detail: str) -> None:
+    print(f"Worktree purge: {_end_heading(path, branch, count)}. {' '.join(detail.splitlines())}", flush=True)
+
+
+def _outside_main(record: WorktreeRecord, main_tips: dict[Path, str]) -> int | None:
+    repo = Path(record.repo)
+    try:
+        _canonical(repo)
+        if git_files.at(repo).toplevel != repo or _git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
+            return None
+        if repo not in main_tips:
+            main_tips[repo] = _origin_tips(repo, UnitRetirement(""))["refs/heads/main"]
+        return int(_git(repo, "rev-list", "--count", f"refs/heads/{record.branch}", "--not", main_tips[repo]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _notice(path: Path, pending: _PendingEnd, result: WorktreeNeedsReview) -> None:
+    from scripts.production import producer_map
+
+    record = pending.record
+    membership = staff.authority_snapshot()
+    reason = pending.reason
+    owner = _unit_owner(record, membership, reason.unit if isinstance(reason, PublishedCheckpoint) else "")
+    if owner is None:
+        raise _Unsafe("the owning unit is unknown")
+    mapping = producer_map.producer_for(owner.id, membership)
+    if not isinstance(mapping, producer_map.MappedProducer):
+        raise _Unsafe("the owning unit has no active producer")
+    reasons = tuple(sorted(set(result.reasons)))
+    signature = hashlib.sha256(json.dumps(reasons).encode()).hexdigest()
+    if signature in pending.notices:
+        return
+    output = record.layout.output if isinstance(record.layout, RecordedWorktreeOutput) else "unassigned"
+    heading = _end_heading(Path(record.path), record.branch, result.outside_main)
+    message = "\n".join((
+        f"{heading} needs review before worktree removal.",
+        f"Machine {remote.local_machine()}. Unit {owner.name}. Build output {output}.",
+        *(f"- {reason}" for reason in reasons),
+        "Save the edits and new files. Publish the commits through the unit checkpoint to origin/main.",
+        "Keep the folder until the next purge check.",
+    ))
+    # Save before delivery so an uncertain send cannot cause a second message.
+    _write_end(path, replace(pending, notices=(*pending.notices, signature)))
+    sent = subprocess.run(session_send.send_argv("--to", f"staff:{mapping.producer.id}",
+                          "--from", "worktree purge", "--text", message),
+                          capture_output=True, text=True, check=False, timeout=send_budget.seconds())
+    if sent.returncode not in (0, 1):
+        _write_end(path, pending)
+        raise _Unsafe(failure_detail(sent))
+
+
+def _result_detail(result: PurgeResult, defer: bool) -> str:
+    if isinstance(result, PurgedWorktree):
+        action = "Would remove" if isinstance(result, WorktreeWouldPurge) else "Removed"
+        detail = f"{action} the checkout, output {result.output}, and registration {result.registration}."
+    else:
+        action = "Purge pending" if isinstance(result, WorktreePurgePending) else (
+            "In use" if isinstance(result, WorktreeInUse) else "Needs review")
+        detail = f"{action}. {'. '.join(result.reasons)}"
+    return f"Pending publication on origin/main. {detail}" if defer else detail
+
+
+def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMode,
+             unused_days: int, main_tips: dict[Path, str]) -> PurgeResult:
+    record = candidate.record
+    checkout = Path(record.path)
+    defer = (isinstance(event, CheckpointPublication) and event.reason.destination != "main")
+    write = defer or mode is PurgeMode.REMOVE
+    result: PurgeResult
+    with ExitStack() as stack:
+        if write:
+            _canonical(path.parent)
+            busy = BlockingIOError("another end check is in progress")
+            _ = stack.enter_context(build_folder_lock.hold_named_lock(
+                path.with_suffix(".lock"), Path("/"), mode=fcntl.LOCK_EX, create=True,
+                busy=busy, changed=busy))
+        try:
+            saved = _read_end(path)
+        except FileNotFoundError:
+            saved = candidate
+        reason = candidate.reason
+        if (isinstance(event, Nightly) or
+                isinstance(saved.reason, UnitRetirement) and not isinstance(event, Retirement)):
+            reason = saved.reason
+        elif isinstance(reason, PublishedCheckpoint) and isinstance(saved.reason, PublishedCheckpoint) and not reason.unit:
+            reason = replace(reason, unit=saved.reason.unit)
+        pending = replace(saved, reason=reason)
+        if write and (pending != saved or not path.exists()):
+            _write_end(path, pending)
+        effective_mode = PurgeMode.REPORT if defer else mode
+        if not isinstance(event, Retirement) and isinstance(pending.reason, UnitRetirement):
+            owner = _unit_owner(record, staff.authority_snapshot())
+            if owner is None or not isinstance(owner.worktree, staff.RemovedWorktree):
+                result = WorktreeInUse((checkout,), ("the unit retirement is no longer confirmed",))
+            else:
+                result = purge_finished_worktree(record, pending.reason, effective_mode)
+        else:
+            result = purge_finished_worktree(record, pending.reason, effective_mode)
+        if result.outside_main is None:
+            result = replace(result, outside_main=_outside_main(record, main_tips))
+        _end_report(checkout, record.branch, result.outside_main, _result_detail(result, defer))
+        if effective_mode is PurgeMode.REMOVE:
+            if isinstance(result, PurgedWorktree):
+                path.unlink()
+                sync_folder(path.parent)
+            elif isinstance(result, WorktreeNeedsReview):
+                overdue = isinstance(event, Nightly) and time.time() - pending.saved_at > unused_days * 86400
+                if not result.on_destination or overdue:
+                    try:
+                        _notice(path, pending, result)
+                    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                        _end_report(checkout, record.branch, result.outside_main, f"Could not send the review message. {error}")
+    return result
+
+
+def end_finished_worktrees(event: EndEvent) -> EndResults:
+    """Record a lifecycle end, then check each worktree the event covers."""
+    mode = PurgeMode.REPORT
+    results: dict[Path, PurgeResult] = {}
+    try:
+        settings = conf.read_or_repository("build_folders")
+        if settings.value("folders.purge_finished_worktrees", _parse_purge_switch, default=False, recover_invalid=False):
+            mode = PurgeMode.REMOVE
+        unused_days = settings.whole("folders.unused_days") if isinstance(event, Nightly) and mode is PurgeMode.REMOVE else 0
+        repo = None if isinstance(event, Nightly) else worktrees.main_checkout(event.repo)
+        candidates = (_pending_ends(repo) if isinstance(event, Nightly) or
+                      isinstance(event, CheckpointPublication) and event.reason.destination == "main" else {})
+        if not isinstance(event, Nightly):
+            assert repo is not None
+            candidates.update(_new_ends(repo, event))
+    except (OSError, ValueError, staff.StaffRefused, worktrees.Refused, subprocess.SubprocessError) as error:
+        folder = _end_folder() if isinstance(event, Nightly) else event.repo
+        _end_report(folder, "", None, f"Could not read worktree end records. {error}")
+        return EndResults(mode, results)
+    main_tips: dict[Path, str] = {}
+    for path, pending in candidates.items():
+        record = pending.record
+        checkout = Path(record.path)
+        try:
+            results[checkout] = _end_one(path, pending, event, mode, unused_days, main_tips)
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused, worktrees.Refused,
+                removal_guard.Refused, subprocess.SubprocessError) as error:
+            count = _outside_main(record, main_tips)
+            results[checkout] = WorktreePurgePending((checkout,), (str(error),), outside_main=count)
+            _end_report(checkout, record.branch, count, f"Purge pending. {error}")
+    if isinstance(event, Nightly) and mode is PurgeMode.REMOVE:
+        root = _end_folder()
+        try:
+            root = build_folders.build_root()
+            for lock in remove_orphan_claim_locks(root):
+                _end_report(lock, "none", 0, "Removed the orphan claim lock.")
+        except (OSError, ValueError, removal_guard.Refused) as error:
+            _end_report(root, "none", 0, f"Could not check orphan claim locks. {error}")
+    return EndResults(mode, results)
+
+
+def _parse_purge_switch(value: str) -> bool:
+    if value not in ("true", "false"):
+        raise ValueError("expected true or false")
+    return value == "true"
+
+
+if __name__ == "__main__":
+    _ = end_finished_worktrees(Nightly())

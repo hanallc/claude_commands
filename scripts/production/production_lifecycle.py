@@ -58,7 +58,7 @@ from scripts.production.update_registration import (
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib import berth_board
-from scripts.worktree import worktrees
+from scripts.worktree import purge, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
 PHASE_TABLE = Path(__file__).resolve().parent.parent / "direct" / "phase_table.py"
@@ -713,6 +713,9 @@ def open_production(production: Production, lines: list[str]) -> None:
         report("push", "ok", f"{production.merge_branch} at {tip}")
     else:
         report("push", "ok", f"already at {tip}")
+    if publication.is_main_branch(production.merge_branch):
+        _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+            production.checkout, purge.PublishedCheckpoint("main", tip)))
     log_name = production.log.relative_to(main).as_posix()
     try:
         if isinstance(enrolled, production_doc.LegacyProduction):
@@ -808,6 +811,8 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
         def publish_destinations(approved: publication.ApprovedPromotion) -> None:
             if isinstance(promotion, production_doc.NoPromotion) or not promotion.checkouts:
                 landed = approved.land(production.checkout)
+                _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                    production.checkout, purge.PublishedCheckpoint("main", approved.sha)))
                 detail = f"main pushed to {approved.sha}" if isinstance(landed.push, land_main.Pushed) else f"already at {approved.sha}"
                 report("promote", "ok", detail)
                 report("post-push", "ok", land_main.hook_report(landed.hook))
@@ -1061,11 +1066,12 @@ def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tup
     return tuple(prepared)
 
 
-def retire_wrap_rows(rows: tuple[UnitRow, ...], record: staff.StaffSnapshot, runner: staff.StaffRow) -> bool:
+def retire_wrap_rows(rows: tuple[UnitRow, ...], record: staff.StaffSnapshot, runner: staff.StaffRow, *,
+                     kept: frozenset[Path]) -> bool:
     """Keep worker and parent rows; removal is proved by the wrap's file step."""
     pending: list[staff.StaffId] = []
     for unit in rows:
-        if unit.worktree.exists():
+        if unit.worktree.exists() and unit.worktree not in kept:
             raise LifecycleStop("staff", "held", f"{unit.name}: worktree has not been removed")
         workers = record.find(kind="worker", parent=unit.member.id)
         for worker in workers:
@@ -1145,12 +1151,16 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         else:
             push_integration_tip(production, tip, "push")
         report("push", "ok", f"{production.merge_branch} pushed")
+        if publication.is_main_branch(production.merge_branch):
+            _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                production.checkout, purge.PublishedCheckpoint("main", tip)))
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
         tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip))
     if isinstance(status, ProductionRunning):
         _ = capture_release(production.name, record=record)
     record_wrap_merge_branch(production)
+    kept: set[Path] = set()
     for item in prepared:
         unit = item.unit
         require_retirable_worktrees(production, (unit,))
@@ -1160,9 +1170,14 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             held = True
             continue
         _ = unit_config.park(unit.member.id, unit.worktree, item.retirement)
+        ended = purge.end_finished_worktrees(purge.Retirement(
+            production.checkout, purge.UnitRetirement(unit.member.id), unit.worktree))
+        if ended.mode is purge.PurgeMode.REMOVE and os.path.lexists(unit.worktree):
+            kept.add(unit.worktree)
+            continue
         _ = staff.set_worktree(unit.member.id, staff.RemovedWorktree(local_machine(), unit.worktree, staff.ParkedBranch(unit.branch)),
                                expected=unit.member.worktree)
-        if unit.worktree.exists():
+        if ended.mode is purge.PurgeMode.REPORT and unit.worktree.exists():
             retire_reservations(unit.worktree)
             _ = checked(production.checkout, "retire", "worktree", "remove", str(unit.worktree))
             release_worktree_pair(unit.worktree)
@@ -1183,7 +1198,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
                 report("retire", "ok", f"deleted origin/{unit.branch}")
         elif remote.returncode != 2:
             raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
-    held = retire_wrap_rows(rows, record, runner) or held
+    held = retire_wrap_rows(rows, record, runner, kept=frozenset(kept)) or held
     if isinstance(status, ProductionRunning):
         release_edges(production.name, record=record)
         archived = command(
@@ -1262,6 +1277,9 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         report("wrap", "ok", "production doc pushed")
     else:
         report("wrap", "ok", "production doc already pushed")
+    if publication.is_main_branch(production.merge_branch):
+        _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+            production.checkout, purge.PublishedCheckpoint("main", current_tip)))
     if isinstance(status, ProductionWrapped):
         subject = checked(production.checkout, "wrap", "log", "-1", "--format=%s")
         if subject == f"production({production.name}): wrapped":
