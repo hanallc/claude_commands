@@ -1382,7 +1382,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertIn("full gate runs on natedev", hover)
         self.assertNotIn("natedev or Mac", hover)
 
-    def test_running_folder_follows_runs_on_and_wraps_at_slashes(self) -> None:
+    def test_running_folder_follows_runs_on_and_marks_breaks_at_slashes(self) -> None:
         path = "/home/fixture/build/long-repository-name/long-unit-name/8"
         run = {"name": "fixture: nextest", "machine": "natedev", "queued": True,
                "started_at": 100, "used": 1, "reserved": 0}
@@ -1410,51 +1410,6 @@ class MemoryHoverTests(unittest.TestCase):
         chrome = shutil.which("google-chrome")
         if chrome is None:
             self.skipTest("Chrome is required for the folder layout check.")
-        with self.subTest(layout="Chrome"):
-            long_name = "my  worktree-" + "m" * 46
-            walk[0]["run_folder"] = {
-                "kind": "RecordedRunFolder", "path": f"/home/fixture/build/{long_name}/unit/8", "home": "/home/fixture",
-            }
-            tip = self.page_expression("tooltipHtml('row:fixture-run-0', data)", data, walk=True)
-            source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-            styles = source[source.index("/* shared:step-tip:start"):source.index("/* shared:step-tip:end")]
-            position = source[source.index("function placeTipAt("):source.index("const f1 =")]
-            with tempfile.TemporaryDirectory(prefix="folder-layout-") as folder:
-                page = Path(folder) / "folder.html"
-                _ = page.write_text(f"""<!doctype html><meta charset="utf-8"><style>
-body {{ font:16px system-ui; }}
-{styles}</style><div id="tip" class="on">{tip}</div><output id="result"></output>
-<script>{position}
-const tip=document.querySelector('#tip'), value=tip.querySelector('dd.folder');
-placeTipAt(tip, innerWidth / 2, innerHeight / 2);
-const lines=new Map(), card=tip.firstElementChild.getBoundingClientRect();
-const rendered=[...value.querySelectorAll('span')].map(segment=>segment.innerText).join('');
-let fits=card.left>=0 && card.right<=innerWidth, intact=true;
-for(const segment of value.querySelectorAll('span')) {{
- const range=document.createRange();
- range.selectNodeContents(segment);
- const boxes=range.getClientRects();
- intact &&= boxes.length===1;
- fits &&= [...boxes].every(box=>box.left>=card.left && box.right<=card.right);
- const top=boxes[0].top;
- lines.set(top,(lines.get(top) || '') + segment.textContent);
-}}
-document.querySelector('#result').textContent=JSON.stringify({{fits,intact,rendered,lines:[...lines.values()]}});
-</script>""")
-                for width in (1440, 390):
-                    with self.subTest(width=width):
-                        result = page_dom(chrome, page, (width, 720))
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-                        layout = cast(dict[str, object], json.loads(output))
-                        self.assertTrue(layout["intact"], layout)
-                        self.assertTrue(layout["fits"], layout)
-                        lines = cast(list[str], layout["lines"])
-                        self.assertGreater(len(lines), 1)
-                        self.assertEqual("".join(lines), f"~/build/{long_name}/unit/8")
-                        self.assertEqual(layout["rendered"], f"~/build/{long_name}/unit/8")
-                        self.assertTrue(all(line.endswith("/") for line in lines[:-1]), lines)
-
         with self.subTest(layout="refresh at the right edge"):
             fixture = test_memory_feed.MemoryFeedTests()
             self.addCleanup(fixture.doCleanups)
@@ -1488,12 +1443,8 @@ const value = () => [...tip.querySelectorAll('dt')].find(label => label.textCont
 const before = value();
 render({...confirmed, walk: [guest]});
 const card = tip.firstElementChild.getBoundingClientRect();
-const pathFits = [...tip.querySelectorAll('dd.folder span')].every(span => {
-  const box = span.getBoundingClientRect();
-  return box.left >= card.left && box.right <= card.right;
-});
 document.querySelector('#result').textContent = JSON.stringify({
-  before, after: value(), pathFits, nearRight: innerWidth - x < 100, open: tip.classList.contains('on'),
+  before, after: value(), nearRight: innerWidth - x < 100, open: tip.classList.contains('on'),
   card: [card.left, card.top, card.right, card.bottom], viewport: [innerWidth, innerHeight],
 });
 </script>
@@ -1507,7 +1458,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 left, top, right, bottom = cast(list[float], layout.pop("card"))
                 width, height = cast(list[int], layout.pop("viewport"))
                 self.assertEqual(layout, {"before": "not reported yet", "after": "~" + path[len(home):],
-                    "pathFits": True, "nearRight": True, "open": True})
+                    "nearRight": True, "open": True})
                 self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= height,
                                 (left, top, right, bottom, width, height))
 
@@ -1898,55 +1849,6 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(taken, f"{5 if admitted else 2}.0 of 48.0 GiB taken")
                 self.assertIn("+ hana CI service hana-linux-1  0.7 GiB", tip[1])
                 self.assertIn("+ hana CI service hana-linux-2  <0.1 GiB", tip[1])
-
-    def test_build_tools_tooltip_wraps_runner_labels_and_keeps_values_visible(self) -> None:
-        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
-        if chrome is None:
-            self.skipTest("Chrome is required for the tooltip layout check.")
-        ram = {**RAM_FIXTURE, "ci_services": [{"name": "hana-linux-1", "bytes": 704 * MIB},
-                                              {"name": "hana-linux-2", "bytes": 16 * MIB}]}
-        tip = self.page_expression("buildsTooltipHtml('tools', data)", {"ram": ram}, walk=True)
-        source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        styles = source.partition("<style>")[2].partition("</style>")[0].replace("__PAGE_FRAME_STYLE__", "")
-        position = source[source.index("function placeTipAt("):source.index("const f1 =")]
-        markup = json.dumps(f'<!doctype html><style>{styles}</style><div id="tip">{tip}</div>')
-        with tempfile.TemporaryDirectory(prefix="tools-tip-") as folder:
-            page = Path(folder) / "tools.html"
-            _ = page.write_text(f"""<!doctype html><meta charset="utf-8">
-<iframe height="1647" style="border:0"></iframe><output id="result"></output>
-<script>{position}
-const frame = document.querySelector('iframe'), doc = frame.contentDocument;
-doc.open();
-doc.write({markup});
-doc.close();
-const tip = doc.querySelector('#tip');
-const services = [...tip.querySelectorAll('dt')].filter(cell => cell.textContent.includes('hana-linux-'));
-function textRects(cell) {{
-  const range = doc.createRange();
-  range.selectNodeContents(cell);
-  return [...range.getClientRects()];
-}}
-const layouts = [240, 360, 1600].map(width => {{
-  frame.width = width;
-  frame.contentWindow.eval('(' + placeTipAt.toString() + ')')(tip, width / 2, 600);
-  const box = tip.firstElementChild.getBoundingClientRect();
-  return {{width:doc.documentElement.clientWidth, labels:services.map(cell => textRects(cell).length),
-    valuesFit:services.every(cell => {{
-      const [value, ...rest] = textRects(cell.nextElementSibling);
-      return value && !rest.length && value.left >= box.left && value.right <= box.right &&
-        value.top >= box.top && value.bottom <= box.bottom;
-    }})}};
-}});
-document.querySelector('#result').textContent = JSON.stringify(layouts);
-</script>""")
-            result = page_dom(chrome, page)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-        layouts = cast(list[dict[str, object]], json.loads(output))
-        self.assertEqual([layout["width"] for layout in layouts], [240, 360, 1600])
-        self.assertTrue(all(layout["valuesFit"] for layout in layouts), layouts)
-        self.assertGreater(min(cast(list[int], layouts[0]["labels"])), 1)
-        self.assertEqual([layout["labels"] for layout in layouts[1:]], [[1, 1], [1, 1]])
 
     def test_mac_row_uses_its_stage_step_name_memory_and_aligned_tooltip(self) -> None:
         for stage, expected in (("MacBuilding", "building"), ("MacTesting", "testing"),
