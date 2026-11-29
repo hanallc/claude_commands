@@ -349,6 +349,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     (source / "validated").write_text(args.repo)
 
                 if __name__ == "__main__":
+                    from scripts.copies import copies
                     from scripts.production import gate
                     from scripts.production.test_gate_default_placement import placed
 
@@ -636,6 +637,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from scripts.aws_target import cloud_gate
                 from scripts.build_queue import admission_client, admission_records, admission_wire as wire, first_step, placement
                 from scripts.buildlog import treekey
+                from scripts.copies import copies
                 from scripts.production import gate
                 from scripts.production.test_gate_default_placement import placed
 
@@ -679,6 +681,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
 
                 from scripts.aws_target import cloud_gate
                 from scripts.build_queue import first_step
+                from scripts.copies import copies
                 from scripts.production import gate
 
                 result = gate.GateRun((), 1, 0, tests_reused=True)
@@ -825,7 +828,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
         for nested in (True, False):
             with (self.subTest(nested=nested), mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "mac-linux"}, clear=True),
                   mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
-                  mock.patch.object(gate, 'outer_reservation', return_value=parent if nested else None),
+                  mock.patch.object(admission_client, 'outer_reservation', return_value=parent if nested else None),
                   mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
                   mock.patch.object(first_step, 'gate_targets', wraps=first_step.gate_targets) as targets,
                   mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(
@@ -864,7 +867,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(build_folders, 'repo_word', return_value='claude'),
                   mock.patch.object(build_folders, 'tool_folder', return_value=nullcontext(repo)),
                   mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
-                  mock.patch.object(gate, 'outer_reservation', return_value=None),
+                  mock.patch.object(admission_client, 'outer_reservation', return_value=None),
                   mock.patch.object(queue_place, 'wait_for_placement', side_effect=place),
                   mock.patch.object(admission_client, 'placement_status', side_effect=status),
                   mock.patch.object(admission_client, 'cancel_placement',

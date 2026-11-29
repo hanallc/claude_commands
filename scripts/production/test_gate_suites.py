@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast, final, override
 from collections.abc import Generator
 from unittest import mock
-from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
+from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement, queue_place
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.release_waiter import LocalReleaseEvents
@@ -843,10 +843,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
               mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
               contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-            for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
-                         "suite_scope_prefix", "merge_gate_governor_gib", "SampledRSSAdmission",
-                         "PassedTreeLedger", "clean_test_tree", "process_memory_mib"):
-                _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
+            for owner, name in ((gate, "BuildHoldWait"), (gate, "gate_reservation"), (queue_place, "queue_place"),
+                                (gate, "shared_cpu_pool"), (queue_place, "suite_scope_prefix"),
+                                (gate, "merge_gate_governor_gib"), (gate, "SampledRSSAdmission"),
+                                (gate, "PassedTreeLedger"), (gate, "clean_test_tree"), (gate, "process_memory_mib")):
+                _ = blocked.enter_context(mock.patch.object(owner, name, side_effect=AssertionError(name)))
             run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1,
                                        machine=gate.WholeMachine())
         self.assertTrue(run.passed, output.getvalue())
