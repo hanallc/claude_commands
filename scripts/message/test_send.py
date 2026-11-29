@@ -8759,8 +8759,12 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
+        # The process table is empty; on macOS, sessions.process_start reads the real start through lstart.
+        live_ps = shutil.which("ps")
+        assert live_ps is not None
         ps = binaries / "ps"
-        _ = ps.write_text("#!/bin/sh\nexit 0\n")
+        _ = ps.write_text("\n".join((
+            "#!/bin/sh", f'case " $* " in *" lstart= "*) exec {shlex.quote(live_ps)} "$@";; esac', "exit 0", "")))
         ps.chmod(0o755)
         for command in ("ssh", "codex", "claude"):
             blocked = binaries / command
@@ -8784,7 +8788,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
             "CONF_DIR": str(self.root / "config"),
-            "PROCESS_TABLE_PS": str(ps), "XDG_STATE_HOME": str(self.root / "state"),
+            "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
