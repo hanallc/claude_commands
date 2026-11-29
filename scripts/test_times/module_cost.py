@@ -84,6 +84,22 @@ class ModuleCost:
                 seconds(self.wall_s), status]
 
 
+@dataclass(frozen=True)
+class StageTimeout:
+    """A module whose time or trace stage passed the stage limit; it has no measures."""
+
+    module: str
+    stage: Literal["time", "trace"]
+    limit_s: float
+
+    @property
+    def passed(self) -> bool:
+        return False
+
+    def row(self) -> list[str]:
+        return [self.module, "-", "-", "-", "-", f"TIMEOUT ({self.stage} stage passed the {self.limit_s:g} s limit)"]
+
+
 def runner_command(tree: Path, module: str) -> list[str]:
     folder, filename = module.rsplit("/", 1)
     return [sys.executable, str(tree / "scripts/test_times/module_run.py"), f"scripts/{folder}", filename]
@@ -105,7 +121,8 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
     raise task_cpu.MeasurementTimeout(timeout_s, task_cpu.stop_pending())
 
 
-def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, command_rows: bool) -> ModuleCost:
+def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *,
+            command_rows: bool) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
     # Each module gets its folder under the gate root, as in a gate. A session caller's TMPDIR is a protected root.
     with build_folders.tool_folder("module-cost", build_folders.tmpfs_temporary_parent()) as temporary:
@@ -131,7 +148,11 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, co
                     output.flush()
                 finally:
                     os._exit(127)
-            test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
+            try:
+                test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
+            except task_cpu.MeasurementTimeout as error:
+                print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
+                return StageTimeout(module, "time", timeout_s)
             wall_s = time.monotonic() - started
             if test_status:
                 _ = output.seek(0)
@@ -151,6 +172,9 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, co
             except task_cpu.TraceStartFailure as error:
                 print(f"{module}: {error}", file=sys.stderr, flush=True)
                 trace = task_cpu.TaskCPU([], 0.0, 1, 0, 0)
+            except task_cpu.MeasurementTimeout as error:
+                print(f"module_cost: {module} trace run: {error}", file=sys.stderr, flush=True)
+                return StageTimeout(module, "trace", timeout_s)
             else:
                 if trace.status:
                     _ = output.seek(0)
@@ -411,14 +435,21 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int) -
     # As in a gate: compile the tree once in place; the test processes read this bytecode and write none.
     if not request.no_bytecode:
         compile_bytecode(tree)
-    costs = [measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands))
-             for module in request.modules]
-    passed = all(cost.passed for cost in costs)
+    results: list[ModuleCost | StageTimeout] = []
+    for module in request.modules:
+        result = measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands))
+        results.append(result)
+        # Each row is written when its module ends, so a later stop of the worker keeps the rows before it.
+        print(f"{module}: ended: " + ", ".join(result.row()[1:]), file=sys.stderr, flush=True)
+    costs = [result for result in results if isinstance(result, ModuleCost)]
+    passed = all(result.passed for result in results)
     total = ["total", seconds(sum(cost.cpu_s for cost in costs)),
              str(sum(cost.trace.processes for cost in costs)), str(sum(cost.trace.execs for cost in costs)),
              seconds(sum(cost.wall_s for cost in costs)), "PASS" if passed else "RED"]
     print_table(["module", "CPU s", "processes", "execs", "wall s", "test status"],
-                [*[cost.row() for cost in costs], total])
+                [*[result.row() for result in results], total])
+    if timeouts := len(results) - len(costs):
+        print(f"The total leaves out the modules that passed the stage limit: {timeouts}.")
     print("Counts include the module_run supervisor: one extra process and no extra exec.")
     if left_out := sum(cost.trace.left_out for cost in costs):
         print(f"Counts leave out {left_out} direct test scope checks (busctl get-property), which a gate does not run: "
