@@ -415,7 +415,7 @@ def _shared_dependencies(hooks: Sequence[HookSpec | CopyPolicyHook]) -> list[str
     filenames = {hook.filename for hook in hooks}
     modules: list[str] = []
     if CopyPolicyHook.filename in filenames:
-        modules.extend(("scripts.copies.copy_guard", "scripts.copies.copies"))
+        modules.extend(("scripts.copies.copy_guard", "scripts.copies.copies_config"))
     if filenames >= {"pre-tool-use-change-review-gate.py", "pre-tool-use-push-alone.py"}:
         modules.append("scripts.hooks.checkpoint_gate")
     if filenames >= {"stop-context-deferral.py", "herdr_tab_title.py"}:

@@ -568,8 +568,7 @@ class FakeHookTests(IsolatedHookTests):
 
 class SettingsRegistrationTests(IsolatedHookTests):
     def test_matching_hooks_share_parent_imports_and_frozen_objects(self) -> None:
-        copy_modules = ["scripts.copies.copies", "scripts.copies.copy_guard", "scripts.lib.conf",
-                        "scripts.production.staff"]
+        copy_modules = ["scripts.copies.copies_config", "scripts.copies.copy_guard", "scripts.lib.conf"]
         stop_modules = ["scripts.lib.conf", "scripts.lib.script_prompts", "scripts.production.staff"]
         rows: tuple[tuple[str, str, list[str]], ...] = (
             ("pre_tool_use", "Bash", sorted([*copy_modules, "scripts.hooks.checkpoint_gate"])),
@@ -923,6 +922,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "from unittest.mock import patch\n"
             + "from scripts.hooks import hook_dispatch as dispatch\n"
             + "from scripts.production.cli_fixture import invoke_cli\n"
+            # A real dispatcher process handles one event and imports these once. This driver handles many events,
+            # so it imports them once here, and each event's worker starts with them as a real dispatcher worker does.
+            + "for module in dispatch._shared_dependencies(dispatch.EVENTS['pre_tool_use']):\n"
+            + "    __import__(module)\n"
             + "payloads = json.load(sys.stdin)['payloads']\nresults = []\n"
             + "for payload in payloads:\n"
             + "    with patch.object(sys, 'stdin', StringIO(json.dumps(payload))):\n"

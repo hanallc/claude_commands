@@ -9557,7 +9557,7 @@ class SavedLayoutTests(unittest.TestCase):
 
 
     def test_the_snapshot_keeps_the_row_id_when_its_name_changes(self) -> None:
-        from scripts.agents import shutdown
+        from scripts.herdr import worker_panes
 
         client = self.running()
         record = staff.initial_snapshot()
@@ -9604,7 +9604,7 @@ class SavedLayoutTests(unittest.TestCase):
                     client.label_pane(pane["pane_id"], "previous")
                 else:
                     with patch.object(herdr, "Herdr", return_value=client):
-                        member = shutdown.rename_owner(member, name)
+                        member = worker_panes.rename_owner(member, name)
                 if display == "pane already renamed":
                     client.label_pane(pane["pane_id"], name)
                 if interruption == "sort":

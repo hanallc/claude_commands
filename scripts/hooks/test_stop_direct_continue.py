@@ -22,11 +22,16 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
+# settings.json starts the hook through the launcher, as each start here does.
+LAUNCHER = HOOK.parents[1] / "lib" / "py"
 # One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# bytecode, so without it each start compiles every imported module again. It also
+# holds the launcher's dataclass code cache, which the hook starts share in the same way.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 SESSION = fixture_runtime_id("fixture-director")
 # A 200k window reserves 33k for compaction and 25k for the handoff.
@@ -99,7 +104,7 @@ class DirectorStopFixture:
             "background_tasks": [], **fields,
         }
         return subprocess.run(
-            [sys.executable, str(HOOK)], input=json.dumps(payload), text=True,
+            [str(LAUNCHER), str(HOOK)], input=json.dumps(payload), text=True,
             capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
             env=self.environment, cwd=self.root,
         )
@@ -154,6 +159,8 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         environment = {
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
             "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
+            **interpreter_cache_environment(root / "cache"),
+            DATACLASS_CODE_ROOT_ENV: str(Path(BYTECODE.name) / "dataclass-code"),
             "XDG_STATE_HOME": str(root / "state"), 
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
