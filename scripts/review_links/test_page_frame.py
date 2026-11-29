@@ -678,22 +678,30 @@ class PageStatusTests(unittest.TestCase):
  const scope='retry-race',prefix='review-save-report:'+scope+':',checks=[];
  const refusal={outcome:'refused',reason:'The item was locked.',retry:'save',
   bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
- let release,entered=0,sends=0,successor;
+ let release,releaseFirstCheck,entered=0,sends=0,successor;
  const both=new Promise(resolve=>release=resolve);
- const send=async(_url,{body})=>{
-  const attempt=body.get('failure_attempt');
-  checks.push(attempt);
-  return Response.json(attempt===original ? refusal : {outcome:'pending'});
- };
- const makeQueue=()=>createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{scope,send});
+ const firstCheck=new Promise(resolve=>releaseFirstCheck=resolve);
+ const makeQueue=wait=>createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{scope,
+  send:async(_url,{body})=>{
+   const attempt=body.get('failure_attempt');
+   checks.push(attempt);
+   if(attempt===original) await wait;
+   return Response.json(attempt===original ? refusal : {outcome:'pending'});
+  }
+ });
  const make=(attempt,retryOf)=>({...pageSaveReport(new URLSearchParams({
   page:'studio',action:'read',item:request.item,token:'proof',failure_attempt:attempt,
   words_kind:'words',words:request.words.text
  })),retryOf});
- const one=makeQueue();
+ const one=makeQueue(firstCheck);
  one.add(original,make(original),refusal);
+ const stored=localStorage.getItem(prefix+original);
  const two=makeQueue();
  const adapter=(queue,attempt)=>({save:async(_request,valid)=>{
+  if(queue===two){
+   check(localStorage.getItem(prefix+original)===stored,'The same receipt keeps the stored version.');
+   releaseFirstCheck();
+  }
   if(++entered===2) release();
   await Promise.race([both,new Promise((_,reject)=>setTimeout(()=>reject(new Error('The second check did not start.')),1500))]);
   const next=make(attempt,original);

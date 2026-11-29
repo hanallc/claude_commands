@@ -83,7 +83,7 @@ Use the saved request for delivery retries.
 Review sends optional words through the card's send callback, including from the Review draft list.
 Use the existing card controls, status, and completion for these retries.
 Bind Retry to the latest attempt for the original delivery. Keep a newer edit separate.
-Studio delivery retries and Response delivery retries from the Review draft list require no form.
+Response delivery retries from Studio and the Review draft list require no form.
 Send response feedback through `/console/review-delivery-retry`.
 Send optional action words through the original Review route with `feedback_retry=1`.
 Keep the original signed request fields for optional action words, including the revision and applicable Later value.
@@ -94,6 +94,9 @@ Response delivery reuses the attempt ID. Store a separate admission ID for each 
 Release a Response delivery admission only when its ID matches. Check the stored version before receipt writes and cleanup.
 When IndexedDB fails, apply a receipt to the current view and keep the shared report and admission intact.
 Admit no retries until IndexedDB recovers. On recovery, recheck the receipt before writing the result or releasing the lease.
+Keep a cancellation pending while IndexedDB is unavailable.
+After the lock recovers, cancel the staged successor only if its stored version matches.
+Keep Retry on the predecessor when cancellation removes the successor.
 Restore an attempt from the current stored report or a receipt.
 Keep staged attempts hidden until the POST ends or a receipt confirms their state.
 Keep the earlier draft while the successor is unknown. Check the successor before another native send.

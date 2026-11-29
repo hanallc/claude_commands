@@ -9851,10 +9851,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_requires_a_card_for_saved_review_words(self) -> None:
+        _ = self.decisions()
         self.check_studio_saved_review_words()
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_retries_missing_and_refused_legacy_delivery_through_the_card(self) -> None:
+        _ = self.decisions()
+        _ = self.question()
         for receipt in ('missing', 'refused'):
             for card_available in (False, True):
                 with self.subTest(receipt=receipt, card_available=card_available):
@@ -9862,12 +9865,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_opens_the_card_for_restored_optional_words(self) -> None:
+        _ = self.decisions()
         for card_available in (False, True):
             with self.subTest(card_available=card_available):
                 self.check_studio_saved_review_words(legacy='missing', card_available=card_available, review=True)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_does_not_add_retry_to_a_completed_optional_action(self) -> None:
+        _ = self.decisions()
         self.check_studio_saved_review_words(hidden=True)
 
     def check_studio_saved_review_words(self, *, legacy: str = '', hidden: bool = False,
@@ -9875,14 +9880,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         from scripts.review_links import studio_page
         from scripts.review_links.test_page_frame import window_probe_results
 
-        _ = self.decisions()
         snapshot = review_page.build_snapshot(self.root)
-        entry = next(item for item in snapshot.records.values() if item.type is review_items.ReviewType.EFFICIENCY)
+        target_type = review_items.ReviewType.QUESTION if legacy == 'refused' else review_items.ReviewType.EFFICIENCY
+        entry = next(item for item in snapshot.records.values() if item.type is target_type)
         seed = r"""<script>
 const reviewPosts=[],reviewReports=[],proofFetch=fetch;
 const legacy=LEGACY,hidden=HIDDEN,cardAvailable=CARD_AVAILABLE,inReview=IN_REVIEW;
-const targets=(legacy ? [[EFFICIENCY,'decline']] : [
- [EFFICIENCY,'decline'],['investigation/I1','read'],['question/Q1','later'],['response/Q2','read']
+const targets=(legacy ? [[TARGET_KEY,legacy==='refused' ? 'later' : 'decline']] : [
+ [TARGET_KEY,'decline'],['investigation/I1','read'],['question/Q1','later'],['response/Q2','read']
 ]).map(([row,action],index)=>{
  const response=row.startsWith('response/'),attempt=String(index).repeat(32);
  const original=new URLSearchParams({row,token:'proof',outcome:action,
@@ -9922,7 +9927,7 @@ window.fetch=(url,options)=>{
 </script>"""
         seed = (seed.replace('LEGACY', json.dumps(legacy)).replace('HIDDEN', json.dumps(hidden))
                 .replace('CARD_AVAILABLE', json.dumps(card_available)).replace('IN_REVIEW', json.dumps(review))
-                .replace('EFFICIENCY', json.dumps(entry.key)))
+                .replace('TARGET_KEY', json.dumps(entry.key)))
         probe = r"""<script>
 (async()=>{
  const failures=[],root=top.document;
@@ -9959,7 +9964,7 @@ window.fetch=(url,options)=>{
     await until(()=>finishDelivery,'The card did not start the delivery.');
     const form=inReview ? recordDetails(card()).querySelector('[data-review-form]') :
      document.querySelector('iframe[src*="view=card"]')?.contentDocument.querySelector('[data-review-form]');
-    if(!form?.hasAttribute('data-sending') || !form.querySelector('[value="decline"]').disabled)
+    if(!form?.hasAttribute('data-sending') || !form.querySelector('button[name="outcome"]')?.disabled)
      failures.push('Retry uses the card callback and disables the card actions.');
     finishDelivery();
    }
@@ -10203,8 +10208,9 @@ window.fetch=async(url,options)=>{
   if(delivery){
    const status=form.querySelector('[data-send-status]'),decline=form.querySelector('[value="decline"]');
    if(delivery==='unavailable'){
-    const database=top.saveRetryDatabase;
-    top.saveRetryDatabase=Promise.resolve({transaction(){throw new DOMException('Database closed.','InvalidStateError');}});
+    const open=top.indexedDB.open;
+    (await top.saveRetryDatabase).close();
+    top.indexedDB.open=()=>{throw new DOMException('Database unavailable.','InvalidStateError');};
     try{
      const beforeRetry=checks;
      retry().click();
@@ -10213,7 +10219,7 @@ window.fetch=async(url,options)=>{
      if(status.textContent!=='Not saved: Retry could not record a new attempt.' || posts.length!==1 ||
         words.value!=='Keep these new words.')
       failures.push('Keep the original Retry error and the draft when admission fails.');
-    }finally{top.saveRetryDatabase=database;}
+    }finally{top.indexedDB.open=open;}
     await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
     return;
    }
