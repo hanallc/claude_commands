@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,6 +21,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from threading import Event, current_thread
+from types import CodeType, ModuleType
 from typing import cast, final, override
 from unittest import mock
 
@@ -30,7 +32,7 @@ from scripts.lib import atomic_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.production.cli_fixture import invoke_cli
+from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_unit_location, isolated_staff_file
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
@@ -1363,6 +1365,7 @@ class PhaseRepairTests(unittest.TestCase):
     case: Path = Path()
     template: Path = Path()
     home: Path = Path()
+    fake_tools: dict[str, CodeType] = {}
 
     @classmethod
     @override
@@ -1383,10 +1386,12 @@ class PhaseRepairTests(unittest.TestCase):
             cls.home = make_fixture_worktree(main, "reservation", "home")
         binary = cls.case / "bin"
         binary.mkdir()
+        cls.fake_tools = {}
         for name, source in (("cargo-berth", REPAIR_BERTH), ("bash", REPAIR_BOARD_POST)):
             script = binary / name
             _ = script.write_text(source.replace("__PYTHON__", sys.executable))
             script.chmod(0o755)
+            cls.fake_tools[name] = compile(script.read_text(), str(script), "exec")
         _ = cls.case.rename(cls.template)
 
     @override
@@ -1413,6 +1418,34 @@ class PhaseRepairTests(unittest.TestCase):
                             "REPAIR_POST_LOG": str(self.root / "posts.log")}
         self.board({"r1": "active"})
         self.recorder_phases("34h")
+        if not process_boundary_for_case(self):
+            self.run_fake_tools_in_process(binary)
+
+    def run_fake_tools_in_process(self, binary: Path) -> None:
+        """Run a fake tool that PATH finds in this process, with the argv, environment, output and status of its process."""
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def run(command: object, **options: object) -> subprocess.CompletedProcess[str]:
+            environment = cast(dict[str, str], options.get("env") or dict(os.environ))
+            name = command[0] if isinstance(command, list) and command and isinstance(command[0], str) else ""
+            code = self.fake_tools.get(name)
+            if code is None or shutil.which(name, path=environment.get("PATH")) != str(binary / name):
+                return original(command, **options)
+            arguments = cast(list[str], command)[1:]
+            module = ModuleType(f"fake {name}")
+            module.__file__ = str(binary / name)
+
+            def main() -> int:
+                try:
+                    exec(code, vars(module))
+                except Exception:
+                    traceback.print_exc()
+                    return 1
+                return 0
+
+            return invoke_cli(module, main, arguments, environment, Path(str(options.get("cwd") or Path.cwd())))
+
+        _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=run))
 
     def recorder_phases(self, *phases: str) -> None:
         records = [{"id": phase, "status": "active"} for phase in phases]
@@ -1551,6 +1584,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertEqual(self.repair("--to", "r2").returncode, 0)
         self.assertEqual((self.directory / phase_reservation.REPAIRS_FILE).read_text().splitlines(), lines)
 
+    @process_boundary
     def test_repair_to_makes_no_release_call(self) -> None:
         self.named_repair_board()
         result = self.repair("--to", "r2")
@@ -1614,6 +1648,8 @@ class PhaseRepairTests(unittest.TestCase):
                 self.assert_named_repair_refused(f"reservation r2 does not cover {path!r}")
                 self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r1", "c1"))
 
+    # The patched os.replace must not reach the fake cargo-berth, so it runs as its own process.
+    @process_boundary
     def test_repair_to_reports_a_mapped_target_after_replace_fails(self) -> None:
         self.named_repair_board()
         record = self.directory / phase_reservation.STATE_FILE
@@ -1633,6 +1669,8 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
 
+    # The patched os.replace must not reach the fake cargo-berth, so it runs as its own process.
+    @process_boundary
     def test_repair_to_logs_one_switch_after_a_failed_replace(self) -> None:
         self.named_repair_board()
         log = self.directory / phase_reservation.REPAIRS_FILE
@@ -1760,6 +1798,7 @@ class PhaseRepairTests(unittest.TestCase):
         phase_reservation.committed(self.directory, "b" * 40)
         self.assert_named_repair_refused("checkpoint release confirmation is pending")
 
+    @process_boundary
     def test_a_lost_record_is_restored_from_the_live_phase_mapping_and_logged(self) -> None:
         source = DIRECTOR_SESSION + ".phase-34h"
         self.map_sessions({source: "r1", DIRECTOR_SESSION: "unrelated"})
