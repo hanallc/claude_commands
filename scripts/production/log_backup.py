@@ -62,20 +62,25 @@ class BackupMirror:
     destination: str
     maintenance: Callable[[bool], str]
     prepare: Callable[[], None]
+    # Seconds each remote step may take; None waits without a limit.
+    timeout: float | None = None
 
 
-def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
-    result = subprocess.run(arguments, capture_output=True, text=True, check=False, env=env)
+def command(*arguments: str, env: Mapping[str, str] | None = None, timeout: float | None = None) -> str:
+    try:
+        result = subprocess.run(arguments, capture_output=True, text=True, check=False, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"{arguments[0]} passed its {timeout:g} s limit") from error
     if result.returncode:
         raise OSError(result.stderr.strip() or f"{arguments[0]} exited with code {result.returncode}")
     return result.stdout.strip()
 
 
-def git(repository: Path, *arguments: str) -> str:
+def git(repository: Path, *arguments: str, timeout: float | None = None) -> str:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
     return command("git", "-C", str(repository), "-c", "gc.auto=0", "-c", "core.autocrlf=false",
-                   "-c", "core.hooksPath=/dev/null", *arguments, env=environment)
+                   "-c", "core.hooksPath=/dev/null", *arguments, env=environment, timeout=timeout)
 
 
 def _check_directory(path: Path) -> None:
@@ -262,7 +267,7 @@ def mirror_setup(home: str, root: PurePosixPath, identity: staff.StaffId) -> str
     ))
 
 
-def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
+def mac_mirror(identity: staff.StaffId, peer: str, timeout: float) -> BackupMirror:
     relative = (BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()
     remote_path = '"$HOME"/' + shlex.quote(relative)
 
@@ -270,12 +275,14 @@ def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
         measure = f"du -sk -- {remote_path}"
         check = f"test -d {remote_path}/objects"
         collect = f"git --git-dir={remote_path} gc --no-prune"
-        return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]))
+        return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]),
+                       timeout=timeout)
 
     def prepare() -> None:
-        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
+        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity),
+                    timeout=timeout)
 
-    return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
+    return BackupMirror(f"{peer}:{relative}", maintenance, prepare, timeout)
 
 
 def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
@@ -297,7 +304,7 @@ def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -
         else:
             mirror.prepare()
             _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
-                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
+                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}", timeout=mirror.timeout)
             size = mirror.maintenance(repack)
         if repack:
             write_text_atomic(marker, f"{total}\n")
@@ -363,28 +370,21 @@ def main(arguments: list[str]) -> int:
     if arguments != ["--hourly"]:
         return run(arguments)
     late = False
-    alerted = False
-
-    def alert_once() -> None:
-        nonlocal alerted
-        if not alerted:
-            alerted = True
-            alert_failure()
 
     def time_limit(_signal: int, _frame: FrameType | None) -> None:
-        # The notifier sends TERM at its time limit and waits. Alert now and let the run finish:
-        # a killed git or ssh step can leave a lock or a half-made checkout for the next run.
+        # The notifier sends TERM at its time limit and waits. Let the run finish: a killed git or ssh
+        # step can leave a lock or a half-made checkout. Each remote step has its own time limit.
         nonlocal late
         late = True
-        _ = os.write(sys.stderr.fileno(), b"log_backup: the run passed the notifier time limit\n")
-        alert_once()
 
     # The handler stays through the failure alert, so a TERM cannot end the process before the alert.
     previous = signal.signal(signal.SIGTERM, time_limit)
     try:
         failed = run(arguments)
-        if failed:
-            alert_once()
+        if late:
+            print("log_backup: the run passed the notifier time limit", file=sys.stderr)
+        if failed or late:
+            alert_failure()
     finally:
         _ = signal.signal(signal.SIGTERM, previous)
     return int(failed != 0 or late)
@@ -404,9 +404,10 @@ def run(arguments: list[str]) -> int:
             print("log_backup: run this job on natedev", file=sys.stderr)
             return 1
         peer = remote.other_machine()
-        repack_after_commits = conf.read("production_backup").whole("repack_after_commits")
-        return backup_all(root, state, staff.local_snapshot(), lambda identity: mac_mirror(identity, peer),
-                          repack_after_commits, hourly=arguments == ["--hourly"])
+        settings = conf.read("production_backup")
+        timeout = settings.whole("remote_command_timeout_seconds")
+        return backup_all(root, state, staff.local_snapshot(), lambda identity: mac_mirror(identity, peer, timeout),
+                          settings.whole("repack_after_commits"), hourly=arguments == ["--hourly"])
     except BlockingIOError:
         print("log_backup: another backup is active", file=sys.stderr)
         return 1

@@ -269,24 +269,24 @@ class MirrorSetupTests(unittest.TestCase):
     def test_publish_prepares_the_mirror_before_the_push(self) -> None:
         events: list[str] = []
 
-        def git(_repository: Path, *arguments: str) -> str:
+        def git(_repository: Path, *arguments: str, timeout: float | None = None) -> str:
             if arguments[:1] == ("log",):
                 return "tip"
             if arguments[:1] == ("rev-list",):
                 return "1"
             if "push" in arguments:
-                events.append("push")
+                events.append(f"push in {timeout}")
             return ""
 
         with TemporaryDirectory() as folder:
             repository = Path(folder)
             (repository / ".git").mkdir()
             mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror",
-                                             lambda: events.append("prepare"))
+                                             lambda: events.append("prepare"), 30)
             with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
                   patch.object(log_backup, "command", return_value="1\tlocal"), patch("builtins.print")):
                 log_backup.publish(repository, mirror, 1000)
-        self.assertEqual(events, ["prepare", "push"])
+        self.assertEqual(events, ["prepare", "push in 30"])
 
     def test_a_late_hourly_run_alerts_once_and_finishes(self) -> None:
         finished: list[int] = []
@@ -301,12 +301,16 @@ class MirrorSetupTests(unittest.TestCase):
         for status in (0, 1):
             finished.clear()
             with (self.subTest(status=status), patch.object(log_backup, "run", side_effect=late),
-                  patch.object(log_backup, "alert_failure") as alert, patch("os.write") as write):
+                  patch.object(log_backup, "alert_failure") as alert, redirect_stderr(io.StringIO()) as stderr):
                 self.assertEqual(log_backup.main(["--hourly"]), 1)
                 alert.assert_called_once_with()
                 self.assertEqual(finished, [status])
                 self.assertEqual(signal.getsignal(signal.SIGTERM), before)
-                self.assertEqual(write.call_count, 2)
+                self.assertEqual(stderr.getvalue(), "log_backup: the run passed the notifier time limit\n")
+
+    def test_a_remote_step_past_its_limit_fails(self) -> None:
+        with self.assertRaisesRegex(OSError, "sleep passed its 0.1 s limit"):
+            _ = log_backup.command("sleep", "5", timeout=0.1)
 
     def test_a_term_during_the_failure_alert_keeps_the_alert(self) -> None:
         reached: list[str] = []
@@ -315,8 +319,7 @@ class MirrorSetupTests(unittest.TestCase):
             os.kill(os.getpid(), signal.SIGTERM)
             reached.append("after TERM")
 
-        with (patch.object(log_backup, "run", return_value=1), patch.object(log_backup, "alert_failure", side_effect=alert),
-              patch("os.write")):
+        with patch.object(log_backup, "run", return_value=1), patch.object(log_backup, "alert_failure", side_effect=alert):
             self.assertEqual(log_backup.main(["--hourly"]), 1)
         self.assertEqual(reached, ["after TERM"])
 
