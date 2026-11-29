@@ -1196,6 +1196,35 @@ class PlacementTests(unittest.TestCase):
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
 
+    def test_scaler_keys_share_one_availability_reading_in_each_waiting_pass(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1, waiting_pass_seconds=1)
+            request = scaler_gate_request(fixture)
+            first = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            second = replace(first, command=(*first.command, "--module", "lib/test_conf.py"))
+            targeted = replace(first, step=SuiteMode.TARGETED.value)
+            availability = mock.Mock(return_value=placement.Available())
+            provider = mock.Mock(spec=service.CloudGateProvider, availability=availability)
+            with mock.patch.object(service, "scaler_provider", return_value=provider):
+                started = fixture.clock.now()
+                evidence = [fixture.read_host_evidence(key) for key in (first, second)]
+                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE)])
+                for item in evidence:
+                    assert isinstance(item, placement.FreshHostEvidence), item
+                    self.assertEqual((item.observed_at, item.eligibility), (started, placement.AllowedHost()))
+                with self.subTest(mode=SuiteMode.TARGETED):
+                    _ = fixture.read_host_evidence(targeted)
+                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED))
+                availability.reset_mock()
+                fixture.clock.advance(0.5)
+                _ = fixture.read_host_evidence(second)
+                availability.assert_not_called()
+                fixture.clock.advance(0.5)
+                renewed = fixture.read_host_evidence(second)
+                availability.assert_called_once_with(mode=SuiteMode.GATE)
+                assert isinstance(renewed, placement.FreshHostEvidence), renewed
+                self.assertEqual(renewed.observed_at, fixture.clock.now())
+
     def test_scaler_reconciles_only_pending_expired_bookings_on_the_worker(self) -> None:
         self.check_worker_reconcile(guest=False)
 
