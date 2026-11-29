@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from functools import lru_cache
 import difflib
+import io
 import json
 import os
 import re
@@ -321,19 +322,71 @@ def parse_hunks(patch: str) -> tuple[Hunk, ...]:
     return tuple(hunks)
 
 
+# The text encoding that `git()` output uses: the default of a text stream.
+GIT_TEXT_ENCODING = io.TextIOWrapper(io.BytesIO()).encoding
+
+
+def revision_texts(repo: Path, names: list[str]) -> dict[str, str]:
+    """Read each `<revision>:<path>` blob as `git show` text, in one `git cat-file` process."""
+    texts: dict[str, str] = {}
+    batch = [name for name in names if "\n" not in name]
+    if batch:
+        result = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
+                                input=("\n".join(batch) + "\n").encode(errors="surrogateescape"),
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise CheckCouldNotRun(result.stderr.decode(errors="replace").strip() or "git cat-file --batch failed")
+        output, offset = result.stdout, 0
+        for name in batch:
+            end = output.index(b"\n", offset)
+            header = output[offset:end].split()
+            offset = end + 1
+            if len(header) == 3 and header[1] == b"blob":
+                size = int(header[2])
+                data = output[offset:offset + size]
+                offset += size + 1
+                # The same decoding and newline translation as `git()` text output.
+                texts[name] = (data.decode(GIT_TEXT_ENCODING, "surrogateescape")
+                               .replace("\r\n", "\n").replace("\r", "\n"))
+            elif len(header) == 3:
+                offset += int(header[2]) + 1
+    for name in names:
+        if name not in texts:
+            # Anything but a plain blob keeps the exact `git show` result or refusal.
+            texts[name] = git(repo, "show", name)
+    return texts
+
+
 def changes_between(repo: Path, base: str, head: str) -> tuple[FileChange, ...]:
     entries = iter(git(repo, "diff", "--no-ext-diff", "--name-status", "-z", "-M", base, head, "--").split("\0"))
-    result: list[FileChange] = []
+    rows: list[tuple[str, str, str]] = []
     for status in entries:
         if not status:
             continue
         old_path = next(entries)
-        path = next(entries) if status.startswith(("R", "C")) else old_path
-        before = "" if status == "A" else git(repo, "show", f"{base}:{old_path}")
-        after = "" if status == "D" else git(repo, "show", f"{head}:{path}")
-        patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--", old_path, path)
+        rows.append((status, old_path, next(entries) if status.startswith(("R", "C")) else old_path))
+    texts = revision_texts(repo, [name for status, old_path, path in rows for name in (
+        *(() if status == "A" else (f"{base}:{old_path}",)), *(() if status == "D" else (f"{head}:{path}",)))])
+    patches = file_patches(repo, base, head, rows)
+    result: list[FileChange] = []
+    for (status, old_path, path), patch in zip(rows, patches, strict=True):
+        before = "" if status == "A" else texts[f"{base}:{old_path}"]
+        after = "" if status == "D" else texts[f"{head}:{path}"]
         result.append(FileChange(FileStatus(status[0]), old_path, path, before, after, parse_hunks(patch)))
     return tuple(result)
+
+
+def file_patches(repo: Path, base: str, head: str, rows: list[tuple[str, str, str]]) -> list[str]:
+    """Split one whole diff into the patch of each name-status row, in the same order.
+
+    A block whose header does not name the row's paths gets its own diff of those paths.
+    """
+    arguments = ("diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--")
+    blocks = [block for block in re.split(r"(?m)^(?=diff --git )", git(repo, *arguments) if rows else "") if block]
+    if len(blocks) != len(rows):
+        blocks = [""] * len(rows)
+    return [block if block.startswith(f"diff --git a/{old_path} b/{path}\n") else git(repo, *arguments, old_path, path)
+            for block, (_, old_path, path) in zip(blocks, rows, strict=True)]
 
 
 def select_hunks(change: FileChange, selected: tuple[Hunk, ...]) -> FileChange:
@@ -4219,6 +4272,9 @@ def main(argv: list[str] | None = None) -> int:
         changes = changes_between(repo, base, head)
         findings = (Finding(WholeDiff(), changes),) if finding_map is None else finding_groups(finding_map, changes)
         before = RevisionTree(repo, base)
+        # changes_between already read each changed file at base.
+        before.cache.update((change.old_path, change.before) for change in changes
+                            if change.status is not FileStatus.ADDED)
         needs_review = False
         for finding in findings:
             decision = judge(finding, before, approved_documentation)

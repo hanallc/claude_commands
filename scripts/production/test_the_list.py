@@ -946,7 +946,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            listener.settimeout(5)
+            # Three Python processes start before the sender connects. A loaded test machine can need more than 5 s.
+            listener.settimeout(30)
             address = cast(tuple[str, int], listener.getsockname())
             env = {**os.environ, "SCHEDFIRE_TEST_READY_PORT": str(address[1])}
             with subprocess.Popen([sys.executable, "-c", program, str(sender), START.isoformat()],
