@@ -1266,8 +1266,10 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         if Path("/") not in mounts or any(not point.is_absolute() for point in mounts):
             return False
         for path in paths:
-            physical = path.resolve()
-            if path.is_mount() or any(path_within(point, physical) for point in mounts):
+            # A parts prefix gives the is_relative_to answer without a Path for each parent of each mount.
+            physical = path.resolve().parts
+            size = len(physical)
+            if path.is_mount() or any(point.parts[:size] == physical for point in mounts):
                 return False
         return True
     except (OSError, ValueError, RuntimeError):
