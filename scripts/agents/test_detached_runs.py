@@ -15,6 +15,7 @@ import math
 import multiprocessing
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -1361,6 +1362,30 @@ sys.exit(1)
                 ps.assert_called_once_with(["ps", "-p", "4321", "-o", "args="],
                                            capture_output=True, text=True, check=False, timeout=7)
 
+    def test_empty_arguments_keep_only_a_live_process_possibly_live(self) -> None:
+        record = self.root / "r1.json"
+        # A process shows empty arguments while its exec is in progress.
+        with patch.object(detached_run_process, "_proc_args", return_value=[""]):
+            self.assertEqual(detached_run_process.supervisor_match(os.getpid(), record),
+                             detached_run_process.ProcessArgumentsUnavailable())
+            self.assertTrue(detached_run_process.supervises(os.getpid(), record))
+        child = subprocess.Popen(["true"])
+        _ = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        try:
+            self.assertIsInstance(detached_run_process.process_args(child.pid), detached_run_process.ProcessAbsent)
+            self.assertFalse(detached_run_process.supervises(child.pid, record))
+        finally:
+            _ = child.wait()
+        self.assertIsInstance(detached_run_process.process_args(child.pid), detached_run_process.ProcessAbsent)
+        # A dead supervisor's pid can go to a kernel thread, which always has empty arguments.
+        for name, flags, expected in (("kthreadd", 0x208040, detached_run_process.ProcessAbsent),
+                                      ("python3", 0x400100, detached_run_process.ProcessArgumentsUnavailable)):
+            with self.subTest(name=name):
+                process = self.root / "proc" / name
+                process.mkdir(parents=True)
+                _ = (process / "stat").write_text(f"4321 ({name}) S 0 0 0 0 -1 {flags} 0 0 0 0 0 4783 0\n")
+                self.assertIsInstance(detached_run_process._empty_arguments(process), expected)  # pyright: ignore[reportPrivateUsage]
+
     def test_a_live_supervisor_is_not_ended(self) -> None:
         path = self.live_run(["bash", "verify.sh", "check"])
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
@@ -1692,6 +1717,40 @@ sys.exit(1)
                     send_term.assert_called_once_with(ANY, signal.SIGTERM)
                 killed = outcome in ("KILL", "scan error", "resume", "still populated")
                 self.assertEqual(kill.read_text(), "1\n" if killed else "0\n")
+
+    # On 2026-11-29 natedev held 4862 empty run slices: no end path stopped the slice unit.
+    @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+    def test_each_end_path_releases_the_empty_run_slice(self) -> None:
+        for end in ("pass", "failure", "stop", "lost client"):
+            with self.subTest(end=end):
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                path, cgroups, events = self.record_populated_slice()
+                saved_slice = worker_lifecycle.read_json_object(path)["command_slice"]
+                released: list[tuple[object, object, str]] = []
+
+                def release(run_slice: process_stop.RunSliceIdentity) -> None:
+                    released.append((run_slice, worker_lifecycle.read_json_object(path)["status"], events.read_text()))
+
+                def end_slice(_slice: process_stop.RunSliceIdentity, _grace: float, _kill_grace: float) -> None:
+                    _ = events.write_text("populated 0\n")
+
+                with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(detached_run_process, "supervises", return_value=False),
+                      patch.object(process_stop, "stop_slice", side_effect=end_slice),
+                      patch.object(process_stop, "release_slice", side_effect=release)):
+                    if end == "stop":
+                        self.assertTrue(detached_runs.stop_command(path, "fixture stop"))
+                        self.assertEqual(released, [])
+                        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+                    else:
+                        _ = events.write_text("populated 0\n")
+                        if end == "lost client":
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                        else:
+                            with patch.object(detached_runs, "_run", return_value=0 if end == "pass" else 1):
+                                self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
+                self.sent.clear()
 
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
