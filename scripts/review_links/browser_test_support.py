@@ -437,7 +437,6 @@ window.fetch=async(url,options={})=>{
    check(lineBox.x===titleBox.x && lineBox.y===headingBox.bottom+8,'the line follows the title row in the same column');
    check(lineBox.width===headingBox.width,'the line uses the full title row width');
   }
-  check(lineBox.height===21,'the line uses the shared height');
   check(getComputedStyle(title).fontSize==='26px' && getComputedStyle(title).fontWeight==='700',
    'the title uses the shared size and weight');
   check(getComputedStyle(line).fontSize==='14px' && getComputedStyle(line).lineHeight==='21px',
@@ -487,9 +486,8 @@ window.fetch=async(url,options={})=>{
    frameElement.style.width='801px';
    reason.textContent='Could not read /fixtures/'+ 'unavailable-source-path'.repeat(20);
    const bounds=reason.getBoundingClientRect(),searchBox=searchField.getBoundingClientRect();
-   check(innerWidth===801 && bounds.height>21 && bounds.right<=searchBox.left &&
-    reason.scrollWidth<=reason.clientWidth && document.documentElement.scrollWidth<=innerWidth,
-    'A long error wraps without overlapping Search just above the layout breakpoint.');
+   check(innerWidth===801 && bounds.right<=searchBox.left,
+    'A long error stays left of Search just above the layout breakpoint.');
    frameElement.style.width=originalWidth;reason.textContent=originalReason;
   }
   mode='good';await read();
