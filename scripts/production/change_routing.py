@@ -56,6 +56,17 @@ def lists_directory(*, sources: list[Path] | None = None) -> Path:
     return configured_lists_directory() if sources is None else configured_lists_directory(sources=sources)
 
 
+def lists_directory_if_configured() -> Path | None:
+    """Read the list folder only when the installation configures one."""
+    if override := os.environ.get("CHANGE_REVIEW_DIR"):
+        return Path(override)
+    settings = conf.read("change_review")
+    if not settings.source.exists():
+        return None
+    folder = settings.value("lists_directory", str, default="", allow_blank=True)
+    return Path(folder).expanduser() if folder else None
+
+
 def _is_real_list(review_list: Path, configured_folder: Path) -> bool:
     return review_list.resolve().parent == configured_folder
 

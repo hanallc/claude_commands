@@ -1087,7 +1087,7 @@ def _publish_join(updates: Mapping[Path, bytes | None], source: Path) -> Generat
             raise
 
 
-def _join_paths(old: str, new: str) -> tuple[Path, Path]:
+def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
     try:
         staff.validate_name("showrunner", old)
         staff.validate_name("showrunner", new)
@@ -1095,15 +1095,16 @@ def _join_paths(old: str, new: str) -> tuple[Path, Path]:
         raise ChangeReviewError(str(error)) from error
     if old == new:
         raise ChangeReviewError("Use different showrunner names for --from and --to.")
-    folder = lists_directory().resolve()
+    folder = folder.resolve()
     return folder / f"{PREFIX}{old}.md", folder / f"{PREFIX}{new}.md"
 
 
 def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
     """Carry a showrunner's list in the same operation as its staff rename."""
-    source, destination = _join_paths(old, new)
-    if not source.parent.is_dir():
+    folder = change_routing.lists_directory_if_configured()
+    if folder is None or not folder.is_dir():
         return rename()
+    source, destination = _join_paths(folder, old, new)
     root = change_routing.review_root()
     with _join_list_locks(source, root):
         if not source.exists() and not source.is_symlink():
@@ -1114,7 +1115,7 @@ def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
 
 
 def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
-    source, destination = _join_paths(old, new)
+    source, destination = _join_paths(lists_directory(), old, new)
     root = change_routing.review_root()
     if dry_run:
         joined, updates, report = _join_list_changes(source, destination, root, backup=True)
@@ -3057,17 +3058,21 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
 
 
 @contextmanager
-def _ready_target(path: Path, production: Path, *, derived: bool) -> Generator[Path]:
-    """Check a missing list again under the lock in case its owner was renamed."""
+def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> Generator[Path]:
+    """Find the same owner's moved list under the directory lock."""
     if not derived or not path.name.startswith(PREFIX) or path.parent.resolve() != lists_directory().resolve():
         yield path
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with _list_lock(path):
-        if not path.exists():
-            current = list_path(production, record=staff.snapshot())
-            if current is not None and current.parent.resolve() == path.parent.resolve():
-                path = current
+        if not path.exists() and any(path.parent.glob(PREFIX + "*.md")):
+            owner = record.by_path(_owner(path))
+            if owner is not None and owner.kind == "showrunner":
+                current = staff.authority_snapshot().by_id(owner.id)
+                if current is not None and current.name != owner.name:
+                    moved = path.with_name(f"{PREFIX}{current.name}.md")
+                    if moved.is_file():
+                        path = moved
         yield path
 
 
@@ -3194,7 +3199,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             stamp = now()
             try:
                 derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
-                with _ready_target(path, owner_doc, derived=derived) as target:
+                with _ready_target(path, record, derived=derived) as target:
                     written = append_rows(target, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
                                           on_hold=note if isinstance(selection, ReadinessScan) else None,
                                           merge_changes=merge_changes[path], added_at=stamp, on_image_problem=image_problem,
