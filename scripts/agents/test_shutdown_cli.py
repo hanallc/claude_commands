@@ -3483,7 +3483,10 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        with self.assertRaisesRegex(Refusal, GUARD_READY_FILE):
+        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        captured = form in ("legacy", "migrated")
+        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 
     def check_rename_refuses_without_receipt(self, owner: staff.StaffRow, destination: Path) -> None:
