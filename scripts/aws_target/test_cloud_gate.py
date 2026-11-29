@@ -57,6 +57,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Gone, Started, Unreadable, process_start
@@ -194,6 +195,35 @@ class CloudGateFixtureWatchdog:
                 raise AssertionError('The cancellation fixture did not exit.\n'
                                      + output.decode(errors='replace') + diagnostics.read()) from None
             return subprocess.CompletedProcess(command, status, output.decode(errors='replace'), diagnostics.read())
+
+
+def killed_worker_main() -> int:
+    """Run a gate worker that a signal stops at one AWS call; the test reads the state it leaves."""
+    folder, state, configuration = map(Path, sys.argv[1:4])
+    at, number, during_launch = float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+    fake = FakeGateAws()
+    fake.has_result = False
+    handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def execute(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert handlers == {name: signal.getsignal(name) for name in handlers}
+        reply = fake(arguments, **options)
+        raise_now = ('put-object' in arguments if during_launch < 0
+                     else 'run-instances' in arguments if during_launch else 'list-objects-v2' in arguments)
+        if raise_now:
+            signal.raise_signal(number)
+        return reply
+
+    api = AwsCli('build-scaler', 'fixture-region', 1, execute=execute)
+    worker = cloud_gate.GateWorker(api, ledger.CostLedger(state), configuration, folder / 'reservation.cgroup',
+                                   clock=lambda: at)
+    with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
+          mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
+          mock.patch.object(signal, 'signal', side_effect=AssertionError('handler')),
+          mock.patch.object(sys, 'argv', ['cloud-gate', '--worker', str(folder), '--directory', str(state),
+                                          '--sidecar', str(folder / 'reservation.cgroup'),
+                                          '--settings', str(configuration)])):
+        return cloud_gate.main()
 
 
 class CloudGateHangGuard(unittest.TestCase):
@@ -1949,35 +1979,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 request = {**self.request, 'attempt': attempt}
                 cloud_gate.save(folder / 'request.json', request)
                 cloud_gate.save(folder / 'deployment.json', self.deployment)
-                script = r'''import json, signal, sys
-from pathlib import Path
-from unittest import mock
-from scripts.aws_target import cloud_gate, ledger
-from scripts.aws_target.aws_target import AwsCli
-from scripts.aws_target.cloud_gate_test_support import FakeGateAws
-folder, state, configuration = map(Path, sys.argv[1:4])
-at, number, during_launch = float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
-fake = FakeGateAws()
-fake.has_result = False
-handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-def execute(arguments, **options):
-    assert handlers == {number: signal.getsignal(number) for number in handlers}
-    reply = fake(arguments, **options)
-    raise_now = 'put-object' in arguments if during_launch < 0 else 'run-instances' in arguments if during_launch else 'list-objects-v2' in arguments
-    if raise_now:
-        signal.raise_signal(number)
-    return reply
-api = AwsCli('build-scaler', 'fixture-region', 1, execute=execute)
-worker = cloud_gate.GateWorker(api, ledger.CostLedger(state), configuration, folder / 'reservation.cgroup', clock=lambda: at)
-with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
-      mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
-      mock.patch.object(signal, 'signal', side_effect=AssertionError('handler')),
-      mock.patch.object(sys, 'argv', ['cloud-gate', '--worker', str(folder), '--directory', str(state),
-                                   '--sidecar', str(folder / 'reservation.cgroup'), '--settings', str(configuration)])):
-    raise SystemExit(cloud_gate.main())
-'''
-                reply = subprocess.run([sys.executable, '-c', script, str(folder), str(self.state), str(self.settings),
-                    str(self.now), str(number), str(int(during_launch))], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                reply = forked_main(killed_worker_main, ['cloud-gate-worker', str(folder), str(self.state),
+                    str(self.settings), str(self.now), str(number), str(int(during_launch))], dict(os.environ),
+                    Path.cwd(), timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(reply.returncode, -number, reply.stderr)
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertIsInstance(reservation.owner, ledger.GateWorkerOwner)
