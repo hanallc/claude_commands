@@ -41,6 +41,7 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
+from math import inf
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
@@ -79,8 +80,8 @@ from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
-from scripts.lib.process_group import run_process_group, stop_process_group, wait_for_group_leader_exit
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, urgency
+from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -7351,10 +7352,12 @@ addEventListener('DOMContentLoaded', async () => {
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
-        close = Mock()
+        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        close = Mock(side_effect=lambda: stop_process_group(process))
         start = Mock(side_effect=failure)
         join = Mock()
-        browser = Mock(spec=Firefox, close=close)
+        browser = Mock(spec=Firefox, process=process, close=close)
         watcher = Mock(spec=threading.Thread, start=start, join=join)
         with ExitStack() as patches:
             def open_browser(*_args: object, **_kwargs: object) -> Mock:
@@ -7391,6 +7394,53 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
              self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
             _ = self.check_version_notice_browser(b"")
+
+    def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        failure = RuntimeError("The page did not open.")
+        event = object()
+        operations: list[str] = []
+
+        def control(changes: list[object] | None, count: int, timeout: float | None) -> list[object]:
+            if changes:
+                self.assertEqual(changes, [event])
+                self.assertIsNone(process.returncode)
+                self.assertEqual((count, timeout), (0, 0))
+                operations.append("register")
+                return []
+            self.assertEqual(process.returncode, 7)
+            self.assertEqual((count, timeout), (1, None))
+            operations.append("read exit")
+            return [event]
+
+        kernel_queue = SimpleNamespace(control=control, close=lambda: operations.append("close"))
+        mac_select = SimpleNamespace(kqueue=Mock(return_value=kernel_queue), kevent=Mock(return_value=event),
+                                     KQ_FILTER_PROC=-5, KQ_EV_ADD=1, KQ_EV_ONESHOT=16, KQ_NOTE_EXIT=0x80000000)
+
+        def make_watcher(*, target: Callable[[], None], daemon: bool) -> SimpleNamespace:
+            self.assertTrue(daemon)
+
+            def join(_timeout: float) -> None:
+                target()
+
+            return SimpleNamespace(start=Mock(), join=join)
+
+        def close_browser() -> None:
+            self.assertEqual(process.wait(timeout=5), 7)
+
+        def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            _ = patches.enter_context(patch.object(threading, "Thread", side_effect=make_watcher))
+            return SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser)
+
+        with (ExitStack() as patches, patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser),
+              patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(process_group, "os", SimpleNamespace()), patch.object(process_group, "select", mac_select),
+              self.assertRaises(RuntimeError) as raised):
+            _ = self.check_version_notice_browser(b"")
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(operations, ["register", "read exit", "close"])
 
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
@@ -7476,16 +7526,15 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/version-browser?page=studio"
 
         origin = f"http://127.0.0.1:{self.port}"
-        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder:
+        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
+                wait_for_exit = process_watches.enter_context(watch_group_leader_exit(browser.process))
+
                 def watch_exit() -> None:
-                    try:
-                        wait_for_group_leader_exit(browser.process)
-                    except ChildProcessError:
-                        return  # Cleanup already reaped the leader.
+                    wait_for_exit(inf)
                     results.put(FirefoxExited())
 
                 watcher = threading.Thread(target=watch_exit, daemon=True)
