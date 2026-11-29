@@ -25,8 +25,10 @@ TEST_HANG_GUARD_SECS = 600
 def write_process_tree(name: str) -> None:
     """Write the process tree of this test process to stderr before a hang fails the test.
 
-    Each line gives pid, parent, state, age and CPU in seconds, write calls and command.
+    Each line gives pid, parent, process group, state, age and CPU in seconds, write calls and command.
     CPU and write calls show a process that spins with no output. The scan reads /proc and starts no process.
+    A process outside the tree that shares a process group with it is listed after the tree: an orphan
+    of a stopped step can keep the step's group, and its pipes, alive.
     """
     proc = Path("/proc")
     if not (proc / "uptime").is_file():
@@ -34,7 +36,7 @@ def write_process_tree(name: str) -> None:
         return
     ticks = os.sysconf("SC_CLK_TCK")
     uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
-    rows: dict[int, tuple[int, str, float, float, str, str]] = {}
+    rows: dict[int, tuple[int, int, str, float, float, str, str]] = {}
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
@@ -51,20 +53,32 @@ def write_process_tree(name: str) -> None:
         fields = stat[stat.rindex(")") + 2:].split()
         text = command.replace(b"\0", b" ").decode(errors="replace").strip() or stat[stat.index("(") + 1:stat.rindex(")")]
         cpu = (int(fields[11]) + int(fields[12])) / ticks
-        rows[int(entry.name)] = (int(fields[1]), fields[0], uptime - int(fields[19]) / ticks, cpu, writes, text)
+        rows[int(entry.name)] = (int(fields[1]), int(fields[2]), fields[0], uptime - int(fields[19]) / ticks, cpu, writes, text)
     children: dict[int, list[int]] = {}
     for pid, (parent, *_) in rows.items():
         children.setdefault(parent, []).append(pid)
-    lines = [f"{name}: process tree before the hang fails the test (pid parent state age_s cpu_s syscw command)"]
+    lines = [f"{name}: process tree before the hang fails the test (pid parent pgid state age_s cpu_s syscw command)"]
+    tree: set[int] = set()
     pending = [(os.getpid(), 0)]
     while pending:
         pid, depth = pending.pop()
         if (row := rows.get(pid)) is None:
             continue
-        parent, state, age, cpu, writes, text = row
-        lines.append(f"{'  ' * depth}{pid} {parent} {state} {age:.0f} {cpu:.2f} {writes} {text[:300]}")
+        tree.add(pid)
+        lines.append(f"{'  ' * depth}{_process_row(pid, row)}")
         pending.extend((child, depth + 1) for child in sorted(children.get(pid, []), reverse=True))
+    # The test process shares its group with the runner, so only the groups of its descendants count.
+    groups = {rows[pid][1] for pid in tree} - {os.getpgrp()}
+    outside = sorted(pid for pid, row in rows.items() if pid not in tree and row[1] in groups)
+    if outside:
+        lines.append(f"{name}: processes outside the tree in a group of the tree")
+        lines.extend(_process_row(pid, rows[pid]) for pid in outside)
     print("\n".join(lines), file=sys.stderr, flush=True)
+
+
+def _process_row(pid: int, row: tuple[int, int, str, float, float, str, str]) -> str:
+    parent, group, state, age, cpu, writes, text = row
+    return f"{pid} {parent} {group} {state} {age:.0f} {cpu:.2f} {writes} {text[:300]}"
 
 
 class FixtureHang(BaseException):
@@ -112,6 +126,7 @@ class LauncherHangGuard:
             # escape that boundary so recovery cannot silently consume it.
             site = (f" at {_frame.f_code.co_filename}:{_frame.f_lineno} ({_frame.f_code.co_name})"
                     if _frame is not None else "")
+            write_process_tree(self.name)
             raise FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
 
         handler = signal.signal(signal.SIGALRM, expired)
