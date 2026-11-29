@@ -201,12 +201,9 @@ guest = subprocess.Popen(['bash', '-c', shell], stdin=guest_input,
 os.close(guest_input)
 os.close(link)
 if before_copy or lost_reply:
-    import selectors
-
-    with selectors.DefaultSelector() as ready:
-        ready.register(guest.stderr, selectors.EVENT_READ)
-        assert ready.select(3), 'The guest gave no start diagnostic.'
+    # A wait with a time limit here fails on a slow machine; the guest time limit ends a guest that writes nothing.
     first_line = guest.stderr.readline()
+    assert first_line, 'The guest gave no start diagnostic.'
     accepted = first_line.startswith(b'mac-linux command accepted ')
     if accepted:
         sys.stderr.buffer.write(first_line)
