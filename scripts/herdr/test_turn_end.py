@@ -23,6 +23,7 @@ from threading import Event, current_thread
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from dataclasses import replace
+from time import monotonic
 from types import SimpleNamespace
 from typing import Literal, cast, final, override
 from unittest.mock import patch
@@ -351,9 +352,13 @@ class TurnEndTests(unittest.TestCase):
                       finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
                       completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
-        with patch.object(worker, "restore_parked_worker", return_value=False) as restore:
+        with (patch.object(worker, "restore_parked_worker", return_value=False) as restore,
+              patch.object(detached_runs, "_resume_orphan_result") as resume):
             _ = self.case.finish(kind=turn_end.EventKind.RUN_FINISHED)
         restore.assert_not_called()
+        resume.assert_called_once_with(path)
+        self.assertEqual(worker_lifecycle.read_json_object(path).get("delivery"), "deferred: the result needs a relay")
+        self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
         result = worker_lifecycle.read_json_object(path)
         self.assertEqual(result.get("delivery"), "sent: private director")
         results = [notice for notice in self.case.agent.notices[notices:]
@@ -2781,26 +2786,48 @@ class TurnEndTests(unittest.TestCase):
                       delivery="deferred: the worker was busy")
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.assertEqual(self.case.receipt(name), worker.DispatchSubmitted())
-        self.case.fixture.world.locations[pane]["agent_status"] = "idle"
+        world = self.case.fixture.world
+        world.locations[pane]["agent_status"] = "working" if source == "native" else "idle"
         sent = f"worker {row.name} at {pane}"
+        transport = send.deliver_worker_text
 
-        def accept(member: staff.StaffRow, _membership: staff.StaffSnapshot, text: str, *,
-                   receipt: send.WorkerResultReceipt, **_kwargs: object) -> send.PaneTextDelivered:
+        def accept(member: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
+                   receipt: send.WorkerResultSubmission, sender: str, timeout: float, reason: str,
+                   review_text: str) -> send.Result | send.WorkerResultHolderRelay | send.WorkerResultSubmitted:
             self.assertEqual(member.id, row.id)
-            self.assertEqual(receipt.wait_for_idle, source == "native")
+            self.assertFalse(receipt.wait_for_idle)
             self.assertTrue(pending.is_file())
             self.assertIn(f"Detached run: {run_id}", text.splitlines())
-            _ = receipt.before_input()
-            self.case.agent.append(pane, "user", text)
-            return send.PaneTextDelivered("sent", sent)
+            return transport(member, membership, text, receipt=receipt, sender=sender,
+                             timeout=timeout, reason=reason, review_text=review_text)
 
-        with patch.object(send, "deliver_worker_text", side_effect=accept) as submit:
-            with patch.object(turn_end, "time", SimpleNamespace(time=lambda: 15.0)):
+        run_command = world.run
+        submitted: list[str] = []
+
+        def record_input(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:3] == ("agent", "prompt", pane):
+                submitted.append(arguments[3])
+                self.case.agent.append(pane, "user", arguments[3])
+                world.locations[pane]["agent_status"] = "working"
+                return "{}"
+            return run_command(*arguments, deadline=deadline)
+
+        def wait_for_idle(target: str, _timeout: int) -> herdr.ObservedAgentState:
+            self.assertEqual(target, pane)
+            with worker_panes.worker_id_lock(row.id):
+                world.locations[pane]["agent_status"] = "idle"
+            return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
+
+        with (patch.object(send, "deliver_worker_text", side_effect=accept) as submit,
+              patch.object(world, "run", side_effect=record_input),
+              patch.object(world, "wait_turn_end", side_effect=wait_for_idle) as wait):
+            with patch.object(turn_end, "time", SimpleNamespace(time=lambda: 15.0, monotonic=monotonic)):
                 if source == "native":
                     self.native_stop(row, "")
                 else:
                     self.assertEqual(detached_runs.reap_orphans(str(run)), [])
-            submit.assert_called_once()
+            self.assertEqual(wait.call_count, int(source == "native"))
+            self.assertEqual(submit.call_count, 1 + int(source == "native"))
             self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: {sent}")
             self.assertTrue(pending.is_file())
             self.assertEqual(worker_panes.worker_pass(row, run)["status"], "active")
@@ -2812,7 +2839,9 @@ class TurnEndTests(unittest.TestCase):
             with patch.object(turn_end, "time", SimpleNamespace(time=lambda: 20.0)):
                 self.assertEqual(detached_runs.reap_orphans(str(run)), [])
             self.assertEqual(detached_runs.reap_orphans(str(run)), [])
-            submit.assert_called_once()
+            self.assertEqual(submit.call_count, 1 + int(source == "native"))
+        (prompt,) = submitted
+        self.assertIn(f"Detached run: {run_id}", prompt.splitlines())
         self.assertEqual(worker_panes.worker_pass(row, run)["status"], "completed")
         self.assertFalse(pending.exists())
         self.assertEqual(self.case.reply.read_text(), final + "\n")
@@ -3126,11 +3155,13 @@ class TurnEndTests(unittest.TestCase):
         config = self.case.fixture.root / "conf"
         for name in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / name, config / name)
-        cases = ((True, False, False), (False, False, False), (True, True, False), (True, True, True))
-        for finishes_during_turn, self_stop, transcript_unavailable in cases:
-            with self.subTest(finishes_during_turn=finishes_during_turn, self_stop=self_stop,
+        cases = (("during turn", False, False), ("after idle", False, False), ("after Stop", False, False),
+                 ("stage changed", False, False), ("terminal changed", False, False),
+                 ("during turn", True, False), ("during turn", True, True))
+        for index, (order, self_stop, transcript_unavailable) in enumerate(cases):
+            with self.subTest(order=order, self_stop=self_stop,
                               transcript_unavailable=transcript_unavailable):
-                name = f"impl-result-{int(finishes_during_turn)}-{int(self_stop)}-{int(transcript_unavailable)}"
+                name = f"impl-result-{index}"
                 self.case.reply = self.case.run_dir / f"{name}.md"
                 self.case.agent.finish_after = 1
                 self.assertIs(worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), "impl",
@@ -3149,6 +3180,7 @@ class TurnEndTests(unittest.TestCase):
                 submitted: list[str] = []
                 notices = len(self.case.agent.notices)
                 run = self.case.fixture.world.run
+                changed = order in ("stage changed", "terminal changed")
 
                 def submit(*arguments: str, deadline: float = math.inf) -> str:
                     if arguments[:3] == ("agent", "prompt", pane):
@@ -3167,24 +3199,43 @@ class TurnEndTests(unittest.TestCase):
                     self.case.agent.without_done = True
                     self.case.agent.complete(pane)
                     self.case.agent.without_done = False
-                    if finishes_during_turn:
+                    if order == "during turn":
                         self.case.fixture.world.locations[pane]["agent_status"] = "working"
                     return self.case.finish(name)
 
                 def wait_for_idle(target: str, _timeout: int) -> herdr.ObservedAgentState:
                     self.assertEqual(target, pane)
                     self.assertEqual(submitted, [])
+                    parent = self.case.fixture.parent.id
+                    with worker_panes.worker_lock(parent, staff.WorkerName.parse(name)) as hold:
+                        self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+                        if order == "stage changed":
+                            passed = worker_panes.worker_pass(row, self.case.run_dir)
+                            stage = pass_recorder.dispatch_delivery(passed)
+                            progress_history.save_dispatch_delivery(self.case.run_dir, str(passed["instance_id"]),
+                                replace(stage, completion_id=f"{stage.completion_id}-2"))
+                        if order == "terminal changed":
+                            self.case.fixture.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     self.case.fixture.world.locations[pane]["agent_status"] = "idle"
                     return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
 
                 with (patch.object(self.case.fixture.world, "run", side_effect=submit),
                       patch.object(self.case.fixture.world, "wait_turn_end", side_effect=wait_for_idle),
+                      patch.object(detached_runs, "_retry_result_delivery", side_effect=worker_lifecycle.read_json_object),
                       patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
                       patch.object(detached_runs, "_run", return_value=143 if self_stop else 0),
                       patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver)):
-                    if not finishes_during_turn:
+                    if order == "after idle":
                         with patch.object(detached_run_process, "supervises", return_value=True):
                             self.assertEqual(finish_turn(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+                    elif order == "after Stop" or changed:
+                        reply = "The check is running."
+                        self.case.agent.append(pane, "assistant", reply)
+                        self.case.fixture.world.locations[pane]["agent_status"] = "working"
+                        with patch.object(detached_run_process, "supervises", return_value=True):
+                            self.native_stop(row, reply)
+                        self.assertIn("waiting on runs", self.case.agent.notices[-1])
+                        self.assertEqual(submitted, [])
                     if transcript_unavailable:
                         with patch.object(detached_runs, "_result_received", side_effect=OSError("fixture read failure")):
                             self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
@@ -3202,7 +3253,13 @@ class TurnEndTests(unittest.TestCase):
                         self.assertEqual(len(self.case.agent.notices), notices)
                     else:
                         self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-                    if finishes_during_turn:
+                    if changed:
+                        self.assertEqual(submitted, [])
+                        saved = worker_lifecycle.read_json_object(path)
+                        self.assertEqual(saved.get("delivery"), "deferred: worker is working")
+                        self.assertIs(saved.get("completion_pending"), True)
+                        continue
+                    if order == "during turn":
                         saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                         self.assertTrue(saved.get("completion_pending"))
                         self.assertEqual(submitted, [])
