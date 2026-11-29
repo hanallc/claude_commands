@@ -42,6 +42,12 @@ TEST_CONFIG_DEFAULTS = {
         "login_probe_timeout_seconds=30\n"
         "role_map_timeout_seconds=20\n"
         "login_peer_read_timeout_seconds=30\n"
+        "codex_credit_accounts=none\n"
+        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
+    ),
+    "aws_page.conf": (
+        "output_folder=~/.local/share/review-links/x2tl3v\n"
     ),
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
@@ -51,6 +57,7 @@ TEST_CONFIG_DEFAULTS = {
         "deployment_timeout_s=30\n"
         "stack_wait_timeout_s=30\n"
         "box_setup_timeout_s=60\n"
+        "limit_action=drain\n"
     ),
     "build_admission.conf": (
         "min_pass_gap_seconds=0\n"
@@ -72,6 +79,18 @@ TEST_CONFIG_DEFAULTS = {
         "slots.wait_seconds=30\n"
         "locks.probe_wait_seconds=0.25\n"
         "locks.probe_retry_seconds=0.005\n"
+        "patterns.tool={purpose}{suffix}\n"
+        "roots.workspace=~/worktrees\n"
+        "folders.check=report\n"
+        "prefixes.queue-place=queue-place-\n"
+        "patterns.scratch={purpose}-{suffix}\n"
+        "roots.session=~/session\n"
+        "prefixes.verify-hold=verify-hold.{owner}.\n"
+        "roots.scratch=/tmp/claude/scratch\n"
+        "roots.temporary=${TMPDIR}/builds\n"
+        "patterns.editable={repository}-{owner}/{purpose}\n"
+        "prefixes.verify-copy=verify-copy.{owner}.\n"
+        "patterns.legacy-stable={purpose}\n"
     ),
     "build_targets.conf": (
         "targets=hana-aws,mac,mac-linux,natedev\n"
@@ -100,8 +119,13 @@ TEST_CONFIG_DEFAULTS = {
         "vault.lock_retry_delay_s=1\n"
         "loopback.command_timeout_s=60\n"
         "loopback.shell_timeout_s=30\n"
+        "default_target=natedev\n"
     ),
     "buildlog.conf": "index_read_wait_seconds=1\n",
+    "change_review.conf": (
+        "review_links_directory=~/.local/share/review-links\n"
+        "lists_directory=~/rust/hanadocs/change-review\n"
+    ),
     "cloud_gate.conf": (
         "enabled=on\n"
         "execution_transport=hana-gpu\n"
@@ -116,6 +140,8 @@ TEST_CONFIG_DEFAULTS = {
         "module_time_limit_s=60\n"
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
+        "credential_file=~/.config/aws-build/credentials\n"
+        "clone_url=https://github.com/natepiano/claude_commands.git\n"
     ),
     "codex_daemon.conf": (
         "timeout_seconds=5.0\n"
@@ -125,7 +151,10 @@ TEST_CONFIG_DEFAULTS = {
         "git_timeout_seconds=30\n"
         "guard_timeout_seconds=10\n"
     ),
-    "dev_shell.conf": "timeout_s=30\n",
+    "dev_shell.conf": (
+        "timeout_s=30\n"
+        "cache=.local/state/build-target/shells\n"
+    ),
     "direct.conf": (
         "claude_worker_register_wait_secs=30\n"
         "worker_first_turn_seconds=30\n"
@@ -133,11 +162,19 @@ TEST_CONFIG_DEFAULTS = {
         "worker_compact_seconds=30\n"
         "pane_agent_start_seconds=30\n"
         "worker_publish_lock_seconds=15\n"
+        "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
     ),
-    "disks.conf": "measure.timeout_seconds=30\n",
+    "disks.conf": (
+        "measure.timeout_seconds=30\n"
+        "output_folder=~/.local/share/review-links/ysbjmg\n"
+    ),
     "fast_track.conf": (
         "check_time_limit_seconds=30\n"
         "fetch_lock_wait_seconds=0.5\n"
+    ),
+    "gate.conf": (
+        "landing_branches=main builds natedev sdlc\n"
+        "nightly_result_push=on\n"
     ),
     "hana_aws.conf": (
         "enabled=on\n"
@@ -177,13 +214,22 @@ TEST_CONFIG_DEFAULTS = {
         "shutdown_call_seconds=5\n"
         "shutdown_seconds=20\n"
     ),
-    "issue_score.conf": "request_timeout=30\n",
+    "issue_score.conf": (
+        "request_timeout=30\n"
+        "vault_root=~/rust/hanadocs\n"
+        "style_rules_root=~/rust/nate_style\n"
+    ),
     "lint.conf": (
         "recent_minutes=60\n"
         "sweep_sender_timeout_seconds=30\n"
         "sweep_history_timeout_seconds=30\n"
+        "sweep_floor_skip=.git node_modules\n"
+        "sweep_message_path_widths=256 128 96 72 56 40 24 16\n"
     ),
-    "live_settings.conf": "mac_wake_probe_seconds=5\n",
+    "live_settings.conf": (
+        "mac_wake_probe_seconds=5\n"
+        "readers=accounts:quota\n"
+    ),
     "mac_gate.conf": (
         "placement_check_timeout_seconds=10\n"
         "placement_recheck_seconds=15\n"
@@ -205,11 +251,34 @@ TEST_CONFIG_DEFAULTS = {
         "leftover_timeout_s=10\n"
         "send_timeout_s=30\n"
         "claim_poll_seconds=5\n"
+        "mirror_root=~/.local/state/mac-test/mirror\n"
+    ),
+    "machines.conf": (
+        "aliases=natedev mac\n"
+        "natedev.platform=linux\n"
+        "natedev.hosts=natedev\n"
+        "mac.platform=darwin\n"
+        "mac.hosts=Nates-MacBook-Pro-2023\n"
     ),
     "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
+    "memory_feed.conf": (
+        "remote_memory_light=626a78\n"
+        "output_folder=~/.local/share/review-links/h7uj5c\n"
+    ),
+    "nightly_review.conf": (
+        "state_folder=nightly-review\n"
+        "review_modes=config rust messages\n"
+        "note_path=~/rust/hanadocs/nightly improvement list.md\n"
+        "primary_showrunner_name=natedev\n"
+        "sessions_directory=~/.claude/sessions\n"
+        "state_directory=~/.local/state\n"
+        "command_path=~/.claude/commands/nightly_review.md\n"
+    ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
         "alert_timeout_seconds=30\n"
+        "trusted_home_prefix=.claude\n"
+        "session_directory_glob=.claude*/sessions\n"
     ),
     "notify.conf": "review_timeout_seconds=30\n",
     "postmaster.conf": (
@@ -235,13 +304,22 @@ TEST_CONFIG_DEFAULTS = {
         "rename_command_timeout_seconds=30\n"
         "units_census_seconds=10\n"
         "units_table_width_read_milliseconds=50\n"
+        "unit_anomalies_to=sdlc\n"
     ),
     "rca.conf": "send_seconds=30\n",
     "review_links.conf": (
         "page_request_timeout_seconds=15\n"
         "tailscale_timeout_seconds=10\n"
+        "review_attachments_root=review-attachments\n"
+        "unrouted_alert_recipient=natedev\n"
+        "changes_first_root=natedev\n"
+        "later_week_day=Monday\n"
+        "operator_login=local-node-owner\n"
     ),
-    "scratch.conf": "removal_remote_timeout_seconds=30\n",
+    "scratch.conf": (
+        "removal_remote_timeout_seconds=30\n"
+        "repo_skip=target node_modules .git\n"
+    ),
     "send.conf": (
         "waits_review_seconds=30\n"
         "delivery_timeout=30\n"
@@ -255,6 +333,9 @@ TEST_CONFIG_DEFAULTS = {
         "notice_timeout_seconds=15\n"
         "drain_timeout_seconds=30\n"
     ),
+    "showrunners.conf": (
+        "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+    ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
         "kill_grace_seconds=5\n"
@@ -265,6 +346,10 @@ TEST_CONFIG_DEFAULTS = {
         "own_pane_shell_seconds=30\n"
         "resume_check_seconds=30\n"
         "resume_check_interval_seconds=5\n"
+    ),
+    "staff.conf": (
+        "producer_workspace=producers\n"
+        "producer_folder_root=~/rust/hanadocs\n"
     ),
     "stall_watch.conf": (
         "sender_batch_seconds=30\n"
