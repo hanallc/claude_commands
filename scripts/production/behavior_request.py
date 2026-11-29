@@ -48,16 +48,26 @@ def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[st
             yield original
 
 
+# Rows with one of these flags or keys are not words Nate typed.
+NOT_TYPED_FLAGS = ("isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly")
+NOT_TYPED_KEYS = frozenset({"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
+                            "turnCompanion", "pastedContents"})
+# The fields Claude Code writes in a queued_command attachment for a prompt typed during a turn.
+QUEUED_PROMPT_FIELDS = frozenset({"type", "prompt", "source_uuid", "delivery_id", "commandMode", "origin",
+                                  "timestamp", "humanTurn", "imagePasteIds", "inlinedImagePaths"})
+
+
+def _not_typed(fields: dict[str, object]) -> bool:
+    return any(fields.get(key) for key in NOT_TYPED_FLAGS) or bool(fields.keys() & NOT_TYPED_KEYS)
+
+
 def typed_turn(row: object) -> Iterator[NateWords]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
     if (fields.get("type") != "user" or fields.get("origin") != {"kind": "human"}
             or fields.get("turnOrigin") != "human" or fields.get("promptSource") not in ("typed", "queued")
-            or any(fields.get(key) for key in ("isSidechain", "isMeta", "isCompactSummary",
-                                               "isSynthetic", "isVisibleInTranscriptOnly"))
-            or fields.keys() & {"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
-                                "turnCompanion", "pastedContents"}):
+            or _not_typed(fields)):
         return
     message = fields.get("message")
     stamp = fields.get("timestamp")
@@ -83,6 +93,33 @@ def typed_turn(row: object) -> Iterator[NateWords]:
                 case _:
                     return
         words = "\n".join(parts)
+    yield from _human_words(words, stamp)
+
+
+def queued_turn(row: object) -> Iterator[NateWords]:
+    """Read a prompt Nate typed while the session worked.
+
+    Claude Code writes it only as a queued_command attachment. A peer message has
+    origin kind peer and isMeta, and a task result has kind task-notification, so
+    neither has origin kind human with humanTurn true.
+    """
+    if not isinstance(row, dict):
+        return
+    fields = cast(dict[str, object], row)
+    attachment = fields.get("attachment")
+    stamp = fields.get("timestamp")
+    if fields.get("type") != "attachment" or not isinstance(attachment, dict) or not isinstance(stamp, str) or _not_typed(fields):
+        return
+    attachment = cast(dict[str, object], attachment)
+    prompt = attachment.get("prompt")
+    if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
+            or attachment.get("humanTurn") is not True or attachment.get("commandMode") != "prompt"
+            or attachment.keys() - QUEUED_PROMPT_FIELDS or not isinstance(prompt, str)):
+        return
+    yield from _human_words(prompt, stamp)
+
+
+def _human_words(words: str, stamp: str) -> Iterator[NateWords]:
     if (re.search(rf"<(?:pasted_content|{catch_up.GENERATED_TAGS})(?:\s|>)", words, flags=re.I)
             or words.lstrip().startswith(catch_up.GENERATED_PREFIXES)):
         return
@@ -107,6 +144,7 @@ def transcript_words(path: Path) -> Iterator[NateWords]:
             except (ValueError, UnicodeError):
                 continue
             yield from typed_turn(row)
+            yield from queued_turn(row)
 
 
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
