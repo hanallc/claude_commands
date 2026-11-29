@@ -745,9 +745,9 @@ class GuardReadinessFixture(GuardFixture):
         launcher.symlink_to(ROOT / "scripts/lib/py")
         return self.git("rev-parse", "HEAD")
 
-    def prepare_app_server(self) -> None:
+    def prepare_app_server(self, source: str = STUB) -> None:
         app_server = self.root / "codex"
-        _ = app_server.write_text(STUB.replace("__PYTHON__", sys.executable))
+        _ = app_server.write_text(source.replace("__PYTHON__", sys.executable))
         app_server.chmod(0o755)
         state = self.root / "codex-state.json"
         self.environment.update(CODEX_BIN=str(app_server), STUB_STATE=str(state))
