@@ -5,10 +5,13 @@ Only the pinned authority changes placements. Local lifecycle actions keep threa
 assignment evidence and pending messages when a server or acknowledgement is lost.
 """
 from __future__ import annotations
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
     pass
+
+from scripts.direct import pass_record as pass_recorder
 
 from scripts.lib import unit_runs
 
@@ -34,7 +37,7 @@ from uuid import UUID, uuid4
 
 from scripts.astra import astra_work
 from scripts.agents import worker_lifecycle
-from scripts.direct import progress_history, recorder_state
+from scripts.direct import recorder_state
 from scripts.lib import conf_reads
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff, worker_admission
@@ -769,7 +772,7 @@ def dispatch_turn(design: HeldDesign, role: Role, prompt: Path, reply: Path) -> 
         '--target', 'durable-design-role', '--policy', 'astra-' + role,
         '--session-dir', str(run), '--parent', str(parent.id), '--to', name,
         '--phase', phase, '--prompt', str(prompt), '--reply-file', str(reply.resolve()),
-        '--completion-actions', json.dumps(asdict(progress_history.CompletionActions(
+        '--completion-actions', json.dumps(asdict(pass_recorder.CompletionActions(
             finish_phase=phase if isinstance(design.binding, DesignUnbound) else '')))])
     refusal = result.stderr.strip() or f'held dispatch exited {result.returncode}; pending input is retained'
     if result.returncode:
@@ -870,13 +873,14 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
             if value.role == role else value for value in current.roles))
         _save(design)
     design = _begin_creation(design, role, 'pane-start')
-    run = Path(design.binding.run_directory) if isinstance(design.binding, DesignBoundToPhase) else directory
+    run, phase = ((Path(design.binding.run_directory), design.binding.phase) if isinstance(design.binding, DesignBoundToPhase)
+                  else (directory, 'astra-review'))
     parent = staff.snapshot().by_current_session(staff.runtime_id())
     if parent is None or parent.kind not in ('unit', 'showrunner'):
         raise RoleRefused('staff: caller: not opened: caller is not a unit or showrunner')
     result = _assign_command(['--role', 'review' if role == 'reviewer' else 'implement',
         '--target', 'durable-design-role', '--policy', 'astra-' + role, '--new-worker', name,
-        '--session-dir', str(run), '--parent', str(parent.id)])
+        '--session-dir', str(run), '--phase', phase, '--parent', str(parent.id)])
     if result.returncode:
         raise RoleRefused(result.stderr.strip() or 'held worker startup did not complete; creation claim is retained')
     fields = _object(cast(object, json.loads(result.stdout)))
@@ -1512,6 +1516,9 @@ def main(argv: list[str]) -> int:
             for problem in cast(list[dict[str, str]], report['problems']) if not args.get('json') else ():
                 print(f"problem: {problem['path']}: {problem['reason']}", file=sys.stderr)
             print(json.dumps(report) if args.get('json') else render_roles(report))
+    except recorder_state.OldRecorderState as error:
+        print(error, file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, configparser.Error) as error:
         damaged = (error.__cause__ if isinstance(error, worker_lifecycle.WorkerStateUnreadable)
                    else error)

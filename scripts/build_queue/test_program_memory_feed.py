@@ -14,9 +14,9 @@ from scripts.build_queue.queue_fixture import fixture_reservation
 
 
 TRACE_NOW = 10 * 86_400
-TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 64, 8_192, 2, 8, 8, 65_536,
+TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 64, 8_192, 2, 8, 65_536,
                                             final_replay_bytes=100000,
-                                            max_pending_commands=8, prune_interval_seconds=7,
+                                            max_pending_commands=8, general_trace_share_percent=50,
                                             scope_loss_grace_seconds=4, seal_retry_count=2)
 TRACE_SHAPE = "a" * 64
 
@@ -110,6 +110,18 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             self.assertIsNone(after["past"])
             self.assertEqual(read.call_count, 3)
 
+    def test_program_memory_ignores_general_traces(self) -> None:
+        store = self.trace_store()
+        rows = self.trace_rows("lint", "nextest")
+        reservation, entry = self.reservations["lint"][0]
+        self.reservations["lint"] = [({**reservation, "step": "lint"}, entry)]
+        for identifier in ("lint", "nextest"):
+            shape = memory_trace.GeneralTraceShape("fixture", "git-root:hana", identifier, ("cargo", identifier))
+            writer = store.start(memory_trace.TraceHeader(identifier, memory_trace.shape_key(shape),
+                (TRACE_NOW - 6) * 1000, store.policy.sample_interval_ms, 10, shape))
+            _ = writer.append(self.compile_trace_sample(0, 3))
+        self.assertEqual(self.views(program_memory_feed.ProgramMemoryFeed(store), rows), {})
+
     def test_program_memory_skips_aggregate_rows(self) -> None:
         store = self.trace_store()
         writer = self.start_trace(store, "live-trace")
@@ -121,7 +133,10 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         store = self.trace_store()
         rows = self.trace_rows("live-trace")
         feed = program_memory_feed.ProgramMemoryFeed(store)
-        self.seal_past_trace(store, "old-trace", TRACE_NOW - (TRACE_POLICY.retention_days + 1) * 86_400)
+        ended = TRACE_NOW - (TRACE_POLICY.past_run_max_age_days + 1) * 86_400
+        self.seal_past_trace(store, "old-trace", ended)
+        old_trace = store.root / "finished" / TRACE_SHAPE / f"{ended * 1000}-old-trace.jsonl"
+        original = old_trace.read_bytes()
         writer = self.start_trace(store, "live-trace", start=TRACE_NOW - 9)
         _ = writer.append(self.compile_trace_sample(0, 8))
         self.assertEqual(self.views(feed, rows), {})
@@ -134,6 +149,7 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         self.assertEqual(current["live"]["compile"]["peak"], (0, 7))
         self.assertIsNone(current["past"])
         self.assertIsNone(current["test_reserve"])
+        self.assertEqual(old_trace.read_bytes(), original)
         foreign = self.start_trace(store, "other-trace")
         _ = foreign.append(self.compile_trace_sample(2000, 9))
         _ = foreign.path.replace(writer.path)

@@ -1,7 +1,11 @@
 # Local operations
 
 State root: `~/rust/hanadocs/morty`.
-The List records hold items; write them only through `the_list.py`.
+Write List items through `the_list.py`.
+The assigned producer writes the title, done when, unit, latest status, next step, ETA, state, next check and evidence.
+Each producer adds, parks, closes and reopens its own items.
+Morty keeps reassign, and add, park, close and reopen for all items.
+Read status for items assigned to another producer from The List.
 `checkins.json` holds the current schedule, outstanding inquiries, and the active timer. Keep only its latest state.
 
 ## Records
@@ -54,7 +58,7 @@ Send at most one pending inquiry per item. Save the expected reply time before s
 Use `send_later.py` to wake morty, not to send an automatic demand to a showrunner.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/message/send_later.py --at 'YYYY-MM-DD HH:MM' -- --to morty --from morty --text 'Read ~/.claude/commands/producer/morty.md. Read The List records and checkins.json. Handle due items from fresh evidence first. Group missing status requests by showrunner. Schedule the next wake.'
+~/.claude/scripts/lib/py ~/.claude/scripts/message/send_later.py --at 'YYYY-MM-DD HH:MM' -- --to morty --from morty --text 'Load /producer:produce, then /producer:morty. Read The List records and checkins.json. Handle due items from fresh evidence first. Group missing status requests by showrunner. Schedule the next wake.'
 ```
 
 Read back the timer with `systemctl --user show <timer> -p NextElapseUSecRealtime`.
@@ -76,7 +80,7 @@ Refresh an existing link after its source changes.
 ## Local constraints
 
 Do not edit the live `~/.claude` checkout. Use an isolated worktree for shared code changes.
-Do not run builds for status. Required phase and merge checks remain the owners' work.
+Do not run builds for status. The owners run the required phase checks and gate jobs.
 The review pool is retired. Use current owner roles.
 Use `session labels` instead of `unit-marks` in text for nate.
 Keep tunable operational values in configuration. Do not start unrelated cleanup.

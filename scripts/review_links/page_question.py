@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 import html
-import json
 import secrets
-import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol
 
-from scripts.production import staff
+from scripts.production.delivery_state import QuestionAttempt, QuestionSendState
 from scripts.review_links import change_page, question_record
 
 
@@ -34,69 +31,64 @@ class QuestionStore(Protocol):
         ...
 
 
-def ask(store: QuestionStore, item: str, owner: staff.StaffId, source_path: Path, row: str, title: str,
-        words: str, answer_command: str, status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
-    """Save and claim without sending. The caller delivers after it answers the browser.
-
-    Row names the page and item. The command has {item} and {question_id} fields.
-    Equal words retry an open question if its send failed or remains unconfirmed.
-    Different words create another question.
-    """
+def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
+        words: str, status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
+    """Save and claim the question before the server answers the browser."""
     words = words.strip()
     if not words:
-        raise question_record.AnswerRefused('Enter a question first.')
+        raise question_record.AnswerRefused("Enter a question first.")
     with status.locked():
+        item = target.item
         questions = store.questions(item)
         question = next((question for question in questions
                          if question.answer is None and question.words == words), None)
         new_question = question is None
         if question is None:
             number = max((int(question.question_id[1:]) for question in questions), default=0) + 1
-            question = question_record.Question(f'Q{number}', datetime.now(UTC).isoformat(), words)
-        command = answer_command.format(item=shlex.quote(item), question_id=question.question_id)
-        message = f'{row}: Ask question\n{title}\n{words}\nAnswer with this command: {command}'
-        delivery_row = f'{row}/{question.question_id}'
-        saved: change_page.StoredReviewMessage = {'saved': not new_question, 'source': str(source_path),
-            'owner': owner, 'message': message, 'row': delivery_row}
-        page = change_page.ReviewMessagePage(source_path, source_path.parent, (delivery_row,), '', saved)
-        slots = status.slots(page, delivery_row)
-        intent = slots.verdict
-        if isinstance(intent, change_page.DeliveryIntent) and status.owns_live_attempt(page, delivery_row, intent):
-            return change_page.MessageDelivery(page, delivery_row, (owner,), message, intent.attempt, (owner,))
-        attempt = secrets.token_hex()
-        delivery = change_page.MessageDelivery(page, delivery_row, (owner,), message, attempt, (owner,))
-        if not new_question:
-            dispatch = status.image_question_dispatch(page, delivery_row)
-            if not isinstance(dispatch, change_page.NoImageQuestionDispatch):
-                if dispatch['state'] == 'accepted' or status.owns_live_claim(page, delivery_row, dispatch['attempt']):
-                    return delivery
-                # Keep the earlier send mark until the new attempt starts.
-                saved['image_question_dispatch'] = dispatch
-            elif not isinstance(intent, change_page.DeliveryIntent):
-                previous: change_page.StoredDeliverySlots
-                try:
-                    previous = cast(change_page.StoredDeliverySlots, json.loads(status.path(page, delivery_row).read_text()))
-                except FileNotFoundError:
-                    previous = {}
-                prior_message = previous.get('review_message')
-                if (prior_message is not None and prior_message['saved']
-                        and isinstance(status.failed_delivery(page, delivery_row), change_page.NoFailedDelivery)):
-                    return delivery
-        intent = change_page.DeliveryIntent(attempt, 'verdict', recipients=(owner,))
-        status.write_slots(page, delivery_row, change_page.DeliverySlots(change_page.NoDelivery(), intent))
-        status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, delivery_row), 'claimed')
+            question = question_record.Question(f"Q{number}", datetime.now(UTC).isoformat(), words,
+                                                recipient=target.initial_recipient)
+        saved = target.saved(question)
+        page = saved.page()
+        path = status.path(page, saved.source.row)
+        prepared = QuestionAttempt(saved.source, saved.recipient, saved.message, 1, QuestionSendState.PREPARED,
+                                   secrets.token_hex(32))
+        view = change_page.question_delivery_view(status, saved)
+        previous = view.attempt
+        record = previous if isinstance(previous, QuestionAttempt) else prepared
+        if isinstance(view, change_page.QuestionDeliveryFailed):
+            return change_page.question_envelope(page, record)
+        if isinstance(view, change_page.ResendBlocked):
+            if view.state is QuestionSendState.UNKNOWN and new_question:
+                raise question_record.AnswerRefused(view.reason)
+            if isinstance(previous, QuestionAttempt):
+                status.defer_question(path)
+            return change_page.question_envelope(page, record)
+        if isinstance(view, change_page.QuestionDeliveryAccepted):
+            return change_page.question_envelope(page, record)
+        if not new_question and view.state is QuestionSendState.UNKNOWN:
+            return change_page.question_envelope(page, record)
+        if isinstance(previous, QuestionAttempt):
+            same_list_slot = (target.initial_recipient is not question_record.DefaultQuestionRecipient.PAGE
+                              and saved.source.matches_attempt(replace(previous.source, words=words)))
+            unsaved_draft = (new_question and previous.state is QuestionSendState.PREPARED
+                             and not previous.earlier_unconfirmed
+                             and (previous.message_id == prepared.message_id or same_list_slot))
+            if new_question and not unsaved_draft and not saved.matches(previous):
+                raise question_record.AnswerRefused("The question does not match its delivery record.")
+            if unsaved_draft or view.state in (QuestionSendState.FAILED, QuestionSendState.UNKNOWN):
+                retry = replace(prepared, revision=record.revision + 1,
+                                earlier_unconfirmed=record.earlier_unconfirmed or (
+                                    not unsaved_draft and view.state is QuestionSendState.UNKNOWN))
+                change_page.advance_question_attempt(path, record, retry)
+                record = retry
+        else:
+            record = replace(prepared, earlier_unconfirmed=not new_question and view.state is QuestionSendState.UNKNOWN)
+            change_page.publish_question_attempt(path, record)
         if new_question:
-            try:
-                store.add(item, question)
-                saved['saved'] = True
-                status.write_slots(page, delivery_row, status.slots(page, delivery_row))
-            except BaseException:
-                _ = status.request_attempts.pop(attempt, None)
-                # Keep the question eligible for a retry after cleanup removes its intent.
-                saved['saved'] = False
-                status.clear_locked(page, delivery_row, status.slots(page, delivery_row), 'verdict')
-                raise
-    return delivery
+            store.add(item, question)
+            if question not in store.questions(item):
+                raise question_record.AnswerRefused("The saved question does not match this delivery.")
+        return change_page.ready_and_claim_question(status, path, record, saved)
 
 
 def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answered | AnswerRefused:
@@ -113,18 +105,21 @@ def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answ
         store.set_answer(item, question_id, response)
     except question_record.AnswerRefused as error:
         return AnswerRefused(str(error))
-    return Answered(question_record.Question(question.question_id, question.asked_at, question.words, response))
+    return Answered(replace(question, answer=response))
 
 
-def open_question_html(question: question_record.Question) -> str:
+def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:
+    waiting = "" if failed else " — waiting for an answer"
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)} — waiting for an answer</h3>'
-            + f'<p>{html.escape(question.words)}</p></section>')
+            + f'<h3>Question {html.escape(question.question_id)}{waiting}</h3>'
+            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
+            + change_page.question_failure_html(failed) + '</section>')
 
 
-def answered_question_html(question: question_record.Question) -> str:
-    if question.answer is None:
-        raise ValueError('This question has no answer.')
+def answered_question_html(question: question_record.Question, answer: question_record.Answer, *,
+                           asked_time_html: str = "", answer_time_html: str = "", answer_mark_html: str = "") -> str:
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}</h3><p>{html.escape(question.words)}</p>'
-            + f'<h3>Answer</h3><p>{html.escape(question.answer.text)}</p></section>')
+            + f'<h3>Question {html.escape(question.question_id)}</h3>'
+            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
+            + '<h3>Answer' + answer_mark_html + '</h3>'
+            + answer_time_html + f'<p>{html.escape(answer.text)}</p></section>')

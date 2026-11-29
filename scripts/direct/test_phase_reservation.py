@@ -7,12 +7,15 @@ import fcntl
 import io
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from threading import Event, current_thread
@@ -23,54 +26,94 @@ from unittest import mock
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.lib import atomic_file
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_unit_location, isolated_staff_file
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
+from scripts.worktree import worktree_records, worktrees
 
 ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": "r1", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40}}
 
 
-def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str) -> None:
+def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *, name: str = "reservation") -> None:
     """Record a private unit and its durable run owner."""
     _ = test.enterContext(isolated_staff_file(run / "staff.json", {}))
     _ = (run / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
     owner = fixture_member("showrunner", name="reservation")
-    row = fixture_unit_location(owner, "reservation", home)
+    row = fixture_unit_location(owner, name, home)
     _ = (run / plan_history.STATE_FILENAME).write_text(json.dumps({
-        "owner_staff_id": row.id, "phase": {"id": phase, "status": "active"}, "open_phases": []}))
+        "owner_staff_id": row.id, "open_phases": [{"id": phase, "status": "active"}]}))
+
+
+def isolate_fixture_git(test: unittest.TestCase, root: Path) -> None:
+    """Use the fixture Git environment for direct commands and their children."""
+    # Stop repository discovery at the fixture root, even when TMPDIR sits inside a checkout.
+    environment = {**fixture_git_environment(root), "GIT_CEILING_DIRECTORIES": str(root.resolve().parent)}
+    _ = test.enterContext(cast(contextlib.AbstractContextManager[object],
+                               mock.patch.dict(os.environ, environment, clear=True)))
+
+
+def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str]:
+    """Give worktree creation private roots and records."""
+    configuration.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve().parents[2] / "config" / "build_folders.conf"
+    keys = {line.partition("=")[0].strip() for line in source.read_text(encoding="utf-8").splitlines()}
+    roots = "".join(f"{key}={root / ('worktrees' if key == 'roots.workspace' else key.split('.')[1])}\n"
+                    for key in sorted(keys) if key.startswith("roots."))
+    _ = write_config_fixture(configuration / source.name, roots
+                             + "# range: 0..\nlocks.probe_wait_seconds=1\n"
+                             + "# range: 0.001..\nlocks.probe_retry_seconds=0.01\n")
+    copies = configuration / "copies.conf"
+    _ = copies.write_text("# range: 0.001..\ngit_timeout_seconds=30\n")
+    templates = root / "git-templates"
+    templates.mkdir()
+    return {"HOME": str(root), "TMPDIR": str(root), "CONF_DIR": str(configuration), "COPIES_CONFIG": str(copies),
+            "WORKTREES_STATE_DIR": str(root / "worktree-records"), "GIT_TEMPLATE_DIR": str(templates)}
+
+
+def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
+    """Create a linked checkout and save its record through the model."""
+    main = worktree_records.main_checkout(source)
+    _ = subprocess.run(["git", "-C", str(main), "config", "remote.origin.url", str(main.with_suffix(".git"))],
+                       check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+    return worktrees.make(main.name, unit, short_name,
+                          worktrees.FrozenWorktreeSource(source, phase_reservation.commit_id(source, "HEAD")))
 
 
 @final
 class WorktreeAttributionTests(unittest.TestCase):
     session: Path = Path()
+    main: Path = Path()
     first: Path = Path()
     second: Path = Path()
 
     @override
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        isolate_fixture_git(self, root)
         self.session = root / "run"
         self.session.mkdir()
-        self.first = root / "worktree-x"
-        self.second = root / "worktree-y"
-        self.first.mkdir()
-        record_unit(self, self.session, self.first, "1")
+        self.main = root / "rust" / "fixture"
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, model_worktree_environment(root, root / "config"))))
+        self.main.mkdir(parents=True)
         for command in (
             ["init", "-q", "-b", "main"],
             ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
              "commit", "-q", "--allow-empty", "-m", "base"],
-            ["worktree", "add", "-q", "-b", "other", str(self.second)],
         ):
-            _ = subprocess.run(["git", "-C", str(self.first), *command], check=True, capture_output=True,
+            _ = subprocess.run(["git", "-C", str(self.main), *command], check=True, capture_output=True,
                                timeout=TEST_HANG_GUARD_SECS)
+        self.first = make_fixture_worktree(self.main, "reservation", "home")
+        self.second = make_fixture_worktree(self.main, "reservation", "p2")
+        record_unit(self, self.session, self.first, "1")
 
     def phases(self, worktrees: dict[str, Path]) -> list[phase_reservation.OpenPhase]:
         records = [{"id": name, "instance_id": name, "status": "active"} for name in ("1", "2")]
         state = cast(dict[str, object], json.loads((self.session / plan_history.STATE_FILENAME).read_text()))
-        state.update({
-            "phase": records[-1], "open_phases": records[:-1],
-        })
+        state["open_phases"] = records
         _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps(state))
         for name in ("1", "2"):
             directory = phase_reservation.phase_directory(self.session, name)
@@ -81,12 +124,413 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(code, 0, errors)
         return phase_reservation.open_phases(self.session)
 
-    def claim(self, phase: str, root: Path) -> tuple[int, str]:
+    def claim(self, phase: str, root: Path | None = None) -> tuple[int, str]:
         output, errors = io.StringIO(), io.StringIO()
+        args = ["claim", "--session-dir", str(self.session), "--phase", phase]
+        if root is not None:
+            args.extend(["--repo", str(root)])
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            code = phase_reservation.main(["claim", "--session-dir", str(self.session),
-                                           "--phase", phase, "--repo", str(root)])
+            code = phase_reservation.main(args)
         return code, errors.getvalue()
+
+    def test_claim_records_the_model_worktree(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "2")
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(self.second) + "\n")
+
+    def test_claim_moves_from_home_before_the_first_touch(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        override_file = directory / phase_reservation.WORKTREE_FILE
+        self.assertFalse(override_file.exists())
+        before = {name: (directory / name).read_bytes() for name in
+                  (phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
+
+        self.assertEqual(self.claim("1", self.second), (0, ""))
+
+        self.assertTrue(override_file.is_file())
+        self.assertEqual(override_file.read_text(), str(self.second) + "\n")
+        self.assertEqual(phase_reservation.phase_worktree(directory).root, self.second)
+        self.assertEqual({name: (directory / name).read_bytes() for name in before}, before)
+        hook = Path(__file__).resolve().parents[1] / "hooks" / "pre-tool-use-berth.py"
+        decide = cast(Callable[[str], int], runpy.run_path(str(hook))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.second), "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: first.txt\n+first touch\n*** End Patch\n"}})
+        acquisition = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.second, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", acquisition)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "director", "UNIT_RUN_DIR": str(self.session)}), \
+                mock.patch.object(phase_reservation, "check", return_value=answer) as check:
+            self.assertEqual(decide(payload), 0)
+        check.assert_called_once_with(self.second, ["first.txt"], "director.phase-1")
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def record_clone(self, phase: str, clone: Path) -> None:
+        _ = subprocess.run(["git", "clone", "-q", str(self.first), str(clone)], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        directory = phase_reservation.phase_directory(self.session, phase)
+        directory.mkdir(parents=True)
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(clone) + "\n")
+
+    def test_claim_moves_a_recorded_clone_to_a_model_worktree(self) -> None:
+        for phase, clone in (("2", self.session.parent / "phase-2-clone"),
+                             ("3", self.session.parent / "worktrees" / "legacy-home")):
+            with self.subTest(clone=clone):
+                self.record_clone(phase, clone)
+                directory = phase_reservation.phase_directory(self.session, phase)
+                baseline = directory / phase_reservation.BASELINE_FILE
+                status = directory / phase_reservation.BASELINE_STATUS_FILE
+                first_commit = phase_reservation.commit_id(clone, "HEAD") + "\n"
+                first_status = "?? first-launch.txt\n"
+                _ = baseline.write_text(first_commit)
+                _ = status.write_text(first_status)
+                if phase == "3":
+                    _ = phase_reservation.enroll(directory, phase, "board_ready")
+
+                self.assertEqual(self.claim(phase, self.second), (0, ""))
+                self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(self.second) + "\n")
+                self.assertEqual(baseline.read_text(), first_commit)
+                self.assertEqual(status.read_text(), first_status)
+
+    def test_explicit_claim_moves_a_recorded_model_worktree(self) -> None:
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        other = make_fixture_worktree(self.first, "reservation", "p3")
+        directory = phase_reservation.phase_directory(self.session, "2")
+        baseline = directory / phase_reservation.BASELINE_FILE
+        before = baseline.read_bytes()
+
+        self.assertEqual(self.claim("2", other), (0, ""))
+        self.assertEqual(phase_reservation.phase_worktree(directory).root, other)
+        self.assertEqual(baseline.read_bytes(), before)
+
+    def test_explicit_claim_refuses_a_missing_checkout_with_a_recorded_override(self) -> None:
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        removed = self.second.with_name("removed")
+        removed.mkdir()
+        removed.rmdir()
+        directory = phase_reservation.phase_directory(self.session, "2")
+
+        code, errors = self.claim("2", removed)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"{removed}: --repo does not name a Git checkout", errors)
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(self.second) + "\n")
+        with mock.patch.object(phase_reservation, "WORKING_DIRECTORY", removed):
+            self.assertEqual(self.claim("2"), (0, ""))
+        self.assertEqual(phase_reservation.phase_worktree(directory).root, self.second)
+
+    def test_claim_holds_the_phase_lock_during_the_check_and_active_write(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        lock_path = directory / (phase_reservation.BASELINE_FILE + ".lock")
+        acquisition = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        write = phase_reservation._write_active  # pyright: ignore[reportPrivateUsage]
+
+        def assert_locked() -> None:
+            with lock_path.open("a") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def check(_root: Path, _scopes: list[str], _session: str) -> phase_reservation.CheckAnswer:
+            assert_locked()
+            return phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", acquisition)
+
+        def write_active(path: Path, phase: str, owned: phase_reservation.Acquisition) -> None:
+            assert_locked()
+            write(path, phase, owned)
+
+        with mock.patch.object(phase_reservation, "check", check), \
+                mock.patch.object(phase_reservation, "_write_active", side_effect=write_active) as published:
+            self.assertEqual(self.claim("1", self.first), (0, ""))
+        published.assert_called_once_with(directory, "1", acquisition)
+        code, errors = self.claim("1", self.second)
+        self.assertEqual(code, 2)
+        self.assertIn("Release the phase reservation", errors)
+        self.assertEqual(phase_reservation.phase_worktree(directory).root, self.first)
+
+    def test_claim_refuses_a_recorded_clone_without_a_valid_model_worktree(self) -> None:
+        clone = self.session.parent / "phase-2-clone"
+        self.record_clone("2", clone)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        foreign = make_fixture_worktree(self.first, "other-unit", "p3")
+        model = self.session.parent / "worktrees" / "<repo>" / "<unit>" / "<short name>"
+        outside = f"the checkout is not at {model}"
+        for requested, reason in ((clone, outside),
+                                  (self.main, outside),
+                                  (foreign, "the checkout is for unit 'other-unit'")):
+            with self.subTest(requested=requested):
+                code, errors = self.claim("2", requested)
+                self.assertEqual(code, 2)
+                self.assertIn(f"{requested}: {reason}", errors)
+                self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(clone) + "\n")
+                self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
+
+    def test_claim_refuses_to_move_a_phase_with_a_reservation(self) -> None:
+        clone = self.session.parent / "phase-2-clone"
+        self.record_clone("2", clone)
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        for phase, root in (("1", self.first), ("2", clone)):
+            with self.subTest(root=root):
+                directory = phase_reservation.phase_directory(self.session, phase)
+                head = phase_reservation.commit_id(root, "HEAD")
+                _ = phase_reservation.enroll(directory, phase, "board_ready")
+                self.assertTrue(phase_reservation.record_active(
+                    directory, phase_reservation.Acquisition("r1", "c1", head)))
+
+                code, errors = self.claim(phase, self.second)
+
+                self.assertEqual(code, 2)
+                self.assertIn(f"state {phase_reservation.ACTIVE!r}", errors)
+                self.assertIn("Release the phase reservation, then claim again.", errors)
+                self.assertEqual(phase_reservation.phase_worktree(directory).root, root)
+
+    def test_claim_refuses_invalid_requests_for_a_recorded_home(self) -> None:
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        directory = phase_reservation.phase_directory(self.session, "1")
+        outside = self.session.parent / "outside-git"
+        outside.mkdir()
+        foreign = make_fixture_worktree(self.first, "other-unit", "p3")
+        for requested, reason in ((outside, "--repo does not name a Git checkout"),
+                                  (self.main, "the checkout is not at"),
+                                  (foreign, "the checkout is for unit 'other-unit'")):
+            with self.subTest(requested=requested):
+                code, errors = self.claim("1", requested)
+                self.assertEqual(code, 2)
+                self.assertIn(str(requested), errors)
+                self.assertIn(reason, errors)
+                self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
+
+    def test_claim_refuses_a_foreign_replacement_for_a_recorded_legacy_checkout(self) -> None:
+        legacy = self.session.parent / "worktrees" / "legacy-home"
+        self.record_clone("2", legacy)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        foreign = make_fixture_worktree(self.first, "other-unit", "p3")
+
+        code, errors = self.claim("2", foreign)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"{foreign}: the checkout is for unit 'other-unit', and the run belongs to 'reservation'", errors)
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(legacy) + "\n")
+
+    def test_claim_refuses_a_non_git_replacement_for_a_recorded_legacy_checkout(self) -> None:
+        legacy = self.session.parent / "worktrees" / "legacy-home"
+        self.record_clone("2", legacy)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        worktree_file = directory / phase_reservation.WORKTREE_FILE
+        outside = self.session.parent / "outside-git"
+        outside.mkdir()
+
+        code, errors = self.claim("2", outside)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"{outside}: --repo does not name a Git checkout", errors)
+        self.assertEqual(worktree_file.read_text(), str(legacy) + "\n")
+
+    def test_claim_refuses_an_explicit_non_git_folder_before_recording_a_checkout(self) -> None:
+        outside = self.session.parent / "outside-git"
+        outside.mkdir()
+
+        code, errors = self.claim("3", outside)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"{outside}: --repo does not name a Git checkout", errors)
+        self.assertFalse(phase_reservation.phase_directory(self.session, "3").exists())
+        with mock.patch.object(phase_reservation, "WORKING_DIRECTORY", outside):
+            self.assertEqual(self.claim("3"), (0, ""))
+        self.assertFalse(phase_reservation.phase_directory(self.session, "3").exists())
+
+    def test_claim_tells_a_phase_without_a_reservation_to_clear_its_state(self) -> None:
+        clone = self.session.parent / "phase-2-clone"
+        self.record_clone("2", clone)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        _ = phase_reservation.enroll(directory, "2", "unconfigured")
+
+        code, errors = self.claim("2", self.second)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"state {phase_reservation.NOT_ENROLLED!r}", errors)
+        self.assertIn("phase_reservation.py clear " + shlex.join(["--session-dir", str(self.session), "--phase", "2"]),
+                      errors)
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(clone) + "\n")
+
+    def test_claim_can_clear_legacy_state_before_moving(self) -> None:
+        clone = self.session.parent / "phase-2-clone"
+        self.record_clone("2", clone)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        state_file = self.session / phase_reservation.STATE_FILE
+        _ = state_file.write_text(json.dumps({"kind": phase_reservation.NOT_ENROLLED, "phase": "2"}))
+        baseline = phase_reservation.commit_id(clone, "HEAD") + "\n"
+        status = "?? first-launch.txt\n"
+        _ = (self.session / phase_reservation.BASELINE_FILE).write_text(baseline)
+        _ = (self.session / phase_reservation.BASELINE_STATUS_FILE).write_text(status)
+
+        code, errors = self.claim("2", self.second)
+
+        self.assertEqual(code, 2)
+        self.assertIn(str(state_file), errors)
+        self.assertIn(f"state {phase_reservation.NOT_ENROLLED!r}", errors)
+        self.assertIn("phase_reservation.py clear " + shlex.join(["--session-dir", str(self.session), "--phase", "2"]),
+                      errors)
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(clone) + "\n")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(phase_reservation.main(["clear", "--session-dir", str(self.session), "--phase", "2"]), 0)
+        self.assertFalse(state_file.exists())
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(self.second) + "\n")
+        self.assertEqual((directory / phase_reservation.BASELINE_FILE).read_text(), baseline)
+        self.assertEqual((directory / phase_reservation.BASELINE_STATUS_FILE).read_text(), status)
+
+    def test_claim_uses_the_unit_word_from_completed_records(self) -> None:
+        main = self.session.parent / ".claude"
+        _ = subprocess.run(["git", "clone", "-q", str(self.first), str(main)], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run(["git", "-C", str(main), "remote", "set-url", "origin",
+                            str(main.parent / "claude_commands.git")], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        source = worktrees.FrozenWorktreeSource(main, phase_reservation.commit_id(main, "HEAD"))
+        _ = (worktree_records.state_folder() / "invalid.json").write_text("{")
+        owned = worktrees.make("claude", "natedev-board", "owned", source)
+        ownerless = worktrees.make("claude", "natedev-board", "ownerless", source)
+        foreign = worktrees.make("claude", "natedev-other", "foreign", source)
+        for checkout, owner in ((owned, "board"), (ownerless, ""), (foreign, "other")):
+            record = worktree_records.read_record(worktree_records.record_file(checkout))
+            worktrees.write_record(replace(record, owner=owner))
+        record_unit(self, self.session, owned, "1", name="board")
+
+        self.assertEqual(self.claim("2", owned), (0, ""))
+        self.assertEqual(self.claim("3", ownerless), (0, ""))
+        self.assert_model_worktree_refused("4", foreign, "the checkout is for unit 'natedev-other'")
+
+    def test_claim_refuses_a_clone_outside_the_model(self) -> None:
+        clone = self.session.parent / "scratch" / "fixture" / "reservation" / "p3"
+        clone.parent.mkdir(parents=True)
+        _ = subprocess.run(["git", "clone", "-q", str(self.first), str(clone)], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        directory = phase_reservation.phase_directory(self.session, "3")
+        code, errors = self.claim("3", clone)
+        self.assertEqual(code, 2)
+        self.assertIn(str(clone), errors)
+        self.assertIn("worktrees.py make <repo word> <unit> <new short name>", errors)
+        self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
+        self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
+
+    def assert_claim_refused(self, phase: str, path: Path) -> str:
+        code, errors = self.claim(phase, path)
+        self.assertEqual(code, 2, errors)
+        directory = phase_reservation.phase_directory(self.session, phase)
+        self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
+        self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
+        return errors
+
+    def assert_model_worktree_refused(self, phase: str, path: Path, reason: str) -> None:
+        errors = self.assert_claim_refused(phase, path)
+        self.assertIn(str(path), errors)
+        self.assertIn(reason, errors)
+
+    def test_claim_refuses_a_model_path_clone_without_a_record(self) -> None:
+        clone = self.second.with_name("p3")
+        _ = subprocess.run(["git", "clone", "-q", str(self.first), str(clone)], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        self.assert_model_worktree_refused("3", clone, "no completed worktree record")
+
+    def test_claim_refuses_a_recorded_path_linked_to_another_repo(self) -> None:
+        foreign = self.main.with_name("foreign")
+        for command in (
+            ["git", "clone", "-q", str(self.main), str(foreign)],
+            ["git", "-C", str(self.first), "worktree", "remove", "--force", str(self.second)],
+            ["git", "-C", str(foreign), "worktree", "add", "-qb", "reservation-p2", str(self.second)],
+        ):
+            _ = subprocess.run(command, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assert_model_worktree_refused("2", self.second, "does not belong to the main checkout")
+
+    def test_claim_refuses_a_model_worktree_for_another_unit(self) -> None:
+        checkout = make_fixture_worktree(self.first, "other-unit", "p3")
+        self.assert_model_worktree_refused("3", checkout, "the checkout is for unit 'other-unit'")
+
+    def test_claim_refuses_a_model_worktree_on_another_branch(self) -> None:
+        _ = subprocess.run(["git", "-C", str(self.second), "checkout", "-qb", "other-branch"],
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assert_model_worktree_refused("2", self.second, "recorded branch 'reservation-p2'")
+
+    def assert_home_path_refused(self, home: Path, requested: Path) -> None:
+        errors = self.assert_claim_refused("1", requested)
+        model = self.session.parent / "worktrees" / "<repo>" / "<unit>" / "<short name>"
+        self.assertIn(f"{home}: the checkout is not at {model}. {phase_reservation.MOVE_UNIT_HOME}", errors)
+        self.assertNotIn("unpack", errors)
+        self.assertNotIn("subpath", errors)
+
+    def test_claim_refuses_an_off_model_home(self) -> None:
+        shallow_home = self.session.parent / "worktrees" / "claude-natedev-accounts"
+        _ = subprocess.run(["git", "clone", "-q", str(self.main), str(shallow_home)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        for home in (self.main, shallow_home):
+            with self.subTest(home=home):
+                row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+                _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", home), expected=row.worktree)
+                self.assert_home_path_refused(home, home)
+
+    def test_claim_refuses_an_off_model_home_with_a_valid_separate_checkout(self) -> None:
+        row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.main), expected=row.worktree)
+        self.assert_home_path_refused(self.main, self.second)
+
+    def test_claim_refuses_a_home_without_a_git_checkout(self) -> None:
+        home = self.session.parent / "non-git-home"
+        subdirectory = home / "src"
+        subdirectory.mkdir(parents=True)
+        row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", home), expected=row.worktree)
+        for requested in (home, subdirectory):
+            with self.subTest(requested=requested):
+                self.assert_home_path_refused(home, requested)
+
+    def test_claim_refuses_a_model_home_without_a_worktree_record(self) -> None:
+        worktree_records.record_file(self.first).unlink()
+
+        errors = self.assert_claim_refused("1", self.second)
+
+        self.assertIn(f"{self.first}: no completed worktree record matches the checkout", errors)
+        self.assertIn(phase_reservation.MOVE_UNIT_HOME, errors)
+
+    def test_claim_refuses_a_non_git_path_when_the_run_owner_is_unavailable(self) -> None:
+        _ = (self.session / plan_history.STATE_FILENAME).write_text("{}")
+        errors = self.assert_claim_refused("1", self.session)
+        self.assertIn(f"phase_reservation: {self.session}: run owner is unavailable", errors)
+
+    def test_claim_refuses_a_non_git_path_when_the_run_state_is_missing(self) -> None:
+        (self.session / plan_history.STATE_FILENAME).unlink()
+        errors = self.assert_claim_refused("1", self.session)
+        self.assertIn(f"phase_reservation: {self.session}: run owner is unavailable", errors)
+
+    def test_claim_refuses_a_git_read_failure_inside_the_home(self) -> None:
+        with mock.patch.object(phase_reservation, "repository_root", return_value=None):
+            errors = self.assert_claim_refused("1", self.first)
+        self.assertIn(f"{self.first}: Git cannot read this path inside the worktree model", errors)
+
+    def test_claim_retry_refuses_a_git_read_failure_of_the_recorded_checkout(self) -> None:
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        read_root = phase_reservation.repository_root
+
+        def fail_recorded_read(root: Path) -> Path | None:
+            return None if root == self.second else read_root(root)
+
+        with mock.patch.object(phase_reservation, "repository_root", fail_recorded_read):
+            code, errors = self.claim("2", self.first)
+        self.assertEqual(code, 2, errors)
+        self.assertIn(f"{self.second}: Git cannot read this path inside the worktree model", errors)
+
+    def test_first_claim_refuses_a_git_read_failure_of_a_separate_checkout(self) -> None:
+        with mock.patch.object(phase_reservation, "repository_root", return_value=None):
+            errors = self.assert_claim_refused("2", self.second)
+        self.assertIn(f"{self.second}: Git cannot read this path inside the worktree model", errors)
+
+    def test_claim_uses_the_model_home_without_a_phase_worktree_file(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
+        self.assertEqual(phase_reservation.phase_worktree(directory).root, self.first)
 
     def test_claim_records_the_first_commit_and_dirty_status(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
@@ -145,6 +589,112 @@ class WorktreeAttributionTests(unittest.TestCase):
         check.assert_called_once_with(self.first, ["changed.txt"], mock.ANY)
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
+    def test_record_active_reports_unmapped_and_sibling_reservations(self) -> None:
+        phase, sibling = self.phases({"1": self.first, "2": self.first})
+        _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+        _ = phase_reservation.enroll(sibling.directory, sibling.phase, "board_ready")
+        changed = "scripts/direct/verify.sh"
+        _ = (sibling.directory / phase_reservation.FILES_FILE).write_text("sibling.txt\n")
+        path = self.first / changed
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("first touch\n")
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, phase_reservation.LEFT_UNMAPPED)
+        args = ["record-active", "--session-dir", str(self.session), "--phase", phase.phase, "--repo", str(self.first)]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "director"}), \
+                mock.patch.object(phase_reservation, "check", return_value=answer) as check:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(output.getvalue(),
+                             "phase reservation: the reservation is not mapped to a session: r1\n")
+
+            self.assertTrue(phase_reservation.record_active(sibling.directory, held))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(output.getvalue(),
+                             "phase reservation: a sibling phase's reservation holds every changed path; "
+                             + "still awaiting first touch\n")
+        self.assertEqual(check.call_args_list, [mock.call(self.first, [changed], "director.phase-1")] * 2)
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"],
+                         phase_reservation.AWAITING_FIRST_TOUCH)
+
+    def test_claim_reports_unmapped_and_sibling_reservations(self) -> None:
+        phase, sibling = self.phases({"1": self.first, "2": self.first})
+        _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+        _ = phase_reservation.enroll(sibling.directory, sibling.phase, "board_ready")
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, phase_reservation.LEFT_UNMAPPED)
+        args = ["claim", "--session-dir", str(self.session), "--phase", phase.phase, "--repo", str(self.first)]
+        with mock.patch.object(phase_reservation, "check", return_value=answer):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(output.getvalue(), "phase reservation: the reservation is not mapped to a session: r1\n")
+            self.assertTrue(phase_reservation.record_active(sibling.directory, held))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(output.getvalue(),
+                             "phase reservation: a sibling phase's reservation holds every file; "
+                             + "still awaiting first touch\n")
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"],
+                         phase_reservation.AWAITING_FIRST_TOUCH)
+
+    def test_codex_record_active_overrides_an_inherited_session_for_another_phase(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        _ = (self.first / "changed.txt").write_text("first touch\n")
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        key = phase_reservation.SESSION_ENVIRONMENT
+        args = ["record-active", "--session-dir", str(self.session), "--phase", "1", "--repo", str(self.first)]
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def check(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[:2] == ["cargo-berth", "check"]:
+                environment = cast(dict[str, str], options["env"])
+                self.assertEqual(environment.get(key), "director.phase-1")
+                return subprocess.CompletedProcess(command, 0, json.dumps({
+                    "status": phase_reservation.CLEAR, "payload": {"data": {"acquisition": held._asdict()}}}), "")
+            return original(command, **options)
+
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "director", key: "director.phase-2"}), \
+                mock.patch.object(subprocess, "run", side_effect=check), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def test_record_active_holds_the_phase_lock_during_the_check_and_write(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        _ = (self.first / "changed.txt").write_text("first touch\n")
+        lock_path = directory / (phase_reservation.BASELINE_FILE + ".lock")
+        acquisition = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        write_active = phase_reservation._write_active  # pyright: ignore[reportPrivateUsage]
+
+        def assert_locked() -> None:
+            with lock_path.open("a") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def check(_root: Path, _scopes: list[str], _session: str) -> phase_reservation.CheckAnswer:
+            assert_locked()
+            return phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", acquisition)
+
+        def write(path: Path, phase: str, owned: phase_reservation.Acquisition) -> None:
+            assert_locked()
+            write_active(path, phase, owned)
+
+        with mock.patch.object(phase_reservation, "check", side_effect=check) as checked, \
+                mock.patch.object(phase_reservation, "_write_active", side_effect=write) as published, \
+                mock.patch.object(phase_reservation, "phase_lock", wraps=phase_reservation.phase_lock) as lock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = phase_reservation.main(["record-active", "--session-dir", str(self.session),
+                                           "--phase", "1", "--repo", str(self.first)])
+        self.assertEqual(code, 0)
+        checked.assert_called_once_with(self.first, ["changed.txt"], mock.ANY)
+        published.assert_called_once_with(directory, "1", acquisition)
+        lock.assert_called_once_with(directory)
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
     def test_record_active_claims_only_the_paths_a_merge_resolved_by_hand(self) -> None:
         def git(*command: str) -> None:
             _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test",
@@ -162,7 +712,7 @@ class WorktreeAttributionTests(unittest.TestCase):
             _ = (self.first / name).write_text("from main\n")
         git("add", "plain.txt", "resolved.txt")
         git("commit", "-q", "-m", "upstream work")
-        git("switch", "-q", "main")
+        git("switch", "-q", "reservation-home")
         _ = (self.first / "own.txt").write_text("phase work\n")
         git("add", "own.txt")
         git("commit", "-q", "-m", "phase work")
@@ -184,21 +734,34 @@ class WorktreeAttributionTests(unittest.TestCase):
                                       mock.ANY)
 
     def test_claim_refuses_a_missing_head_without_publishing_a_baseline(self) -> None:
-        _ = subprocess.run(["git", "-C", str(self.first), "checkout", "-q", "--orphan", "unborn"],
-                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        code, errors = self.claim("1", self.first)
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def fail_head_read(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command == ["git", "-C", str(self.first), "rev-parse", "--verify", "--quiet", "--end-of-options",
+                           "HEAD^{commit}"]:
+                return subprocess.CompletedProcess(command, 1, "", "")
+            return run(command, **options)
+
+        with mock.patch.object(subprocess, "run", side_effect=fail_head_read):
+            code, errors = self.claim("1", self.first)
         self.assertEqual(code, 2)
-        self.assertIn("phase_reservation:", errors)
+        self.assertIn(f"phase_reservation: 'HEAD' names no single commit in {self.first}", errors)
         directory = phase_reservation.phase_directory(self.session, "1")
         self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
         self.assertFalse((directory / phase_reservation.BASELINE_STATUS_FILE).exists())
 
     def test_claim_refuses_a_failed_status_without_publishing_a_baseline(self) -> None:
         head = phase_reservation.commit_id(self.first, "HEAD")
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def fail_status(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[-2:] == ["status", "--short"]:
+                return subprocess.CompletedProcess(command, 128, "", "status unavailable")
+            return run(command, **options)
+
         with mock.patch.object(phase_reservation, "repository_root", return_value=self.first), \
                 mock.patch.object(phase_reservation, "commit_id", return_value=head), \
-                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                    ["git", "status", "--short"], 128, "", "status unavailable")):
+                mock.patch.object(subprocess, "run", side_effect=fail_status):
             code, errors = self.claim("1", self.first)
         self.assertEqual(code, 2)
         self.assertIn("phase_reservation: git status --short failed", errors)
@@ -267,15 +830,16 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual((directory / phase_reservation.BASELINE_FILE).read_text(), original + "\n")
         self.assertEqual((directory / phase_reservation.BASELINE_STATUS_FILE).read_text(), "?? first.txt\n")
 
-    def test_claim_uses_the_phase_copy_when_the_launch_folder_lacks_its_baseline(self) -> None:
-        phase_copy = self.first.parent / "phase-copy"
+    def test_claim_refuses_to_move_the_phase_copy_to_a_checkout_without_its_baseline(self) -> None:
+        phase_repo = self.main.with_name("phase-fixture")
         for command in (
-            ["git", "clone", "-q", str(self.first), str(phase_copy)],
-            ["git", "-C", str(phase_copy), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            ["git", "clone", "-q", str(self.main), str(phase_repo)],
+            ["git", "-C", str(phase_repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
              "commit", "-q", "--allow-empty", "-m", "phase copy baseline"],
         ):
             self.assertEqual(subprocess.run(command, check=True, capture_output=True,
                                             timeout=TEST_HANG_GUARD_SECS).returncode, 0)
+        phase_copy = make_fixture_worktree(phase_repo, "reservation", "phase-copy")
         baseline = phase_reservation.commit_id(phase_copy, "HEAD")
         with self.assertRaisesRegex(phase_reservation.StateRefused, "names no single commit"):
             _ = phase_reservation.commit_id(self.first, baseline)
@@ -288,7 +852,13 @@ class WorktreeAttributionTests(unittest.TestCase):
                 directory = phase_reservation.phase_directory(self.session, phase)
                 before = {name: (directory / name).read_bytes() for name in
                           (phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
-                self.assertEqual(self.claim(phase, self.first), (0, ""))
+                code, errors = self.claim(phase, self.first)
+                self.assertEqual(code, 2)
+                self.assertIn(f"phase baseline {directory / phase_reservation.BASELINE_FILE} is not a commit", errors)
+                if home == phase_copy:
+                    self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
+                else:
+                    self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(phase_copy) + "\n")
                 self.assertEqual(phase_reservation.phase_worktree(directory), phase_reservation.KnownPhaseWorktree(phase_copy))
                 self.assertEqual({name: (directory / name).read_bytes() for name in before}, before)
                 self.assertEqual(phase_reservation.commit_id(
@@ -298,19 +868,20 @@ class WorktreeAttributionTests(unittest.TestCase):
         directory = phase_reservation.phase_directory(self.session, "1")
         self.assertEqual(self.claim("1", self.second), (0, ""))
         before = {name: (directory / name).read_bytes() for name in
-                  (phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
+                  (phase_reservation.WORKTREE_FILE, phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
         _ = subprocess.run(["git", "-C", str(self.first), "worktree", "remove", str(self.second)],
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        _ = subprocess.run(["git", "-C", str(self.first), "checkout", "-q", "--orphan", "replacement"],
+        _ = subprocess.run(["git", "-C", str(self.main), "checkout", "-q", "--orphan", "replacement"],
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test",
+        _ = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=Test",
                             "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty",
                             "-m", "replacement"], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
         # The old root is gone. The new root contains only the unrelated replacement branch.
-        replacement = self.first.parent / "replacement"
-        _ = subprocess.run(["git", "clone", "-q", "--single-branch", "--no-local", str(self.first),
-                            str(replacement)], check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        replacement_repo = self.main.with_name("replacement")
+        _ = subprocess.run(["git", "clone", "-q", "--single-branch", "--no-local", str(self.main),
+                            str(replacement_repo)], check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        replacement = make_fixture_worktree(replacement_repo, "reservation", "replacement")
         with self.assertRaises(phase_reservation.StateRefused):
             _ = phase_reservation.commit_id(replacement, before[phase_reservation.BASELINE_FILE].decode().strip())
         code, errors = self.claim("1", replacement)
@@ -320,6 +891,22 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertIn(str(replacement), errors)
         self.assertEqual({name: (directory / name).read_bytes() for name in before}, before)
 
+    def test_claim_refuses_when_the_recorded_model_checkout_and_request_are_missing(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        self.assertEqual(self.claim("1", self.second), (0, ""))
+        before = {name: (directory / name).read_bytes() for name in
+                  (phase_reservation.WORKTREE_FILE, phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
+        _ = subprocess.run(["git", "-C", str(self.first), "worktree", "remove", str(self.second)],
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        missing = self.session.parent / "missing"
+
+        code, errors = self.claim("1", missing)
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"{missing}: --repo does not name a Git checkout", errors)
+        self.assertIn(f"recorded checkout is {self.second}", errors)
+        self.assertEqual({name: (directory / name).read_bytes() for name in before}, before)
+
     def test_claim_keeps_a_baseline_present_in_a_replacement_checkout(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
         self.assertEqual(self.claim("1", self.second), (0, ""))
@@ -327,12 +914,60 @@ class WorktreeAttributionTests(unittest.TestCase):
                   (phase_reservation.BASELINE_FILE, phase_reservation.BASELINE_STATUS_FILE)}
         _ = subprocess.run(["git", "-C", str(self.first), "worktree", "remove", str(self.second)],
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.second.mkdir()
         self.assertEqual(self.claim("1", self.first), (0, ""))
         self.assertFalse((directory / phase_reservation.WORKTREE_FILE).exists())
         self.assertEqual({name: (directory / name).read_bytes() for name in before}, before)
 
-    def test_claim_retries_after_interruption_between_baseline_writes(self) -> None:
+    @staticmethod
+    def interrupt_worktree_write(path: Path, content: str) -> None:
+        if path.name == phase_reservation.WORKTREE_FILE:
+            raise OSError("interrupted worktree publication")
+        atomic_file.write_text_atomic(path, content)
+
+    def test_claim_retries_a_replacement_after_the_worktree_write_fails(self) -> None:
+        clone = self.session.parent / "phase-2-clone"
+        self.record_clone("2", clone)
+        directory = phase_reservation.phase_directory(self.session, "2")
+        worktree_file = directory / phase_reservation.WORKTREE_FILE
+        baseline = directory / phase_reservation.BASELINE_FILE
+        status = directory / phase_reservation.BASELINE_STATUS_FILE
+        _ = (self.second / "replacement.txt").write_text("replacement checkout\n")
+
+        with mock.patch.object(phase_reservation, "write_text_atomic", self.interrupt_worktree_write):
+            code, errors = self.claim("2", self.second)
+
+        self.assertEqual(code, 2)
+        self.assertIn("interrupted worktree publication", errors)
+        self.assertEqual(worktree_file.read_text(), str(clone) + "\n")
+        self.assertFalse(baseline.exists())
+        self.assertFalse(status.exists())
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        self.assertEqual(worktree_file.read_text(), str(self.second) + "\n")
+        self.assertEqual(baseline.read_text(), phase_reservation.commit_id(self.second, "HEAD") + "\n")
+        self.assertEqual(status.read_text(), "?? replacement.txt\n")
+
+    def test_claim_retries_a_first_model_checkout_after_the_worktree_write_fails(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "unconfigured")
+        worktree_file = directory / phase_reservation.WORKTREE_FILE
+        baseline = directory / phase_reservation.BASELINE_FILE
+        status = directory / phase_reservation.BASELINE_STATUS_FILE
+
+        with mock.patch.object(phase_reservation, "write_text_atomic", self.interrupt_worktree_write):
+            code, errors = self.claim("1", self.second)
+
+        self.assertEqual(code, 2)
+        self.assertIn("interrupted worktree publication", errors)
+        self.assertFalse(worktree_file.exists())
+        self.assertFalse(baseline.exists())
+        self.assertFalse(status.exists())
+        self.assertEqual(self.claim("1", self.second), (0, ""))
+        self.assertEqual(worktree_file.read_text(), str(self.second) + "\n")
+        self.assertEqual(baseline.read_text(), phase_reservation.commit_id(self.second, "HEAD") + "\n")
+        self.assertEqual(status.read_text(), "")
+
+    def test_claim_retries_after_interruption_between_baseline_writes(self) -> None:
         publish = atomic_file.write_text_atomic
 
         def interrupt(path: Path, content: str) -> None:
@@ -340,17 +975,25 @@ class WorktreeAttributionTests(unittest.TestCase):
                 raise OSError("interrupted before commit publication")
             publish(path, content)
 
-        _ = (self.first / "before.txt").write_text("interrupted launch\n")
-        with mock.patch.object(phase_reservation, "write_text_atomic", interrupt):
-            code, errors = self.claim("1", self.first)
-        self.assertEqual(code, 2)
-        self.assertIn("interrupted", errors)
-        self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
-        (self.first / "before.txt").unlink()
-        self.assertEqual(self.claim("1", self.first), (0, ""))
-        self.assertEqual((directory / phase_reservation.BASELINE_FILE).read_text(),
-                         phase_reservation.commit_id(self.first, "HEAD") + "\n")
-        self.assertEqual((directory / phase_reservation.BASELINE_STATUS_FILE).read_text(), "")
+        for phase, checkout in (("1", self.first), ("2", self.second)):
+            with self.subTest(checkout=checkout):
+                directory = phase_reservation.phase_directory(self.session, phase)
+                _ = (checkout / "before.txt").write_text("interrupted launch\n")
+                with mock.patch.object(phase_reservation, "write_text_atomic", interrupt):
+                    code, errors = self.claim(phase, checkout)
+                self.assertEqual(code, 2)
+                self.assertIn("interrupted", errors)
+                self.assertFalse((directory / phase_reservation.BASELINE_FILE).exists())
+                if checkout == self.second:
+                    self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(checkout) + "\n")
+                (checkout / "before.txt").unlink()
+                retry_path = f"retry-{phase}.txt"
+                _ = (checkout / retry_path).write_text("retry\n")
+
+                self.assertEqual(self.claim(phase, checkout), (0, ""))
+                self.assertEqual((directory / phase_reservation.BASELINE_FILE).read_text(),
+                                 phase_reservation.commit_id(checkout, "HEAD") + "\n")
+                self.assertEqual((directory / phase_reservation.BASELINE_STATUS_FILE).read_text(), f"?? {retry_path}\n")
 
     def test_same_file_in_linked_worktrees_belongs_to_each_worktrees_phase(self) -> None:
         for root in (self.first, self.second):
@@ -439,6 +1082,7 @@ class AcquisitionRecordingTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        isolate_fixture_git(self, root)
         self.repo = root / "repo"
         self.repo.mkdir()
         _ = subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True,
@@ -466,7 +1110,7 @@ class AcquisitionRecordingTests(unittest.TestCase):
         second_observed = Event()
         second_wrote = Event()
         guard = LauncherHangGuard("concurrent reservation recording")
-        record = phase_reservation.record_active
+        record = phase_reservation._record_active_locked  # pyright: ignore[reportPrivateUsage]
         acquire = worker_lifecycle.acquire_flock
 
         def record_paused(directory: Path, owned: phase_reservation.Acquisition) -> bool:
@@ -488,7 +1132,7 @@ class AcquisitionRecordingTests(unittest.TestCase):
                     second_observed.set()
             acquire(handle, mode=mode, deadline=deadline)
 
-        with guard.protect(), mock.patch.object(phase_reservation, "record_active", record_paused), \
+        with guard.protect(), mock.patch.object(phase_reservation, "_record_active_locked", record_paused), \
                 mock.patch.object(worker_lifecycle, "acquire_flock", contend), \
                 ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(phase_reservation.record_own_acquisition, answer, self.repo,
@@ -537,6 +1181,7 @@ class PhaseStateTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.session = Path(folder.name)
+        isolate_fixture_git(self, self.session)
         record_unit(self, self.session, self.session, "34h")
 
     def phase_dir(self) -> Path:
@@ -547,7 +1192,7 @@ class PhaseStateTests(unittest.TestCase):
 
     def run_verb(self, *arguments: str) -> tuple[int, str]:
         errors = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+        with contextlib.chdir(self.session), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
             code = phase_reservation.main([*arguments, "--session-dir", str(self.session), "--phase", "34h"])
         return code, errors.getvalue()
 
@@ -610,10 +1255,11 @@ class PhaseStateTests(unittest.TestCase):
         self.assertEqual(self.run_verb("clear"), (0, ""))
         path = self.session / plan_history.STATE_FILENAME
         state = cast(dict[str, object], json.loads(path.read_text()))
+        state["open_phases"] = []
         state["phase"] = {"id": "34h", "status": "completed"}
         _ = path.write_text(json.dumps(state))
         self.assertEqual(phase_reservation.open_phases(self.session), [])
-        state["phase"] = {"id": "34h", "status": "active"}
+        state["open_phases"] = [{"id": "34h", "status": "active"}]
         _ = path.write_text(json.dumps(state))
         self.assertEqual(phase_reservation.restore(self.phase_dir(), "34h"), "enrolled_awaiting_first_touch")
         self.assertEqual([phase.phase for phase in phase_reservation.open_phases(self.session)], ["34h"])
@@ -627,12 +1273,43 @@ import json, os, sys
 with open(os.environ["REPAIR_BERTH_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
 if sys.argv[1] == "check":
+    if "--reservation" in sys.argv:
+        reservation = sys.argv[sys.argv.index("--reservation") + 1]
+        assert reservation == "r2"
+        session = os.environ["CARGO_BERTH_SESSION_ID"]
+        mapping_path = os.environ["REPAIR_SESSION_MAP"]
+        mapping = json.load(open(mapping_path))
+        if "REPAIR_SKIP_MAPPING" not in os.environ:
+            mapping["identities"][session] = {"reservation_id": reservation, "coordination_run_id": "c1"}
+            with open(mapping_path + ".tmp", "w") as mapping_file:
+                json.dump(mapping, mapping_file)
+            os.replace(mapping_path + ".tmp", mapping_path)
+        publication = {"status": "published"}
+        message = ""
+        if "REPAIR_MAPPING_SYNC_FAILURE" in os.environ:
+            message = "The harness session mapping could not be published: fixture mapping sync failure."
+            publication = {"status": "unavailable", "diagnostic": "fixture mapping sync failure"}
+        print(json.dumps({"status": "clear", "message": message, "payload": {"data": {"acquisition": {
+            "kind": "already_held", "reservation_id": reservation, "coordination_run_id": "c1",
+            "phase_start_head": os.environ["REPAIR_TARGET_HEAD"],
+            "session_mapping_publication": publication}}}}))
+        sys.exit(0)
     print(json.dumps({"status": "clear", "payload": {"data": {"acquisition": {
         "reservation_id": "r2", "coordination_run_id": "c2",
         "phase_start_head": os.environ["REPAIR_CLAIM_HEAD"]}}}}))
     sys.exit(0)
+if sys.argv[1:] == ["board", "--json"]:
+    print(open(os.environ["REPAIR_BOARD"]).read())
+    sys.exit(0)
 assert sys.argv[1:3] == ["board", "--reservation"]
 statuses = json.load(open(os.environ["REPAIR_BOARD"]))
+if statuses.get("status") == "board_ready":
+    rows = statuses["payload"]["data"]["targets"][0]["reservations"]
+    row = next(row for row in rows if row["reservation_id"] == sys.argv[3])
+    print(json.dumps({"payload": {"data": {"reservation_id": row["reservation_id"],
+        "lifecycle": {"status": row["lifecycle"]["stage"]},
+        "race_extent": {"status": "editing", "scopes": row["scopes"]}}}}))
+    sys.exit(0)
 print(json.dumps({"payload": {"data": {"lifecycle": {"status": statuses.get(sys.argv[3], "released")}}}}))
 '''
 REPAIR_BOARD_POST = r'''#!__PYTHON__
@@ -650,16 +1327,24 @@ DIRECTOR_SESSION = "director-session"
 class PhaseRepairTests(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
+    main: Path = Path()
     session: Path = Path()
     directory: Path = Path()
     environment: dict[str, str] = {}
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.repo = self.root / "repo with spaces"
-        self.repo.mkdir()
-        _ = subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="phase repair "))).resolve()
+        isolate_fixture_git(self, self.root)
+        model = model_worktree_environment(self.root, self.root / "config")
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.dict(os.environ, model)))
+        self.main = self.root / "rust" / "fixture"
+        self.main.mkdir(parents=True)
+        _ = subprocess.run(["git", "-C", str(self.main), "init", "-q"], check=True, capture_output=True)
+        _ = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"],
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.repo = make_fixture_worktree(self.main, "reservation", "home")
         self.session = self.root / "unit session"
         self.directory = phase_reservation.phase_directory(self.session, "34h")
         self.directory.mkdir(parents=True)
@@ -682,9 +1367,7 @@ class PhaseRepairTests(unittest.TestCase):
     def recorder_phases(self, *phases: str) -> None:
         records = [{"id": phase, "status": "active"} for phase in phases]
         state = cast(dict[str, object], json.loads((self.session / plan_history.STATE_FILENAME).read_text()))
-        state.update({
-            "phase": records[-1] if records else {"id": "34h", "status": "completed"},
-            "open_phases": records[:-1]})
+        state["open_phases"] = records
         _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps(state))
 
     def test_a_checkpoint_released_phase_cannot_restore_a_live_mapping(self) -> None:
@@ -719,7 +1402,7 @@ class PhaseRepairTests(unittest.TestCase):
         _ = (self.root / "board.json").write_text(json.dumps(statuses))
 
     def map_sessions(self, sessions: dict[str, str]) -> None:
-        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir(exist_ok=True)
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
             session: {"reservation_id": reservation, "coordination_run_id": "c1"}
@@ -727,6 +1410,16 @@ class PhaseRepairTests(unittest.TestCase):
 
     def repair(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.run_verb("repair", *arguments)
+
+    def named_repair_in_process(self) -> subprocess.CompletedProcess[str]:
+        arguments = ["repair", "--session-dir", str(self.session), "--phase", "34h",
+                     "--repo", str(self.repo), "--to", "r2"]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            status = phase_reservation.main(arguments)
+        return subprocess.CompletedProcess(arguments, status, stdout.getvalue(), stderr.getvalue())
 
     def run_verb(self, verb: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, phase_reservation.__file__, verb, "--session-dir",
@@ -755,6 +1448,278 @@ class PhaseRepairTests(unittest.TestCase):
         """The phase directory's files apart from the phase lock, which any state read may create."""
         return sorted(path.name for path in self.directory.iterdir() if path.name != phase_reservation.BASELINE_FILE + ".lock")
 
+    def named_repair_board(self, *, status: str = "active", run: str = "c1",
+                           holder: Path | None = None, target_head: str = "a" * 40) -> None:
+        # The partial launcher tree imports this module without the board test helpers.
+        from scripts.lib.test_berth_board import envelope as board_envelope, snapshot as board_snapshot
+
+        _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
+        self.assertTrue(phase_reservation.record_active(
+            self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40)))
+        _ = (self.directory / phase_reservation.FILES_FILE).write_text("./new.rs\nmodule/\nmodule/nested/file.rs\n")
+        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        self.environment["REPAIR_SESSION_MAP"] = str(ledger / phase_reservation.SESSION_MAP_FILE)
+        self.environment["REPAIR_TARGET_HEAD"] = target_head
+        envelope = board_envelope(populated=False)
+        envelope["status"] = "board_ready"
+        data = cast(dict[str, object], cast(dict[str, object], envelope["payload"])["data"])
+        rows: list[dict[str, object]] = []
+        for reservation, lifecycle, root in (("r1", "active", self.repo), ("r2", status, holder or self.repo)):
+            row = board_snapshot(reservation, lifecycle={"stage": lifecycle})
+            cast(dict[str, object], row["holder"])["worktree_root"] = str(root)
+            row["scopes"] = ([{"kind": "file", "path": "old.rs"}] if reservation == "r1" else
+                             [{"kind": "file", "path": "new.rs"}, {"kind": "tree", "path": "module"}])
+            rows.append(row)
+        data["targets"] = [{"reservations": rows}]
+        _ = (self.root / "board.json").write_text(json.dumps(envelope))
+        journal = ledger / phase_reservation.JOURNAL_FILE
+        _ = journal.write_text("".join(json.dumps({"op": "claim", "reservation_id": reservation,
+                                                  "actor": {"run": owner}}) + "\n"
+                                       for reservation, owner in (("r1", "c1"), ("r2", run))))
+
+    def assert_named_repair_refused(self, reason: str, *, target: str = "r2",
+                                   arguments: tuple[str, ...] = ()) -> None:
+        before = self.record_bytes()
+        result = self.repair("--to", target, *arguments)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.record_bytes(), before)
+        self.assertFalse((self.root / "posts.log").exists())
+
+    def test_repair_to_switches_to_an_active_reservation_and_keeps_the_old_row(self) -> None:
+        self.named_repair_board()
+        board = self.root / "board.json"
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        before = {path: path.read_bytes() for path in
+                  (board, ledger / phase_reservation.JOURNAL_FILE)}
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.state()
+        entry = state.pop(phase_reservation.SWITCH_LOG_ENTRY)
+        self.assertEqual(state, {"kind": "active", "active_phase_reservation": {
+            "reservation_id": "r2", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40,
+            "scopes": [{"kind": "file", "path": "new.rs"}, {"kind": "tree", "path": "module"}]}})
+        lines = (self.directory / phase_reservation.REPAIRS_FILE).read_text().splitlines()
+        self.assertEqual(lines, [entry])
+        self.assertIn("old_reservation_id=r1", lines[0])
+        self.assertIn("new_reservation_id=r2", lines[0])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse((self.root / "posts.log").exists())
+        self.assertEqual(self.repair("--to", "r2").returncode, 0)
+        self.assertEqual((self.directory / phase_reservation.REPAIRS_FILE).read_text().splitlines(), lines)
+
+    def test_repair_to_makes_no_release_call(self) -> None:
+        self.named_repair_board()
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = [cast(list[str], json.loads(line)) for line in
+                 (self.root / "berth.log").read_text().splitlines()]
+        self.assertEqual(calls, [
+            ["board", "--json"], ["board", "--reservation", "r2", "--json"],
+            ["check", "--reservation", "r2", "--path", "file:new.rs", "--json"]])
+
+    def test_repair_to_records_the_targets_start_commit_and_scopes(self) -> None:
+        self.named_repair_board(target_head="b" * 40)
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        active = cast(dict[str, object], self.state()["active_phase_reservation"])
+        self.assertEqual(active["phase_start_head"], "b" * 40)
+        self.assertEqual(active["scopes"], [{"kind": "file", "path": "new.rs"},
+                                            {"kind": "tree", "path": "module"}])
+
+    def test_repair_to_republishes_the_mapping_used_by_the_edit_hook(self) -> None:
+        self.named_repair_board()
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before = self.state()
+        with mock.patch.dict(os.environ, self.environment):
+            phases = phase_reservation.open_phases(self.session)
+            answer = phase_reservation.check_phase_edit(self.repo, ["new.rs"], DIRECTOR_SESSION, phases[0], phases)
+        self.assertEqual(answer.status, phase_reservation.CLEAR)
+        self.assertEqual(answer.acquisition.reservation_id if answer.acquisition else "", "r2")
+        self.assertEqual(self.state(), before)
+
+    def test_repair_to_refuses_when_the_mapping_does_not_name_the_target(self) -> None:
+        self.named_repair_board()
+        self.environment["REPAIR_SKIP_MAPPING"] = "1"
+        self.assert_named_repair_refused("could not map the phase session")
+        self.environment["REPAIR_MAPPING_SYNC_FAILURE"] = "1"
+        self.assert_named_repair_refused("could not map the phase session")
+
+    def test_repair_to_reports_a_visible_record_after_directory_sync_fails(self) -> None:
+        self.named_repair_board()
+        with mock.patch.object(atomic_file, "sync_folder", side_effect=OSError("fixture sync failure")):
+            failure = self.named_repair_in_process()
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn("record names r2", failure.stderr)
+        self.assertIn("directory sync failed", failure.stderr)
+        self.assertIn("fixture sync failure", failure.stderr)
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+        log = self.directory / phase_reservation.REPAIRS_FILE
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    def test_repair_to_refuses_the_first_uncovered_phase_path(self) -> None:
+        self.named_repair_board()
+        session = DIRECTOR_SESSION + ".phase-34h"
+        for path in ("unreserved.rs", "modules/file.rs", "new.rs/"):
+            with self.subTest(path=path):
+                _ = (self.directory / phase_reservation.FILES_FILE).write_text(
+                    f"new.rs\nmodule/\n{path}\nother.rs\n")
+                self.assert_named_repair_refused(f"reservation r2 does not cover {path!r}")
+                self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r1", "c1"))
+
+    def test_repair_to_reports_a_mapped_target_after_replace_fails(self) -> None:
+        self.named_repair_board()
+        record = self.directory / phase_reservation.STATE_FILE
+        before = record.read_bytes()
+        with mock.patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
+            failure = self.named_repair_in_process()
+        self.assertEqual(record.read_bytes(), before)
+        session = DIRECTOR_SESSION + ".phase-34h"
+        self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("session maps to r2", failure.stderr)
+        self.assertIn("record still names r1", failure.stderr)
+        self.assertIn("fixture replace failure", failure.stderr)
+        command = phase_reservation.repair_command(self.session, "34h", self.repo)
+        self.assertEqual(failure.stderr.splitlines()[-1], command + " --to r2")
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+
+    def test_repair_to_logs_one_switch_after_a_failed_replace(self) -> None:
+        self.named_repair_board()
+        log = self.directory / phase_reservation.REPAIRS_FILE
+        with mock.patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
+            failure = self.named_repair_in_process()
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertFalse(log.exists())
+        for _attempt in range(2):
+            result = self.repair("--to", "r2")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("old_reservation_id=r1 new_reservation_id=r2", lines[0])
+
+    def test_repair_to_reports_a_visible_mapping_after_mapping_sync_fails(self) -> None:
+        self.named_repair_board()
+        before = self.record_bytes()
+        self.environment["REPAIR_MAPPING_SYNC_FAILURE"] = "1"
+        failure = self.repair("--to", "r2")
+        self.assertEqual(failure.returncode, 1, failure.stdout + failure.stderr)
+        self.assertEqual(self.record_bytes(), before)
+        session = DIRECTOR_SESSION + ".phase-34h"
+        self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
+        self.assertIn("session maps to r2", failure.stderr)
+        self.assertIn("record still names r1", failure.stderr)
+        self.assertIn("fixture mapping sync failure", failure.stderr)
+        command = phase_reservation.repair_command(self.session, "34h", self.repo)
+        self.assertEqual(failure.stderr.splitlines()[-1], command + " --to r2")
+        del self.environment["REPAIR_MAPPING_SYNC_FAILURE"]
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+
+    def test_repair_to_reports_a_visible_mapping_without_berth_confirmation(self) -> None:
+        self.named_repair_board()
+        before = self.record_bytes()
+        session = DIRECTOR_SESSION + ".phase-34h"
+        retry = phase_reservation.repair_command(self.session, "34h", self.repo) + " --to r2"
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        for reply, detail in (("timeout", "cargo-berth check did not answer"),
+                              ("", "cargo-berth printed no JSON envelope"),
+                              ('{"status":"blocked","message":"fixture blocked check"}', "fixture blocked check")):
+            with self.subTest(reply=reply):
+                self.map_sessions({session: "r1"})
+
+                def discard_check_confirmation(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    result = run(command, **options)
+                    if command[:2] != ["cargo-berth", "check"]:
+                        return result
+                    if reply == "timeout":
+                        raise subprocess.TimeoutExpired(command, phase_reservation.CHECK_TIMEOUT_SECONDS)
+                    return subprocess.CompletedProcess(command, 1, reply, "")
+
+                with mock.patch.object(subprocess, "run", side_effect=discard_check_confirmation):
+                    failure = self.named_repair_in_process()
+                self.assertEqual(self.record_bytes(), before)
+                self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
+                self.assertEqual(failure.returncode, 1, failure.stderr)
+                self.assertIn("session maps to r2", failure.stderr)
+                self.assertIn("record still names r1", failure.stderr)
+                self.assertIn(detail, failure.stderr)
+                self.assertEqual(failure.stderr.splitlines()[-1], retry)
+
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+
+    def test_repair_to_refuses_a_missing_or_empty_phase_files_list(self) -> None:
+        self.named_repair_board()
+        files = self.directory / phase_reservation.FILES_FILE
+        files.unlink()
+        session = DIRECTOR_SESSION + ".phase-34h"
+        self.assert_named_repair_refused("phase 34h has no paths in its files list")
+        self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r1", "c1"))
+        _ = files.write_text("\n  \n")
+        self.assert_named_repair_refused("phase 34h has no paths in its files list")
+        self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r1", "c1"))
+
+    def test_repair_to_retries_a_failed_log_write_without_duplicates(self) -> None:
+        self.named_repair_board()
+        log = self.directory / phase_reservation.REPAIRS_FILE
+        log.mkdir()
+        failure = self.repair("--to", "r2")
+        self.assertEqual(failure.returncode, 1, failure.stdout + failure.stderr)
+        self.assertIn("record names r2", failure.stderr)
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+        log.rmdir()
+        for _attempt in range(2):
+            result = self.repair("--to", "r2")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("old_reservation_id=r1 new_reservation_id=r2", lines[0])
+
+    def test_repair_to_refuses_an_inactive_or_absent_reservation(self) -> None:
+        self.named_repair_board(status="outstanding")
+        self.assert_named_repair_refused("reservation 'r2' is not active")
+        self.assert_named_repair_refused("reservation 'r3' is not active", target="r3")
+
+    def test_repair_to_refuses_a_reservation_for_another_run(self) -> None:
+        self.named_repair_board(run="c2")
+        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r2"})
+        self.assert_named_repair_refused("r2 belongs to another coordination run")
+
+    def test_repair_to_refuses_a_reservation_for_another_worktree(self) -> None:
+        other = make_fixture_worktree(self.main, "reservation", "p2")
+        self.named_repair_board(holder=other)
+        self.assert_named_repair_refused("r2 belongs to another worktree")
+        self.assert_named_repair_refused("--repo does not name the phase worktree", arguments=("--repo", str(other)))
+
+    def test_repair_to_refuses_unreadable_board_facts(self) -> None:
+        self.named_repair_board()
+        _ = (self.root / "board.json").write_text("not JSON")
+        self.assert_named_repair_refused("reservation board is unreadable")
+
+    def test_repair_to_refuses_when_the_board_cannot_prove_the_run(self) -> None:
+        self.named_repair_board()
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        (ledger / "journal.ndjson").unlink()
+        self.assert_named_repair_refused("reservation board is unreadable")
+
+    def test_repair_to_preserves_pending_release(self) -> None:
+        self.named_repair_board()
+        phase_reservation.committed(self.directory, "b" * 40)
+        self.assert_named_repair_refused("checkpoint release confirmation is pending")
+
     def test_a_lost_record_is_restored_from_the_live_phase_mapping_and_logged(self) -> None:
         source = DIRECTOR_SESSION + ".phase-34h"
         self.map_sessions({source: "r1", DIRECTOR_SESSION: "unrelated"})
@@ -778,9 +1743,6 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertEqual((self.root / "posts.log").read_text().splitlines(), posts)
 
     def test_a_checkpoint_released_active_record_can_claim_a_new_reservation(self) -> None:
-        _ = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test",
-                            "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"],
-                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         head = phase_reservation.commit_id(self.repo, "HEAD")
         self.environment["REPAIR_CLAIM_HEAD"] = head
         _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(head + "\n")
@@ -1042,6 +2004,7 @@ class HeldForTicketTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        isolate_fixture_git(self, self.root)
         self.repo = self.root / "unit worktree"
         self.repo.mkdir()
         _ = subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True)

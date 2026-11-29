@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from scripts.agents import remote
+from scripts.lib import models_registry
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 
 import hashlib
 import io
 import json
 import os
+import select
 import shutil
 import subprocess
 from subprocess import run as run_fixture_zstd
@@ -16,11 +18,14 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib.file_lock import exclusive
 from typing import BinaryIO, Literal, TypedDict, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -29,9 +34,9 @@ from scripts.notify import pushover
 from scripts.notify import review
 from scripts.notify import reply_asks
 from scripts.notify import push_texts
-from scripts.notify import push_reference
+from scripts.notify import push_reference, text_asks
 from scripts.notify.push_test_support import registered_send
-from scripts.notify.user_action import ActionRequired, NoActionRequired, SessionLine, first_line
+from scripts.notify.user_action import ActionRequired, NoActionRequired, NO_SESSION_LINE, SessionLine, notification_header
 
 REAL_REVIEW = review.review
 REAL_PROCESS_RUN = subprocess.run
@@ -46,18 +51,49 @@ from scripts.production.staff_test_support import (
 )
 
 
+class ConsoleQuestionJSON(TypedDict):
+    text: str
+    quote: str
+
+
 class VerdictJSON(TypedDict):
     verdict: str
     title: str
     action: str | None
     body: str
-    questions: list[str]
+    questions: list[str] | list[ConsoleQuestionJSON]
     failed_rules: list[review.RuleFailureRecord]
 
 
 class ReviewerEnvelope(TypedDict):
     structured_output: VerdictJSON
     is_error: bool
+
+
+class QuestionReviewRequest(TypedDict):
+    draft: str
+    parts: dict[str, review.QuestionPart]
+
+
+class PartVerdictJSON(TypedDict):
+    number: int
+    questions: list[ConsoleQuestionJSON]
+    failed_rules: list[review.RuleFailureRecord]
+
+
+def question_request(prompt: str) -> QuestionReviewRequest:
+    return cast(QuestionReviewRequest, json.loads(prompt.split("\n", 2)[2]))
+
+
+def question_batch(request: QuestionReviewRequest, *, questions: Sequence[ConsoleQuestionJSON] = (),
+                   failures: Sequence[review.RuleFailureRecord] = (),
+                   parts: Sequence[PartVerdictJSON] = ()) -> review.StructuredCall:
+    local = {row["number"]: row for row in parts}
+    rows = [local.get(int(number), PartVerdictJSON(number=int(number), questions=[], failed_rules=[]))
+            for number in request["parts"]]
+    return review.StructuredCall("opus", review.StructuredAnswer({
+        "draft": {"questions": list(questions), "failed_rules": list(failures)}, "parts": rows,
+    }))
 
 
 class TranscriptMessage(TypedDict):
@@ -156,7 +192,7 @@ class LocalReviewTests(unittest.TestCase):
         guide = self.root / "guide"
         guide.mkdir()
         _ = self.enterContext(mock.patch.object(review, "GUIDE", guide))
-        _ = self.enterContext(mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", accounts.account_dir("claude2"))))
+        _ = self.enterContext(mock.patch.object(accounts, "group_account", return_value=accounts.NamedAccount("claude2", accounts.account_dir("claude2"))))
         registry = write_registry(self.root / "models.conf")
 
         def process(argv: list[str], *, env: dict[str, str], capture_output: bool, text: bool,
@@ -171,7 +207,7 @@ class LocalReviewTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(pushover, "http_post", side_effect=AssertionError("real post")))
         _ = self.enterContext(mock.patch.object(pushover, "LOG_FILE", self.root / "pushes.jsonl"))
         config = self.root / "notify.conf"
-        _ = config.write_text("REVIEW_TIMEOUT_SECONDS=60\n")
+        _ = config.write_text("review_timeout_seconds=60\n")
         _ = self.enterContext(mock.patch.object(review, "NOTIFY_CONFIG", config))
         binary = self.root / "bin/claude"
         binary.parent.mkdir()
@@ -291,6 +327,655 @@ class LocalReviewTests(unittest.TestCase):
                     self.assertIsInstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed))
                     self.assertTrue((review.state_path() / "questions" / (key.digest + ".json")).exists())
 
+    def test_console_rewrite_with_an_unmatched_quote_holds_the_draft(self) -> None:
+        key = review.QuestionKey("demo", "Open the page")
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Step B opens the page.", False)
+        reason = 'The reviewer gave a quote that does not match the draft: omit-team-words: "Step C" (draft)'
+        runner = FakeReviewer(verdict(draft, "rewrite", body="The page opens.",
+                                      failed_rules=[{"rule": "omit-team-words", "quote": "Step C"}]))
+
+        result = review.review_question(key, draft.body, runner=runner, console_kind="reply")
+
+        self.assertEqual(result, review.QuestionReviewFailed(draft.body, (reason,)))
+        hold = review.state_path() / "questions" / f"{key.digest}.json"
+        self.assertEqual(json.loads(hold.read_text(encoding="utf-8")), {
+            "slug": key.name, "text": key.text, "question": draft.body, "details": [reason],
+        })
+
+    def test_console_replies_are_saved_and_expire(self) -> None:
+        folder = review.state_path() / "console-replies"
+        folder.mkdir(parents=True)
+        expired = folder / "old.json"
+        _ = expired.write_text("{}")
+        stale = time.time() - review.QUESTION_VERDICT_MAX_AGE.total_seconds() - 1
+        os.utime(expired, (stale, stale))
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Open the page?", False)
+        for kind in ("question", "reply"):
+            with self.subTest(kind=kind):
+                before = set(folder.glob("*.json"))
+                key = review.QuestionKey(f"demo/{kind}", draft.body)
+                value = verdict(draft)
+                runner = FakeReviewer(value)
+                self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind=kind),
+                                 review.QuestionAccepted(draft.body))
+                path, = set(folder.glob("*.json")) - before
+                record = cast(dict[str, object], json.loads(path.read_text()))
+                written = datetime.fromisoformat(cast(str, record.pop("time")))
+                self.assertIsNotNone(written.tzinfo)
+                argv = runner.calls[-1].argv
+                self.assertEqual(record, {
+                    "key": key.name,
+                    "kind": kind,
+                    "system_prompt": argv[argv.index("--system-prompt") + 1],
+                    "prompt": argv[-1],
+                    "reply": value,
+                })
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(expired.exists())
+        self.assertEqual(len(list(folder.glob("*.json"))), 2)
+
+    def test_console_reply_write_failure_keeps_the_review_result(self) -> None:
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Open the page?", False)
+
+        def refuse_reply(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path.parent.name == "console-replies":
+                raise OSError("reply write failed")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        with mock.patch.object(review, "write_text_atomic", side_effect=refuse_reply) as writer:
+            for kind in ("question", "reply"):
+                with self.subTest(kind=kind):
+                    key = review.QuestionKey(f"demo/{kind}", draft.body)
+                    self.assertEqual(review.review_question(key, draft.body, runner=FakeReviewer(verdict(draft)),
+                                                           console_kind=kind),
+                                     review.QuestionAccepted(draft.body))
+        written = [cast(Path, call.args[0]) for call in writer.call_args_list]
+        self.assertEqual(sum(path.parent.name == "console-replies" for path in written), 2)
+
+    def test_console_question_refuses_a_quote_from_another_part(self) -> None:
+        title = "Retry the download?"
+        quote = "The download stopped."
+        draft = f"{title}\n\n1. {quote}\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        failure = review.RuleFailureRecord(rule="console-standard-5", quote=quote)
+        row = PartVerdictJSON(number=3, questions=[], failed_rules=[failure])
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            return question_batch(question_request(prompt), parts=[row])
+
+        reason = f'The reviewer gave a quote that does not match the draft: console-standard-5: "{quote}" (part 3)'
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            result = review.review_question(key, draft, runner=runner, console_kind="question")
+        self.assertEqual(result, review.QuestionReviewFailed(draft, (reason,)))
+        saved, = (review.state_path() / "console-replies").glob("*.json")
+        record = cast(dict[str, object], json.loads(saved.read_text()))
+        prompt = cast(str, record["prompt"])
+        self.assertEqual(question_request(prompt)["draft"], draft)
+        answer = question_batch(question_request(prompt), parts=[row]).outcome
+        assert isinstance(answer, review.StructuredAnswer)
+        self.assertEqual(record["reply"], answer.value)
+
+    def test_console_rewrite_without_failed_rules_holds_the_draft(self) -> None:
+        key = review.QuestionKey("demo", "Open the page")
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Open the page.", False)
+        held = review.QuestionReviewFailed(draft.body, ("The reviewer requested a rewrite without a failed rule.",))
+        for body in ("Open the window.", ""):
+            with self.subTest(body=body):
+                runner = FakeReviewer(verdict(draft, "rewrite", body=body, failed_rules=[]))
+                self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"), held)
+                self.assertTrue((review.state_path() / "questions" / f"{key.digest}.json").is_file())
+        approved = FakeReviewer(verdict(draft))
+        self.assertEqual(review.review_question(key, draft.body, runner=approved, console_kind="reply"),
+                         review.QuestionAccepted(draft.body))
+
+    def test_console_question_reuses_the_verdict_until_the_rules_change(self) -> None:
+        key = review.QuestionKey("demo", "Retry the download?")
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Retry the download?", False)
+        failure = {"rule": "console-standard-3", "quote": draft.body}
+        runner = FakeReviewer(verdict(draft, "rewrite", body="Retry to finish the download?", failed_rules=[failure]))
+        standard = self.root / "standard.md"
+        _ = standard.write_text(review.CONSOLE_STANDARD.read_text())
+
+        with mock.patch.object(review, "CONSOLE_STANDARD", standard):
+            held = review.review_question(key, draft.body, runner=runner, console_kind="question")
+            self.assertEqual(held, review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
+            runner.value = verdict(draft)
+            self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="question"), held)
+            self.assertEqual(len([call for call in runner.calls if Path(call.argv[0]).name == "claude"]), 1)
+
+            with standard.open("a") as output:
+                _ = output.write("\nA download question may omit its purpose.\n")
+            self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft.body))
+            self.assertEqual(len([call for call in runner.calls if Path(call.argv[0]).name == "claude"]), 2)
+
+    def test_console_question_revision_keeps_passed_and_held_parts(self) -> None:
+        title = "Retry the download?"
+        point = "The download stopped."
+        recommend = "Recommended: Yes. The download finishes in phase 3."
+        choices = "Choices:\n- Yes, finish the download.\n- No, keep the partial file."
+        question = "\n\n".join((title, point, recommend, choices))
+        final_recommend = "Recommended: Yes. You get the full file."
+        key = review.QuestionKey("demo", title, request_key="download")
+        guide = FakeReviewer(verdict(self.draft))
+        failure = review.RuleFailure("console-standard-5", "phase 3")
+        requests: list[QuestionReviewRequest] = []
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            requests.append(request)
+            if len(requests) == 3:
+                return review.StructuredCall("opus", review.ModelTimeout())
+            return question_batch(request, parts=[
+                PartVerdictJSON(number=int(number), questions=[],
+                                failed_rules=[{"rule": failure.rule, "quote": failure.quote}])
+                for number, part in request["parts"].items() if part["text"] == recommend
+            ])
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            for calls in (1, 2):
+                with self.subTest(calls=calls):
+                    self.assertEqual(review.review_question(key, question, runner=guide, console_kind="question"),
+                                     review.QuestionReviewFailed(question, (), (failure,)))
+                    self.assertEqual(len(requests), calls)
+            revised_title = "Finish the download?"
+            revised = question.replace(title, revised_title).replace(point, "The connection stopped the download.")
+            key = replace(key, text=revised_title)
+            self.assertEqual(review.review_question(key, revised, runner=guide, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (failure,)))
+            self.assertEqual(review.review_question(key, revised, runner=guide, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (failure,)))
+            final = revised.replace(recommend, final_recommend)
+            final_spacing = final.replace("\n\n", "\n \n", 1)
+            for text, calls in ((final, 5), (final, 5), (final_spacing, 6)):
+                with self.subTest(text=text, calls=calls):
+                    self.assertEqual(review.review_question(key, text, runner=guide, console_kind="question"),
+                                     review.QuestionAccepted(text))
+                    self.assertEqual(len(requests), calls)
+
+        self.assertEqual([list(request["parts"]) for request in requests],
+                         [["1", "2", "3", "4", "5"], [], ["1", "2"], ["1", "2"], ["3"], []])
+        self.assertIn("- No, keep the partial file.", requests[2]["draft"])
+
+    def test_console_question_skips_model_for_an_unchanged_approved_draft(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        questions: list[ConsoleQuestionJSON] = []
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            return question_batch(question_request(prompt), questions=questions)
+
+        with mock.patch.object(review, "structured_call", side_effect=judge) as call:
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            call.reset_mock()
+            questions.append(ConsoleQuestionJSON(text="What stopped the download?", quote="The download stopped."))
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            call.assert_not_called()
+
+    def test_console_question_keeps_new_questions_after_a_line_changes(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        revised = draft.replace("The download stopped.", "Only part of the file is on disk.")
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        questions = ("How much of the file is on disk?",)
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            asked = [ConsoleQuestionJSON(text=questions[0], quote="Only part of the file is on disk.")]
+            return question_batch(request, questions=asked if request["draft"] == revised else ())
+
+        with mock.patch.object(review, "structured_call", side_effect=judge) as call:
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            held = review.QuestionAwaitingFacts(revised, questions)
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"), held)
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"), held)
+        self.assertEqual(call.call_count, 3)
+
+    def review_question_after_fact_change(self, question: ConsoleQuestionJSON) -> tuple[str, review.QuestionOutcome]:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        revised = draft.replace("The download stopped.", "Only part of the file is on disk.")
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        requests: list[QuestionReviewRequest] = []
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            requests.append(request)
+            return question_batch(request, questions=[question] if request["draft"] == revised else ())
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            outcome = review.review_question(key, revised, runner=runner, console_kind="question")
+        self.assertEqual([list(request["parts"]) for request in requests], [["1", "2", "3"], ["2"]])
+        return revised, outcome
+
+    def test_console_question_drops_a_question_about_a_passed_recommendation(self) -> None:
+        draft, outcome = self.review_question_after_fact_change(
+            ConsoleQuestionJSON(text="Why do you recommend Yes?", quote="Recommended: Yes."))
+        self.assertEqual(outcome, review.QuestionAccepted(draft))
+
+    def test_console_question_keeps_a_quoted_question_about_the_changed_fact(self) -> None:
+        text = "How much of the file is on disk?"
+        draft, outcome = self.review_question_after_fact_change(
+            ConsoleQuestionJSON(text=text, quote="Only part of the file is on disk."))
+        self.assertEqual(outcome, review.QuestionAwaitingFacts(draft, (text,)))
+
+    def test_console_question_keeps_a_quote_on_the_choices_heading(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\nChoices:\n- Yes, retry.\n- No, stop."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        text = "What happens to the partial file if you stop?"
+        asked = ConsoleQuestionJSON(text=text, quote="Choices:")
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            return question_batch(question_request(prompt), questions=[asked])
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAwaitingFacts(draft, (text,)))
+
+    def test_console_question_keeps_a_quote_across_parts_when_a_fact_changes(self) -> None:
+        text = "Will retrying replace the partial file?"
+        draft, outcome = self.review_question_after_fact_change(ConsoleQuestionJSON(
+            text=text, quote="Only part of the file is on disk.\n\nRecommended: Yes."))
+        self.assertEqual(outcome, review.QuestionAwaitingFacts(draft, (text,)))
+
+    def test_console_question_rechecks_a_new_title_already_in_the_body(self) -> None:
+        from scripts.console_text import check as console_text
+
+        title = "Retry the download?"
+        revised_title = "Keep the partial file?"
+        draft = f"{title}\n\n{revised_title}\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", "download", request_key="download")
+        runner = FakeReviewer(verdict(self.draft))
+        real_review = review.review_question
+        questions = ("Which choice do you recommend?",)
+        requests: list[QuestionReviewRequest] = []
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            requests.append(request)
+            asked = [ConsoleQuestionJSON(text=questions[0], quote=revised_title)]
+            return question_batch(request, questions=asked if len(requests) > 1 else ())
+
+        with (mock.patch.object(review, "review_question", side_effect=run),
+              mock.patch.object(review, "structured_call", side_effect=judge)):
+            self.assertEqual(console_text.check(draft, "question", key=key, title=title),
+                             review.QuestionAccepted(draft))
+            self.assertEqual(console_text.check(draft, "question", key=key, title=revised_title),
+                             review.QuestionAwaitingFacts(draft, questions))
+        self.assertEqual([request["draft"] for request in requests], [draft, draft])
+
+    def test_console_question_uses_saved_approval_without_a_reviewer_binary(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            return question_batch(question_request(prompt))
+
+        with mock.patch.object(review, "structured_call", side_effect=judge) as call:
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            call.reset_mock()
+            missing = review.MissingReviewerBinary(("PATH: claude",))
+            with mock.patch.object(review, "reviewer_binary", return_value=missing) as resolve_binary:
+                self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                                 review.QuestionAccepted(draft))
+                resolve_binary.assert_not_called()
+                revised = draft.replace("stopped", "paused")
+                self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                                 review.QuestionReviewUnavailable(revised, "no claude binary: PATH: claude"))
+            call.assert_not_called()
+
+    def test_console_question_uses_saved_approval_without_a_reviewer_account(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            return question_batch(question_request(prompt))
+
+        with mock.patch.object(review, "structured_call", side_effect=judge) as call:
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            call.reset_mock()
+            reason = "units account is not configured"
+            with (mock.patch.object(accounts, "group_account", side_effect=accounts.AccountsError(reason)) as account,
+                  mock.patch.object(review, "reviewer_binary", wraps=review.reviewer_binary) as binary,
+                  mock.patch.object(review, "reviewer_assignment", wraps=review.reviewer_assignment) as model):
+                self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                                 review.QuestionAccepted(draft))
+                account.assert_not_called()
+                binary.assert_not_called()
+                model.assert_not_called()
+                revised = draft.replace("stopped", "paused")
+                self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                                 review.QuestionReviewUnavailable(revised, f"review unavailable: {reason}"))
+                account.assert_called_once_with("units")
+            call.assert_not_called()
+
+    def write_pre_update_question_verdict(self, key: review.QuestionKey, body: str, *,
+                                          failures: Sequence[review.RuleFailureRecord] = ()) -> None:
+        standard = review.CONSOLE_STANDARD.read_text()
+        instructions = review.PROMPT_FILE.read_text().partition(review.CONSOLE_PROMPT_HEADING)[2]
+        prompt = f"Loaded push rules\n{standard}\n{instructions}"
+        rules = review.question_part_digest((prompt, review.SCHEMA, review.CODE_RULES, review.PART_RULES,
+                                             review.zone_line()))
+        part = review.QuestionPart(role="draft", text=body)
+        digest = review.question_part_digest((rules, part, 0))
+        scope = review.question_part_digest((key.name, "request", key.request_key))
+        path = review.state_path() / "question-verdicts" / f"{scope}.json"
+        write_text_atomic(path, json.dumps({digest: {"questions": [], "failed_rules": list(failures)}}))
+
+    def test_console_question_keeps_a_pre_update_hold_during_model_outage(self) -> None:
+        body = "Retry the download?"
+        key = review.QuestionKey("demo", body, request_key="download")
+        failure = review.RuleFailureRecord(rule="console-standard-4", quote=body)
+        held = review.QuestionReviewFailed(body, (), (review.RuleFailure(**failure),))
+        runner = FakeReviewer(verdict(self.draft), failure="timeout")
+        hold = review.state_path() / "questions" / f"{key.digest}.json"
+
+        with mock.patch.object(review, "zone_line", return_value=review.zone_line()):
+            self.write_pre_update_question_verdict(key, body, failures=[failure])
+            review.save_question_review(key, held)
+            before = hold.read_bytes()
+            self.assertEqual(review.review_question(key, body, runner=runner, console_kind="question"), held)
+            self.assertEqual(hold.read_bytes(), before)
+        self.assertEqual([call.argv[0] for call in runner.calls], ["zsh"])
+
+    def test_console_question_rechecks_a_changed_title_after_a_pre_update_approval(self) -> None:
+        from scripts.console_text import check as console_text
+
+        title = "Retry the download?"
+        revised_title = "Keep the partial file?"
+        body = f"{title}\n\n{revised_title}"
+        key = review.QuestionKey("demo", title, request_key="download")
+        draft = replace(self.draft, title="", body=body, action=NoActionRequired())
+        questions = ("Which choice do you recommend?",)
+        asked = [ConsoleQuestionJSON(text=questions[0], quote=revised_title)]
+        runner = FakeReviewer(verdict(draft, "ask", questions=asked, failed_rules=[]))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        with (mock.patch.object(review, "zone_line", return_value=review.zone_line()),
+              mock.patch.object(review, "review_question", side_effect=run)):
+            self.write_pre_update_question_verdict(key, body)
+            revised_key = replace(key, text=revised_title)
+            self.assertEqual(console_text.check(body, "question", key=revised_key, title=revised_title),
+                             review.QuestionAwaitingFacts(body, questions))
+        self.assertEqual(sum(Path(call.argv[0]).name == "claude" for call in runner.calls), 1)
+
+    def test_console_question_keeps_the_passed_title_after_two_other_lines_change(self) -> None:
+        title = "## The change for your 07:15 PST Yes is ready: may it go in?"
+        question = (
+            f"{title}\n\nThe change is ready. You get this question before it goes in.\n\n"
+            "- Yes (the change goes in)\n- No (the change stays out)\n\n"
+            "Recommended: Yes, because you get fewer questions."
+        )
+        revised = question.replace("- No (the change stays out)", "- No (you keep getting these questions)")
+        revised = revised.replace("you get fewer questions", "it is the change you approved at 07:15 PST")
+        key = review.QuestionKey("question", "draft.md")
+        earlier = review.RuleFailure("console-standard-2", "you get fewer questions")
+        changed = review.RuleFailure("console-standard-4", "it is the change you approved at 07:15 PST")
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            failures = [earlier] if request["draft"] == question else [
+                changed, review.RuleFailure("console-standard-10", title),
+            ]
+            return question_batch(request, failures=[
+                review.RuleFailureRecord(rule=failure.rule, quote=failure.quote) for failure in failures
+            ])
+
+        runner = FakeReviewer(verdict(self.draft))
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertEqual(review.review_question(key, question, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(question, (), (earlier,)))
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (changed,)))
+        hold = review.state_path() / "questions" / f"{key.digest}.json"
+        self.assertNotIn("console-standard-10", hold.read_text())
+
+    def test_console_revision_keeps_failures_on_changed_and_previously_failed_lines(self) -> None:
+        title = "Retry the download?"
+        point = "The file is in phase 1."
+        draft = replace(self.draft, title="", action=NoActionRequired(), body=f"{title}\n{point}\nThe file is ready.")
+        revised = replace(draft, body=f"  {title}  \n{point}\nThe file is in phase 2.")
+        key = review.QuestionKey("demo", title)
+        existing = review.RuleFailureRecord(rule="console-standard-5", quote="phase 1")
+        added = review.RuleFailureRecord(rule="console-standard-5", quote="phase 2")
+        runner = FakeReviewer(verdict(draft, "rewrite", failed_rules=[existing]))
+        self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**existing),)))
+        runner.value = verdict(revised, "rewrite", failed_rules=[
+            {"rule": "console-standard-10", "quote": title}, existing, added,
+        ])
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(revised.body, (), (
+                             review.RuleFailure(**existing), review.RuleFailure(**added),
+                         )))
+
+    def test_console_revision_keeps_a_quote_that_spans_a_changed_line(self) -> None:
+        title = "Retry the download?"
+        draft = replace(self.draft, title="", action=NoActionRequired(), body=f"{title}\nThe file is ready.")
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(draft))
+        self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="question"),
+                         review.QuestionAccepted(draft.body))
+
+        revised = replace(draft, body=f"{title}\nThe file is partial.")
+        failure = review.RuleFailureRecord(rule="console-standard-10", quote=revised.body)
+        asked = [ConsoleQuestionJSON(text="How much of the file is ready?", quote="The file is partial.")]
+        runner.value = verdict(revised, "ask", failed_rules=[failure], questions=asked)
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="question"),
+                         review.QuestionAwaitingFacts(revised.body, ("How much of the file is ready?",),
+                                                      (review.RuleFailure(**failure),)))
+
+    def test_console_question_checks_an_unchanged_recommendation_against_a_revised_fact(self) -> None:
+        title = "Retry the download?"
+        recommendation = "Recommended: Yes. You get the full file."
+        draft = f"{title}\n\n1. A partial file is on disk.\n\n{recommendation}"
+        revised = draft.replace("A partial file is on disk.", "You get the full file.")
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        failure = review.RuleFailure("console-standard-2", "You get the full file.")
+        requests: list[QuestionReviewRequest] = []
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            requests.append(request)
+            failures = [review.RuleFailureRecord(rule=failure.rule, quote=failure.quote)] if request["draft"] == revised else []
+            return question_batch(request, failures=failures)
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (failure,)))
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (failure,)))
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(draft))
+        self.assertEqual([list(request["parts"]) for request in requests], [["1", "2", "3"], ["2"], [], ["2"]])
+
+    def test_console_question_rechecks_clock_times_after_a_date_or_zone_change(self) -> None:
+        title = "Retry the download?"
+        clock_time = "12:00 EST"
+        draft = f"{title}\n\n1. The download stopped at {clock_time}.\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        zones = [
+            "User zone: EST (America/New_York). Today: 2026-11-26.",
+            "User zone: EST (America/New_York). Today: 2026-11-27.",
+            "User zone: PST (America/Los_Angeles). Today: 2026-11-27.",
+        ]
+        requests: list[tuple[str, list[str]]] = []
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            context = prompt.split("\n", 1)[0]
+            requests.append((context, list(request["parts"])))
+            parts = [] if context == zones[0] else [
+                PartVerdictJSON(number=2, questions=[],
+                                failed_rules=[{"rule": "times-carry-zone", "quote": clock_time}])]
+            return question_batch(request, parts=parts)
+
+        with (mock.patch.object(review, "zone_line", side_effect=zones),
+              mock.patch.object(review, "structured_call", side_effect=judge)):
+            outcomes = [review.review_question(key, draft, runner=runner, console_kind="question") for _ in zones]
+
+        self.assertEqual(outcomes[0], review.QuestionAccepted(draft))
+        held = review.QuestionReviewFailed(draft, (), (review.RuleFailure("times-carry-zone", clock_time),))
+        self.assertEqual(outcomes[1:], [held, held])
+        self.assertEqual(requests, [(zone, ["1", "2", "3"]) for zone in zones])
+
+    def test_console_question_lock_wait_uses_the_review_deadline(self) -> None:
+        title = "Retry the download?"
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        folder = review.state_path() / "question-verdicts"
+        folder.mkdir(parents=True)
+        digest = review.question_part_digest((key.name, "title", title))
+        for path in (folder / ".lock", folder / f"{digest}.lock"):
+            with (self.subTest(path=path.name), exclusive(path),
+                  mock.patch.object(review, "review_timeout_seconds", return_value=0.25),
+                  mock.patch.object(select, "select", wraps=select.select) as wait_for_lock,
+                  mock.patch.object(review, "structured_call") as judge):
+                result = review.review_question(key, title, runner=runner, console_kind="question")
+                self.assertEqual(result, review.QuestionReviewFailed(
+                    title, ("The question review could not acquire its cache lock in time.",)))
+                self.assertTrue(wait_for_lock.called)
+                judge.assert_not_called()
+
+    def test_console_question_expires_old_records_and_keeps_locked_drafts(self) -> None:
+        folder = review.state_path() / "question-verdicts"
+        folder.mkdir(parents=True)
+        stale = time.time() - review.QUESTION_VERDICT_MAX_AGE.total_seconds() - 1
+        expired, held, orphan_lock = (folder / (character * 64 + ".lock") for character in "abc")
+        files = [expired, expired.with_suffix(".json"), held, held.with_suffix(".json"), orphan_lock]
+        for path in files:
+            _ = path.write_text("{}")
+            os.utime(path, (stale, stale))
+        inode = held.stat().st_ino
+        title = "Retry the download?"
+        draft = replace(self.draft, body=title, title="", action=NoActionRequired())
+        runner = FakeReviewer(verdict(draft))
+        key = review.QuestionKey("demo", title)
+
+        with exclusive(held):
+            self.assertEqual(review.review_question(key, title, runner=runner, console_kind="question"),
+                             review.QuestionAccepted(title))
+            self.assertEqual(held.stat().st_ino, inode)
+            self.assertTrue(held.with_suffix(".json").exists())
+            for path in (expired, expired.with_suffix(".json"), orphan_lock):
+                self.assertFalse(path.exists(), str(path))
+        self.assertEqual(review.review_question(key, title, runner=runner, console_kind="question"),
+                         review.QuestionAccepted(title))
+        self.assertFalse(held.exists())
+        self.assertFalse(held.with_suffix(".json").exists())
+
+    def test_console_question_refuses_more_than_three_questions_across_verdicts(self) -> None:
+        title = "Retry the download?"
+        draft = f"{title}\n\n1. The download stopped.\n\nRecommended: Yes."
+        key = review.QuestionKey("demo", title)
+        runner = FakeReviewer(verdict(self.draft))
+        local = PartVerdictJSON(number=2, questions=[ConsoleQuestionJSON(
+            text="When did it stop?", quote="The download stopped.")], failed_rules=[])
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            asked = [ConsoleQuestionJSON(text="What failed?", quote="The download stopped."),
+                     ConsoleQuestionJSON(text="Why retry?", quote=title),
+                     ConsoleQuestionJSON(text="What does No do?", quote="Recommended: Yes.")]
+            return question_batch(question_request(prompt), parts=[local], questions=asked)
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertEqual(review.review_question(key, draft, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(draft, ("questions exceeds 3",)))
+
+    def test_console_send_with_changed_text_accepts_the_original_draft(self) -> None:
+        from scripts.console_text import check as console_text
+
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Use the new layout.", False)
+        runner = FakeReviewer(verdict(draft, body="Use the old layout."))
+        key = review.QuestionKey("reply/layout", "")
+
+        self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                         review.QuestionAccepted(draft.body))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        with mock.patch.object(review, "review_question", side_effect=run):
+            console_text.require(draft.body, "reply", identity="layout")
+        self.assertFalse((review.state_path() / "questions" / f"{key.digest}.json").exists())
+
+    def test_console_filing_holds_invalid_verdicts_and_allows_a_reviewer_outage(self) -> None:
+        from scripts.console_text import check as console_text
+
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Use the new layout.", False)
+        real_review = review.review_question
+        for runner, reason in (
+            (FakeReviewer(verdict(draft), failure="json"), "bad JSON"),
+            (FakeReviewer(verdict(draft), failure="timeout"), ""),
+        ):
+            with self.subTest(reason=reason):
+                def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+                    return real_review(key, text, runner=runner, console_kind=console_kind)
+
+                with mock.patch.object(review, "review_question", side_effect=run):
+                    if reason:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            console_text.require(draft.body, "reply", identity="layout")
+                        key = review.QuestionKey("reply/layout", "")
+                        hold = review.state_path() / "questions" / f"{key.digest}.json"
+                        self.assertIn(draft.body, hold.read_text())
+                    else:
+                        console_text.require(draft.body, "reply", identity="layout")
+                        self.assertEqual(self.entries()[-1]["verdict"], "unreviewed: timeout")
+
+    def test_console_filing_holds_send_with_extra_fields_or_blank_rule_names(self) -> None:
+        from scripts.console_text import check as console_text
+
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "Use the new layout.", False)
+        real_review = review.review_question
+        for value, reason in (
+            (verdict(draft, extra=True), "verdict fields"),
+            (verdict(draft, failed_rules=[{"rule": "reader", "quote": draft.body, "extra": True}]), "failed rule fields"),
+            (verdict(draft, failed_rules=[{"rule": "", "quote": draft.body}]), "failed rule needs a name"),
+            (verdict(draft, failed_rules=[{"rule": " \t", "quote": draft.body}]), "failed rule needs a name"),
+        ):
+            with self.subTest(value=value):
+                runner = FakeReviewer(value)
+
+                def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+                    return real_review(key, text, runner=runner, console_kind=console_kind)
+
+                with (mock.patch.object(review, "review_question", side_effect=run),
+                      self.assertRaisesRegex(ValueError, reason)):
+                    console_text.require(draft.body, "reply", identity="layout")
+                key = review.QuestionKey("reply/layout", "")
+                hold = review.state_path() / "questions" / f"{key.digest}.json"
+                self.assertIn(draft.body, hold.read_text())
+
     def test_unavailable_question_review_preserves_original_and_logs_reason(self) -> None:
         draft = review.Draft("demo", "0", "", NoActionRequired(), "Retry build 42?", False)
         runner = FakeReviewer(verdict(draft), failure="timeout")
@@ -321,7 +1006,7 @@ class LocalReviewTests(unittest.TestCase):
         draft = replace(self.draft, session=SessionLine("Owner"))
         record = review.message_record(draft)
         self.assertEqual(record.get("session"), "Owner")
-        value = verdict(draft, body=first_line(draft.action, draft.session) + "\n" + draft.body)
+        value = verdict(draft, body=notification_header(draft.action, draft.session) + "\n" + draft.body)
         self.assertEqual(review.validate(value, draft, False), review.Approved(draft))
         held = review.Held(draft.source, time.time(), draft, draft, ["Stop Owner?"])
         review.hold(held)
@@ -338,7 +1023,7 @@ class LocalReviewTests(unittest.TestCase):
     def test_direct_check_keeps_session_above_action_in_review_and_record(self) -> None:
         draft = review.Draft("review.check", "1", "Owner is blocked", ActionRequired("stop Owner"),
                              "Reason: waiting.", False, SessionLine("Owner"))
-        message = first_line(draft.action, draft.session) + "\n" + draft.body
+        message = notification_header(draft.action, draft.session) + "\n" + draft.body
         runner = FakeReviewer(verdict(draft, body=message))
 
         def check(current: review.Draft, revision: bool) -> review.ReviewOutcome:
@@ -422,30 +1107,30 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in access.call_args_list], list(candidates[:index + 1]))
 
     def test_review_config_accepts_positive_finite_seconds_and_logs_fallbacks(self) -> None:
-        for contents, expected in (("# local limit\nREVIEW_TIMEOUT_SECONDS=90 # seconds\n", 90),
-                                   ("REVIEW_TIMEOUT_SECONDS=0.5\n", 0.5)):
+        for contents, expected in (("# local limit\nreview_timeout_seconds=90 # seconds\n", 90),
+                                   ("review_timeout_seconds=0.5\n", 0.5)):
             _ = review.NOTIFY_CONFIG.write_text(contents)
             with redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(review.review_timeout_seconds(), expected)
             self.assertEqual(errors.getvalue(), "")
-        for contents, reason in (("OTHER=90\n", "missing REVIEW_TIMEOUT_SECONDS"),
-                                 ("REVIEW_TIMEOUT_SECONDS=oops", "could not convert"),
-                                 ("REVIEW_TIMEOUT_SECONDS=0", "positive and finite"),
-                                 ("REVIEW_TIMEOUT_SECONDS=-1", "positive and finite"),
-                                 ("REVIEW_TIMEOUT_SECONDS=nan", "positive and finite"),
-                                 ("REVIEW_TIMEOUT_SECONDS=inf", "positive and finite")):
+        for contents, reason in (("OTHER=90\n", "missing review_timeout_seconds"),
+                                 ("review_timeout_seconds=oops", "could not convert"),
+                                 ("review_timeout_seconds=0", "positive and finite"),
+                                 ("review_timeout_seconds=-1", "positive and finite"),
+                                 ("review_timeout_seconds=nan", "positive and finite"),
+                                 ("review_timeout_seconds=inf", "positive and finite")):
             _ = review.NOTIFY_CONFIG.write_text(contents)
             with redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(review.review_timeout_seconds(), 60)
             self.assertIn(reason, errors.getvalue())
-            self.assertIn("using REVIEW_TIMEOUT_SECONDS=60", errors.getvalue())
+            self.assertIn("using review_timeout_seconds=60", errors.getvalue())
         review.NOTIFY_CONFIG.unlink()
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(review.review_timeout_seconds(), 60)
         self.assertIn("No such file", errors.getvalue())
 
     def test_all_delivery_waits_derive_from_the_configured_review_and_post_limits(self) -> None:
-        _ = review.NOTIFY_CONFIG.write_text("REVIEW_TIMEOUT_SECONDS=90\n")
+        _ = review.NOTIFY_CONFIG.write_text("review_timeout_seconds=90\n")
         self.assertEqual(review.revision_seconds(), 195)
         self.assertEqual(review.user_send_seconds(), 205)
         self.assertEqual(review.claim_stale_seconds(), 205)
@@ -455,12 +1140,12 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(review.user_send_seconds(), 220)
             self.assertEqual(review.claim_stale_seconds(), 220)
             self.assertEqual(review.posting_wait_seconds(), 110)
-        _ = review.NOTIFY_CONFIG.write_text("REVIEW_TIMEOUT_SECONDS=60\n")
+        _ = review.NOTIFY_CONFIG.write_text("review_timeout_seconds=60\n")
         self.assertEqual(review.user_send_seconds(), 145)
         self.assertEqual(review.posting_wait_seconds(), 110)
 
     def test_stale_claim_recovery_respects_a_longer_configured_revision_budget(self) -> None:
-        _ = review.NOTIFY_CONFIG.write_text("REVIEW_TIMEOUT_SECONDS=150\n")
+        _ = review.NOTIFY_CONFIG.write_text("review_timeout_seconds=150\n")
         held = self.held()
         review.hold(held)
         with mock.patch.object(time, "time", return_value=1301):
@@ -544,6 +1229,17 @@ class LocalReviewTests(unittest.TestCase):
 
         with mock.patch.object(subprocess, "run", side_effect=codec):
             self.assertEqual(review.transcript_replies(compressed_copy(path), since), expected)
+
+    def test_sample_keeps_a_reply_that_starts_with_the_legacy_phone_line(self) -> None:
+        body = "No action needed.\nThe build passed."
+        path = self.transcript("session.jsonl", [("2026-10-13T11:00:00Z", body, "end_turn")])
+        draft = review.Draft("review.sample", "0", "", NoActionRequired(), body, False)
+        runner = FakeReviewer(verdict(draft))
+        since = datetime.fromisoformat("2026-10-12T00:00:00+00:00")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(review.sample([path], since=since, runner=runner), 0)
+        self.assertIn("\n" + body + "\n", output.getvalue())
+        self.assertEqual(self.entries()[0]["draft"], review.message_record(draft))
 
     def test_sample_limit_selects_recent_non_question_replies_across_transcripts(self) -> None:
         paths = [self.transcript("one.jsonl", [
@@ -1042,7 +1738,7 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(registered_send(["--priority", "2", "--source", draft.source,
                 "--action", cast(ActionRequired, draft.action).text, draft.title, draft.body], keys, post), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [with_footer(first_line(revised.action) + "\n" + revised.body, draft.source, "fixture.admitted")])
+        self.assertEqual(form["message"], [with_footer(notification_header(revised.action) + "\n" + revised.body, draft.source, "fixture.admitted")])
         self.assertIn("sent despite failed review", str(self.entries()[0]["detail"]))
 
     def test_texts_reviews_every_example_and_approves_only_unchanged_send_results(self) -> None:
@@ -1066,6 +1762,111 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(saved["test"]["typical"]["sha256"], push_texts.fingerprint(entry))
         self.assertFalse(pushover.LOG_FILE.exists())
         self.assertFalse((self.root / "state/held").exists())
+
+    def test_texts_ask_shows_every_example_and_saves_the_ask(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "Finished", push_texts.NoActionNeeded(),
+            "Checked {version}.", (push_texts.PushExample("first", {"version": "1"}),
+                                   push_texts.PushExample("second", {"version": "2"})), purpose="Test.")
+        with (mock.patch.object(push_texts, "catalog", return_value=(entry,)),
+              mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "CLAUDE_CODE_SESSION_ID": "session-1"}),
+              mock.patch.object(review, "texts", side_effect=AssertionError("review ran")),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(review.main(["texts", "--ask", "--id", entry.id]), 0)
+        self.assertIn("Checked 1.", output.getvalue())
+        self.assertIn("Checked 2.", output.getvalue())
+        path = self.root / "state/text-asks/w1:p2.json"
+        ask = cast(dict[str, str], json.loads(path.read_text()))
+        self.assertEqual((ask["text_id"], ask["session"], ask["fingerprint"]),
+                         (entry.id, "session-1", push_texts.fingerprint(entry)))
+        self.assertIsNotNone(datetime.fromisoformat(ask["time"]).tzinfo)
+
+    def test_texts_ask_and_approval_review_show_text_as_posted(self) -> None:
+        one_line = push_texts.PushText("test", "script", "note", "codex1 has {left} left", push_texts.NoActionNeeded(), "",
+            (push_texts.PushExample("typical", {"left": "1%"}),), purpose="Test.", one_line=True)
+        no_header = push_texts.PushText("test", "script", "note", "Nightly check failed", push_texts.NoActionNeeded(),
+            "Fix assigned to: {unit}.", (push_texts.PushExample("typical", {"unit": "staff"}),),
+            purpose="Test.", header=False)
+        for entry, ask_title, title, body in (
+                (one_line, "none (the phone shows the app name)", "", "codex1 has 1% left"),
+                (no_header, "Nightly check failed", "Nightly check failed", "Fix assigned to: staff.")):
+            with self.subTest(title=ask_title), mock.patch.object(push_texts, "catalog", return_value=(entry,)):
+                with (mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "CLAUDE_CODE_SESSION_ID": "session-1"}),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(review.main(["texts", "--ask", "--id", entry.id]), 0)
+                self.assertEqual(output.getvalue(), f"test/typical\nTitle: {ask_title}\n{body}\n")
+                with (mock.patch.object(review, "_review", return_value=review.Unreviewed("fixture")) as judge,
+                      redirect_stdout(io.StringIO()) as output):
+                    _ = review.texts(["test"], approve=False)
+                judge.assert_called_once()
+                draft = cast(review.Draft, judge.call_args.args[0])
+                self.assertEqual((draft.title, draft.body), (title, body))
+                title_line = f"{title}\n" if title else ""
+                self.assertEqual(output.getvalue(), f"test/typical unreviewed: fixture; failed rules: none\n{title_line}{body}\n")
+
+    def test_texts_ask_clears_the_previous_request_if_the_save_fails(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "Finished", push_texts.NoActionNeeded(),
+            "The check passed.", (push_texts.PushExample("example", {}),), purpose="Test.")
+        pane, session = "w1:p2", "session-1"
+        text_asks.open_ask("previous", "previous-digest", session, pane, datetime.now(timezone.utc))
+        path = self.root / "state/text-asks/w1:p2.json"
+        self.assertTrue(path.exists())
+        with (mock.patch.object(push_texts, "catalog", return_value=(entry,)),
+              mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CLAUDE_CODE_SESSION_ID": session}),
+              mock.patch.object(text_asks, "write_text_atomic", side_effect=OSError("save failed")),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(review.main(["texts", "--ask", "--id", entry.id]), 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("save failed", error.getvalue())
+        self.assertFalse(path.exists())
+
+    def test_texts_ask_requires_a_herdr_pane_and_a_session_id(self) -> None:
+        for pane, session in (("", "session-1"), ("w1:p2", "")):
+            with (self.subTest(pane=pane, session=session),
+                  mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CLAUDE_CODE_SESSION_ID": session}),
+                  redirect_stderr(io.StringIO()) as output):
+                self.assertEqual(review.main(["texts", "--ask", "--id", "test"]), 2)
+                self.assertIn("requires a herdr pane and a Claude session ID", output.getvalue())
+
+    def test_texts_approves_a_matching_user_prompt_and_reviews_a_changed_text(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "Finished", push_texts.NoActionNeeded(),
+            "The check passed.", (push_texts.PushExample("first", {}), push_texts.PushExample("second", {})),
+            purpose="Test.")
+        pane, session, words = "w1:p2", "session-1", "yes i approve it"
+        now = datetime(2026, 11, 21, 12, tzinfo=timezone.utc)
+        digest = push_texts.fingerprint(entry)
+        config = self.root / "ask-config"
+        config.mkdir()
+        _ = (config / "notify.conf").write_text("# range: 1..60\ntext_ask_minutes=7\n", encoding="utf-8")
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(config),
+                                         "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}),
+              mock.patch.object(text_asks, "read_pane",
+                                return_value={"focused": True, "agent_session": {"value": session}})):
+            text_asks.open_ask(entry.id, digest, session, pane, now - timedelta(seconds=1))
+            self.assertIsInstance(text_asks.answer(session, pane, words, True, now), text_asks.Approved)
+
+        approvals = self.root / "reviewed.json"
+        changed = replace(entry, title="All checks finished")
+        changed_draft = review.Draft("script", "0", changed.title, NoActionRequired(), changed.body, False)
+        runner = FakeReviewer(verdict(changed_draft))
+        with (mock.patch.object(push_texts, "REVIEWED_FILE", approvals),
+              mock.patch.object(push_texts, "catalog", return_value=(entry,)) as catalog,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(review.texts([entry.id], True, runner=runner), 0)
+            self.assertFalse(runner.calls)
+            self.assertIn(words, output.getvalue())
+            saved = review.text_approvals(cast(object, json.loads(approvals.read_text())))
+            self.assertEqual(set(saved[entry.id]), {"first", "second"})
+            for approval in saved[entry.id].values():
+                self.assertEqual(approval, {"sha256": digest, "time": now.isoformat(), "objections": [],
+                    "reviewer": f"user-prompt: {words} ({session}, {now.isoformat()})"})
+
+            catalog.return_value = (changed,)
+            self.assertEqual(review.texts([entry.id], True, runner=runner), 0)
+        self.assertEqual(len([item for item in runner.calls if Path(item.argv[0]).name == "claude"]), 2)
+        saved = review.text_approvals(cast(object, json.loads(approvals.read_text())))
+        for approval in saved[entry.id].values():
+            self.assertEqual(approval["sha256"], push_texts.fingerprint(changed))
+            self.assertFalse(approval["reviewer"].startswith("user-prompt:"))
 
     def test_user_spec_approves_original_text_and_keeps_ask_objections_and_existing_approvals(self) -> None:
         entry = push_texts.PushText("test", "shutdown", "decision", "Owner remote-control is off",
@@ -1142,9 +1943,9 @@ class LocalReviewTests(unittest.TestCase):
                     _ = review.main(arguments)
                 self.assertEqual(error.exception.code, 2)
             texts.assert_not_called()
-            self.assertEqual(review.main(["texts", "--id", "shutdown.manual_restart", "--approve",
+            self.assertEqual(review.main(["texts", "--id", "shutdown.restart_failed", "--approve",
                                           "--user-spec", "User words"]), 0)
-        texts.assert_called_once_with(["shutdown.manual_restart"], True, authority=review.UserSpecifiedText("User words"))
+        texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         listing = push_texts.listing(push_texts.catalog())
@@ -1157,6 +1958,10 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIn("Title: {sender}: {session} waits for your go\nSession: {session}\n", shown)
         self.assertIn("Example (typical):\nTitle: natedev: trunk waits for your go\nSession: trunk\n", shown)
         self.assertNotIn("{", shown.split("Example (typical):")[1])
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(review.main(["show", "shutdown.restart_failed"]), 0)
+        self.assertTrue(output.getvalue().endswith("Example (typical):\nTitle: trunk did not start on claude4\n"
+            + "Action: In the natedev session, run: /agents resume trunk --to claude4\n"))
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.main(["show", "no.such"]), 1)
         self.assertEqual(output.getvalue(), f"No template named no.such.\n\n{listing}\n")
@@ -1201,7 +2006,7 @@ class LocalReviewTests(unittest.TestCase):
         _ = keys.write_text("PUSHOVER_USER=test-user\nPUSHOVER_TOKEN=test-token\n")
         for action in (self.draft.action, NoActionRequired()):
             draft = replace(self.draft, action=action, priority="0")
-            header = first_line(action)
+            header = notification_header(action) or "No action needed."
             for blank_lines in ("", "\n", "\n\n"):
                 with self.subTest(action=action, blank_lines=blank_lines):
                     body = "The build stopped. Choose whether to retry."
@@ -1215,11 +2020,15 @@ class LocalReviewTests(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         self.assertEqual(pushover.deliver(result.version, keys, post), 0)
                     form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-                    self.assertEqual(form["message"], [with_footer(header + "\n" + expected_body, draft.source)])
-                    self.assertEqual(form["message"][0].splitlines().count(header), 1)
+                    if isinstance(action, ActionRequired):
+                        self.assertEqual(form["message"], [with_footer(header + "\n" + expected_body, draft.source)])
+                        self.assertEqual(form["message"][0].splitlines().count(header), 1)
+                    else:
+                        self.assertEqual(form["message"], [with_footer(body, draft.source)])
+                        self.assertNotIn(header, form["message"][0])
 
     def test_review_action_prefix_is_removed_before_body_validation(self) -> None:
-        header = first_line(self.draft.action)
+        header = notification_header(self.draft.action)
         value = verdict(self.draft, "rewrite", action=header, body=header + "\n\n" + self.draft.body)
         result = self.reviewed(value)
         self.assertIsInstance(result, review.Rewritten)
@@ -1235,7 +2044,7 @@ class LocalReviewTests(unittest.TestCase):
     def test_send_accepts_an_unchanged_draft_after_removing_its_repeated_header(self) -> None:
         for action in (self.draft.action, NoActionRequired()):
             draft = replace(self.draft, action=action, priority="0")
-            header = first_line(action)
+            header = notification_header(action) or "No action needed."
             for separator in ("\n", "\n\n"):
                 with self.subTest(action=action, separator=separator):
                     value = verdict(draft, body=header + separator + draft.body)
@@ -1243,14 +2052,14 @@ class LocalReviewTests(unittest.TestCase):
                     self.assertIsInstance(result, review.Approved)
                     assert isinstance(result, review.Approved)
                     self.assertEqual(result.draft, draft)
-        value = verdict(self.draft, action=first_line(self.draft.action),
-                        body=first_line(self.draft.action) + "\n" + self.draft.body)
+        value = verdict(self.draft, action=notification_header(self.draft.action),
+                        body=notification_header(self.draft.action) + "\n" + self.draft.body)
         self.assertIsInstance(self.reviewed(value), review.Approved)
-        value = verdict(self.draft, body=first_line(self.draft.action) + "\nDifferent body.")
+        value = verdict(self.draft, body=notification_header(self.draft.action) + "\nDifferent body.")
         self.assertIsInstance(self.reviewed(value), review.Unreviewed)
 
     def test_body_header_removal_requires_an_exact_first_line(self) -> None:
-        header = first_line(self.draft.action)
+        header = notification_header(self.draft.action)
         for body in (header + " extra\nDetails.", "Details.\n" + header, "\n" + header):
             with self.subTest(body=body):
                 result = self.reviewed(verdict(self.draft, "rewrite", body=body))
@@ -1325,7 +2134,7 @@ class LocalReviewTests(unittest.TestCase):
 
     def test_length_counts_check_original_and_proposed_text_at_the_boundaries(self) -> None:
         for field, boundary, rule in (("title", 45, "push-title-under-45"),
-                                     ("body", 500 - len(first_line(self.draft.action) + "\n"),
+                                     ("body", 500 - len(notification_header(self.draft.action) + "\n"),
                                       "push-body-under-500")):
             for size in (boundary - 1, boundary):
                 draft = replace(self.draft, **{field: "X" * size})
@@ -1339,12 +2148,13 @@ class LocalReviewTests(unittest.TestCase):
             proposed = self.reviewed(verdict(self.draft, "rewrite", **{field: "X" * boundary}))
             self.assertIsInstance(proposed, review.Failed)
 
-    def test_message_length_counts_action_and_no_action_headers_and_separator(self) -> None:
+    def test_message_length_counts_the_action_header_only_when_present(self) -> None:
         for action in (self.draft.action, NoActionRequired()):
+            prefix = notification_header(action) + "\n" if isinstance(action, ActionRequired) else ""
             for length in (499, 500):
                 with self.subTest(action=action, length=length):
                     draft = replace(self.draft, action=action, priority="0",
-                        body="B" * (length - len(first_line(action) + "\n")))
+                        body="B" * (length - len(prefix)))
                     result = review.validate(verdict(draft, "rewrite", body="The build stopped.", failed_rules=[]), draft, False)
                     if length == 499:
                         self.assertIsInstance(result, review.Approved)
@@ -1354,7 +2164,7 @@ class LocalReviewTests(unittest.TestCase):
                         self.assertIsInstance(result, review.Rewritten)
                         assert isinstance(result, review.Rewritten)
                         self.assertEqual(result.failed_rules, ["push-body-under-500"])
-                        self.assertEqual(result.failures[0].quote, first_line(action) + "\n" + draft.body)
+                        self.assertEqual(result.failures[0].quote, prefix + draft.body)
                     proposed = review.validate(verdict(replace(self.draft, action=action, priority="0"), "rewrite", body=draft.body), replace(self.draft, action=action, priority="0"), False)
                     if length == 499:
                         self.assertIsInstance(proposed, review.Rewritten)
@@ -1373,8 +2183,8 @@ class LocalReviewTests(unittest.TestCase):
         available = 1024 - len("Action: " + cast(ActionRequired, self.draft.action).text + "\n")
         maximum = verdict(self.draft, "rewrite", title="T" * 250, body="B" * available)
         self.assertIsInstance(self.reviewed(maximum), review.Failed)
-        repeated = verdict(self.draft, "rewrite", action=first_line(self.draft.action),
-                           body=first_line(self.draft.action) + "\n\n" + "B" * available)
+        repeated = verdict(self.draft, "rewrite", action=notification_header(self.draft.action),
+                           body=notification_header(self.draft.action) + "\n\n" + "B" * available)
         self.assertIsInstance(self.reviewed(repeated), review.Failed)
         for changes in ({"title": "T" * 251}, {"body": "B" * (available + 1)}):
             self.assertIsInstance(self.reviewed(verdict(self.draft, "rewrite", **changes)), review.Unreviewed)
@@ -1401,6 +2211,28 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertIsInstance(result, review.Unreviewed)
                 assert isinstance(result, review.Unreviewed)
                 self.assertTrue(result.why)
+
+    def test_model_program_and_model_name_errors_keep_the_review_unavailable_text(self) -> None:
+        result = review.review(self.draft, False, runner=FakeReviewer(verdict(self.draft), failure="missing"))
+        assert isinstance(result, review.Unreviewed)
+        self.assertEqual(result.why, "review unavailable: claude unavailable")
+        with mock.patch.object(models_registry, "claude_model", side_effect=ValueError("no model alias")):
+            result = review.review(self.draft, False, runner=FakeReviewer(verdict(self.draft)))
+        assert isinstance(result, review.Unreviewed)
+        self.assertEqual(result.why, "review unavailable: no model alias")
+
+    def test_structured_call_returns_runner_and_model_name_errors_as_model_unavailable(self) -> None:
+        def broken(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            del argv, timeout, env
+            raise PermissionError("claude is not executable")
+
+        def call(runner: review.ProcessRunner) -> review.StructuredOutcome:
+            return review.structured_call(runner, Path("claude"), {}, model="opus", effort="high", system_prompt="",
+                                          schema={}, prompt="", deadline=time.monotonic() + 60).outcome
+
+        self.assertEqual(call(broken), review.ModelUnavailable("claude is not executable"))
+        with mock.patch.object(models_registry, "claude_model", side_effect=ValueError("no model alias")):
+            self.assertEqual(call(FakeReviewer(verdict(self.draft))), review.ModelUnavailable("no model alias"))
 
     def test_unexpected_review_faults_send_the_original_push(self) -> None:
         keys = self.root / "keys"
@@ -1436,7 +2268,7 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(len(posted), 1)
                 form = urllib.parse.parse_qs(posted[0].decode())
                 self.assertEqual(form["title"], [self.draft.title])
-                self.assertEqual(form["message"], [with_footer(first_line(self.draft.action) + "\n" + self.draft.body,
+                self.assertEqual(form["message"], [with_footer(notification_header(self.draft.action) + "\n" + self.draft.body,
                                                                self.draft.source, "fixture.admitted")])
                 self.assertIn(outcome.why, str(self.entries()[-1]["verdict"]))
 
@@ -1467,13 +2299,25 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIn("--no-session-persistence", command)
         self.assertIn("Loaded push rules", command[command.index("--system-prompt") + 1])
         self.assertIn("without the `Action:` prefix", command[command.index("--system-prompt") + 1])
-        self.assertIn("Body (text after the action line; never repeat it):", command[-1])
+        self.assertIn("Body:", command[-1])
         self.assertIn(self.draft.body, command[-1])
         self.assertIn("Revision: false", command[-1])
         schema = cast(dict[str, object], json.loads(command[command.index("--json-schema") + 1]))
         self.assertEqual(set(cast(list[str], schema["required"])),
                          {"verdict", "title", "action", "body", "questions", "failed_rules"})
         self.assertTrue(all(0 < call.timeout <= 60 for call in runner.calls))
+
+    def test_reviewer_counts_only_the_displayed_header_lines(self) -> None:
+        draft = replace(self.draft, action=NoActionRequired(), priority="0", body="B" * 499)
+        for session, expected in ((NO_SESSION_LINE, "none"), (SessionLine("Owner"), "push-body-under-500")):
+            note = replace(draft, session=session)
+            runner = FakeReviewer(verdict(note))
+            _ = review.review(note, False, runner=runner)
+            command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+            prompt = command[command.index("--system-prompt") + 1]
+            self.assertIn("The message length includes the body and all displayed header lines.", prompt)
+            self.assertIn(f"Code-counted length failures: {expected}", command[-1])
+            self.assertNotIn("\nno action\n", command[-1])
 
     def test_unresolved_registry_uses_opus_medium(self) -> None:
         registry = write_registry(self.root / "models.conf")
@@ -1546,10 +2390,10 @@ class LocalReviewTests(unittest.TestCase):
         runner = FakeReviewer(verdict(self.draft))
         create_claude_account("claude3", "unit@example.invalid")
         directory = accounts.account_dir("claude3")
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude3", directory)) as select,
+        with (mock.patch.object(accounts, "group_account", return_value=accounts.NamedAccount("claude3", directory)) as select,
               mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "writer config", "ANTHROPIC_API_KEY": "writer key"})):
             result = review.review(self.draft, False, runner=runner)
-        select.assert_called_once_with("unit")
+        select.assert_called_once_with("units")
         self.assertEqual(result.metadata.account, "claude3")
         for call in runner.calls:
             self.assertEqual(call.environment["CLAUDE_CONFIG_DIR"], str(directory))
@@ -1871,9 +2715,20 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(review.switch("status"), 0)
         self.assertEqual(output.getvalue().splitlines(), ["review: off", "review: off", "review: on", "review: on"])
 
+    def test_print_review_shows_session_and_body_for_notes(self) -> None:
+        draft = replace(self.draft, title="Build passed", action=NoActionRequired(), body="The build passed.")
+        for session, lines in ((NO_SESSION_LINE, []), (SessionLine("Owner"), ["Session: Owner"])):
+            note = replace(draft, session=session)
+            with redirect_stdout(io.StringIO()) as output:
+                review.print_review(note, review.Approved(note))
+            self.assertEqual(output.getvalue().splitlines(),
+                             ["send; failed rules: none", "Build passed", *lines, "The build passed."])
+
     def test_replay_reads_sent_entries_newest_first_without_posting_or_holding(self) -> None:
-        for title, outcome in (("old", "sent"), ("failed", "refused"), ("new", "sent, receipt test")):
-            pushover.log("script", "0", title, "No action needed.\nbody", outcome)
+        for title, message, outcome in (("old", "No action needed.\nbody", "sent"),
+                                        ("failed", "body", "refused"),
+                                        ("new", "body", "sent, receipt test")):
+            pushover.log("script", "0", title, message, outcome)
         original = pushover.LOG_FILE.read_bytes()
         drafts: list[review.Draft] = []
 
@@ -1893,9 +2748,65 @@ class LocalReviewTests(unittest.TestCase):
         self.assertTrue(self.entries()[0]["replay"])
         self.assertIsNone(self.entries()[0]["sent"])
         drafts.clear()
-        with mock.patch.object(review, "review", side_effect=approve), redirect_stdout(io.StringIO()):
+        with mock.patch.object(review, "review", side_effect=approve), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.replay(), 0)
         self.assertEqual([draft.title for draft in drafts], ["new", "old"])
+        self.assertEqual([(draft.action, draft.body) for draft in drafts], [(NoActionRequired(), "body")] * 2)
+        self.assertNotIn("No action needed.", output.getvalue())
+
+    def test_replay_reads_the_action_from_an_older_priority_zero_record(self) -> None:
+        action = "In a terminal on natedev, run github-warmup"
+        body = "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST."
+        message = f"Action: {action}\n{body}"
+        for template in ("", "nightly.not_run"):
+            pushover.log("nightly", "0", "Nightly check did not run", message, "sent", template=template)
+
+        def approve(draft: review.Draft, _revision: bool) -> review.ReviewOutcome:
+            self.assertEqual(draft.action, ActionRequired(action))
+            self.assertEqual(draft.body, body)
+            return review.Approved(draft)
+
+        with (mock.patch.object(review, "review", side_effect=approve) as read,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(review.replay(), 0)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(output.getvalue().count(message), 2)
+
+    def test_replay_preserves_note_body_lines_that_look_like_headers(self) -> None:
+        keys = self.root / "keys"
+        _ = keys.write_text("PUSHOVER_USER=test-user\nPUSHOVER_TOKEN=test-token\n")
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        body = "Action: backup complete.\nThe logs are ready."
+        drafts = (
+            review.Draft("script", "0", "Session note", NoActionRequired(), body, False, SessionLine("Owner")),
+            review.Draft("script", "0", "Plain note", NoActionRequired(), "Session: archive\n" + body, False),
+        )
+        with redirect_stdout(io.StringIO()):
+            for draft in drafts:
+                self.assertEqual(pushover.deliver(draft, keys, post), 0)
+        pushover.log("script", "0", "Older note", "No action needed.\n" + body, "sent")
+
+        def approve(draft: review.Draft, _revision: bool) -> review.ReviewOutcome:
+            return review.Approved(draft)
+
+        with (mock.patch.object(review, "review", side_effect=approve) as read,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(review.replay(), 0)
+        replayed = [cast(review.Draft, call.args[0]) for call in read.call_args_list]
+        self.assertEqual(replayed[0], review.Draft("script", "0", "Older note", NoActionRequired(), body, False))
+        for actual, original in zip(replayed[1:], reversed(drafts), strict=True):
+            self.assertEqual(actual, replace(original, body=with_footer(original.body, "script", "none (free text)")))
+
+    def test_check_omits_the_legacy_header_from_a_note(self) -> None:
+        def approve(draft: review.Draft, _revision: bool) -> review.ReviewOutcome:
+            self.assertEqual(draft.body, "The build passed.")
+            return review.Approved(draft)
+
+        with mock.patch.object(review, "review", side_effect=approve), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(review.main(["check", "--no-action", "--title", "Build passed", "--text",
+                                          "Session: Owner\nNo action needed.\nThe build passed."]), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ["send; failed rules: none", "Build passed", "Session: Owner", "The build passed."])
 
     def test_check_is_dry_even_when_reviewer_asks(self) -> None:
         def ask(draft: review.Draft, _revision: bool) -> review.ReviewOutcome:

@@ -1,78 +1,308 @@
 """Check the shared review records, signed actions and table behavior."""
 from __future__ import annotations
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.production.change_review_test_support import pictured_changes
 
 import shutil
+import base64
 import html
 import json
 import re
 import os
+import selectors
+import socket
 import subprocess
 import tempfile
 import time
 import threading
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, tzinfo
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Self, TextIO, cast
+from typing import Callable, ClassVar, Self, TextIO, cast
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, conf_reads, urgency
+from scripts.lib import user_zone as user_zone_config
+from scripts.lib.process_group import stop_process_group
 from scripts.lib.user_zone import user_zone
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from typing import override
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
+from scripts.for_you.action import ActionStore
+from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
 from scripts.production.staff_test_support import fixture_member
-from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, staff, update_registration
-from scripts.review_links import change_browser, change_page, console, record_table, review_items, review_page
-from scripts.review_links import question_record
+from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, update_registration
+from scripts.review_links import change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
+from scripts.review_links import question_path, question_record
 from scripts.review_links import list_page, staff_names, test_change_page
-from scripts.review_links import efficiency_reviews, review_actions, review_events, review_later
-from scripts.review_links.test_accounts_page import firefox_probe_results
-from scripts.review_links.test_page_frame import assert_status_states
+from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.test_record_table import save_notice_failures
+from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row
+
+
+def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
+    """Decode the compact wire fields for exact index assertions."""
+    packed = cast(dict[str,list[list[str | int | float | list[str] | None]]],json.loads(payload))
+    names = cast(list[list[str]],packed['n'])
+    entries: list[review_page.ReviewIndexEntry] = []
+    for row in packed['r']:
+        fields = cast(list[str | int | float], row[:11])
+        key, item_id, kind, owner_ref, source_ref, title, state, filed, updated, hidden_until, urgency = fields
+        owner, source = names[int(owner_ref)], names[int(source_ref)]
+        entry = review_page.ReviewIndexEntry(key=str(key), id=str(item_id or key),
+            type=review_page.WIRE_TYPES[int(kind)], owner=owner[0], sourceOwner=source[0],
+            ownerName=owner[1], sourceName=source[1], title=str(title), state=review_page.INDEX_STATES[int(state)],
+            filed=int(filed), updated=str(updated), hiddenUntil=float(hidden_until), urgency=str(urgency or 'normal'),
+            ownerHtml=owner[2], sourceHtml=source[2])
+        if len(row) > 11 and isinstance(handoff := row[11], list):
+            entry['handoff'] = (handoff[0], handoff[1])
+        if len(row) > 12 and isinstance(why := row[12], str):
+            entry['waitingWhy'] = why
+        if len(row) > 13 and row[13] is True:
+            entry['type'] = review_items.ReviewType.RESPONSE
+        if len(row) > 14 and isinstance(action_status := row[14], str):
+            entry['actionStatus'] = action_status
+        if len(row) > 15 and row[15] is True:
+            entry['unreadAnswer'] = True
+        entries.append(entry)
+    return entries
+
+
+
+BODY_READY_SCRIPT = r"""async function waitForReview(ready){
+ const end=performance.now()+8000;
+ while(!ready()){
+  if(performance.now()>end) return false;
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+ return true;
+}
+async function readyReviewCard(row){
+ if(!row) throw new Error('The summary row is missing.');
+ if(!await waitForReview(()=>recordDetails(row).querySelector('[data-review-form]')))
+  throw new Error('The card body did not load: '+row.dataset.key);
+ return recordDetails(row).querySelector('[data-review-form]');
+}
+"""
+
+FIXTURE_REFRESH_SCRIPT = r"""
+let fixtureRefresh;
+function trackFixtureRefresh(load){
+ return (...args)=>(fixtureRefresh=load(...args));
+}
+async function waitForFixtureRefresh(trigger){
+ fixtureRefresh=undefined;
+ trigger();
+ if(!await fixtureRefresh) throw new Error('The requested Review refresh did not apply.');
+}
+function showReview(){
+ return waitForFixtureRefresh(()=>dispatchEvent(
+  new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'})));
+}
+let onSaveRefresh;
+function nextSaveRefresh(){
+ return new Promise((resolve,reject)=>{
+  const timeout=setTimeout(()=>{
+   onSaveRefresh=undefined;
+   reject(new Error('The Review save did not request a refresh.'));
+  },8000);
+  onSaveRefresh=refresh=>{
+   clearTimeout(timeout);
+   refresh.then(resolve,reject);
+  };
+ });
+}
+function refreshAfterSave(pageRefresh){
+ const notify=onSaveRefresh;
+ onSaveRefresh=undefined;
+ if(notify) notify(waitForFixtureRefresh(()=>pageRefresh.refresh(true)));
+ else void pageRefresh.refresh(true);
+}
+"""
+
+
+WAIT_FOR_BROWSER_STATE = r"""const until=(predicate,label,extraRoot,timeoutMs=HANG_GUARD_MS)=>new Promise((resolve,reject)=>{
+ const cleanup=()=>{
+  clearTimeout(timer);
+  observer.disconnect();
+  document.removeEventListener('fixture-progress',ready);
+ };
+ const ready=()=>{
+  try{
+   if(!predicate()) return;
+  }catch(error){
+   cleanup();reject(error);return;
+  }
+  cleanup();resolve();
+ };
+ const observer=new MutationObserver(ready);
+ const options={childList:true,subtree:true,attributes:true,characterData:true};
+ observer.observe(document,options);
+ if(extraRoot) observer.observe(extraRoot,options);
+ document.addEventListener('fixture-progress',ready);
+ const timer=setTimeout(()=>{
+  cleanup();reject(new Error('Timed out waiting for '+label+'.'));
+ },timeoutMs);
+ ready();
+});""".replace('HANG_GUARD_MS', str(TEST_HANG_GUARD_SECS * 1000))
+
+
+SNAPSHOT_FETCH_SCRIPT = r"""<script>
+const snapshots=SNAPSHOTS;
+let shown='initial';
+const realFetch=fetch;
+window.fetch=async(url,options={})=>{
+ if(options.method==='POST') return new Promise(()=>{});
+ const params=new URL(url,location.href).searchParams,current=snapshots[shown];
+ if(params.has('body'))
+  return new Response(current.bodies[params.get('body')],{headers:{'X-Review-Version':current.version}});
+ if(params.has('index')) return new Response(current.index);
+ if(params.get('version')==='1') return new Response(JSON.stringify({version:current.version,facts:current.facts}));
+ return realFetch(url,options);
+};
+</script>"""
+
+SNAPSHOT_PROBE = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const until=async (predicate,label)=>{
+  const end=performance.now()+8000;
+  while(!predicate()){if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');await frame();}
+ };
+ const row=number=>document.querySelector('[data-list-item][data-key="change-'+number+'"]');
+ const summary=number=>row(number)?.querySelector('.list-row');
+ const refresh=()=>{
+  shown='fresh';
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ };
+ try{
+STEPS
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+
+
+def snapshot_probe_page(page: str, snapshots: dict[str, dict[str, object]], steps: str) -> bytes:
+    """Serve the snapshots to the page, then run the probe steps against change-N rows."""
+    setup = SNAPSHOT_FETCH_SCRIPT.replace('SNAPSHOTS', json.dumps(snapshots).replace('</', '<\\/'))
+    return (page.replace('<head>', '<head>'+setup, 1)
+            .replace('<script>', '<script>'+BODY_READY_SCRIPT+'</script><script>', 1)
+            .replace('</body>', SNAPSHOT_PROBE.replace('STEPS', steps)+'</body>')).encode()
+
+
+def browser_markup(root: Path, *, show: str = 'open') -> str:
+    """Adapt the existing fake refresh responses to the snapshot protocol."""
+    return browser_pages(review_page.build_snapshot(root), (show,))[show]
+
+
+def browser_pages(snapshot: review_page.ReviewSnapshot, shows: Sequence[str], *, track_refresh: bool = False) -> dict[str, str]:
+    bodies = {key:snapshot.body(key).decode() for key in snapshot.records}
+    bridge = r"""
+const fixtureFetch=fetch,fixtureBodies=FIXTURE_BODIES;
+let fixtureVersion=0,fixtureIndexResponse;
+window.fetch=async(url,options={})=>{
+ if(options.method==='POST') return fixtureFetch(url,options);
+ const params=new URL(url,location.href).searchParams;
+ if(params.has('body')){
+  const key=params.get('body'),text=fixtureBodies[key];
+  const headers=new Headers({'X-Review-Version':fixtureIndexResponse?.version || document.querySelector('[data-review]').dataset.version});
+  return {ok:true,headers,text:async()=>fixtureVersion && window.transformFixtureBody ? window.transformFixtureBody(text,key) : text};
+ }
+ if(params.has('index') && fixtureIndexResponse) return {ok:true,json:async()=>fixtureIndexResponse};
+ const response=await fixtureFetch(url,options);
+ if(!response.ok) return response;
+ const text=await response.text(),page=new DOMParser().parseFromString(text,'text/html');
+ const data=page.querySelector('[data-review-index]');
+ const facts=pageRefreshFacts(page),version='fixture-'+(++fixtureVersion);
+ fixtureIndexResponse={version,index:JSON.parse(data.textContent),facts};
+ return {ok:true,json:async()=>fixtureIndexResponse,text:async()=>text};
+};
+""".replace('FIXTURE_BODIES',json.dumps(bodies).replace('</','<\\/'))
+    refresh_script = FIXTURE_REFRESH_SCRIPT if track_refresh else ''
+    script = '<script>' + BODY_READY_SCRIPT + refresh_script + bridge + '</script><script>'
+    pages = {show: snapshot.render(show=show).decode().replace('<script>', script, 1) for show in shows}
+    if track_refresh:
+        return {show: (page.replace('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',
+                                    'createPageRefresh(trackFixtureRefresh(refresh),()=>content.dataset.refreshSeconds)')
+                       .replace('if(!pendingSaves.size) void pageRefresh.refresh(true);',
+                                'if(!pendingSaves.size) refreshAfterSave(pageRefresh);'))
+                for show, page in pages.items()}
+    return pages
 
 
 class ReviewPageTests(unittest.TestCase):
     fixture: test_change_page.ChangePageTests = test_change_page.ChangePageTests("runTest")
+    browser_session: ClassVar[tuple[Callable[..., object], ExitStack] | None] = None
     root: Path = Path()
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
     def test_review_ids_use_the_shared_no_wrap_cell(self) -> None:
         _ = self.question()
         body = review_page.render(self.root).decode()
-        self.assertIn('<td class="record-id" data-label="Id">', body)
+        self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
+        self.assertIn('class="record-id"', body)
         self.assertIn('.list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}', body)
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
 
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
-        body = review_page.render(self.root).decode()
+        _ = self.investigation(False)
+        snapshot = review_page.build_snapshot(self.root)
+        owner_menu = snapshot.render().decode().partition('id="list-owner"')[2].partition('</div>')[0]
+        entry = next(entry for entry in snapshot.entries if entry['type'] == review_items.ReviewType.INVESTIGATION)
+        for name, markup in ((entry['ownerName'], entry['ownerHtml']), (entry['sourceName'], entry['sourceHtml'])):
+            self.assertIn('class="staff-name"', markup)
+            escaped_name = re.escape(html.escape(name, quote=True))
+            self.assertRegex(owner_menu, rf'data-owner-name="{escaped_name}"[^>]* aria-pressed="false"'
+                                         + rf'[^>]*>{re.escape(markup)} <b>')
+        body = ''.join(snapshot.body(item.key).decode() for item in snapshot.records.values())
         self.assertRegex(body, r'data-color-text="role.showrunner"[^>]*>page-owner</span>')
         self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>builder-unit</span>')
         self.assertNotRegex(body, r'class="staff-name"[^>]*>nate</span>')
         item = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.QUESTION)
         unknown = replace(item, owner=staff.StaffId('nate'), source_unit=staff.StaffId('unknown-source'))
-        plain = review_page.item_rows(unknown, change_page.ReviewBrowser('private'), staff.snapshot(),
-                                      datetime.now(user_zone()), 0, 100, review_page.CardSettings(3, 'In 1 hour'), root=self.root)
-        self.assertIn('<td data-label="Owner">nate<small>· unknown-source</small></td>', plain)
+        plain = self.card_details(unknown)
         self.assertIn('Owner: nate · Source: unknown-source</p>', plain)
+        entry, = review_page.filter_index([unknown], staff.snapshot())
+        self.assertEqual((entry['ownerHtml'], entry['sourceHtml']), ('nate', 'unknown-source'))
+
+    def card_details(self, item: review_items.ReviewItem) -> str:
+        snapshot = review_page.build_snapshot(self.root)
+        assets: dict[str, str] = {}
+        review_page.retain_asset(item, assets)
+        inputs = review_page.ReviewBodyInputs(snapshot.browser, snapshot.members, snapshot.words_rows,
+            assets, snapshot.zone, snapshot.names)
+        return review_page.details(item, inputs)
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         self.fixture = test_change_page.ChangePageTests('runTest')
         self.addCleanup(self.fixture.doCleanups)
-        self.fixture.setUp()
+        self.fixture.set_up_review(changes=3)
+        self.fixture.page = change_page.ReviewPage(
+            self.fixture.review_list, self.fixture.production, ('C1', 'C2', 'C3'), 'selected-fixture')
+        self.configure_review()
+
+    def configure_review(self) -> None:
         config = self.fixture.temporary / 'config'
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
@@ -82,9 +312,11 @@ class ReviewPageTests(unittest.TestCase):
             + "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
             + "status.reading_delay_seconds=1\nstatus.review.age_limit_seconds=45\n")
         _ = write_config_fixture(config / "review_links.conf",
-            "review_words_rows=4\nlater_soon_minutes=60\nlater_evening=18:00\n"
-            + "later_evening_until=17:00\nlater_morning=09:00\nlater_week_day=Monday\nlater_week_time=09:00\n")
+            "review_words_rows=4\nlater_soon_minutes=60\nlater_morning=09:00\n"
+            + "later_week_day=Monday\nlater_week_time=09:00\npark_time_step_minutes=15\n"
+            + "frame_retry_seconds=2\ncard_fade_out_ms=450\ncard_fade_in_ms=600\n")
         self.root = self.fixture.root
+        _ = change_page.console_folder(self.root)
         self.status = change_page.DeliveryStatus(self.root)
         document = self.fixture.production.read_text()
         _ = self.fixture.production.write_text(document+'- **Merge branch:** main\n- **Log:** progress.log\n')
@@ -92,13 +324,408 @@ class ReviewPageTests(unittest.TestCase):
     def question(self, title: str = 'Which layout should the page use?') -> str:
         return self.fixture.file_user_question(title)
 
-    def assert_row_title(self, row: str, title: str, visible: str) -> None:
-        element = row.split('<strong', 1)[1].split('</strong>', 1)[0]
-        attributes, _, text = element.partition('>')
-        self.assertIn('class="review-title"', attributes)
-        self.assertIn('title="'+html.escape(title, quote=True)+'"', attributes)
-        self.assertEqual(text, html.escape(visible))
-        self.assertNotIn(html.escape(title), text)
+    def test_legacy_question_names_the_answer_relay_in_both_views(self) -> None:
+        asker = fixture_member('producer', name='question-asker')
+        key = self.fixture.file_user_question(asker=asker)
+        snapshot = review_page.build_snapshot(self.root)
+        review = snapshot.body(key).decode()
+        browser = self.fixture.browser('questions')[2]
+        for page in (review, browser):
+            labels = re.search(r'data-send-labels="([^"]+)"', page)
+            assert labels is not None
+            self.assertIn('"answer": "question-asker"', html.unescape(labels[1]))
+        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', 'Use wide cards.'),
+                                         self.status, snapshot=snapshot)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (asker.id,))
+
+    def ready_submission_recipient(self) -> staff.StaffRow:
+        doc = self.fixture.production
+        issues = doc.parent / 'native-proposals'
+        _ = doc.write_text(doc.read_text() + f'> **Status: PRODUCTION — running.**\n- **Proposals:** {issues}\n')
+        owner = staff.snapshot().by_doc(local_machine(), doc)
+        assert owner is not None
+        return owner
+
+    def submission_request(self, kind: new_item_dialog.SubmissionKind, recipient: staff.StaffId
+                           ) -> new_item_dialog.NewItemRequest:
+        return new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient}', kind, recipient,
+                                              f'Check the {kind} record.', new_item_dialog.NoEvidence())
+
+    def test_sent_rows_keep_native_types_and_return_to_open(self) -> None:
+        owner = self.ready_submission_recipient()
+        doc = self.fixture.temporary / 'producer.md'
+        proposals = doc.parent / 'producer-proposals'
+        _ = doc.write_text(f'# Producer\n- **Proposals:** {proposals}\n')
+        producer = fixture_member('producer', name='producer', doc=staff.LiveDoc(local_machine(), doc))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        initial = cache.get()
+        cases = ((new_item_dialog.SubmissionKind.QUESTION, owner, review_items.ReviewType.QUESTION),
+                 (new_item_dialog.SubmissionKind.PROPOSAL, producer, review_items.ReviewType.PROPOSAL),
+                 (new_item_dialog.SubmissionKind.INVESTIGATION, owner, review_items.ReviewType.INVESTIGATION),
+                 (new_item_dialog.SubmissionKind.BUG, owner, review_items.ReviewType.BUG))
+        published: list[review_page.PublishedSubmission] = []
+        for kind, recipient, review_type in cases:
+            with self.subTest(kind=kind):
+                request = self.submission_request(kind, recipient.id)
+                created = cache.create_submission(request)
+                published.append(created)
+                snapshot = cache.get()
+                row = snapshot.records[created.key]
+                self.assertEqual((row.state, row.type, row.owner), (review_items.ReviewState.WAITING, review_type, recipient.id))
+                self.assertEqual(review_items.source_path(row), created.saved.path)
+                self.assertIn(created.saved.path.parent, snapshot.source_stamps)
+                entries = {entry['key']: entry for entry in unpack_index(review_page.index_json(snapshot.entries))}
+                self.assertEqual(entries[created.key].get('waitingWhy'), f'{recipient.name} answers this')
+                self.assertNotIn(created.saved.reply_token.encode(), snapshot.body(created.key))
+                self.assertNotIn(created.saved.key.encode(), snapshot.index_response())
+                self.assertNotIn(created.key, initial.records)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(b'data-filter-value="bug"', snapshot.page)
+        self.assertEqual([item.key for item in review_items.read(
+            self.root, kinds=(review_items.ReviewType.BUG,))], [published[-1].key])
+        self.assertIn(proposals, snapshot.source_stamps)
+        for created in published:
+            with self.subTest(key=created.key):
+                self.assertEqual(snapshot.records[created.key], cache.get().records[created.key])
+                self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
+                self.assertTrue(change_page.answer_item(created.saved.key, 'The check passed.', created.saved.reply_token, self.status))
+        open_keys = {item.key for item in review_items.read_open(self.root)}
+        self.assertTrue({item.key for item in published} <= open_keys)
+        self.assertEqual(review_items.investigations(self.fixture.production, staff.snapshot()), 2)
+        reopened = review_page.build_snapshot(self.root)
+        self.assertEqual([reopened.records[created.key].type for created in published],
+                         [review_items.ReviewType.RESPONSE, *[case[2] for case in cases[1:]]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_old_review_tab_refreshes_a_response_as_a_question(self) -> None:
+        owner = self.ready_submission_recipient()
+        request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        created = cache.create_submission(request)
+        before = cache.get().render(show='all').decode()
+        self.assertTrue(review_submissions.answer(created.saved.key, 'Use the wide layout.', created.saved.reply_token))
+        fresh = review_page.build_snapshot(self.root)
+        self.assertEqual(fresh.records[created.key].type, review_items.ReviewType.RESPONSE)
+
+        source = subprocess.check_output(
+            ['git', 'show', 'eb6e3239d:scripts/review_links/review_page.py'],
+            cwd=Path(__file__).resolve().parents[2], text=True,
+            env=fixture_git_environment(self.fixture.temporary), timeout=TEST_HANG_GUARD_SECS)
+        start = '(reviewPlace => {'
+        shared_script = review_page.SCRIPT.split(start, 1)[0]
+        old_script = start + source.split("r'''"+start, 1)[1].rsplit("''')", 1)[0]
+        old_table_source = subprocess.check_output(
+            ['git', 'show', 'eb6e3239d:scripts/review_links/record_table.py'],
+            cwd=Path(__file__).resolve().parents[2], text=True)
+        old_table = old_table_source.split("SCRIPT = r'''", 1)[1].split("'''\n", 1)[0]
+        # Use the controls and table code that an open tab retains.
+        before = re.sub(r'<button [^>]*id="filter-type-response"[^>]*>.*?</button>', '', before, count=1)
+
+        def old_chip(match: re.Match[str]) -> str:
+            tag, group, value = match[0], match[1], match[2]
+            saved_value = '' if value == 'all' and group != 'show' else value.removeprefix('staff:')
+            return tag.replace(f'data-filter-value="{value}"', f'data-{group}-chip="{saved_value}"')
+
+        before = re.sub(r'<button [^>]*id="filter-(type|show|owner)-[^"]*" data-filter-value="([^"]+)"',
+                        old_chip, before)
+        before = re.sub(r' data-filter-row="(?:type|show|owner)"', '', before)
+        markup = before.replace(review_page.SCRIPT, shared_script+'{\n'+old_table+old_script+'\n}', 1)
+        setup = r'''<script>
+const nextReview=SNAPSHOT, responseKey=KEY, nativeFetch=fetch;
+window.fetch=(url,options)=>{
+ const params=new URL(url,location.href).searchParams;
+ if(params.has('index') || (params.has('version') && !params.has('body')))
+  return Promise.resolve(Response.json(nextReview));
+ return nativeFetch(url,options);
+};
+</script>'''.replace('SNAPSHOT', fresh.index_response().decode()).replace('KEY', json.dumps(created.key))
+        probe = r'''<script>(async()=>{
+ const review=document.querySelector('[data-review]'), failures=[];
+ const row=()=>review.querySelector('[data-key="'+CSS.escape(responseKey)+'"]');
+ const questions=review.querySelector('#filter-type-question');
+ questions.click();
+ review.querySelector('#filter-show-all').click();
+ if(row()?.dataset.state!=='Waiting') failures.push('The old tab shows the Waiting Question.');
+ const refreshed=new Promise(resolve=>review.addEventListener('review-refreshed',resolve,{once:true}));
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await refreshed;
+ if(review.dataset.version!==nextReview.version || row()?.dataset.state!=='Open' || row()?.dataset.type!=='question')
+  failures.push('The old tab refreshes the Response as an Open Question.');
+ if(questions.getAttribute('aria-pressed')!=='true') failures.push('The old tab keeps the Questions filter.');
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        markup = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_response_card_hides_validating_and_keeps_the_filters_on_submit(self) -> None:
+        owner = self.ready_submission_recipient()
+        request = replace(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
+                          words='Which layout should I use?')
+        saved = review_submissions.submit(request)
+        self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
+        source = browser_markup(self.root)
+        for action, state in (('read', 'Done'), ('question', 'Waiting')):
+            with self.subTest(action=action):
+                self.check_card_motion(source, 'const action='+json.dumps(action)+',state='+json.dumps(state)+r""";
+ const chip=(name,value)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="'+
+  (name==='owner' && value ? CSS.escape(staffChipValue(value)) : value || 'all')+'"]');
+ const selected=name=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value][aria-pressed="true"]');
+ chip('show','Validating').click();
+ const responses=chip('type','response');responses.click();
+ check(responses.previousElementSibling===chip('type','question') &&
+  responses.nextElementSibling===chip('type','change') && responses.textContent.trim()==='Responses 1',
+  'Responses has a count between Questions and Changes.');
+ check(chip('show','Validating').hidden && chip('show','Done')?.querySelector('b').textContent==='0' &&
+  selected('show')===chip('show','open'),
+  'Responses uses Open when Validating was selected.');
+ const row=rows().find(item=>item.dataset.type==='response');
+ history.replaceState(null,'','#'+new URLSearchParams({type:'response',show:'Validating',item:row.dataset.key}));
+ dispatchEvent(new HashChangeEvent('hashchange'));
+ check(selected('show')===chip('show','open') && !chip('show','Waiting').hidden &&
+  recordIsOpen(row),
+  'The saved Response link opens the card under Open and keeps Waiting available.');
+ row.querySelector('.list-toggle').click();
+ chip('owner',row.dataset.owner).click();
+ chip('show','all').click();
+ const words=document.querySelector('#list-search');
+ words.value='which layout';words.dispatchEvent(new Event('input',{bubbles:true}));
+ document.querySelector('[data-sort="3"]').click();
+ const place=()=>{
+  const params=new URLSearchParams(location.hash.slice(1));
+  for(const field of ['item','linked','reveal']) params.delete(field);
+  return params.toString();
+ };
+ const form=await openCard(rows().find(item=>item.dataset.key===row.dataset.key));
+ const before=place(),card=form.closest('.review-panel');
+ check(card.querySelector('[data-review-body]').textContent.includes('Which layout should I use?') &&
+  card.querySelector('.response-answer h3').textContent==='Answer from page-owner' &&
+  card.querySelector('.response-answer time')?.dateTime &&
+  card.querySelector('.response-answer').textContent.includes('Use the wide layout.'),
+  'The Response shows the question, answer, owner and answer time.');
+ check(card.querySelector('.list-log').textContent.includes('Answered — page-owner') && !card.querySelector('.review-source'),
+  'The Response log names the owner.');
+ check([...form.querySelectorAll('.review-action-group')].map(group=>group.textContent.trim()).join('|')===
+  'Closes the itemGot it|Sends to page-ownerAsk a follow-up' && form.elements.feedback.labels[0].textContent==='Your words',
+  'The Response shows both labeled actions and Your words.');
+ check(form.querySelector('.review-action-group:last-child [data-color-text="role.showrunner"]')?.textContent==='page-owner',
+  'The Response action heading shows the showrunner color.');
+ check(form.elements.feedback.placeholder==='Type your words for Ask a follow-up.',
+  'The placeholder says which action sends the words.');
+ const id=recordFromDetail(form).dataset.key;
+ if(action==='question') form.elements.feedback.value='Can I use it on a phone?';
+ form.requestSubmit(form.querySelector('[value="'+action+'"]'));
+ const motion=copy(id)?.getAnimations()[0];
+ if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',state,type:action==='read'?'response':'question',later:0})});
+ motion.finish();await frame();
+ check(postCount===1 && !rows().some(item=>item.dataset.type==='response'),
+  'The Response leaves the view after one submit.');
+ check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
+  selected('type')===responses && selected('show')===chip('show','all') && words.value==='which layout',
+  'The Response submit keeps each filter and the sort.');
+""")
+
+    def test_page_feedback_uses_the_native_review_reply_and_keeps_its_data(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        request = self.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
+        evidence = new_item_dialog.PageDataEvidence("The List", (("Item", "State"), ("The console", "Open <1>")))
+        created = cache.create_submission(replace(request, evidence=evidence))
+        self.assertEqual(created.saved.details.evidence, evidence)
+        card = cache.get().body(created.key)
+        self.assertIn(b'Page data', card)
+        self.assertIn(b'Open &lt;1&gt;', card)
+        answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
+        self.assertTrue(answered)
+        self.assertIn(created.key, {item.key for item in review_items.read_open(self.root)})
+
+    def test_bug_card_shows_captured_page_state_and_screenshot(self) -> None:
+        owner = self.ready_submission_recipient()
+        _ = write_config_fixture(conf.path('console'), f'page.review.owner={owner.id}\n')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        evidence = new_item_dialog.PageDataEvidence("Review", (("Page", "Console"),))
+        state = new_item_dialog.BugPageState(
+            "http://127.0.0.1/console/review.html#owner=builds", new_item_dialog.PageViewport(1280, 800, True),
+            2.4, ("Could not load brain.",), (), "Type All · State Open · Owner <builds>", True)
+        request = self.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id)
+        viewport = new_item_dialog.PageViewport(1280, 800, True)
+        created = cache.create_submission(
+            replace(request, page="review", evidence=evidence, page_state=state),
+            screenshot=new_item_dialog.PageScreenshot(base64.b64decode(PNG), viewport))
+        self.assertIn(b"Screenshot of Review", cache.get().body(created.key))
+        self.assertEqual(created.saved.details.evidence, evidence)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[created.key].state, review_items.ReviewState.WAITING)
+        card = snapshot.body(created.key).decode()
+        self.assertIn('<h4>Page state</h4>', card)
+        self.assertIn('<dt>Page</dt><dd>Review</dd>', card)
+        self.assertIn('<dt>Filters</dt><dd>Type All · State Open · Owner &lt;builds&gt;</dd>', card)
+        self.assertIn('<dt>Render time</dt><dd>2.40 s</dd><dt>Errors</dt><dd>1 error line</dd>', card)
+        self.assertIn(f'id={review_submissions.PAGE_SCREENSHOT.id}" loading="lazy" alt="Screenshot of Review"', card)
+        self.assertIn('<figcaption>Screenshot of Review</figcaption>', card)
+
+    def test_moved_reports_display_the_original_source_unit(self) -> None:
+        owner = self.ready_submission_recipient()
+        unit = self.fixture.unit
+        reports: list[investigation.Investigation] = []
+        for kind in investigation.InvestigationKind:
+            request = self.submission_request(new_item_dialog.SubmissionKind(kind.value), unit.id)
+            origin = new_item_dialog.ReviewSubmission(
+                request.request_id, 'a'*64, request.evidence, (), 'b'*64)
+            reports.append(investigation.file(owner.id, request.words, request.words, kind=kind,
+                                               waiting_why='The owner checks the report.', submission=origin))
+        snapshot = review_page.build_snapshot(self.root)
+        entries = {entry['key']:entry for entry in unpack_index(review_page.index_json(snapshot.entries))}
+        owner_html = snapshot.names.html(owner.id, owner.name)
+        unit_html = snapshot.names.html(unit.id, unit.name)
+        for report in reports:
+            with self.subTest(kind=report.kind):
+                key = f'investigation/{owner.id}/{report.id}'
+                entry = entries[key]
+                self.assertEqual((entry['owner'], entry['ownerName']), (owner.id, owner.name))
+                self.assertEqual((entry['sourceOwner'], entry['sourceName']), (unit.id, unit.name))
+                details = snapshot.body(key).decode()
+                self.assertIn(f'Owner: {owner_html} · Source: {unit_html}</p>', details)
+
+    def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root)
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        entered, release = threading.Event(), threading.Event()
+        original = review_page.build_snapshot
+
+        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+            snapshot = original(root)
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    raise TimeoutError('The test did not release the snapshot.')
+            return snapshot
+
+        with patch.object(review_page, 'build_snapshot', side_effect=rebuild):
+            cache.invalidate()
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            try:
+                created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id))
+                self.assertNotIn(created.key, previous.records)
+                self.assertIn(created.key, cache.get().records)
+            finally:
+                release.set()
+            cache.synchronize()
+            self.assertIn(created.key, cache.get().records)
+
+    def test_sent_proposal_uses_its_own_prerequisite(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id))
+        source = created.saved.path
+        related = source.parent / 'prerequisite.md'
+        _ = source.write_text(source.read_text().replace('---\n', '---\ndepends_on: [prerequisite]\n', 1))
+        for proposer, expected in ((self.fixture.unit.id, str(related)), ('another-owner', '')):
+            with self.subTest(proposer=proposer):
+                _ = related.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                       + f'proposed_by: {proposer}\n---\n')
+                fresh = review_page.build_snapshot(self.root)
+                retained = fresh.records[created.key]
+                self.assertEqual(retained.queue_after, expected)
+                self.assertEqual(review_items.read_current(self.root, retained, fresh.members), retained)
+
+    def test_current_proposal_prerequisite_precedes_an_archive_with_the_same_name(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        request = self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id)
+        created = cache.create_submission(request)
+        source = created.saved.path
+        _ = source.write_text(source.read_text().replace('---\n', '---\ndepends_on: [aardvark]\n', 1))
+        current = source.with_name('aardvark.md')
+        archived = source.parent / 'archive' / current.name
+        archived.parent.mkdir()
+        header = ('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                  f'proposed_by: {self.fixture.unit.id}\n---\n')
+        _ = archived.write_text(header)
+        archive_cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        archive_snapshot = archive_cache.get()
+        record = archive_snapshot.records[created.key]
+        self.assertEqual(record.queue_after, str(archived))
+        with (patch('scripts.production.record_store.known_folders',
+                    side_effect=AssertionError('The exact read scanned folders.')),
+              patch.object(review_items, 'store_paths', side_effect=AssertionError('The exact read listed records.'))):
+            self.assertEqual(review_items.read_current(self.root, record, archive_snapshot.members), record)
+            retry = archive_cache.create_submission(request)
+            self.assertEqual(retry.version, archive_snapshot.version)
+            outcome = archive_cache.save(
+                self.card_body(archive_snapshot, created.key, 'question', 'Which archive supplied the prerequisite?'),
+                self.status)
+            self.assertEqual(outcome.answer, 'question sent')
+            assert isinstance(outcome.item, review_items.ReviewItem)
+            self.assertEqual(outcome.item.queue_after, str(archived))
+
+        _ = current.write_text(header)
+        rebuilt = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        snapshot = rebuilt.get()
+        record = snapshot.records[created.key]
+        self.assertEqual(record.queue_after, str(current))
+        self.assertEqual(review_items.read_current(self.root, record, snapshot.members), record)
+        outcome = rebuilt.save(self.card_body(snapshot, created.key, 'feedback', 'Check the current prerequisite.'),
+                               self.status)
+        self.assertEqual(outcome.answer, 'feedback sent')
+
+    def test_save_sent_proposal_with_local_urgency_times(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        local_time = datetime(2026, 11, 30, 15, 30)
+        for level in (urgency.Urgency(urgency.SOON, due=local_time), urgency.mark(local_time)):
+            with self.subTest(level=level.level):
+                request = self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id)
+                created = cache.create_submission(replace(request, words=f'Check the {level.level} Proposal.'))
+                _ = proposal_issue.set_urgency(created.saved.path, level, local_time.date())
+                rebuilt = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+                snapshot = rebuilt.get()
+                time = local_time.replace(tzinfo=snapshot.zone)
+                expected = replace(level, due=time if level.due else None, marked=time if level.marked else None)
+                self.assertEqual(snapshot.records[created.key].urgency, expected)
+                outcome = rebuilt.save(self.card_body(snapshot, created.key, 'feedback', 'Check the urgency.'),
+                                       self.status)
+                self.assertEqual(outcome.answer, 'feedback sent')
+                self.assertIsInstance(outcome.detail, review_page.ConfirmedReviewDetail)
+                assert isinstance(outcome.detail, review_page.ConfirmedReviewDetail)
+                self.assertIn('Check the urgency.', outcome.detail.body)
+                self.assertNotIn('data-review-form', outcome.detail.body)
+                assert isinstance(outcome.item, review_items.ReviewItem)
+                self.assertEqual(outcome.item.urgency, expected)
+
+    def test_asking_a_sent_proposal_keeps_its_card_after_the_reply_token_changes(self) -> None:
+        owner = self.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id))
+        self.assertTrue(change_page.answer_item(created.saved.key, 'The proposal is ready.',
+                                                created.saved.reply_token, self.status))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        words = 'Which checks should the proposal run?'
+        before = cache.get()
+        self.assertEqual(before.records[created.key].state, review_items.ReviewState.OPEN)
+        reply = cache.save(self.card_body(before, created.key, 'question', words), self.status)
+        self.assertEqual(reply.answer, 'question sent')
+        self.assertIsInstance(reply.detail, review_page.ConfirmedReviewDetail)
+        assert isinstance(reply.detail, review_page.ConfirmedReviewDetail)
+        self.assertIn(words, reply.detail.body)
+        snapshot = cache.get()
+        record = snapshot.records[created.key]
+        self.assertEqual((record.state, record.waiting_why), (review_items.ReviewState.WAITING, words))
+        origin = review_items.submission_origin(record)
+        assert isinstance(origin, new_item_dialog.ReviewSubmission)
+        self.assertEqual(origin.request_id, created.saved.request_id)
+        self.assertNotEqual(origin.reply_token, created.saved.reply_token)
+        self.assertEqual(snapshot.submission_keys[origin.request_id], created.key)
+        self.assertIn(words.encode(), snapshot.body(created.key))
+
+    def assert_index_title(self, item: review_items.ReviewItem, title: str) -> None:
+        entry, = review_page.filter_index([item], staff.snapshot())
+        self.assertEqual(entry['title'], title)
+        self.assertEqual(unpack_index(review_page.index_json([entry]))[0]['title'], title)
 
     def test_legacy_question_titles_are_short_but_search_and_details_keep_the_full_text(self) -> None:
         key = self.question()
@@ -114,11 +741,10 @@ class ReviewPageTests(unittest.TestCase):
                     items=[], choices=[], recommend='')
                 registration_line = next(line for line in original.splitlines() if line.startswith('registration: '))
                 _ = path.write_text(original.replace(registration_line, 'registration: '+json.dumps(item)))
-                rendered = review_page.render(self.root).decode()
-                row = rendered.split('data-key="'+html.escape(key, quote=True)+'"', 1)[1].split('</tbody>', 1)[0]
-                self.assert_row_title(row, title, title.splitlines()[0][:100]+'…')
-                self.assertIn('data-title="'+html.escape(title.casefold(), quote=True)+'"', row)
-                detail = row.split('data-detail', 1)[1]
+                snapshot = review_page.build_snapshot(self.root)
+                self.assert_index_title(snapshot.records[key], title)
+                self.assertEqual(snapshot.title_limit, 100)
+                detail = snapshot.body(key).decode()
                 for line in title.splitlines():
                     self.assertIn(html.escape(line), detail)
                 self.assertIn('Context remains visible.', detail)
@@ -138,22 +764,19 @@ class ReviewPageTests(unittest.TestCase):
                 else:
                     _ = source.record.item.pop('parts', None)
                 update_registration.write_question_record(source.record)
-                rendered = review_page.render(self.root).decode()
-                row = rendered.split('data-key="'+html.escape(key, quote=True)+'"', 1)[1].split('</tbody>', 1)[0]
-                self.assertIn('>'+title+'</strong>', row)
-                detail = row.split('data-review-body>', 1)[1]
+                snapshot = review_page.build_snapshot(self.root)
+                self.assert_index_title(snapshot.records[key], title)
+                self.assertEqual(snapshot.title_limit, len(title))
+                detail = snapshot.render_body(snapshot.records[key], snapshot.assets).decode().split('data-review-body>', 1)[1]
                 self.assertEqual(detail.count(title), 1)
                 self.assertNotIn('<h3>Item</h3>', detail)
 
     def test_short_change_title_appears_in_the_item_section(self) -> None:
         item = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         title = 'Check the spacing'
-        token, initial = change_browser.browser_manifest(change_page.console_folder(self.root))
-        browser = change_page.ReviewBrowser(token, initial)
-        row = review_page.item_rows(replace(item, title=title), browser, staff.snapshot(), datetime.now(user_zone()), 0, 100, review_page.CardSettings(4, 'In 1 hour'), root=self.root)
-        detail = row.split('data-detail', 1)[1]
+        detail = self.card_details(replace(item, title=title))
         self.assertIn('<h3>Item</h3><p>'+title+'</p>', detail)
-        self.assertEqual(detail.count(title), 1)
+        self.assertEqual(detail.split('<div data-review-body>', 1)[0].count(title), 1)
 
     def test_question_with_a_distinct_ask_shows_title_and_ask_once_in_details(self) -> None:
         key = self.question()
@@ -164,13 +787,57 @@ class ReviewPageTests(unittest.TestCase):
         source.record.item['parts'] = update_registration.QuestionParts(
             ask=ask, context='Choose the width.', items=[], choices=[], recommend='')
         update_registration.write_question_record(source.record)
-        rendered = review_page.render(self.root).decode()
-        row = rendered.split('data-key="'+html.escape(key, quote=True)+'"', 1)[1].split('</tbody>', 1)[0]
-        detail = row.split('data-detail', 1)[1]
+        snapshot = review_page.build_snapshot(self.root)
+        detail = snapshot.render_body(snapshot.records[key], snapshot.assets).decode()
         self.assertIn('<h3>Item</h3><p>'+title+'</p>', detail)
         self.assertEqual(detail.count(title), 1)
         self.assertEqual(detail.count(ask), 1)
         self.assertIn('Choose the width.', detail)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_card_shows_the_title_ask_and_feedback_once(self) -> None:
+        long_title = 'W'*100
+        equal = self.fixture.file_user_question(long_title, question=long_title)
+        title, ask = 'Layout choice', 'Which width should the page use?'
+        distinct = self.question(title)
+        source = next(item.source for item in review_items.read(self.root) if item.key == distinct)
+        assert isinstance(source, review_items.QuestionSource)
+        source.record.item['parts'] = update_registration.QuestionParts(
+            ask=ask, context='Choose the width.', items=[], choices=[], recommend='')
+        update_registration.write_question_record(source.record)
+        change, words = 'page-owner/C1', 'Adjust the spacing.'
+        _ = review_page.submit(self.root, self.body(change, 'feedback', words), self.status)
+
+        page = browser_markup(self.root)
+        cases = json.dumps([(equal, [long_title]), (distinct, [title, ask]), (change, [words])])
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  for(const [key,phrases] of CASES){
+   const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+   if(!row) throw new Error('The row is missing: '+key);
+   row.querySelector('.list-toggle').click();
+   const end=performance.now()+8000;
+   while(!recordDetails(row)?.querySelector('.review-panel')){
+    if(performance.now()>end) throw new Error('The card did not load: '+key);
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+   }
+   const detail=recordDetails(row);
+   if(!fixtureBodies[key].includes('data-review-summary') || detail.querySelector('[data-review-summary]'))
+    failures.push(key+': the response summary stays outside the card.');
+   const shown=detail.innerText;
+   for(const phrase of phrases){
+    if(shown.split(phrase).length!==2) failures.push(key+': the card shows '+phrase+' once.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await fixtureFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('CASES', cases)
+        markup = page.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
 
     def test_investigation_shows_its_question_title_once_in_details(self) -> None:
         title = 'Why did the gate stop?'
@@ -179,9 +846,7 @@ class ReviewPageTests(unittest.TestCase):
         item = next(item for item in review_items.read(self.root)
                     if item.key == f'investigation/{investigation_record.owner}/{investigation_record.id}')
         self.assertEqual(item.title, investigation_record.question)
-        token, initial = change_browser.browser_manifest(change_page.console_folder(self.root))
-        browser = change_page.ReviewBrowser(token, initial)
-        detail = review_page.details(item, browser, staff.snapshot(), review_page.CardSettings(4, 'In 1 hour')).split('data-review-body>', 1)[1]
+        detail = self.card_details(item).split('data-review-body>', 1)[1]
         self.assertIn('<h3>You asked</h3>', detail)
         self.assertEqual(detail.count(html.escape(item.title)), 1)
         self.assertNotIn('<h3>Item</h3>', detail)
@@ -192,26 +857,21 @@ class ReviewPageTests(unittest.TestCase):
         assert isinstance(item.source, review_items.ChangeSource)
         title = 'The spacing agrees'
         source = replace(item.source, row={**item.source.row, 'What you see': title})
-        token, initial = change_browser.browser_manifest(change_page.console_folder(self.root))
-        browser = change_page.ReviewBrowser(token, initial)
-        detail = review_page.details(replace(item, title=title, source=source), browser, staff.snapshot(), review_page.CardSettings(4, 'In 1 hour')).split('data-review-body>', 1)[1]
+        detail = self.card_details(replace(item, title=title, source=source)).split('data-review-body>', 1)[1]
         self.assertIn('<h3>Proof</h3><p>'+title+'</p>', detail)
-        self.assertEqual(detail.count(title), 1)
+        self.assertEqual(detail.split('<img ', 1)[0].count(title), 1)
         self.assertNotIn('<h3>Item</h3>', detail)
 
     def test_each_review_type_limits_the_title_and_keeps_it_in_details(self) -> None:
         _ = self.question()
-        members = staff.snapshot()
-        token, initial = change_browser.browser_manifest(change_page.console_folder(self.root))
-        browser = change_page.ReviewBrowser(token, initial)
         title = 'A full <title> '+ 'x'*100+'\nMore facts.'
         _ = self.investigation()
         _ = self.decisions()
         for item in review_items.read(self.root):
             with self.subTest(kind=item.type):
-                row = review_page.item_rows(replace(item, title=title), browser, members, datetime.now(user_zone()), 0, 100, review_page.CardSettings(4, 'In 1 hour'), root=self.root)
-                self.assert_row_title(row, title, title.splitlines()[0][:100]+'…')
-                detail = row.split('data-detail', 1)[1]
+                item = replace(item, title=title)
+                self.assert_index_title(item, title)
+                detail = self.card_details(item)
                 for line in title.splitlines():
                     self.assertIn(html.escape(line), detail)
 
@@ -235,8 +895,8 @@ class ReviewPageTests(unittest.TestCase):
         with patch.object(conf, 'read_or_repository', side_effect=config):
             rendered = review_page.render(self.root).decode()
         self.assertEqual(reads, ['production'])
-        self.assertIn(html.escape(title[:40])+'…</strong>', rendered)
-        self.assertIn(html.escape(title), rendered.split('data-detail', 1)[1])
+        self.assertIn('data-title-limit="40"', rendered)
+        self.assertIn(title, rendered.split('data-review-index>', 1)[1].split('</script>', 1)[0])
 
     def investigation(self, ready: bool = True) -> investigation.Investigation:
         item = investigation.file(self.fixture.unit.id, 'Why did the gate stop?', 'Read the gate log.', waiting_why='The owner must complete the investigation.')
@@ -262,14 +922,2640 @@ class ReviewPageTests(unittest.TestCase):
         browser = change_page.ReviewBrowser(token,initial)
         return urlencode({'row':key,'token':change_browser.row_token(browser,key),'outcome':outcome,'feedback':words})
 
+    def card_body(self, snapshot: review_page.ReviewSnapshot, key: str, outcome: str, words: str = '') -> str:
+        fields = self.body(key, outcome, words)
+        revision = re.search(rb'name="revision" value="([^"]+)"', snapshot.body(key))
+        return fields+'&'+urlencode({'revision':revision[1].decode()}) if revision else fields
+
+    def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
+        issue, efficiency = self.decisions()
+        question = self.question()
+        report = self.investigation()
+        investigation_key = f'investigation/{report.owner}/{report.id}'
+        ledger = self.fixture.temporary/'backlog.md'
+        linked = ledger.with_name('check-notes.md')
+        _ = linked.write_text('Proposed 2026-11-01 by builder-unit\n')
+        _ = ledger.write_text('- 2026-11-01 Run the checks (check-notes.md) — proposed\n'
+                              +'- 2026-11-02 Review other checks — proposed\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text()+f'- **Improvement queue:** {ledger}\n')
+        backlog = f'proposal/backlog: {ledger}: Run the checks'
+        change = 'page-owner/C1'
+        before = review_page.build_snapshot(self.root)
+
+        def check(key: str, snapshot: review_page.ReviewSnapshot, retained: review_items.ReviewItem) -> None:
+            item = review_items.read_current(self.root, retained, snapshot.members)
+            normalized = review_items.normalize_times(item, snapshot.zone)
+            self.assertEqual(normalized, snapshot.records[key])
+            self.assertEqual(review_page.filter_index([normalized], snapshot.members)[0],
+                             next(entry for entry in snapshot.entries if entry['key'] == key))
+
+        for key in (change, question, issue, backlog, investigation_key, efficiency):
+            with self.subTest(source=key):
+                check(key, before, before.records[key])
+        until = datetime.now(user_zone())+timedelta(days=1)
+        review_later.save(question, until)
+        check(question, review_page.build_snapshot(self.root), before.records[question])
+
+        destination = self.fixture.temporary/'destination.md'
+        _ = destination.write_text(doc.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
+        moved = review_page.build_snapshot(self.root)
+        for key in (issue, change, investigation_key, question, efficiency, backlog):
+            with self.subTest(transfer=key):
+                check(key, moved, before.records[key])
+        self.assertEqual(moved.records[issue].owner, runner.id)
+
+        members = replace(moved.members, rows=(runner, *(
+            member for member in moved.members.rows if member.id != runner.id)))
+        with self.subTest(transfer='shared Efficiency ledger'), patch.object(staff, 'snapshot', return_value=members):
+            fresh = review_page.build_snapshot(self.root)
+            self.assertEqual(fresh.records[efficiency].owner, runner.id)
+            check(efficiency, fresh, fresh.records[efficiency])
+            with self.assertRaises(review_items.ReviewRecordChanged):
+                _ = review_page.submit(self.root, self.card_body(before, efficiency, 'feedback', 'Check it.'),
+                                       self.status, snapshot=fresh)
+
+        _ = ledger.write_text(ledger.read_text().replace('Run the checks (check-notes.md) — proposed',
+                                                        'Run the checks (check-notes.md) — deferred'))
+        with self.subTest(state='deferred'):
+            self.assertNotIn(backlog, review_page.build_snapshot(self.root).records)
+            with self.assertRaises(review_items.ReviewRecordMissing):
+                _ = review_items.read_current(self.root, moved.records[backlog], staff.snapshot())
+        _ = ledger.write_text(ledger.read_text().replace(' — deferred', ' — proposed'))
+
+        for label in ('unrouted-a', 'unrouted-b'):
+            target = change_review.list_file(label)
+            _ = change_review.append_rows(target, pictured_changes([change_review.Visible(label, 'Check it', 'Proof')]),
+                datetime(2026, 11, 1).date(), '', doc,
+                producers=[staff.StaffId('missing-'+label)], record=staff.snapshot())
+        snapshot = review_page.build_snapshot(self.root)
+        for label in ('unrouted-a', 'unrouted-b'):
+            key = f'{label}/C1'
+            with self.subTest(unrouted=label):
+                source = snapshot.records[key]
+                assert isinstance(source.source, review_items.ChangeSource)
+                self.assertIsInstance(source.source.assignment.owner, change_routing.UnroutedChange)
+                check(key, snapshot, source)
+
+        opening = cast(Callable[..., TextIO], Path.open)
+        proposal_path = Path(issue.removeprefix('proposal/'))
+
+        def unreadable(path: Path, *args: str, **kwargs: str) -> TextIO:
+            if path == proposal_path:
+                raise PermissionError('The proposal is unreadable.')
+            return opening(path, *args, **kwargs)
+
+        def unreadable_link(path: Path, *args: str, **kwargs: str) -> TextIO:
+            if path == linked:
+                raise PermissionError('The backlog notes are unreadable.')
+            return opening(path, *args, **kwargs)
+
+        with self.subTest(source='unused backlog notes'), patch.object(Path, 'open', unreadable_link):
+            fresh = review_page.build_snapshot(self.root)
+            check(backlog, fresh, before.records[backlog])
+            self.assertIn(f'proposal/backlog: {ledger}: Review other checks', fresh.records)
+
+        def unreadable_ledger(path: Path, *args: str, **kwargs: str) -> TextIO:
+            if path == ledger:
+                raise PermissionError('The backlog ledger is unreadable.')
+            return opening(path, *args, **kwargs)
+
+        with self.subTest(source='unreadable backlog ledger'), patch.object(Path, 'open', unreadable_ledger):
+            fresh = review_page.build_snapshot(self.root)
+            self.assertNotIn(backlog, fresh.records)
+            self.assertIn(issue, fresh.records)
+            self.assertTrue(any(str(ledger) in entry for entry in fresh.notices))
+            with self.assertRaises(PermissionError):
+                _ = review_items.read_current(self.root, before.records[backlog], staff.snapshot())
+
+        unrelated = self.fixture.temporary/'unrelated.md'
+        _ = fixture_member('showrunner', name='unrelated', doc=staff.LiveDoc(local_machine(), unrelated))
+        for condition in ('unreadable', 'missing'):
+            with self.subTest(document=condition):
+                if condition == 'unreadable':
+                    _ = unrelated.write_text('# Unrelated production\n')
+                else:
+                    unrelated.unlink()
+                reads: list[Path] = []
+
+                def read_document(path: Path, *args: str, **kwargs: str) -> TextIO:
+                    if path == unrelated:
+                        reads.append(path)
+                        if condition == 'unreadable':
+                            raise PermissionError('The unrelated document is unreadable.')
+                    return opening(path, *args, **kwargs)
+
+                with patch.object(Path, 'open', read_document):
+                    fresh = review_page.build_snapshot(self.root)
+                    reads.clear()
+                    for key in (issue, change, question, backlog, investigation_key, efficiency):
+                        with self.subTest(key=key):
+                            check(key, fresh, moved.records[key])
+                    self.assertEqual(reads, [], 'Exact projection reads only the selected production.')
+
+        dependency = proposal_path.with_name('P2.md')
+        issue_text = proposal_path.read_text()
+        _ = dependency.write_text(issue_text.replace('proposal_id: P1', 'proposal_id: P2'))
+        _ = proposal_path.write_text(issue_text.replace('proposal_id: P1', 'proposal_id: P1\ndepends_on: [P2]'))
+        prerequisite = review_page.build_snapshot(self.root)
+        self.assertEqual(prerequisite.records[issue].after, 'proposal/'+str(dependency))
+
+        def read_dependency(path: Path, *args: str, **kwargs: str) -> TextIO:
+            if path == dependency:
+                raise PermissionError('The prerequisite is unreadable.')
+            return opening(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', read_dependency):
+            fresh = review_page.build_snapshot(self.root)
+            self.assertEqual(fresh.records[issue].after, '')
+            self.assertTrue(any(str(dependency) in notice for notice in fresh.notices))
+            check(issue, fresh, prerequisite.records[issue])
+
+        with patch.object(Path, 'open', unreadable):
+            with self.subTest(source='unreadable proposal'):
+                broken = review_page.build_snapshot(self.root)
+                self.assertNotIn(issue, broken.records)
+                self.assertIn(question, broken.records)
+                self.assertTrue(any(str(proposal_path) in notice for notice in broken.notices))
+                with self.assertRaises(PermissionError):
+                    _ = review_items.read_current(self.root, moved.records[issue], staff.snapshot())
+
+    def test_snapshot_shows_and_counts_proposals_from_a_producer_document(self) -> None:
+        doc = self.fixture.temporary / 'producer.md'
+        folder = self.fixture.temporary / 'producer-proposals'
+        folder.mkdir()
+        _ = doc.write_text(f'# Producer\n- **Proposals:** {folder}\n')
+        producer = fixture_member('producer', name='producer', doc=staff.LiveDoc(local_machine(), doc))
+        path = folder / 'P1.md'
+        _ = path.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+            +f'proposed_by: {producer.id}\nproposal_id: P1\ndate_created: 2026-11-01\n---\n'
+            +'# Reduce the build time\n')
+
+        snapshot = review_page.build_snapshot(self.root)
+        proposals = [item for item in snapshot.records.values() if item.type == review_items.ReviewType.PROPOSAL]
+        self.assertEqual(review_items.count_items(proposals, datetime.now(snapshot.zone)), 1)
+        self.assertIn('proposal/'+str(path), {entry['key'] for entry in snapshot.entries})
+        self.assertEqual(proposals[0].owner, producer.id)
+        self.assertIn(doc, snapshot.source_stamps)
+        self.assertEqual(snapshot.notices, ())
+
+    def test_snapshot_ignores_producer_documents_and_reports_missing_production(self) -> None:
+        directory = self.fixture.temporary / 'brain'
+        directory.mkdir()
+        missing_producer = self.fixture.temporary / 'current.md'
+        missing_production = self.fixture.temporary / 'production-missing.md'
+        _ = fixture_member('producer', name='brain', doc=staff.LiveDoc(local_machine(), directory))
+        _ = fixture_member('producer', name='morty', doc=staff.LiveDoc(local_machine(), missing_producer))
+        _ = fixture_member('showrunner', name='missing', doc=staff.LiveDoc(local_machine(), missing_production))
+
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(f'Could not load {missing_production}.', snapshot.notices)
+        for path in (directory, missing_producer):
+            self.assertNotIn(f'Could not load {path}.', snapshot.notices)
+            self.assertNotIn(path, snapshot.source_stamps)
+
+    def test_change_projection_isolates_an_unreadable_production_path(self) -> None:
+        doc = self.fixture.temporary / 'unreadable.md'
+        listing = change_review.list_file('unreadable')
+        _ = doc.write_text(f'# Unreadable\n- **Change review:** `{listing}`\n')
+        runner = fixture_member('showrunner', name='unreadable', doc=staff.LiveDoc(local_machine(), doc))
+        _ = change_review.append_rows(listing, pictured_changes([change_review.Visible('Another Change', 'Check it', 'Proof')]),
+            datetime(2026, 11, 1).date(), '', doc, producers=[runner.id], record=staff.snapshot())
+        before = review_page.build_snapshot(self.root)
+        key = 'page-owner/C1'
+        is_file = Path.is_file
+
+        def check(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path == doc:
+                raise PermissionError('The fixture production path is unreadable.')
+            return is_file(path, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, 'is_file', check):
+            fresh = review_page.build_snapshot(self.root)
+            self.assertNotIn('unreadable/C1', fresh.records)
+            self.assertTrue(any(str(doc) in entry for entry in fresh.notices), fresh.notices)
+            current = review_items.read_current(self.root, before.records[key], fresh.members)
+            self.assertEqual(review_items.normalize_times(current, fresh.zone), fresh.records[key])
+            _ = review_page.submit(self.root, self.card_body(fresh, key, 'works'), self.status, snapshot=fresh)
+
+    def test_projection_skips_records_with_unreadable_dependencies(self) -> None:
+        proposal, efficiency = self.decisions()
+        change = 'page-owner/C1'
+        question = self.question()
+        _ = review_page.submit(self.root, self.body(change, 'question', 'What did you find?'), self.status)
+        item = next(item for item in review_items.read(self.root) if item.key == efficiency)
+        assert isinstance(item.source, review_items.EfficiencySource)
+        _ = efficiency_reviews.path(item.source.path).write_text('{"E1":{"log":[],"mark":"waiting"}}')
+        review_later.save(question, datetime.now(user_zone())+timedelta(days=1))
+        snapshot = review_page.build_snapshot(self.root)
+        queue = snapshot.records[change].queue
+        urgency.pin(queue, snapshot.records[change].queue_key)
+        opening = cast(Callable[..., TextIO], Path.open)
+
+        def unreadable(path: Path, *args: str, **kwargs: str) -> TextIO:
+            if path == target:
+                raise PermissionError('The review dependency is unreadable.')
+            return opening(path, *args, **kwargs)
+
+        for target, key, unaffected in (
+            (change_routing.delivery_path(self.root, self.fixture.review_list, 'C1'), change, question),
+            (efficiency_reviews.path(item.source.path), efficiency, question),
+            (review_later.path(), question, ''),
+            (urgency.state_dir()/(queue+'.json'), change, question),
+            (Path(proposal.removeprefix('proposal/')), proposal, question),
+        ):
+            with self.subTest(path=target), patch.object(Path, 'open', unreadable):
+                if target == review_later.path():
+                    with self.assertRaises(PermissionError):
+                        _ = review_page.build_snapshot(self.root)
+                else:
+                    fresh = review_page.build_snapshot(self.root)
+                    self.assertNotIn(key, fresh.records)
+                    self.assertIn(unaffected, fresh.records)
+                    self.assertTrue(any(str(target) in notice for notice in fresh.notices), fresh.notices)
+                with self.assertRaises(PermissionError):
+                    _ = review_items.read_current(self.root, snapshot.records[key], staff.snapshot())
+
+    def test_question_note_does_not_block_native_id_allocation(self) -> None:
+        key = self.question()
+        first = self.question_path(key)
+        folder = first.parent
+        record, = update_registration.selected_question_records([first], (), None)
+        update_registration.write_question_record(record, assign_id=True)
+        _ = (folder/'question-notes.md').write_text('# Notes about questions\n')
+        _ = (folder/'question-broken.md').write_text('---\nrecord_type: question\n')
+        _ = (folder/'question-other.md').write_text('---\nrecord_type: note\n---\n')
+        filed = self.question('Does the ID follow the earlier question?')
+        path = folder / filed.rsplit('/', 1)[-1]
+        record, = update_registration.selected_question_records([path], (), None)
+        update_registration.write_question_record(record, assign_id=True)
+        self.assertEqual(review_page.build_snapshot(self.root).records[filed].id, 'page-owner/Q2')
+
+    def test_snapshot_isolates_bad_sources_and_records_until_they_are_repaired(self) -> None:
+        proposal, efficiency = self.decisions()
+        good = self.question()
+        source = Path(proposal.removeprefix('proposal/'))
+        template = source.read_text()
+        header = source.with_name('P2.md')
+        log = source.with_name('P3.md')
+        date = source.with_name('P4.md')
+        list_path = self.fixture.review_list.with_name(change_review.PREFIX+'broken.md')
+        listing = self.fixture.review_list.read_text()
+        row = next(line for line in listing.splitlines() if line.startswith('| C1 |'))
+        repairs = {
+            header: template.replace('P1', 'P2'),
+            log: template.replace('P1', 'P3'),
+            date: template.replace('P1', 'P4'),
+            list_path: listing,
+        }
+        broken = {
+            header:'---\nstatus: open\n',
+            log:repairs[log].replace('date_created: 2026-11-01',
+                'date_created: 2026-11-01\nreview_log:\n  - {bad'),
+            date:repairs[date].replace('2026-11-01', '2026-22-01'),
+            list_path:listing.replace(row, '| C1 | too few cells |'),
+        }
+        keys = {header:'proposal/'+str(header), log:'proposal/'+str(log),
+                date:'proposal/'+str(date), list_path:'broken/C1'}
+        for path, text in broken.items():
+            try:
+                with self.subTest(bad_source=path.name):
+                    _ = path.write_text(text)
+                    isolated = review_page.build_snapshot(self.root)
+                    self.assertNotIn(keys[path], isolated.records)
+            finally:
+                path.unlink()
+        for path, text in broken.items():
+            _ = path.write_text(text)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertTrue({proposal, efficiency, good, 'page-owner/C1'} <= snapshot.records.keys())
+        self.assertTrue(keys.keys() <= snapshot.source_stamps.keys())
+        self.assertFalse(set(keys.values()) & snapshot.records.keys())
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        for path, repaired in repairs.items():
+            with self.subTest(path=path.name):
+                published = threading.Event()
+                original = review_page.build_snapshot
+                def observe(root: Path) -> review_page.ReviewSnapshot:
+                    fresh = original(root)
+                    if keys[path] in fresh.records:
+                        published.set()
+                    return fresh
+                with patch.object(review_page, 'build_snapshot', side_effect=observe):
+                    _ = path.write_text(repaired)
+                    self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+                    cache.synchronize()
+                self.assertIn(keys[path], cache.get().records)
+
+    def test_snapshot_worker_rebuilds_when_git_history_adds_a_proposals_folder(self) -> None:
+        current, _ = self.decisions()
+        doc = self.fixture.production
+        former = doc.parent / 'former-proposals'
+        former.mkdir()
+        issue = former / 'P2.md'
+        _ = issue.write_text(Path(current.removeprefix('proposal/')).read_text().replace('P1', 'P2'))
+        key = 'proposal/'+str(issue)
+
+        self.enterContext(patch.dict(os.environ, fixture_git_environment(doc.parent), clear=True))
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(['git', '-C', str(doc.parent), '-c', 'user.name=Fixture',
+                                   '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', *arguments],
+                                  check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git('init', '-b', 'main')
+        _ = git('add', doc.name)
+        _ = git('commit', '-m', 'Set the current proposals folder.')
+        _ = git('switch', '--detach')
+        old_folder = Path(current.removeprefix('proposal/')).parent
+        _ = doc.write_text(doc.read_text().replace(f'**Proposals:** {old_folder}', f'**Proposals:** {former}'))
+        _ = git('commit', '-am', 'Set a former proposals folder.')
+        commit = git('rev-parse', 'HEAD')
+        _ = git('switch', 'main')
+
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        self.assertNotIn(key, before.records)
+        self.assertIn(doc.parent / '.git/refs/heads', before.source_stamps)
+        doc_stamp = review_page.source_stamp(doc)
+        published = threading.Event()
+        build_snapshot = review_page.build_snapshot
+
+        def observe(root: Path) -> review_page.ReviewSnapshot:
+            fresh = build_snapshot(root)
+            if key in fresh.records:
+                published.set()
+            return fresh
+
+        with patch.object(review_page, 'build_snapshot', side_effect=observe):
+            _ = git('update-ref', 'refs/heads/former-proposals', commit)
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+        self.assertEqual(review_page.source_stamp(doc), doc_stamp)
+        self.assertIn(current, cache.get().records)
+        self.assertIn(key, cache.get().records)
+
+    def test_snapshot_worker_keeps_the_last_snapshot_after_an_unexpected_error(self) -> None:
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        original = cache.get()
+        called = threading.Event()
+        def fail(_root: Path) -> review_page.ReviewSnapshot:
+            called.set()
+            raise RuntimeError('The source read failed.')
+        with patch.object(review_page, 'build_snapshot', side_effect=fail):
+            cache.invalidate()
+            self.assertTrue(called.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            self.assertIs(cache.get(), original)
+        key = self.question('Can the worker still publish?')
+        cache.invalidate()
+        cache.synchronize()
+        self.assertIn(key, cache.get().records)
+
+    def test_snapshot_worker_keeps_rows_when_a_shared_source_is_unreadable(self) -> None:
+        cache = review_page.ReviewSnapshotCache(self.root)
+        self.addCleanup(cache.close)
+        original = cache.get()
+        read_text = Path.read_text
+        iterdir = Path.iterdir
+
+        def read(path: Path, *args: str, **kwargs: str) -> str:
+            if path == review_later.path():
+                raise PermissionError('The shared Later file is unreadable.')
+            return read_text(path, *args, **kwargs)
+
+        def list_folder(path: Path) -> Iterator[Path]:
+            if path == change_review.lists_directory():
+                raise PermissionError('The shared Change folder is unreadable.')
+            return iterdir(path)
+
+        for method, failure, message in (
+            ('read_text', read, 'The shared Later file is unreadable.'),
+            ('iterdir', list_folder, 'The shared Change folder is unreadable.'),
+        ):
+            with self.subTest(method=method), patch.object(Path, method, failure), self.assertLogs(level='WARNING') as notices:
+                for _ in range(2):
+                    cache.invalidate()
+                    cache.synchronize()
+                    self.assertTrue(cache.get() is original, 'The snapshot changed.')
+            self.assertEqual(len(notices.output), 1)
+            self.assertIn(message, notices.output[0])
+
+    def test_exact_efficiency_read_and_save_use_the_snapshot_owner(self) -> None:
+        _, key = self.decisions()
+        unrelated = self.fixture.temporary / 'unrelated-efficiency.md'
+        _ = unrelated.write_text('- **Efficiency ledger:** /unused-ledger.md\n')
+        other = fixture_member('showrunner', name='unrelated', doc=staff.LiveDoc(local_machine(), unrelated))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        members = replace(snapshot.members, rows=(other, *(
+            member for member in snapshot.members.rows if member.id != other.id)))
+        body = self.card_body(snapshot, key, 'feedback', 'Keep this check.')
+        read_text = Path.read_text
+        documents: list[Path] = []
+
+        def read(path: Path, *args: str, **kwargs: str) -> str:
+            if path in (unrelated, self.fixture.production):
+                documents.append(path)
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', read), patch.object(staff, 'snapshot', return_value=members):
+            # Read the production document once to identify the fixture ledger.
+            self.assertEqual(review_items.efficiency_ledger(self.fixture.production),
+                             review_items.source_path(snapshot.records[key]))
+            current = review_items.read_current(self.root, snapshot.records[key], members)
+            saved = cache.save(body, self.status)
+        self.assertEqual(current, snapshot.records[key])
+        self.assertEqual(documents, [self.fixture.production])
+        self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
+        assert isinstance(saved.delivery, change_page.MessageDelivery)
+        self.assertEqual(saved.delivery.recipients, (snapshot.records[key].owner,))
+
+    def test_snapshot_retains_the_time_zone_and_versions_zone_edits(self) -> None:
+        proposal, _ = self.decisions()
+        report = self.investigation()
+        key = f'investigation/{report.owner}/{report.id}'
+        proposal_path = Path(proposal.removeprefix('proposal/'))
+        proposed_at = datetime(2026, 11, 1, tzinfo=ZoneInfo('UTC'))
+        event, = review_events.rows((review_events.ReviewLog(proposed_at, 'nate', 'Proposal log event'),))
+        _ = proposal_path.write_text(proposal_path.read_text().replace(
+            'date_created: 2026-11-01', 'date_created: 2026-11-01\nreview_log:\n  - ' + json.dumps(event)))
+        with patch.object(review_page, 'user_zone', return_value=ZoneInfo('UTC')):
+            original = review_page.build_snapshot(self.root)
+        filed = original.records[proposal].times.filed
+        report_filed = original.records[key].times.filed
+        with patch.object(review_page, 'user_zone', side_effect=ValueError('Invalid live zone')):
+            self.assertIn(filed.astimezone(ZoneInfo('UTC')).strftime('%b %d %H:%M').encode(), original.body(proposal))
+            self.assertIn(report_filed.astimezone(ZoneInfo('UTC')).strftime('%b %d %H:%M').encode(), original.body(key))
+        with patch.object(review_page, 'user_zone', return_value=ZoneInfo('Asia/Tokyo')):
+            updated = review_page.build_snapshot(self.root)
+        self.assertNotEqual(updated.version, original.version)
+        self.assertIn(filed.astimezone(ZoneInfo('Asia/Tokyo')).strftime('%b %d %H:%M').encode(), updated.body(proposal))
+        self.assertIn(report_filed.astimezone(ZoneInfo('Asia/Tokyo')).strftime('%b %d %H:%M').encode(), updated.body(key))
+        self.assertEqual(updated.records[proposal].times.filed.replace(tzinfo=None), filed.replace(tzinfo=None))
+
+    def test_snapshot_keeps_good_cards_and_opens_bad_cards_with_an_error(self) -> None:
+        proposal, _ = self.decisions()
+        good = self.question('Does the good card open?')
+        bad = self.question('Does the bad card open?')
+        path = Path(proposal.removeprefix('proposal/'))
+        contents = path.read_text()
+        good_path, bad_path = self.question_path(good), self.question_path(bad)
+        good_text, bad_text = good_path.read_text(), bad_path.read_text()
+        ranked = next(item for item in review_items.read(self.root) if item.key == good)
+        for finding in ('F034', 'F036', 'F041', 'combined'):
+            with self.subTest(finding=finding):
+                words = json.dumps({'time':'2026-11-01T12:00:00', 'who':'nate', 'words':42})
+                _ = path.write_text(contents.replace('date_created: 2026-11-01',
+                    'date_created: 2026-11-01\nreview_log:\n  - '+words)
+                    if finding in ('F036', 'combined') else contents)
+                moved = finding in ('F034', 'combined')
+                _ = good_path.write_text(good_text.replace('registration: {',
+                    'registration: {"urgency": "user", "marked": "2026-11-01T12:00:00", ', 1)
+                    if moved else good_text)
+                if moved:
+                    urgency.move_to_end(ranked.queue, ranked.queue_key, datetime.fromisoformat('2026-11-01T12:10:00+01:00'))
+                _ = bad_path.write_text(bad_text.replace('"text": "Does the bad card open?"',
+                    r'"text": "Invalid \ud800 title"') if finding in ('F041', 'combined') else bad_text)
+                snapshot = review_page.build_snapshot(self.root)
+                self.assertIn(b'Which layout gives each review card enough space', snapshot.body(good))
+                if finding in ('F036', 'combined'):
+                    self.assertIn(b'This card is not available', snapshot.body(proposal))
+                if finding in ('F041', 'combined'):
+                    self.assertIn(b'This card is not available', snapshot.body(bad))
+
+    def test_snapshot_keeps_valid_efficiency_marks_and_later_times(self) -> None:
+        _, efficiency = self.decisions()
+        key = self.question()
+        item = next(candidate for candidate in review_items.read(self.root) if candidate.key == efficiency)
+        self.assertIsInstance(item.source, review_items.EfficiencySource)
+        assert isinstance(item.source, review_items.EfficiencySource)
+        ledger = item.source.path
+        _ = ledger.write_text(ledger.read_text()+'- 2026-11-02 tests: Faster builds — proposed\n')
+        marks = efficiency_reviews.path(ledger)
+        _ = marks.write_text(json.dumps({'E1':{'log':[], 'mark':'done'}, 'E2':{'log':[], 'mark':'bad'}}))
+        later = review_later.path()
+        later.parent.mkdir(parents=True, exist_ok=True)
+        bad_key = 'page-owner/C3'
+        _ = later.write_text(json.dumps({key:'2030-12-01T12:00:00', bad_key:'bad'}))
+        snapshot = review_page.build_snapshot(self.root)
+        with self.subTest(finding='F035'):
+            self.assertNotIn(efficiency, snapshot.records)
+            self.assertIn(str(marks).encode(), snapshot.page)
+        with self.subTest(finding='F040 Later times'):
+            until = snapshot.records[key].times.later
+            assert isinstance(until, datetime)
+            self.assertIsNotNone(until.tzinfo)
+            self.assertEqual(until.replace(tzinfo=None), datetime(2030, 12, 1, 12))
+            self.assertIn(str(later).encode(), snapshot.page)
+            self.assertNotIn(bad_key, snapshot.records)
+
+    def test_snapshot_names_a_skipped_change_list(self) -> None:
+        path = self.fixture.review_list
+        listing = path.read_text()
+        row = next(line for line in listing.splitlines() if line.startswith('| C1 |'))
+        _ = path.write_text(listing.replace(row, '| C1 | too few cells |'))
+        good = self.question()
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(good, snapshot.records)
+        self.assertNotIn('page-owner/C2', snapshot.records)
+        self.assertEqual(snapshot.page.count(str(path).encode()), 1)
+
+    def test_snapshot_serves_the_shell_index_and_one_body_without_store_reads(self) -> None:
+        key = self.question('A question with a private body?')
+        _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)
+        snapshot = review_page.build_snapshot(self.root)
+        with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')), patch.object(
+                staff, 'snapshot', side_effect=AssertionError('A request read staff.')):
+            shell = snapshot.render(show='all').decode()
+            card = snapshot.body(key).decode()
+            with self.assertRaises(LookupError):
+                _ = snapshot.body('page-owner/C1')
+        shell_markup = re.sub(r'<script\b[^>]*>.*?</script>', '', shell, flags=re.DOTALL)
+        self.assertNotRegex(shell_markup, r'<form[^>]*\bdata-review-form\b')
+        self.assertNotIn('<dialog id="review-new-item"', shell_markup)
+        self.assertNotRegex(shell_markup, r'<form\b')
+        self.assertNotIn('<tbody data-list-item', shell_markup, 'The browser mounts summaries from the index.')
+        self.assertIn('data-review-index', shell)
+        self.assertIn('Which layout gives each review card enough space for its controls?', card)
+        self.assertIn('data-review-form', card)
+        revision = review_page.record_revision(snapshot.records[key], snapshot.assets)
+        self.assertRegex(revision, r'^[0-9a-f]{16}$')
+        self.assertIn(f'name="revision" value="{revision}"', card)
+        with self.assertRaises(LookupError):
+            _ = snapshot.body('missing/key')
+
+    def test_snapshot_changes_outside_requests_and_retains_the_current_version(self) -> None:
+        members = staff.snapshot()
+        cache = review_page.ReviewSnapshotCache(self.root, staff_scope=partial(staff.supplied_snapshot, members))
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        self.assertIs(previous.members, members)
+        entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+        original = review_page.build_snapshot
+
+        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise TimeoutError('The test did not release the snapshot build.')
+            fresh = original(root)
+            completed.set()
+            return fresh
+
+        with patch.object(review_page, 'build_snapshot', side_effect=rebuild):
+            cache.invalidate()
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            try:
+                with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')):
+                    self.assertIs(cache.get(), previous, 'A request keeps the current snapshot during an update.')
+                _ = self.question('A newly filed question?')
+            finally:
+                release.set()
+            self.assertTrue(completed.wait(TEST_HANG_GUARD_SECS))
+        cache.synchronize()
+        fresh = cache.get()
+        self.assertIs(fresh.members, members)
+        self.assertNotEqual(fresh.version, previous.version)
+        self.assertIn('A newly filed question?', fresh.render().decode())
+
+    def test_snapshot_detects_a_store_change_without_a_request(self) -> None:
+        cache=review_page.ReviewSnapshotCache(self.root,interval=0.02)
+        self.addCleanup(cache.close)
+        previous=cache.get()
+        built=threading.Event()
+        title = 'A question filed after the snapshot?'
+        original=review_page.build_snapshot
+
+        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+            fresh=original(root)
+            if any(item.title == title for item in fresh.records.values()):
+                built.set()
+            return fresh
+
+        with patch.object(review_page,'build_snapshot',side_effect=rebuild):
+            key=self.question(title)
+            self.assertTrue(built.wait(TEST_HANG_GUARD_SECS),'The background worker detects the changed store.')
+            cache.synchronize()
+        current=cache.get()
+        self.assertNotEqual(current.version,previous.version)
+        self.assertIn(key,current.records)
+
+    def test_a_rebuild_cannot_restore_a_record_from_before_a_save(self) -> None:
+        key = self.question()
+        cache = review_page.ReviewSnapshotCache(self.root, interval=TEST_HANG_GUARD_SECS, start_worker=False)
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        read, release, retry = threading.Event(), threading.Event(), threading.Event()
+        original = review_page.build_snapshot
+        during_retry: list[bool] = []
+
+        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+            if read.is_set():
+                during_retry.append(key in cache.get().records)
+                retry.set()
+                return original(root)
+            read.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise TimeoutError('The test did not release the old read.')
+            return previous
+
+        with patch.object(review_page, 'build_snapshot', side_effect=rebuild):
+            cache.start()
+            cache.invalidate()
+            try:
+                self.assertTrue(read.wait(TEST_HANG_GUARD_SECS))
+                saved = cache.save(self.card_body(previous, key, 'answer', 'Use the first layout.'), self.status)
+                self.assertEqual(cache.get().version, saved.version)
+                self.assertNotIn(key, cache.get().records)
+            finally:
+                release.set()
+            self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+        self.assertEqual(during_retry, [False])
+        self.assertNotIn(key, cache.get().records)
+
+    def test_snapshot_skips_a_malformed_question_at_startup_and_during_updates(self) -> None:
+        key = self.question()
+        other = self.question('A second question?')
+        path, second = self.question_path(key), self.question_path(other)
+        original, second_original = path.read_text(), second.read_text()
+        registration = next(line for line in original.splitlines() if line.startswith('registration: '))
+        _ = path.write_text(original.replace(registration, 'registration: {bad'))
+        cache = review_page.ReviewSnapshotCache(self.root)
+        self.addCleanup(cache.close)
+        self.assertNotIn(key, cache.get().records)
+        self.assertIn(other, cache.get().records)
+        registration = next(line for line in second_original.splitlines() if line.startswith('registration: '))
+        _ = second.write_text(second_original.replace(registration, 'registration: {bad'))
+        cache.invalidate()
+        cache.synchronize()
+        self.assertNotIn(other, cache.get().records)
+        _ = path.write_text(original)
+        _ = second.write_text(second_original)
+        cache.invalidate()
+        cache.synchronize()
+        self.assertTrue({key, other} <= cache.get().records.keys())
+
+    def question_path(self, key: str) -> Path:
+        source = next(item.source for item in review_items.read(self.root) if item.key == key)
+        assert isinstance(source, review_items.QuestionSource)
+        return source.record.path
+
+    def test_snapshot_skips_an_unclosed_header_in_the_shared_proposals_folder(self) -> None:
+        proposal, _ = self.decisions()
+        folder = Path(proposal.removeprefix('proposal/')).parent
+        bad = folder / 'question-broken.md'
+        _ = bad.write_text('---\nrecord_type: question\n')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(proposal, snapshot.records, 'F016: a malformed neighbor does not hide a proposal.')
+        self.assertIn(bad, snapshot.source_stamps)
+
+    def test_snapshot_captures_the_change_list_stamp_before_the_read(self) -> None:
+        target = self.fixture.review_list
+        read = change_review.review_snapshot
+        before = review_page.source_stamp(target)
+
+        def read_then_edit(path: Path, *, include_reviewed: bool = False,
+                           collect_owners: bool = False) -> change_review.ReviewListSnapshot:
+            listing = read(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
+            if path == target and review_page.source_stamp(target) == before:
+                with target.open('a') as stream:
+                    _ = stream.write('\n')
+            return listing
+
+        with patch.object(change_review, 'review_snapshot', side_effect=read_then_edit):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertNotEqual(review_page.source_stamp(target), before)
+        self.assertEqual(snapshot.source_stamps[target], before, 'F018: the read keeps the old stamp.')
+
+    def test_snapshot_version_includes_the_words_rows_setting(self) -> None:
+        key = self.question()
+        old = review_page.build_snapshot(self.root)
+        settings = self.fixture.temporary/'config/review_links.conf'
+        _ = settings.write_text(settings.read_text().replace(
+            f'review_words_rows={old.words_rows}', f'review_words_rows={old.words_rows+1}'))
+        new = review_page.build_snapshot(self.root)
+        self.assertIn(f'rows="{old.words_rows+1}"'.encode(), new.body(key))
+        self.assertNotEqual(new.version, old.version, 'F023: body settings change the version.')
+
+    def test_snapshot_detects_a_change_during_startup(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        original = review_page.build_snapshot
+        updated = threading.Event()
+
+        def build(root: Path) -> review_page.ReviewSnapshot:
+            snapshot = original(root)
+            if snapshot.records[key].title == 'Which layout should the page use?':
+                _ = path.write_text(path.read_text().replace('Which layout should the page use?', 'Which layout fits?'))
+            else:
+                updated.set()
+            return snapshot
+
+        with patch.object(review_page, 'build_snapshot', side_effect=build):
+            cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+            try:
+                self.assertTrue(updated.wait(2), 'The worker notices the write during startup.')
+                cache.synchronize()
+                self.assertEqual(cache.get().records[key].title, 'Which layout fits?')
+            finally:
+                cache.close()
+
+    def test_review_reads_a_legacy_question_and_the_native_writer_allocates_its_id(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        legacy = path.read_bytes()
+        modified = path.stat().st_mtime_ns
+        sequence = record_store.state_root() / 'record-ids' / 'question.water'
+        self.assertNotIn(b'"review_id"', legacy)
+        opened = next(item for item in review_items.read_open(self.root) if item.key == key)
+        self.assertEqual(opened.id, 'page-owner/'+path.stem)
+        self.assertEqual(path.read_bytes(), legacy)
+        self.assertEqual(path.stat().st_mtime_ns, modified)
+        self.assertFalse(sequence.exists())
+        page = review_page.render(self.root).decode()
+        index = page.split('<script type="application/json" data-review-index>', 1)[1].split('</script>', 1)[0]
+        self.assertEqual(next(entry['id'] for entry in unpack_index(index) if entry['key']==key), 'page-owner/'+path.stem)
+        self.assertEqual(path.read_bytes(), legacy)
+        self.assertEqual(path.stat().st_mtime_ns, modified)
+        record, = update_registration.selected_question_records([path], (), None)
+        update_registration.write_question_record(record, assign_id=True)
+        page = review_page.render(self.root).decode()
+        index = page.split('<script type="application/json" data-review-index>', 1)[1].split('</script>', 1)[0]
+        self.assertEqual(next(entry['id'] for entry in unpack_index(index) if entry['key']==key), 'page-owner/Q1')
+        self.assertIn('"review_id": "Q1"', path.read_text())
+
+        after = '2030-02-11T08:00'
+        for zone, utc_hour in (('America/New_York', 13), ('Europe/Paris', 7)):
+            with self.subTest(after=after, zone=zone), patch.dict(os.environ, {'USER_ZONE': zone}):
+                record.item['after'] = after
+                update_registration.write_question_record(record)
+                with patch.object(question_path, 'read_later', wraps=question_path.read_later) as decode:
+                    item = review_page.build_snapshot(self.root).records[key]
+                self.assertEqual(item.times.later, datetime(2030, 2, 11, utc_hour, tzinfo=ZoneInfo('UTC')))
+                self.assertEqual([call.args[0] for call in decode.call_args_list], [after])
+
+        with patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
+            utc = ZoneInfo('UTC')
+            now = datetime.now(utc)
+            local_after = (now - timedelta(hours=2)).replace(tzinfo=None, second=0, microsecond=0)
+            record.item['after'] = local_after.strftime('%Y-%m-%dT%H:%M')
+            update_registration.write_question_record(record)
+            snapshot = review_page.build_snapshot(self.root)
+            item = snapshot.records[key]
+            owner = next(member for member in snapshot.members.rows if member.id == record.owner)
+            identities = update_registration.QuestionStaff.for_record(snapshot.members)
+            self.assertIs(item.queue_at(now), question_path.Queue.LATER)
+            self.assertEqual(counts_row.question_counts(owner, utc, identities, None),
+                             (0, str(int(local_after.replace(tzinfo=ZoneInfo('America/New_York')).timestamp()))))
+            _, entries = review_items.next_queue('question', self.fixture.production, False, snapshot.members)
+            self.assertNotIn(item.queue_key, {entry.key for entry in entries})
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
+        with patch.object(review_items, 'read', return_value=[validating]):
+            markup = browser_markup(self.root, show='Validating')
+        rows = [replace(change, key=f'page-owner/C{number}', id=f'C{number}') for number in range(1, 61)]
+        with patch.object(review_items, 'read', return_value=rows):
+            open_markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const fetchPage=window.fetch,content=document.querySelector('[data-review]');
+ const row=()=>content.querySelector('[data-list-item][data-key="page-owner/C1"]');
+ const toggle=()=>row().querySelector('.list-toggle');
+ const close=()=>toggle().click(),error=()=>row()?.querySelector('[data-record-error]');
+ let finishPost;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST') return new Promise(resolve=>{finishPost=resolve;});
+  const query=new URL(url,location.href).searchParams;
+  if(query.get('version')==='1') return Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));
+  return fetchPage(url,options);
+ };
+ const edit=(field,words)=>{field.value=words;field.dispatchEvent(new Event('input'));};
+ const ask=form=>form.requestSubmit(form.querySelector('[value="question"]'));
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+ const until=async(test,message)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await frame();
+  }
+ };
+ const settled=form=>until(()=>!form.dataset.sending,'The save did not settle.');
+ try{
+  if(VALIDATING) content.querySelector('#filter-show-Validating').click();
+  toggle().click();const first=await readyReviewCard(row()),words=first.elements.feedback;
+  edit(words,'Which check passed?');
+  if(VALIDATING){
+   ask(first);
+   edit(words,'Which check ran?');edit(words,'Which check passed?');
+   words.focus();words.setSelectionRange(3,7);
+   finishPost(Response.json({answer:'question saved'}));await settled(first);
+   check(words.value==='Which check passed?' && document.activeElement===words &&
+    words.selectionStart===3 && words.selectionEnd===7,
+    'A saved Ask preserves words edited during the save and keeps their selection.');
+   ask(first);close();toggle().click();
+   const reopened=await readyReviewCard(row());
+   finishPost(Response.json({reason:'An earlier refusal.'},{status:400}));await settled(first);
+   check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('Not saved:'),
+    'A refusal from before Close stays out of the reopened item.');
+  }
+  const sent=await readyReviewCard(row());
+  ask(sent);close();
+  if(!VALIDATING){
+   scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
+   const departure=content.querySelector('[data-record-motion-key="page-owner/C1"]');
+   await frame();
+   check(scrollY>=innerHeight,'The page scrolls one viewport during the save.');
+   await until(()=>!departure?.isConnected,'The row did not finish leaving.');
+   scrollTo({top:0,behavior:'instant'});
+   await until(row,'The pending row did not return.');
+  }
+  toggle().click();
+  const reopened=await readyReviewCard(row());
+  edit(reopened.elements.feedback,'Keep these later words.');
+  finishPost(Response.json({answer:'question saved'}));await settled(sent);
+  check(recordIsOpen(row()) && reopened.elements.feedback.value==='Keep these later words.' &&
+   !reopened.querySelector('[data-send-status]').textContent.includes('Saved:'),
+   'A response from before Close leaves the reopened item and its draft in place.');
+  if(VALIDATING){
+   ask(reopened);edit(reopened.elements.feedback,'Keep the words after Ask.');
+   finishPost(new Response('Unreadable result'));await settled(reopened);
+   check(!error().hidden && error().textContent==='Saved; the item could not refresh.' &&
+    reopened.elements.feedback.value==='Keep the words after Ask.',
+    'An unreadable successful response reports a display error and keeps the draft.');
+   ask(reopened);finishPost(Response.json({reason:'The save failed.'},{status:400}));await settled(reopened);
+   check(error().hidden && reopened.querySelector('[data-send-status]').textContent==='Not saved: The save failed.' &&
+    reopened.elements.feedback.value==='Keep the words after Ask.',
+    'A failed save reports a save error and keeps the draft.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        for is_validating, source in ((True, markup), (False, open_markup)):
+            with self.subTest(validating=is_validating):
+                script = probe.replace('VALIDATING', json.dumps(is_validating))
+                self.assertEqual(self.firefox_probe_results(source.replace('</body>', script + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_retries_an_unavailable_body_with_the_same_version(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
+        with patch.object(review_items, 'read', return_value=[validating]):
+            markup = browser_markup(self.root, show='Validating')
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const fetchPage=window.fetch,content=document.querySelector('[data-review]');
+ const open=()=>content.querySelector('[data-record-inline-view]');
+ const detail=()=>open()?.querySelector('[data-record-inline-detail]');
+ const error=()=>open()?.querySelector('[data-record-error]');
+ const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
+ const firstLoad=FIRST_LOAD;
+ let version=content.dataset.version,unavailable=firstLoad,recovered=false,bodyReads=0;
+ window.fetch=(url,options)=>{
+  const query=new URL(url,location.href).searchParams;
+  if(options?.method==='POST') return Promise.resolve(Response.json({
+   answer:'question saved',version,detail_unavailable:true,delivery_pending:false}));
+  if(query.has('body')){
+   const saved=query.has('saved');
+   if(!saved) bodyReads++;
+   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')]+
+    (recovered ? '<p>The saved question is now available.</p>' : '');
+   return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
+  }
+  return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
+ };
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+ const until=async(test,message)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await frame();
+  }
+ };
+ const refresh=()=>{
+  const refreshed=new Promise(resolve=>content.addEventListener('review-refreshed',resolve,{once:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  return refreshed;
+ };
+ try{
+  content.querySelector('#filter-show-Validating').click();
+  const row=content.querySelector('[data-list-item]');
+  row.querySelector('.list-toggle').click();
+  if(firstLoad){
+   await until(()=>!error()?.hidden,'The first load did not report the unavailable body.');
+   check(error().textContent.includes('The item body is unavailable.') &&
+    !detail()?.querySelector('[data-review-card-unavailable]') && !detail()?.querySelector('form'),
+    'The first load reports the error without installing the HTTP 200 error body.');
+  }else{
+   const form=await readyReviewCard(row);
+   form.elements.feedback.value='Which check passed?';
+   form.elements.feedback.dispatchEvent(new Event('input'));
+   form.requestSubmit(form.querySelector('[value="question"]'));
+   await until(()=>!form.dataset.sending && !error()?.hidden,'The confirmed save did not report the display error.');
+   unavailable=true;version='unavailable';
+   await refresh();
+   await until(()=>bodyReads>=2,'The refresh did not request the unavailable body.');
+   await frame();
+   check(detail()?.querySelector('form')===form && !detail()?.querySelector('[data-review-card-unavailable]') &&
+    error().textContent==='Saved; the item could not refresh.',
+    'The HTTP 200 error body leaves the shown form and saved message in place.');
+  }
+  const reads=bodyReads;
+  unavailable=false;recovered=true;
+  await refresh();
+  await until(()=>detail()?.textContent.includes('The saved question is now available.'),'The body did not recover.');
+  check(bodyReads===reads+1 && error()?.hidden && detail().textContent.includes('The saved question is now available.'),
+   'A refresh of the same version requests and displays the recovered body.');
+ }catch(error){failures.push(String(error));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        probe = probe.replace('CARD_ERROR', json.dumps(review_page.CARD_ERROR.decode()).replace('</', '<\\/'))
+        for first_load in (False, True):
+            with self.subTest(first_load=first_load):
+                script = probe.replace('FIRST_LOAD', json.dumps(first_load))
+                self.assertEqual(self.firefox_probe_results(markup.replace('</body>', script + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
+        proposal, _ = self.decisions()
+        proposal_item = next(item for item in review_items.read(self.root) if item.key == proposal)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const fetchPage=window.fetch,content=document.querySelector('[data-review]');
+ const row=()=>content.querySelector('[data-list-item]');
+ const detail=()=>recordDetails(row());
+ const [key]=Object.keys(fixtureBodies);
+ const body=(revision,words)=>{
+  const copy=document.createElement('template');copy.innerHTML=fixtureBodies[key];
+  copy.content.querySelector('[name="revision"]').value=revision;
+  copy.content.querySelector('[data-review-body]').insertAdjacentHTML('afterbegin','<p>'+words+'</p>');
+  return copy.innerHTML;
+ };
+ const action=ACTION,filter=FILTER,completed=COMPLETED;
+ let bodyReads=0,pageVersion=content.dataset.version,pendingDelivery=true;
+ window.fetch=async(url,options)=>{
+  const query=new URL(url,location.href).searchParams;
+  if(options?.method==='POST'){
+   pageVersion='own';
+   const reply={answer:'saved',version:'own',delivery_pending:true,delivery:'fixture-delivery',detail_revision:'own-revision'};
+   reply.state=completed ? 'Done' : action==='feedback' ? 'Waiting' : undefined;
+   if(action==='feedback'){
+    const saved=document.createElement('template');saved.innerHTML=body('own-revision','The saved words.');
+    if(completed) saved.content.querySelector('form').remove();
+    reply.detail_html=saved.innerHTML;
+   }
+   return Response.json(reply);
+  }
+  if(query.has('body') && ['own','during','settled','foreign'].includes(pageVersion)){
+   const version=pageVersion;
+   const words={own:'The saved words.',during:'Delivery in progress.',settled:'Delivery ended.',
+    foreign:'A new owner update.'}[version];
+   bodyReads++;
+   return new Response(body(version+'-revision',words),{headers:{'X-Review-Version':version}});
+  }
+  if(!query.has('body') && (query.has('version') || query.has('index'))){
+   const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
+   if(completed) index.r=[];
+   else if(action==='feedback') index.r[0][6]=1;
+   return Response.json({version:pageVersion,index,delivery_pending:pendingDelivery,facts:pageRefreshFacts()});
+  }
+  return fetchPage(url,options);
+ };
+ const until=async(test,message)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  content.querySelector(filter).click();
+  row().querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row());
+  form.elements.feedback.value='Which check passed?';
+  form.elements.feedback.dispatchEvent(new Event('input'));
+  form.requestSubmit(form.querySelector('[value="'+action+'"]'));
+  await until(()=>detail().textContent.includes('The saved words.'),'The saved body did not appear.');
+  check(action!=='question' || bodyReads>0,'Ask requests the saved body.');
+  const refresh=version=>{
+   pageVersion=version;
+   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  };
+  await until(()=>content.dataset.version==='own','The saved index did not refresh.');
+  if(completed){
+   check(recordIsOpen(row()) && detail().textContent.includes('The saved words.') && !detail().querySelector('form'),
+    'Proposal Tell keeps the completed result in the row.');
+   await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+   return;
+  }
+  refresh('during');
+  await until(()=>detail().textContent.includes('Delivery in progress.'),'The pending delivery did not refresh.');
+  pendingDelivery=false;
+  refresh('settled');
+  await until(()=>detail().textContent.includes('Delivery ended.'),'The settled delivery did not refresh.');
+  refresh('foreign');
+  await until(()=>detail().textContent.includes('A new owner update.'),'The owner update did not refresh.');
+ }catch(error){failures.push(String(error));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        for item, action, filter_id, completed in ((validating, 'question', '#filter-show-Validating', False),
+                                                   (change, 'feedback', '#filter-show-open', False),
+                                                   (proposal_item, 'question', '#filter-show-open', False),
+                                                   (proposal_item, 'feedback', '#filter-show-open', True)):
+            with self.subTest(type=item.type, action=action):
+                with patch.object(review_items, 'read', return_value=[item]):
+                    markup = browser_markup(self.root)
+                script = (probe.replace('ACTION', json.dumps(action)).replace('FILTER', json.dumps(filter_id))
+                          .replace('COMPLETED', json.dumps(completed)))
+                self.assertEqual(self.firefox_probe_results(markup.replace('</body>', script + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_closing_action_closes_when_the_saved_detail_is_unavailable(self) -> None:
+        markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],fetchPage=window.fetch,content=document.querySelector('[data-review]');
+ const opened=()=>content.querySelector('[data-record-inline-view]');
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST')
+   return Promise.resolve(Response.json({answer:'parked',detail_unavailable:true,delivery_pending:false}));
+  const query=new URL(url,location.href).searchParams;
+  if(query.get('version')==='1')
+   return Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));
+  return fetchPage(url,options);
+ };
+ try{
+  const row=content.querySelector('[data-list-item]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  if(ACTION==='later'){
+   form.querySelector('[data-later-toggle]').click();
+   form.querySelector('[data-later-preset]').click();
+  }else form.requestSubmit(form.querySelector('[value="'+ACTION+'"]'));
+  const end=performance.now()+8000;
+  while(opened() && performance.now()<end) await new Promise(resolve=>requestAnimationFrame(resolve));
+  const error=content.querySelector('[data-hidden-action-status]');
+  if(opened() || error.hidden || !error.textContent.includes('Saved; the item could not refresh.'))
+   failures.push('The confirmed closing action collapses the row and reports the display failure.');
+ }catch(error){failures.push(String(error));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        for action in ('later', 'works'):
+            with self.subTest(action=action):
+                script = probe.replace('ACTION', json.dumps(action))
+                self.assertEqual(self.firefox_probe_results(markup.replace('</body>', script + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_history_opens_a_filtered_review_and_submits_only_its_own_form(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}', title=title,
+                           state=review_items.ReviewState.OPEN)
+                   for number, title in ((1, 'Source task'), (2, 'Target task'))]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const realFetch=window.fetch,source='page-owner/C1',target='page-owner/C2';
+ const findForm=()=>document.querySelector('[data-record-inline-detail] [data-review-form]');
+ const row=key=>document.querySelector('[data-list-item][data-key="'+key+'"]');
+ const shown=()=>new URLSearchParams(location.hash.slice(1));
+ const changed=()=>new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ const requests=[];
+ let releaseBody,bodyRequested;
+ const delayedBody=new Promise(resolve=>{releaseBody=resolve;});
+ const requested=new Promise(resolve=>{bodyRequested=resolve;});
+ window.fetch=async(url,options)=>{
+  if(options?.method==='POST'){
+   requests.push(new URLSearchParams(options.body));
+   return new Promise(()=>{});
+  }
+  if(new URL(url,location.href).searchParams.get('body')===target){
+   bodyRequested();await delayedBody;
+  }
+  return realFetch(url,options);
+ };
+ const until=async condition=>{
+  const end=performance.now()+8000;
+  while(!condition()){
+   if(performance.now()>end) throw new Error('The expected form did not load.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const draft=(form,value)=>{
+  form.elements.feedback.value=value;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const send=form=>form.dispatchEvent(new SubmitEvent('submit',{cancelable:true,submitter:form.querySelector('[value="works"]')}));
+ try{
+  row(source).querySelector('.list-toggle').click();
+  const first=await readyReviewCard(row(source));
+  draft(first,'Source draft.');
+  const sourceURL=location.href,sourceState=history.state;
+  history.replaceState({recordTable:{opened:[target],linkedItem:'',revealedLinkedItem:'',top:scrollY}},'',
+   '#'+new URLSearchParams({show:'open',q:'Source task',item:target}));
+  history.pushState(sourceState,'',sourceURL);
+  const back=changed();history.back();await back;
+  check(recordIsOpen(row(target)) && shown().get('q')==='Source task' &&
+   document.querySelector('#list-search').value==='Source task' && !findForm(),
+   'Back opens the filtered target with its filters and waits for its form.');
+  send(first);
+  check(requests.length===0,'The previous form cannot submit while the target body loads.');
+  await until(()=>!findForm() && recordIsOpen(row(target)));
+  await requested;releaseBody();
+  await until(()=>findForm()?.elements.row.value===target);
+  const second=findForm(),token=second.elements.token.value,revision=second.elements.revision.value;
+  draft(second,'Target draft.');
+  const forward=changed();history.forward();await forward;
+  await until(()=>findForm()?.elements.row.value===source);
+  check(findForm().elements.feedback.value==='Source draft.','Forward restores the source draft.');
+  const backAgain=changed();history.back();await backAgain;
+  await until(()=>findForm()?.elements.row.value===target);
+  const form=findForm();
+  check(form.elements.feedback.value==='Target draft.','Back restores the target draft.');
+  form.elements.row.value=source;send(form);form.elements.row.value=target;
+  check(requests.length===0,'The form must identify the active record before it can submit.');
+  send(form);
+  const post=requests[0];
+  check(requests.length===1 && post.get('row')===target && post.get('token')===token &&
+   post.get('revision')===revision && post.get('feedback')==='Target draft.',
+   'The POST contains the signed target identity and its draft.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_windowed_rows_keep_open_cards_and_drafts_across_scroll_and_refresh(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'page_request_timeout_seconds=3\n')
+        key = self.question()
+        records = review_items.read(self.root)
+        question = next(item for item in records if item.key == key)
+        assert isinstance(question.source,review_items.QuestionSource)
+        question.source.record.item['parts']=update_registration.QuestionParts(
+            ask='Which layout?',context='Keep the draft.',items=[],recommend='',choices=['Compact','Wide'])
+        change = next(item for item in records if item.type == review_items.ReviewType.CHANGE)
+        records = [question]+[replace(change,key=f'page-owner/C{number}',id=f'page-owner/C{number}',
+            title=f'Review change {number}', state=review_items.ReviewState.OPEN)
+            for number in range(1,401)]
+        with patch.object(review_items,'read',return_value=records):
+            initial = review_page.build_snapshot(self.root)
+        changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
+        with patch.object(review_items,'read',return_value=changed):
+            fresh = review_page.build_snapshot(self.root)
+        fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
+        expected_token = change_browser.row_token(fresh.browser,key)
+        expected_revision = review_page.record_revision(fresh.records[key], fresh.assets)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ WAIT_FOR_BROWSER_STATE
+ const refresh=()=>{
+  const review=document.querySelector('[data-review]');
+  const refreshed=new Promise(resolve=>review.addEventListener('review-refreshed',resolve,{once:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  return refreshed;
+ };
+ const row=key=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const inline=()=>document.querySelector('[data-record-inline-view]');
+ const close=()=>inline().closest('[data-list-item]').querySelector('.list-toggle').click();
+ const form=key=>recordDetails(row(key))?.querySelector('[data-review-form]');
+ const open=async key=>{
+  if(!recordIsOpen(row(key))){
+   if(row(key)) row(key).querySelector('.list-toggle').click();
+   else location.hash=new URLSearchParams({item:key});
+  }
+  await until(()=>recordIsOpen(row(key)) && form(key),'the open card '+key);await frame();
+ };
+ try{
+  await until(()=>window.releaseColdBody,'the pending linked card');
+  await frame();await frame();
+  check(document.querySelectorAll('[data-list-item]').length>1,
+    'F077: the table mounts while the linked body request is pending.');
+  window.releaseColdBody();
+  await until(()=>form('page-owner/C399'),'the cold Open card');
+  check(window.coldBodyMounts===0,'The cold card request starts before the first summary mounts.');
+  check(row('page-owner/C399').dataset.state==='Open' &&
+   row('page-owner/C399').querySelector('.list-toggle').getAttribute('aria-expanded')==='true',
+   'An Open item opens directly from its key.');
+  check(document.querySelectorAll('[data-list-item]').length<=100,'The first window mounts at most 100 summaries.');
+  const firstToggle=row('page-owner/C399').querySelector('.list-toggle');
+  const secondToggle=row('page-owner/C381').querySelector('.list-toggle');
+  secondToggle.click();
+  check(firstToggle.getAttribute('aria-expanded')==='false' && secondToggle.getAttribute('aria-expanded')==='true',
+   'Opening the second Review row closes the first row.');
+  await open(DRAFT_KEY);
+  const draft=form(DRAFT_KEY),choice=recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]');
+  choice.checked=true;choice.dispatchEvent(new Event('change'));
+  draft.elements.feedback.value='Keep these draft words.';draft.elements.feedback.dispatchEvent(new Event('input'));
+  draft.elements.later.value='2030-12-01T18:30';draft.elements.later.dispatchEvent(new Event('input'));
+  const choiceValue=choice.value,first=[...document.querySelectorAll('[data-list-item]')].map(node=>node.dataset.key);
+  close();
+  document.querySelector('#list-search').focus({preventScroll:true});
+  scrollTo(0,document.documentElement.scrollHeight);await until(()=>!row(DRAFT_KEY),'the closed draft to leave the window');
+  check(document.querySelectorAll('[data-list-item]').length<=100 &&
+    [...document.querySelectorAll('[data-list-item]')].some(node=>!first.includes(node.dataset.key)),
+    'Scrolling loads distant summaries and removes old summaries.');
+  check(!row(DRAFT_KEY) && !inline(),'The closed card leaves the window during distant scrolling.');
+  await open(DRAFT_KEY);
+  check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
+   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
+   recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
+   'Feedback, choice and Later survive removal and mounting by key.');
+  const feedback=form(DRAFT_KEY).elements.feedback;
+  feedback.focus();
+  scrollTo(0,document.documentElement.scrollHeight);await frame();await frame();
+  check(document.activeElement===feedback && feedback.isConnected,'F013: scrolling keeps the focused row mounted.');
+  await open(DRAFT_KEY);
+  form(DRAFT_KEY).elements.feedback.focus();
+  await fetch('/advance');
+  await refresh();
+  await until(()=>form(DRAFT_KEY)?.elements.token.value===EXPECTED_TOKEN,'the refreshed form');
+  check(!inline().querySelector('[data-show-record-updates]'),'The inline row has no update control.');
+  check(document.activeElement===form(DRAFT_KEY).elements.feedback,'F007: refresh retains focus in the row.');
+  check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
+   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
+   recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
+   'The open card and all editable values survive a new snapshot.');
+  check(form(DRAFT_KEY).elements.token.value===EXPECTED_TOKEN,
+   'The refreshed body supplies the current row token.');
+  check(form(DRAFT_KEY).elements.revision.value===EXPECTED_REVISION,
+   'F024: the refreshed body supplies the current record revision.');
+  await fetch('/reset-counts');
+  await refresh();
+  const counts=await (await fetch('/counts')).json();
+  check(counts.version===1 && counts.index===0,'An unchanged version does not fetch the index.');
+  check(document.documentElement.scrollWidth<=innerWidth,'The row window fits the viewport.');
+  document.activeElement.blur();
+  const originalFetch=window.fetch;
+  let releaseBody,releaseSave,posts=0,conflict='',holdVersion=false,timeoutVersion=false,stalled=false;
+  let releaseVersion;
+  const delayedBody=new Promise(resolve=>{releaseBody=resolve;});
+  const delayedSave=new Promise(resolve=>{releaseSave=resolve;});
+  window.fetch=async(url,options)=>{
+   if(options?.method==='POST' && url===location.pathname){
+    if(conflict){
+     await originalFetch(conflict);
+     const reason=conflict==='/remove-conflict' ? 'This item is no longer on the list.' :
+      conflict.startsWith('/revise-conflict') ? 'This item changed.' : 'This item is already Done.';
+     return new Response(JSON.stringify({reason}),{status:409});
+    }
+    posts++;document.dispatchEvent(new Event('fixture-progress'));
+    await delayedSave;return new Response(JSON.stringify({reason:'Retry the save.'}),{status:400});
+   }
+   if(new URL(url,location.href).searchParams.get('version')==='1'){
+    if(holdVersion){
+     holdVersion=false;
+     await new Promise(resolve=>{
+      releaseVersion=resolve;
+      document.dispatchEvent(new Event('fixture-progress'));
+     });
+    }
+    if(timeoutVersion){
+     timeoutVersion=false;stalled=true;
+     document.dispatchEvent(new Event('fixture-progress'));
+     if(!options?.signal) throw new Error('The reload has no deadline.');
+     return new Promise((_,reject)=>{
+      options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+     });
+    }
+   }
+   const response=await originalFetch(url,options);
+   if(new URL(url,location.href).searchParams.get('body')==='page-owner/C2') await delayedBody;
+   return response;
+  };
+  location.hash=new URLSearchParams({item:'page-owner/C2'});
+  await until(()=>row('page-owner/C2')?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true','the delayed card');
+  const top=scrollY;
+  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  check(recordIsOpen(row('page-owner/C2')),'The delayed row stays open after background scroll.');
+  scrollTo(0,top);releaseBody();
+  const ready=async key=>{
+   const end=performance.now()+1500;
+   while(!form(key) && performance.now()<end) await frame();
+   return form(key);
+  };
+  check(await ready('page-owner/C2'),'F003: the delayed response fills the open row.');
+  const pending=form('page-owner/C2');
+  pending.elements.later.value='2030-12-02T18:30';
+  pending.requestSubmit(pending.querySelector('button[value=later]'));
+  await until(()=>posts===1,'the save request');
+  pending.elements.feedback.value='Edit during save.';
+  pending.elements.feedback.dispatchEvent(new Event('input'));
+  pending.elements.later.value='2030-12-03T18:30';
+  pending.elements.later.dispatchEvent(new Event('input'));
+  pending.elements.later.blur();
+  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  check(new URLSearchParams(location.hash.slice(1)).get('item')==='page-owner/C2','The open row keeps its address during the save.');
+  scrollTo(0,top);await until(()=>form('page-owner/C2'),'the pending form');
+  const replacement=form('page-owner/C2');
+  const laterButton=replacement.querySelector('button[value=later]');
+  check(replacement.elements.later.value==='2030-12-03T18:30',
+   'F019: the form mounts with the Later time edited during the save.');
+  replacement.elements.later.value='2030-12-02T18:30';
+  replacement.requestSubmit(laterButton);
+  check(laterButton.disabled && posts===1,'F002: a remounted form cannot submit a second save.');
+  releaseSave();
+  await until(()=>!replacement.dataset.sending,'the failed save to finish',replacement);
+  check(replacement.elements.feedback.value==='Edit during save.',
+   'F019: a failed save keeps text edited before the form remounted.');
+  const previousVersion=document.querySelector('[data-review]').dataset.version;
+  await fetch('/advance-again');
+  location.hash=new URLSearchParams({item:'page-owner/C4'});
+  check(await ready('page-owner/C4'),'The newer card body loads.');
+  await until(()=>document.querySelector('[data-review]').dataset.version!==previousVersion,
+   'the index refresh after the body loads');
+  check(row('page-owner/C4').dataset.title==='a newer summary','F004: the body version refreshes the summary.');
+  const openAddress=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  location.hash=new URLSearchParams({show:'open',item:'page-owner/C4'});
+  await openAddress;
+  await until(()=>document.querySelector('[data-review]').dataset.show==='open' && form('page-owner/C4'),'the Open form');
+  conflict='/resolve-conflict';
+  const stale=form('page-owner/C4');
+  const conflictVersion=document.querySelector('[data-review]').dataset.version;
+  stale.requestSubmit(stale.querySelector('button[value=works]'));
+  await until(()=>!row('page-owner/C4') && !stale.dataset.sending &&
+   document.querySelector('[data-review]').dataset.version!==conflictVersion,
+   'the refreshed view without the completed row',stale);
+  const conflictNotice=document.querySelector('[data-hidden-action-status]');
+  check(document.querySelector('[data-review]').dataset.show==='open' &&
+   !conflictNotice.hidden && conflictNotice.textContent.includes('This item is already Done.'),
+   'F015: HTTP 409 keeps the reason when the completed item leaves Review.');
+  await open(DRAFT_KEY);
+  conflict='/revise-conflict';
+  const oldQuestion=form(DRAFT_KEY),questionRevision=oldQuestion.elements.revision.value;
+  check(recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
+   'The question has a selected choice before the save.');
+  oldQuestion.requestSubmit(oldQuestion.querySelector('button[value=answer]'));
+  await until(()=>form(DRAFT_KEY)?.elements.revision.value===REVISED_QUESTION &&
+   !form(DRAFT_KEY).querySelector('button[value=answer]').disabled,'the revised question form');
+  const newQuestion=form(DRAFT_KEY);
+  check(newQuestion.elements.revision.value!==questionRevision,'Revision recovery loads a different revision.');
+  check(newQuestion.elements.feedback.value==='Keep these draft words.','Revision recovery keeps the feedback.');
+  check(newQuestion.elements.later.value==='2030-12-01T18:30','Revision recovery keeps the Later time.');
+  check(recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
+   'Revision recovery keeps the selected choice.');
+  check(newQuestion.querySelector('[data-send-status]').textContent.includes('This item changed.'),
+   'Revision recovery shows the reason for refusal.');
+  conflict='/revise-conflict-again';holdVersion=true;
+  newQuestion.requestSubmit(newQuestion.querySelector('button[value=answer]'));
+  await until(()=>releaseVersion,'the first recovery reload');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await until(()=>form(DRAFT_KEY)?.elements.revision.value===REVISED_AGAIN,'the revision from the second refresh');
+  const latestQuestion=form(DRAFT_KEY);
+  check(!latestQuestion.querySelector('button[value=answer]').disabled,
+   'A newer revision has usable actions while the first reload is pending.');
+  latestQuestion.elements.feedback.value='Keep these newer words.';
+  latestQuestion.elements.feedback.dispatchEvent(new Event('input'));
+  releaseVersion();
+  await frame();await frame();
+  check(latestQuestion.elements.feedback.value==='Keep these newer words.',
+   'The first recovery preserves words typed into the newer revision.');
+  conflict='/stall-conflict';timeoutVersion=true;
+  latestQuestion.requestSubmit(latestQuestion.querySelector('button[value=answer]'));
+  await until(()=>stalled,'the stalled recovery request');
+  check(form(DRAFT_KEY).querySelector('button[value=answer]').disabled,
+   'The stale revision is locked during its reload.');
+  await until(()=>!form(DRAFT_KEY).querySelector('button[value=answer]').disabled,'the reload deadline',undefined,8000);
+  check(document.querySelector('[data-page-status]').dataset.state==='Failed' &&
+   document.querySelector('[data-review]').dataset.requestTimeoutSeconds==='3',
+   'The configured recovery deadline releases the stale revision.');
+  check(form(DRAFT_KEY).elements.feedback.value==='Keep these newer words.',
+   'A timed-out reload keeps the current words.');
+  const remountDraft=async()=>{
+   const previous=form(DRAFT_KEY);
+   close();
+   document.activeElement.blur();
+   scrollTo(0,document.documentElement.scrollHeight);
+   await until(()=>!row(DRAFT_KEY),'the closed question to leave the window');
+   await open(DRAFT_KEY);
+   check(form(DRAFT_KEY)!==previous,'Review mounts a replacement form.');
+   return form(DRAFT_KEY);
+  };
+  for(const [route,revision,words] of [
+   ['/revise-conflict',REVISED_QUESTION,''],
+   ['/revise-conflict-again',REVISED_AGAIN,'Words typed into the replacement form.']
+  ]){
+   conflict=route;holdVersion=true;releaseVersion=null;
+   const staleQuestion=form(DRAFT_KEY);
+   staleQuestion.requestSubmit(staleQuestion.querySelector('button[value=answer]'));
+   await until(()=>releaseVersion,'the held recovery reload');
+   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+    await until(()=>form(DRAFT_KEY)?.elements.revision.value===revision,'the newer question form');
+   const edited=words ? await remountDraft() : form(DRAFT_KEY);
+   edited.elements.feedback.focus();
+   edited.elements.feedback.value=words;
+   edited.elements.feedback.dispatchEvent(new Event('input'));
+   const replacement=await remountDraft();
+   check(replacement.elements.feedback.value===words,'The replacement starts with the current words.');
+   const status=replacement.querySelector('[data-send-status]');
+   status.textContent='';
+   releaseVersion();
+   await until(()=>status.textContent.includes('This item changed.'),'the first recovery to finish',status);
+   check(replacement.elements.feedback.value===words,'The first recovery keeps the current words.');
+   check((await remountDraft()).elements.feedback.value===words,'The stored draft keeps the current words.');
+  }
+  conflict='/remove-conflict';
+  await open('page-owner/C6');
+  const removed=form('page-owner/C6');
+  removed.elements.later.value='2030-12-02T18:30';
+  const removalVersion=document.querySelector('[data-review]').dataset.version;
+  removed.requestSubmit(removed.querySelector('button[value=later]'));
+  await until(()=>!row('page-owner/C6') && document.querySelector('[data-review]').dataset.version!==removalVersion,
+   'the refreshed view without the removed row');
+  const notice=document.querySelector('[data-hidden-action-status]');
+  check(notice && !notice.hidden && notice.textContent.includes('This item is no longer on the list.'),
+   'F029: the page retains the conflict reason when refresh removes the card.');
+ }catch(error){failures.push(String(error), ...window.coldErrors);}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        results: list[list[str]] = []
+        requested_bodies: list[str] = []
+        complete = threading.Event()
+        current = [initial]
+        with patch.object(review_items,'read',return_value=[
+                replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
+                for item in changed]):
+            newer = review_page.build_snapshot(self.root)
+        with patch.object(review_items, 'read', return_value=[
+                item for item in newer.records.values() if item.key != 'page-owner/C4']):
+            accepted = review_page.build_snapshot(self.root)
+        with patch.object(review_items, 'read', return_value=[
+                replace(item, title='Which layout fits the release?') if item.key == key else item
+                for item in accepted.records.values()]):
+            revised = review_page.build_snapshot(self.root)
+        with patch.object(review_items, 'read', return_value=[
+                replace(item, title='Which layout fits the next release?') if item.key == key else item
+                for item in revised.records.values()]):
+            revised_again = review_page.build_snapshot(self.root)
+        with patch.object(review_items, 'read', return_value=[
+                item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
+            deleted = review_page.build_snapshot(self.root)
+        probe = (probe.replace('WAIT_FOR_BROWSER_STATE', WAIT_FOR_BROWSER_STATE)
+                 .replace('DRAFT_KEY', json.dumps(key)).replace('EXPECTED_TOKEN', json.dumps(expected_token))
+                 .replace('EXPECTED_REVISION', json.dumps(expected_revision))
+                 .replace('REVISED_QUESTION', json.dumps(review_page.record_revision(revised.records[key], revised.assets)))
+                 .replace('REVISED_AGAIN', json.dumps(review_page.record_revision(revised_again.records[key], revised_again.assets))))
+        counts = {'version':0,'index':0}
+        spy = """<script>window.coldErrors=[];
+addEventListener('error',event=>window.coldErrors.push(event.message));
+addEventListener('unhandledrejection',event=>window.coldErrors.push(String(event.reason)));
+const measuredFetch=fetch;window.fetch=async(url,options)=>{
+ const fields=new URL(url,location.href).searchParams;
+ if(fields.has('index') && fields.get('for-you')!=='1') throw new Error('The Review index request must include For you.');
+ if(fields.get('body')==='page-owner/C399' && window.coldBodyMounts===undefined){
+  window.coldBodyMounts=document.querySelectorAll('[data-list-item]').length;
+  const response=measuredFetch(url,options);
+  await new Promise(resolve=>{
+   window.releaseColdBody=resolve;
+   document.dispatchEvent(new Event('fixture-progress'));
+  });
+  return response;
+ }
+ return measuredFetch(url,options);
+};</script>"""
+        page = initial.render(show='all').decode()
+        page, replacements = re.subn(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        self.assertEqual(replacements, 1)
+        markup = page.replace('<head>', '<head>'+spy, 1).replace('</body>', probe+'</body>')
+
+        class Probe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                route=urlsplit(self.path)
+                fields=parse_qs(route.query)
+                snapshot=current[0]
+                content_type='text/html; charset=utf-8'
+                if route.path=='/advance':
+                    current[0]=fresh
+                    body=b''
+                elif route.path=='/advance-again':
+                    current[0]=newer
+                    body=b''
+                elif route.path=='/resolve-conflict':
+                    current[0]=accepted
+                    body=b''
+                elif route.path=='/revise-conflict':
+                    current[0]=revised
+                    body=b''
+                elif route.path=='/revise-conflict-again':
+                    current[0]=revised_again
+                    body=b''
+                elif route.path=='/stall-conflict':
+                    body=b''
+                elif route.path=='/remove-conflict':
+                    current[0]=deleted
+                    body=b''
+                elif route.path=='/reset-counts':
+                    counts.update(version=0,index=0)
+                    body=b''
+                elif route.path=='/counts':
+                    body=json.dumps(counts).encode()
+                    content_type='application/json'
+                elif 'body' in fields:
+                    requested_bodies.append(fields['body'][0])
+                    body=snapshot.body(fields['body'][0])
+                elif 'index' in fields:
+                    counts['index']+=1
+                    body=snapshot.index_response()
+                    content_type='application/json'
+                elif 'version' in fields:
+                    counts['version']+=1
+                    body=json.dumps({'version':snapshot.version,'facts':snapshot.facts()}).encode()
+                    content_type='application/json'
+                else:
+                    body=markup.encode()
+                self.send_response(200)
+                self.send_header('Content-Type',content_type)
+                if 'body' in fields:
+                    self.send_header('X-Review-Version',snapshot.version)
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                results.append(cast(list[str],json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                complete.set()
+                self.send_response(204)
+                self.end_headers()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.run_browser_probe(Probe, complete, route='/#item=page-owner%2FC399')
+        self.assertEqual(results,[[]])
+        self.assertEqual(
+            set(requested_bodies),
+            {'page-owner/C399', 'page-owner/C381', key, 'page-owner/C2', 'page-owner/C4', 'page-owner/C6'},
+            'Only opened keys request a body.',
+        )
+
+    def browser_snapshot(self, records: list[review_items.ReviewItem]) -> tuple[str, dict[str, object]]:
+        """Render the page for these records, with the data its fetches read."""
+        with patch.object(review_items, 'read', return_value=records):
+            built = review_page.build_snapshot(self.root)
+        return built.render(show='all').decode(), {
+            'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
+            'bodies': {key: built.body(key).decode() for key in built.records}}
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
+        _ = self.question()
+        items = review_items.read(self.root)
+        question = next(item for item in items if item.type == review_items.ReviewType.QUESTION)
+        change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(question, key='change-1'),
+                   *(replace(change, key=f'change-{number}', id=f'C{number}') for number in range(2, 5))]
+        with patch.object(review_page, 'user_zone', return_value=ZoneInfo('America/New_York')):
+            page, initial = self.browser_snapshot(records)
+        snapshots = {'initial': initial}
+        omitted = {'removed': {'C3'}, 'gone': {'C3', 'C4'}, 'closed': {'C2', 'C3', 'C4'}}
+        with patch.object(review_page, 'user_zone', return_value=ZoneInfo('UTC')):
+            for version in ('fresh', 'third', 'fourth', 'fifth', 'sixth', 'removed', 'gone', 'closed'):
+                _, snapshots[version] = self.browser_snapshot([
+                    replace(record, title=f'{version} {record.id}') for record in records
+                    if record.id not in omitted.get(version, ())])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+  const requests=[],content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
+  const response=(key,name)=>key in snapshots[name].bodies ? new Response(
+   snapshots[name].bodies[key]+'<span data-fixture-body="'+name+'"></span>',
+   {headers:{'X-Review-Version':snapshots[name].version}}) :
+   new Response(null,{status:404,headers:{'X-Review-Version':snapshots[name].version}});
+  let holdBody='',holdIndex=false,releaseBody,releaseIndex;
+  window.fetch=async(url,options)=>{
+   const query=new URL(url,location.href).searchParams,body=query.get('body');
+   if(body){
+    requests.push(body);
+    if(holdBody===body) return new Promise(resolve=>{releaseBody=name=>resolve(response(body,name));});
+    return response(body,shown);
+   }
+   if(query.has('index') && holdIndex)
+    return new Promise(resolve=>{releaseIndex=name=>resolve(new Response(snapshots[name].index));});
+   return fixtureFetch(url,options);
+  };
+  const form=number=>recordDetails(row(number))?.querySelector('[data-review-form]');
+  const marker=number=>recordDetails(row(number))?.querySelector('[data-fixture-body]')?.dataset.fixtureBody;
+  const reads=number=>requests.filter(key=>key==='change-'+number).length;
+  const at=name=>content.dataset.version===snapshots[name].version;
+  const reload=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  const click=async(number,ready)=>{
+   const start=performance.now();
+   summary(number).querySelector('.list-toggle').click();
+   while(!ready()){
+    if(performance.now()-start>=1000) throw new Error('Card '+number+' took more than one second.');
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+   }
+   check(performance.now()-start<1000,'The card result shows in under one second.');
+  };
+  shown='fresh';holdIndex=true;
+  await click(1,()=>marker(1)==='fresh');
+  check(at('initial'),'The new body shows before the index arrives.');
+  const draft=form(1),words=draft.elements.feedback;
+  words.value='Keep these words.';words.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(()=>releaseIndex,'the guarded index request');
+  const laterCases={
+   initial:{zone:'America/New_York',firstTime:'10:15',disabled:false},
+   fresh:{zone:'UTC',firstTime:'15:15',disabled:true},
+  };
+  const openLater=name=>{
+   const {zone,firstTime,disabled}=laterCases[name],now=Date.now;
+   Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
+   try{
+    draft.elements.later.value='2026-11-30T16:00';
+    draft.querySelector('[data-later-toggle]').click();
+    draft.querySelector('[data-later-choose]').click();
+    check(content.dataset.zone===zone && draft.querySelector('[data-later-times]').firstChild.textContent===firstTime,
+     'The retained Later picker offers times in '+zone+'.');
+    const time=draft.querySelector('[data-later-time]');
+    time.value='12:00';time.dispatchEvent(new Event('input',{bubbles:true}));
+    check(draft.querySelector('[value="later"]').disabled===disabled,
+     'Later checks whether noon is in the future in '+zone+'.');
+   }finally{Date.now=now;}
+  };
+  openLater('initial');
+  check(dateTimePickerOpen(draft),'The date picker opens while the index request waits.');
+  holdIndex=false;releaseIndex('fresh');releaseIndex=null;
+  await frame();
+  check(at('initial') && form(1)===draft && dateTimePickerOpen(draft),
+   'The pending index leaves the open date picker in place.');
+  closeDateTimePicker(draft.querySelector('[data-later-menu]'),false);
+  words.focus();words.setSelectionRange(2,6);
+  reload();
+  await until(()=>at('fresh') && marker(1)==='fresh','the matching index');
+  check(reads(1)===1 && recordIsOpen(row(1)),'A matching index reuses the first body and keeps the card open.');
+  check(form(1)===draft,'The matching index keeps the same form.');
+  const restored=form(1).elements.feedback;
+  check(restored.value===words.value && document.activeElement===restored &&
+   restored.selectionStart===2 && restored.selectionEnd===6,'The refresh keeps the draft, focus, and selection.');
+  openLater('fresh');
+  closeDateTimePicker(draft.querySelector('[data-later-menu]'),false);
+
+  shown='third';holdBody='change-2';
+  summary(2).querySelector('.list-toggle').click();
+  await until(()=>releaseBody,'the pending card request');
+  reload();
+  await until(()=>at('third'),'the index that arrives first');
+  holdBody='';releaseBody('third');releaseBody=null;
+  await until(()=>marker(2)==='third','the original card response');
+  check(reads(2)===1,'An index that arrives first keeps the pending body request.');
+
+  shown='fourth';holdIndex=true;
+  await click(3,()=>marker(3)==='fourth');
+  await until(()=>releaseIndex,'the index request after the fourth body');
+  check(at('third'),'A third version can arrive after the card already shows.');
+  shown='fifth';holdIndex=false;releaseIndex('fifth');releaseIndex=null;
+  await until(()=>at('fifth') && marker(3)==='fifth','the card from the later index');
+  check(reads(3)===2,'The later index requests its body once.');
+
+  shown='sixth';holdBody='change-4';
+  summary(4).querySelector('.list-toggle').click();
+  await until(()=>releaseBody,'the held reply from a different snapshot');
+  reload();
+  await until(()=>at('sixth'),'the newer index');
+  let staleDisplayed=false;
+  const bodyChanges=new MutationObserver(()=>{if(marker(4)==='fourth') staleDisplayed=true;});
+  bodyChanges.observe(content,{childList:true,subtree:true});
+  holdBody='';releaseBody('fourth');releaseBody=null;
+  await until(()=>marker(4)==='sixth','the body that matches the newer index');
+  bodyChanges.disconnect();
+  check(!staleDisplayed,'The old body never displays beside the newer index.');
+  check(reads(4)===2,'The refresh replaces the older reply with one request for the current body.');
+
+  holdBody='change-1';
+  summary(1).querySelector('.list-toggle').click();
+  await until(()=>releaseBody,'the body for the previous click');
+  await click(2,()=>marker(2)==='sixth');
+  const finishPrevious=releaseBody;releaseBody=null;holdBody='';
+  finishPrevious('fourth');await frame();
+  check(recordIsOpen(row(2)) && marker(2)==='sixth' && !recordIsOpen(row(1)),
+   'The response for the previous click leaves the current card open.');
+
+  shown='removed';holdIndex=true;
+  const notice=document.querySelector('[data-missing-item]');
+  await click(3,()=>!notice.hidden);
+  check(at('sixth') && !document.querySelector('[data-record-inline-view]'),
+   'The missing card closes before the index arrives.');
+  await until(()=>releaseIndex,'the index after the missing response');
+  holdIndex=false;releaseIndex('removed');
+  await until(()=>at('removed'),'the index without the item');
+  check(!row(3) && !notice.hidden && notice.textContent==='This review is no longer on the Review page.',
+   'The page keeps the missing item notice after the refresh.');
+
+  shown='gone';holdBody='change-4';
+  summary(4).querySelector('.list-toggle').click();
+  await until(()=>releaseBody,'the pending request for the removed card');
+  reload();
+  await until(()=>at('gone'),'the index that removes the loading card');
+  check(!notice.hidden && !document.querySelector('[data-record-inline-view]'),
+   'An index that removes the loading card closes it and shows the notice.');
+  holdBody='';releaseBody('gone');await frame();
+  check(reads(4)===3 && !notice.hidden,'The late missing response leaves the notice in place.');
+
+  await click(2,()=>marker(2)==='gone');
+  shown='closed';reload();
+  await until(()=>at('closed'),'the index that removes the loaded card');
+  check(!notice.hidden && !document.querySelector('[data-record-inline-view]'),
+   'An index that removes a loaded card closes it and shows the notice.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(page, snapshots, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_loads_the_new_body_while_another_send_is_held(self) -> None:
+        _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        first = replace(change, key='change-1', id='C1')
+        second = replace(change, key='change-2', id='C2')
+        page, initial = self.browser_snapshot([first, second])
+        _, fresh = self.browser_snapshot([replace(first, title='The updated Change'), second])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = UNDO_ACTION_SCRIPT + r"""
+  const undo=fixtureUndo();
+  const fixtureFetch=window.fetch,content=document.querySelector('[data-review]');
+  let versionReads=0;
+  window.fetch=(url,options)=>{
+   const query=new URL(url,location.href).searchParams;
+   if(!query.has('body') && !query.has('index') && query.has('version')) versionReads++;
+   return fixtureFetch(url,options);
+  };
+  summary(2).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(2));
+  form.querySelector('[value="validate"]').click();
+  const toast=()=>window.top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.querySelector('button'),'the held send');
+  const held=toast();
+  shown='fresh';
+  summary(1).querySelector('.list-toggle').click();
+  await readyReviewCard(row(1));await frame();
+  check(content.dataset.version===snapshots.initial.version && versionReads===0,
+   'The held send blocks the index refresh.');
+  check(toast()===held && undo.posts.length===1,'The new body leaves the other send held.');
+  await undo.undo();
+  await until(()=>content.dataset.version===snapshots.fresh.version,'the refresh after Undo');
+  check(recordIsOpen(row(1)) && undo.posts.length===1,'Undo keeps the other card open and sends no second action.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_loads_a_saved_result_during_a_body_version_difference(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        first = replace(change, key='change-1', id='C1', state=review_items.ReviewState.OPEN)
+        page, initial = self.browser_snapshot([first])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+  const fixtureFetch=window.fetch,reads=[],content=document.querySelector('[data-review]');
+  const validating=VALIDATING,action=validating ? 'question' : 'feedback';
+  let reply;
+  window.fetch=(url,options={})=>{
+   const query=new URL(url,location.href).searchParams;
+   if(options.method==='POST')
+    return new Promise(resolve=>{reply=()=>resolve(Response.json({answer:'saved',version:snapshots.fresh.version,
+     state:validating ? 'Validating' : 'Waiting',detail_revision:'saved',delivery_pending:false}));});
+   if(query.has('saved')){
+    reads.push(query.get('saved'));
+    const body=snapshots.fresh.bodies['change-1']+'<p data-saved-fixture>The saved result.</p>';
+    return Promise.resolve(new Response(body,{headers:{'X-Review-Version':snapshots.fresh.version}}));
+   }
+   if(!query.has('body') && query.has('version')) return new Promise(()=>{});
+   return fixtureFetch(url,options);
+  };
+  shown='fresh';
+  summary(1).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(1));
+  form.elements.feedback.value='The submitted draft.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(()=>!document.querySelector('[data-record-motion]'),'the opening animation');
+  const button=form.querySelector('[value="'+action+'"]');
+  if(validating)
+   check(content.dataset.version===snapshots.initial.version && row(1).dataset.state==='Validating' &&
+    summary(1).querySelector('.list-state').textContent==='Validating' && !button.disabled,
+    'The new body enables Ask with the Validating state before the index arrives.');
+  form.requestSubmit(button);
+  await until(()=>reply,'the submitted action');
+  if(validating)
+   check(!document.querySelector('[data-record-motion-key="change-1"]') && recordIsOpen(row(1)),
+    'Ask leaves the Validating card open while the send waits.');
+  reply();
+  await until(()=>recordDetails(row(1))?.querySelector('[data-saved-fixture]'),'the saved detail');
+  check(reads.join()==='1' && content.dataset.version===snapshots.initial.version && recordIsOpen(row(1)),
+   'The saved result uses its own body request while the index still has the earlier version.');
+"""
+        for state in (review_items.ReviewState.OPEN, review_items.ReviewState.VALIDATING):
+            with self.subTest(state=state):
+                validating = state == review_items.ReviewState.VALIDATING
+                _, fresh = self.browser_snapshot([replace(first, title='The updated Change', state=state,
+                    actions=('question',) if validating else first.actions)])
+                self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+                    page, {'initial': initial, 'fresh': fresh},
+                    steps.replace('VALIDATING', json.dumps(validating)))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_refresh_keeps_the_open_row_at_the_same_pixel(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        assert isinstance(change.source, review_items.ChangeSource)
+        source = change.source
+
+        def record(number: int, title: str, proof: str = 'The short proof.',
+                   level: str = urgency.NORMAL) -> review_items.ReviewItem:
+            return replace(change, key=f'change-{number}', id=f'C{number}', title=title, source_unit=change.owner,
+                           state=review_items.ReviewState.OPEN, urgency=urgency.Urgency(level),
+                           source=replace(source, row={**source.row, 'What you see': proof}))
+
+        # The row above loses its urgency line; the open row takes a new title and a longer proof.
+        initial_records = [record(number, f'Review change {number}') for number in range(1, 31)]
+        initial_records[13] = record(14, 'The row above blocks work', level=urgency.BLOCKS)
+        fresh_records = [*initial_records]
+        fresh_records[13] = record(14, 'Short title')
+        fresh_records[14] = record(15, 'The refreshed open title',
+                                   'The refreshed proof. ' + 'The producer reports another completed check. ' * 20)
+
+        (page, initial), (_, fresh) = self.browser_snapshot(initial_records), self.browser_snapshot(fresh_records)
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await frame();
+  row(15).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(15));
+  const words=form.elements.feedback;
+  words.value='Keep these words.';words.dispatchEvent(new Event('input',{bubbles:true}));
+  words.focus({preventScroll:true});words.setSelectionRange(2,5);
+  const currentTop=()=>summary(15).getBoundingClientRect().top;
+  const nextWindowRedraw=()=>new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{observer.disconnect();resolve();});
+   observer.observe(document.querySelector('[data-window-before]'),{childList:true});
+  });
+  const windowRedrawn=nextWindowRedraw();
+  scrollBy({top:currentTop()-180,behavior:'instant'});
+  await windowRedrawn;
+  const top=currentTop(),scrolled=scrollY,heightAbove=summary(14).getBoundingClientRect().height;
+  const heightOpen=row(15).getBoundingClientRect().height;
+  check(scrolled>0 && summary(14).getBoundingClientRect().top<top && top>0 && top<innerHeight,
+   'The open row is below the top and below the changed row.');
+  // Delay the version response until the next virtual table redraw.
+  const redrawBeforeVersion=nextWindowRedraw(),snapshotFetch=window.fetch;
+  window.fetch=async(url,options)=>{
+   if(new URL(url,location.href).searchParams.get('version')==='1'){
+    window.fetch=snapshotFetch;
+    await redrawBeforeVersion;
+   }
+   return snapshotFetch(url,options);
+  };
+  refresh();
+  await until(()=>recordDetails(row(15))?.textContent.includes('The refreshed proof.'),'the refreshed open row');
+  await frame();
+  check(summary(14).getBoundingClientRect().top<top,'The changed row stays above the open row.');
+  // Firefox lays out in 1/60 px units, so a match is closer than 0.1 px.
+  const checkTop=label=>check(recordIsOpen(row(15)) && Math.abs(currentTop()-top)<0.1,
+   label+' Expected '+top+' px. Found '+currentTop()+' px.');
+  checkTop('The open row keeps its position after the refresh.');
+  for(let count=0;count<5;count++) await frame();
+  checkTop('The open row keeps its position after the window redraws.');
+  check(summary(14).getBoundingClientRect().height<heightAbove && summary(14).textContent.includes('Short title'),
+   'The row above shows its new title and is shorter. Before '+heightAbove+' px. After '+
+   summary(14).getBoundingClientRect().height+' px.');
+  check(row(15).getBoundingClientRect().height>heightOpen && summary(15).textContent.includes('The refreshed open title'),
+   'The open row shows its new title and new proof and is taller.');
+  const field=recordDetails(row(15)).querySelector('[data-review-form]')?.elements.feedback;
+  check(field?.value==='Keep these words.' && document.activeElement===field &&
+   field.selectionStart===2 && field.selectionEnd===5,'The draft, its focus and its selection stay.');
+"""
+        page_bytes = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
+        self.assertEqual(self.firefox_probe_results(page_bytes), [[]])
+
+    def long_log_records(self, extra: int = 0) -> list[review_items.ReviewItem]:
+        """Return three change rows; change-2 has a log of 40 entries plus extra newer entries."""
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        start = datetime(2026, 11, 1, 9, tzinfo=ZoneInfo('UTC'))
+        log = tuple(review_events.ReviewLog(start + timedelta(minutes=index), change.owner,
+                                            f'Log entry {index}. The producer reports a completed check.')
+                    for index in range(40 + extra))
+        return [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
+                        source_unit=change.owner, state=review_items.ReviewState.OPEN,
+                        log=log if number == 2 else change.log)
+                for number in range(1, 4)]
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_log_scrolls_in_its_own_area(self) -> None:
+        _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'list_log_max_height_rem=9\n')
+        page, initial = self.browser_snapshot(self.long_log_records())
+        self.assertIn('style="--list-log-max-height:9rem"', page)
+        steps = r"""
+  frameElement.style.width='1440px';frameElement.style.height='900px';
+  await frame();
+  row(2).querySelector('.list-toggle').click();
+  await readyReviewCard(row(2));
+  const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
+  for(const width of [1440,600]){
+   frameElement.style.width=width+'px';
+   await frame();
+   const panel=recordDetails(row(2)).querySelector('.list-panel'),left=panel.firstElementChild.getBoundingClientRect();
+   const log=panel.querySelector('.list-log-scroll'),box=log.getBoundingClientRect();
+   check(getComputedStyle(log).overflowY==='auto' && log.scrollHeight>log.clientHeight,
+    width+' px: The log scrolls in its own area.');
+   if(width>960) check(box.left>=left.right && box.bottom<=left.bottom+1,
+    width+' px: The log sits beside the details and ends with them. Log bottom '+box.bottom+' px. Details bottom '+
+    left.bottom+' px.');
+   else check(Math.abs(log.clientHeight-9*rem)<1,
+    width+' px: The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+  }
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(page, {'initial': initial}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_refresh_keeps_the_open_log_position(self) -> None:
+        (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
+                                       self.browser_snapshot(self.long_log_records(extra=1)))
+        self.assertNotEqual(initial['version'], fresh['version'])
+        for width in (1440, 600):
+            with self.subTest(width=width):
+                steps = r"""
+  frameElement.style.width='WIDTHpx';frameElement.style.height='800px';
+  await frame();
+  row(2).querySelector('.list-toggle').click();
+  await readyReviewCard(row(2));
+  const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
+  const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
+  log.scrollTop=Math.round(log.scrollHeight/2);
+  await frame();
+  const logTop=log.getBoundingClientRect().top;
+  const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
+  const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
+  check(log.scrollTop>0,'The log scrolls before the refresh.');
+  refresh();
+  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the new log entry');
+  await frame();
+  const freshLog=openLog(),entry=freshLog.querySelector('[data-log-index="'+index+'"]');
+  const found=entry.getBoundingClientRect().top-freshLog.getBoundingClientRect().top;
+  check(freshLog.scrollTop>0 && Math.abs(found-offset)<1,
+   'The log keeps its first visible entry at the same place. Expected '+offset+' px, found '+found+' px.');
+""".replace('WIDTH', str(width))
+                markup = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
+                self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    def assert_saved_detail_keeps_the_open_log_position(self, reply: str) -> None:
+        """Save feedback on the open row with a scrolled log; the new detail has one more log entry."""
+        (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
+                                       self.browser_snapshot(self.long_log_records(extra=1)))
+        steps = r"""
+  frameElement.style.width='1440px';frameElement.style.height='800px';
+  await frame();
+  const pageFetch=window.fetch;
+  window.fetch=async(url,options={})=>{
+   if(options.method!=='POST') return pageFetch(url,options);
+   shown='fresh';
+   return Response.json({answer:'saved',version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
+  };
+  row(2).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(2));
+  const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
+  const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
+  log.scrollTop=Math.round(log.scrollHeight/2);
+  await frame();
+  const logTop=log.getBoundingClientRect().top;
+  const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
+  const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
+  check(log.scrollTop>0,'The log scrolls before the save.');
+  form.elements.feedback.value='Check the log.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="feedback"]'));
+  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
+  await frame();
+  const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
+  const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
+  check(savedLog!==log,'The saved detail replaces the log.');
+  check(savedLog.scrollTop>0 && Math.abs(found-offset)<1,
+   'The log keeps its first visible entry at the same place. Expected '+offset+' px, found '+found+' px.');
+""".replace('REPLY', reply)
+        markup = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_save_keeps_the_open_log_position(self) -> None:
+        self.assert_saved_detail_keeps_the_open_log_position("detail_html:snapshots.fresh.bodies['change-2']")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_detail_load_keeps_the_open_log_position(self) -> None:
+        # The save response has no detail, so the page loads the saved detail.
+        self.assert_saved_detail_keeps_the_open_log_position("detail_revision:'saved'")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_saved_change_feedback_shows_its_state_and_keeps_its_detail(self) -> None:
+        # 120 rows let the window drop the rows near the top while row 15 stays open.
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
+                           state=review_items.ReviewState.OPEN) for number in range(1, 121)]
+        # The feedback hands the change back, so the next server index shows it Waiting.
+        waiting = [replace(record, state=review_items.ReviewState.WAITING) if record.key == 'change-15' else record
+                   for record in records]
+        (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
+        steps = r"""
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await frame();
+  const pageFetch=window.fetch;
+  window.fetch=async(url,options={})=>{
+   if(options.method!=='POST') return pageFetch(url,options);
+   const saved=document.createElement('template');saved.innerHTML=snapshots.initial.bodies['change-15'];
+   saved.content.querySelector('form').remove();
+   saved.content.querySelector('[data-review-body]').insertAdjacentHTML('afterbegin','<p>The saved words.</p>');
+   return Response.json({answer:'saved',version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',
+    detail_html:saved.innerHTML});
+  };
+  row(15).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(15));
+  form.elements.feedback.value='Check the header.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="feedback"]'));
+  const loaded=()=>Boolean(recordDetails(row(15))?.querySelector('[data-review-body]')) &&
+   !recordDetails(row(15)).querySelector('[data-record-loading]:not([hidden])');
+  const shows=()=>loaded() && recordDetails(row(15)).textContent.includes('The saved words.');
+  await until(shows,'the saved detail');
+  check(recordIsOpen(row(15)),'The row stays open through the save.');
+  const content=document.querySelector('[data-review]');
+  // A refresh waits for the save to end, so ask again until the new snapshot shows.
+  await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
+  await frame();
+  const state=()=>summary(15)?.querySelector('.list-state')?.textContent;
+  check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the refresh.');
+  check(state()==='Waiting','The open row shows its saved state after the refresh. Found '+state()+'.');
+  // Scroll to the page end farther from the open row; the saved row can sort to either end.
+  const pageEnd=document.documentElement.scrollHeight;
+  const far=row(15).getBoundingClientRect().top+scrollY>pageEnd/2 ? 0 : pageEnd;
+  const mountedKeys=()=>[...document.querySelectorAll('[data-list-item]')].map(item=>item.dataset.key);
+  const near=mountedKeys();
+  scrollTo({top:far,behavior:'instant'});
+  for(let count=0;count<3;count++) await frame();
+  // The window drops the rows near the open row, but the open row stays mounted, so its detail never reloads.
+  const box=row(15)?.getBoundingClientRect();
+  check(near.some(key=>!mountedKeys().includes(key)),'The window drops the rows near the open row when the page scrolls away.');
+  check(box && (box.bottom<0 || box.top>innerHeight) && recordIsOpen(row(15)) && loaded(),
+   'The open row stays mounted with its detail outside the viewport.');
+  scrollTo({top:pageEnd-far,behavior:'instant'});
+  for(let count=0;count<3;count++) await frame();
+  row(15).scrollIntoView({block:'center',behavior:'instant'});
+  for(let count=0;count<3;count++) await frame();
+  check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the page scrolls away and back.');
+  check(state()==='Waiting','The open row keeps its saved state after the page scrolls away and back. Found '+state()+'.');
+"""
+        markup = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    def assert_own_save_keeps_the_open_row(self, opener: str) -> None:
+        """Open change-15 with the opener, save feedback, and check the row stays open at the same pixel."""
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
+                           state=review_items.ReviewState.OPEN) for number in range(1, 31)]
+        waiting = [replace(record, state=review_items.ReviewState.WAITING) if record.key == 'change-15' else record
+                   for record in records]
+        (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
+        steps = r"""
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await frame();
+  const pageFetch=window.fetch;
+  window.fetch=async(url,options={})=>{
+   if(options.method!=='POST') return pageFetch(url,options);
+   const saved=document.createElement('template');saved.innerHTML=snapshots.initial.bodies['change-15'];
+   saved.content.querySelector('form').remove();
+   saved.content.querySelector('[data-review-body]').insertAdjacentHTML('afterbegin','<p>The saved words.</p>');
+   return Response.json({answer:'saved',version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',
+    detail_html:saved.innerHTML});
+  };
+  OPENER
+  await until(()=>row(15) && recordIsOpen(row(15)),'the open row');
+  const form=await readyReviewCard(row(15));
+  form.elements.feedback.value='Check the header.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  const top=row(15).getBoundingClientRect().top;
+  form.requestSubmit(form.querySelector('[value="feedback"]'));
+  const shows=()=>row(15) && recordDetails(row(15))?.textContent.includes('The saved words.');
+  await until(()=>shows() || !row(15),'the saved detail or a removed row');
+  for(let count=0;count<5;count++) await frame();
+  check(Boolean(row(15)) && recordIsOpen(row(15)),'After the save, the open row is still on the page.');
+  check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the save, the open row stays at the same pixel.');
+""".replace('OPENER', opener)
+        markup = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_own_save_keeps_a_row_opened_by_an_item_link(self) -> None:
+        self.assert_own_save_keeps_the_open_row("location.hash=new URLSearchParams({item:'change-15'});")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_own_save_keeps_a_row_opened_by_a_click(self) -> None:
+        self.assert_own_save_keeps_the_open_row("row(15).querySelector('.list-toggle').click();")
+
+    def handed_change_page(self, *, stale: bool = False) -> bytes:
+        """Return a probe page whose change-15 feedback save waits for finishSave().
+
+        With stale, the page also serves a 'stale' snapshot: a new version that still shows change-15 Open.
+        """
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
+                           state=review_items.ReviewState.OPEN) for number in range(1, 31)]
+        waiting = [replace(record, state=review_items.ReviewState.WAITING) if record.key == 'change-15' else record
+                   for record in records]
+        (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
+        snapshots = {'initial': initial, 'fresh': fresh}
+        if stale:
+            renamed = [replace(record, title='Renamed change 3') if record.key == 'change-3' else record
+                       for record in records]
+            snapshots['stale'] = self.browser_snapshot(renamed)[1]
+        return snapshot_probe_page(page, snapshots, r"""
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await frame();
+  const pageFetch=window.fetch;
+  let finishSave;
+  window.fetch=async(url,options={})=>{
+   if(options.method!=='POST') return pageFetch(url,options);
+   const saved=document.createElement('template');saved.innerHTML=snapshots.initial.bodies['change-15'];
+   saved.content.querySelector('form').remove();
+   saved.content.querySelector('[data-review-body]').insertAdjacentHTML('afterbegin','<p>The saved words.</p>');
+   const reply=Response.json({answer:'saved',version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',
+    detail_html:saved.innerHTML});
+   return new Promise(resolve=>{finishSave=()=>resolve(reply);});
+  };
+  const follow=async key=>{
+   const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+   location.hash=new URLSearchParams({item:key});
+   await changed;
+   for(let count=0;count<10;count++) await frame();
+  };
+  const open15=()=>Boolean(row(15)) && recordIsOpen(row(15));
+  await follow('change-15');
+  await until(open15,'the open row');
+  const form=await readyReviewCard(row(15));
+  const saved=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{if(!form.dataset.sending){observer.disconnect();resolve();}});
+   observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+  });
+  form.elements.feedback.value='Check the header.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="feedback"]'));
+  AFTER_SUBMIT
+""")
+
+    def assert_relink_after_own_save_hides_the_row(self, leave: str) -> None:
+        """Save feedback on a linked change, leave its row, then link to it again before the next snapshot."""
+        steps = r"""
+  finishSave();await saved;
+  for(let count=0;count<10;count++) await frame();
+  check(open15(),'The own save keeps the linked row open.');
+  LEAVE
+  for(let count=0;count<10;count++) await frame();
+  check(!row(15),'The handed change leaves the page after its row closes.');
+  await follow('change-15');
+  check(!row(15),'A new link to the handed change shows no row before the next snapshot.');
+""".replace('LEAVE', leave)
+        markup = self.handed_change_page().decode().replace('AFTER_SUBMIT', steps).encode()
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_relink_after_closing_an_own_save_row_hides_the_handed_change(self) -> None:
+        self.assert_relink_after_own_save_hides_the_row("row(15).querySelector('.list-toggle').click();")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_relink_after_following_another_item_hides_the_handed_change(self) -> None:
+        self.assert_relink_after_own_save_hides_the_row("await follow('change-3');")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_own_save_row_stays_open_through_a_stale_snapshot(self) -> None:
+        steps = r"""
+  finishSave();await saved;
+  for(let count=0;count<10;count++) await frame();
+  check(open15(),'The own save keeps the linked row open.');
+  const top=row(15).getBoundingClientRect().top;
+  const content=document.querySelector('[data-review]');
+  const shownMessage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  const stays=label=>{
+   check(open15(),'After '+label+', the own row is still open.');
+   check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After '+label+', the own row stays at the same pixel.');
+  };
+  shown='stale';shownMessage();
+  await until(()=>content.dataset.version===snapshots.stale.version,'the stale refresh');
+  for(let count=0;count<10;count++) await frame();
+  stays('a snapshot that still shows the old change');
+  shownMessage();
+  for(let count=0;count<30;count++) await frame();
+  stays('a second refresh of the same snapshot');
+  // The All chip keeps the Waiting row listed; a chip that hides the row closes it by the filter rule.
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  for(let count=0;count<10;count++) await frame();
+  stays('a chip click');
+"""
+        markup = self.handed_change_page(stale=True).decode().replace('AFTER_SUBMIT', steps).encode()
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_own_save_row_stays_open_after_a_link_to_the_same_item(self) -> None:
+        steps = r"""
+  finishSave();await saved;
+  for(let count=0;count<10;count++) await frame();
+  check(open15(),'The own save keeps the linked row open.');
+  const top=row(15).getBoundingClientRect().top;
+  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  location.hash=new URLSearchParams({item:'change-15',show:'all'});
+  await changed;
+  for(let count=0;count<10;count++) await frame();
+  check(open15(),'After a link to the same open item, the own row is still open.');
+  check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the same-item link, the own row stays at the same pixel.');
+"""
+        markup = self.handed_change_page().decode().replace('AFTER_SUBMIT', steps).encode()
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_deferred_link_after_change_feedback_waits_for_the_snapshot(self) -> None:
+        steps = r"""
+  await follow('change-3');
+  await follow('change-15');
+  finishSave();await saved;
+  for(let count=0;count<10;count++) await frame();
+  check(!row(15),'The deferred link keeps the handed change hidden until the next snapshot.');
+  const content=document.querySelector('[data-review]');
+  await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
+  await until(()=>Boolean(row(15)),'the handed change after the snapshot');
+  check(row(15).dataset.state==='Waiting','The snapshot shows the handed change as Waiting.');
+"""
+        markup = self.handed_change_page().decode().replace('AFTER_SUBMIT', steps).encode()
+        self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_tab_reaches_adjacent_rows_after_a_distant_scroll(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}')
+                   for number in range(1, 401)]
+        with patch.object(review_items, 'read', return_value=records):
+            page = self.fixture.temporary / 'tab-review.html'
+            _ = page.write_bytes(review_page.build_snapshot(self.root).render())
+        with self.firefox_commands(page.as_uri()) as command:
+            cross_window = command('WebDriver:ExecuteAsyncScript', args=[], script=r"""
+const done=arguments[0];
+const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+void (async()=>{
+ scrollTo(0,17000);
+ await frame();
+ const toggle=document.querySelectorAll('[data-list-item] .list-toggle')[10];
+ toggle.focus({preventScroll:true});
+ scrollTo(0,0);
+ await frame();
+ const focusedAbove=document.activeElement===toggle;
+ scrollTo(0,document.documentElement.scrollHeight);
+ await frame();
+ done([focusedAbove,document.activeElement===toggle]);
+})();
+""")
+            self.assertEqual(cross_window, {'value': [True, True]},
+                             'F087: focus stays on the same control across both scrollbar jumps.')
+            for initial, expected, modifier in ((1, 3, ''), (4, 2, '\ue008')):
+                with self.subTest(initial=initial, expected=expected):
+                    _ = command('WebDriver:ExecuteAsyncScript', args=[initial], script=r"""
+const [number, done] = arguments;
+const row = id => document.querySelector('[data-key="page-owner/C'+id+'"]');
+scrollTo(0,0);
+function focusRow(){
+ if(!row(number)){requestAnimationFrame(focusRow);return;}
+ row(number).querySelector('.list-toggle').focus();
+ scrollTo(0,document.documentElement.scrollHeight);
+ requestAnimationFrame(waitForBottom);
+}
+function waitForBottom(){
+ if(row(400)){
+  window.resumeReviewFrames=window.requestAnimationFrame;
+  window.requestAnimationFrame=()=>0;
+  done();
+ }
+ else requestAnimationFrame(waitForBottom);
+}
+requestAnimationFrame(focusRow);
+""")
+                    keys = ([('keyDown', modifier)] if modifier else []) + [
+                        ('keyDown', '\ue004'), ('keyUp', '\ue004')]*2 + ([('keyUp', modifier)] if modifier else [])
+                    try:
+                        _ = command('WebDriver:PerformActions', actions=[{'type':'key', 'id':'keyboard',
+                            'actions':[{'type':kind, 'value':key} for kind,key in keys]}])
+                    finally:
+                        _ = command('WebDriver:ExecuteScript', args=[], script=
+                                    'window.requestAnimationFrame=window.resumeReviewFrames;')
+                    focused = command('WebDriver:ExecuteScript', args=[], script=
+                        'return document.activeElement.closest("[data-list-item]")?.dataset.key;')
+                    self.assertEqual(focused, {'value': f'page-owner/C{expected}'},
+                                     'F088: two Tab presses before the next frame reach two adjacent rows.')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_selected_chips_keep_text_contrast_on_hover_and_press(self) -> None:
+        review = review_page.build_snapshot(self.root).render().decode()
+        list_chip = record_table.chip_row('Show', [record_table.Chip('open', 'Open', 3)], 'open').replace('id="', 'id="fixture-')
+        page = self.fixture.temporary / 'chip-contrast.html'
+        _ = page.write_text(review.replace('<div data-review ', list_chip + '<div data-review ', 1))
+        with self.firefox_commands(page.as_uri()) as command:
+            for theme in ('dark', 'light'):
+                for selector in ('#filter-show-open', '#fixture-filter-show-open'):
+                    for state in ('hover', 'active'):
+                        with self.subTest(theme=theme, selector=selector, state=state):
+                            position = cast(dict[str, list[int]], command('WebDriver:ExecuteScript',
+                                args=[theme, selector], script=r"""
+const [theme, selector] = arguments;
+document.documentElement.dataset.theme = theme;
+const {x, y, width, height} = document.querySelector(selector).getBoundingClientRect();
+return [Math.floor(x + width / 2), Math.floor(y + height / 2)];
+"""))
+                            x, y = position['value']
+                            actions: list[dict[str, int | str]] = [
+                                {'type': 'pointerMove', 'origin': 'viewport', 'x': x, 'y': y, 'duration': 0}]
+                            if state == 'active':
+                                actions.append({'type': 'pointerDown', 'button': 0})
+                            _ = command('WebDriver:PerformActions', actions=[{
+                                'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'}, 'actions': actions}])
+                            result = cast(dict[str, float | None], command('WebDriver:ExecuteScript',
+                                args=[selector, state], script=r"""
+const [selector, state] = arguments;
+const chip = document.querySelector(selector);
+if (!chip.matches('[aria-pressed=true]:' + state)) throw new Error('The chip state is missing.');
+const {color, backgroundColor, boxShadow} = getComputedStyle(chip);
+const tint = boxShadow.match(/(?:rgba?|color)\([^)]*\)/g)?.at(-1);
+if (!tint) throw new Error('The chip tint is missing.');
+const canvas = document.createElement('canvas').getContext('2d');
+function luminance(...layers) {
+ canvas.clearRect(0, 0, 1, 1);
+ for (const layer of layers) {
+  canvas.fillStyle = layer;
+  canvas.fillRect(0, 0, 1, 1);
+ }
+ const rgb = Array.from(canvas.getImageData(0, 0, 1, 1).data).slice(0, 3).map(value => {
+  const c = value / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+ });
+ return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+const ink = luminance(color), fill = luminance(backgroundColor, tint);
+return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
+"""))
+                            ratio = result['value']
+                            assert ratio is not None
+                            self.assertGreaterEqual(ratio, 4.5)
+                    _ = command('WebDriver:PerformActions', actions=[{
+                        'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'},
+                        'actions': [{'type': 'pointerMove', 'origin': 'viewport', 'x': 2, 'y': 2, 'duration': 0}]}])
+                    _ = command('WebDriver:ReleaseActions')
+
+    @classmethod
+    def firefox(cls) -> Callable[..., object]:
+        if cls.browser_session is not None:
+            return cls.browser_session[0]
+        with ExitStack() as startup:
+            send = startup.enter_context(cls.start_firefox())
+            _ = startup.callback(setattr, cls, 'browser_session', None)
+            session = startup.pop_all()
+        cls.addClassCleanup(session.close)
+
+        def command(name: str, **parameters: object) -> object:
+            try:
+                return send(name, **parameters)
+            except Exception as error:
+                cls.discard_firefox(error)
+                raise
+
+        cls.browser_session = command, session
+        return command
+
+    @classmethod
+    def discard_firefox(cls, error: Exception) -> None:
+        if cls.browser_session is not None:
+            try:
+                cls.browser_session[1].close()
+            except Exception as cleanup_error:
+                error.add_note(f'Firefox cleanup failed: {cleanup_error}')
+
+    @classmethod
+    @contextmanager
+    def start_firefox(cls) -> Generator[Callable[..., object]]:
+        with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
+            profile = Path(temporary)
+            _ = (profile / 'user.js').write_text('user_pref("marionette.port", 0);\n')
+            environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
+                           'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
+            with subprocess.Popen(['firefox', '--headless', '--no-remote', '--profile', str(profile),
+                                   '--marionette', 'about:blank'], env=environment, start_new_session=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as browser:
+                try:
+                    with cls.marionette_commands(browser) as command:
+                        yield command
+                finally:
+                    stop_process_group(browser)
+
+    @staticmethod
+    @contextmanager
+    def marionette_commands(browser: subprocess.Popen[bytes]) -> Generator[Callable[..., object]]:
+        output = browser.stdout
+        assert output is not None
+        descriptor = output.fileno()
+        log = b''
+        deadline = time.monotonic() + 15
+        with selectors.DefaultSelector() as startup:
+            _ = startup.register(output, selectors.EVENT_READ)
+            while startup.select(timeout=max(0, deadline - time.monotonic())):
+                chunk = os.read(descriptor, 4096)
+                if not chunk:
+                    break
+                log += chunk
+                if re.search(rb'Listening on port (\d+)\b', log):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+        if not (match := re.search(rb'Listening on port (\d+)\b', log)):
+            raise AssertionError(log.decode(errors='replace'))
+        port = int(match[1])
+
+        def drain_output(reader: int) -> None:
+            with os.fdopen(reader, 'rb') as stream:
+                while stream.read(8192):
+                    pass
+
+        threading.Thread(target=drain_output, args=(os.dup(descriptor),), daemon=True).start()
+        with socket.create_connection(('127.0.0.1', port), timeout=45) as connection, connection.makefile('rb') as reader:
+            def receive() -> object:
+                length = bytearray()
+                while (character := reader.read(1)) != b':':
+                    if not character:
+                        raise AssertionError('Firefox closed the Marionette connection.')
+                    if not character.isdigit():
+                        raise AssertionError('Marionette sent an invalid message length.')
+                    length.extend(character)
+                size = int(length)
+                payload = reader.read(size)
+                if len(payload) != size:
+                    raise AssertionError('Marionette sent an incomplete message.')
+                return cast(object, json.loads(payload))
+
+            sequence = 0
+
+            def command(name: str, **parameters: object) -> object:
+                nonlocal sequence
+                sequence += 1
+                payload = json.dumps([0, sequence, name, parameters]).encode()
+                connection.sendall(str(len(payload)).encode() + b':' + payload)
+                message = receive()
+                if not isinstance(message, list):
+                    raise AssertionError(f'{name}: {message}')
+                fields = cast(list[object], message)
+                if len(fields) != 4 or fields[:3] != [1, sequence, None]:
+                    raise AssertionError(f'{name}: {fields}')
+                return fields[3]
+
+            _ = receive()
+            _ = command('WebDriver:NewSession', capabilities={})
+            _ = command('WebDriver:SetTimeouts', pageLoad=30000, script=30000)
+            yield command
+
+    @contextmanager
+    def firefox_commands(self, url: str) -> Generator[Callable[..., object]]:
+        def window_handle(result: object, field: str) -> str:
+            handle = cast(dict[str, object], result).get(field) if isinstance(result, dict) else None
+            if not isinstance(handle, str) or not handle:
+                raise AssertionError(f'Firefox returned an invalid window handle: {result!r}')
+            return handle
+
+        def open_tab(send: Callable[..., object]) -> str:
+            try:
+                original = window_handle(send('WebDriver:GetWindowHandle'), 'value')
+                tab = window_handle(send('WebDriver:NewWindow', type='tab'), 'handle')
+                if tab == original:
+                    raise AssertionError('Firefox returned the original window as the new tab.')
+                _ = send('WebDriver:SwitchToWindow', handle=tab)
+                _ = send('WebDriver:Navigate', url=url)
+                return original
+            except Exception as error:
+                self.discard_firefox(error)
+                raise
+
+        send = self.firefox()
+        opened = send, open_tab(send)
+
+        def command(name: str, **parameters: object) -> object:
+            nonlocal opened
+            send = self.firefox()
+            if send is not opened[0]:
+                opened = send, open_tab(send)
+            return send(name, **parameters)
+
+        try:
+            yield command
+        finally:
+            send, original = opened
+            if self.browser_session is not None and send is self.browser_session[0]:
+                _ = send('WebDriver:CloseWindow')
+                _ = send('WebDriver:SwitchToWindow', handle=original)
+
+    def test_invalid_new_window_reply_discards_the_firefox_session(self) -> None:
+        @contextmanager
+        def start_firefox() -> Generator[Callable[..., object]]:
+            try:
+                yield send
+            finally:
+                stopped.append(True)
+
+        def send(name: str, **_parameters: object) -> object:
+            calls.append(name)
+            if name == 'WebDriver:GetWindowHandle':
+                return {'value': 'original'}
+            return {}
+
+        calls: list[str] = []
+        stopped: list[bool] = []
+        with patch.object(type(self), 'browser_session', None), patch.object(type(self), 'start_firefox', start_firefox):
+            with self.assertRaisesRegex(AssertionError, 'invalid window handle'):
+                with self.firefox_commands('about:blank'):
+                    self.fail('An invalid tab must not open.')
+            self.assertEqual(stopped, [True])
+            self.assertIsNone(self.browser_session)
+            self.assertEqual(calls, ['WebDriver:GetWindowHandle', 'WebDriver:NewWindow'])
+
+    def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
+                          route: str = '/') -> None:
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+            thread.start()
+            try:
+                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}'):
+                    self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS), 'The browser did not post the probe result.')
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(thread.is_alive(), 'The Review test server did not stop.')
+
+    def firefox_probe_results(self, page: bytes, *, width: int | None = None,
+                              reload_page: bytes = b'', image: bytes = b'',
+                              legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
+        results: list[list[str]] = []
+        complete = threading.Event()
+        frame = b'<iframe src="/accounts"></iframe>' if width is None else (
+            f'<iframe src="/page" style="border:0;width:{width}px;height:900px"></iframe>'.encode())
+
+        class Probe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                route = urlsplit(self.path)
+                if legacy_pages is not None and route.path == '/console/changes.html':
+                    self.send_response(303)
+                    self.send_header('Location', review_page.legacy_url(route.path, route.query))
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/svg+xml' if route.path == '/fixture-image.svg'
+                                 else 'text/html; charset=utf-8')
+                self.end_headers()
+                if route.path == '/' and not route.query:
+                    body = frame
+                elif reload_page and route.path == '/reload':
+                    body = reload_page
+                elif image and route.path == '/fixture-image.svg':
+                    body = image
+                elif legacy_pages is not None and route.path == '/console/review.html':
+                    show = parse_qs(route.query).get('show', ['open'])[0]
+                    body = legacy_pages.get(show, legacy_pages['open'])
+                else:
+                    body = frame if width is not None and route.path != '/page' else page
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                payload = self.rfile.read(int(self.headers['Content-Length']))
+                results.append(cast(list[str], json.loads(payload)))
+                self.send_response(204)
+                self.end_headers()
+                complete.set()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.run_browser_probe(Probe, complete)
+        return results
+
     def test_reader_projects_states_without_copying_the_records(self) -> None:
         key = self.question()
+        path = self.question_path(key)
+        before = path.read_bytes()
         ready = self.investigation()
         waiting = self.investigation(False)
         items = review_items.read(self.root)
         self.assertEqual({item.type for item in items},{review_items.ReviewType.QUESTION,review_items.ReviewType.CHANGE,review_items.ReviewType.INVESTIGATION})
         question = next(item for item in items if item.key == key)
-        self.assertRegex(question.id,r'^page-owner/Q[1-9][0-9]*$')
+        self.assertEqual(question.id, f'page-owner/{path.stem}')
+        self.assertEqual(path.read_bytes(), before)
         self.assertEqual(question.state,review_items.ReviewState.OPEN)
         states = {item.key:item.state for item in items}
         self.assertEqual(states[f'investigation/{ready.owner}/{ready.id}'],review_items.ReviewState.OPEN)
@@ -305,20 +3591,17 @@ class ReviewPageTests(unittest.TestCase):
 
     def test_question_ids_remain_after_closure_and_later_registration(self) -> None:
         key = self.question('First question?')
-        identities = update_registration.QuestionStaff.for_record(staff.snapshot())
-        stored = update_registration.question_records_for_document(self.fixture.production, identities)[0]
-        fields = cast(dict[str, object], json.loads(stored.path.read_text().split('registration: ', 1)[1].splitlines()[0]))
-        _ = fields.pop('review_id', None)
-        text = stored.path.read_text()
-        registration = next(line for line in text.splitlines() if line.startswith('registration: '))
-        _ = stored.path.write_text(text.replace(registration, 'registration: '+json.dumps(fields)))
+        first, = update_registration.selected_question_records([self.question_path(key)], (), None)
+        update_registration.write_question_record(first, assign_id=True)
         original = next(item for item in review_items.read(self.root) if item.key == key)
-        self.assertEqual(original.id, 'page-owner/Q1', 'F013: show the allocated ID on the first read')
+        self.assertEqual(original.id, 'page-owner/Q1', 'F013: show the native ID on the first read')
         self.assertIsInstance(original.source,review_items.QuestionSource)
         assert isinstance(original.source,review_items.QuestionSource)
         record = original.source.record
         update_registration.write_question_record(replace(record,status='closed'))
-        _ = self.question('Second question?')
+        second = self.question('Second question?')
+        registered, = update_registration.selected_question_records([self.question_path(second)], (), None)
+        update_registration.write_question_record(registered, assign_id=True)
         items = review_items.read(self.root)
         self.assertEqual(next(item.id for item in items if item.key == key),original.id)
         self.assertEqual(len({item.id for item in items if item.type == review_items.ReviewType.QUESTION}),2)
@@ -339,62 +3622,458 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(answer,'marked read')
         self.assertEqual(investigation.load(ready.owner,ready.id).state,investigation.InvestigationState.READ)
 
-    def test_review_show_row_has_validating_between_open_and_done(self) -> None:
+    def test_review_show_row_starts_with_all(self) -> None:
         markup = review_page.render(self.root).decode()
-        self.assertEqual(re.findall(r'data-show-chip="([^"]+)"', markup), ['open', 'Validating', 'Done', 'all'])
+        group = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+        self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
+                         [('all', 'All'), ('open', 'Open'), ('Waiting', 'Waiting'), ('Done', 'Done'), ('Validating', 'Validating')])
 
-    def test_validating_change_is_read_only_in_validating_and_all(self) -> None:
+    def test_for_you_shows_completion_labels_and_keeps_done_for_automatic_actions(self) -> None:
+        store = ActionStore()
+        opened = store.add(title='Allow AWS price reads', command='deploy.py up --approve-resources',
+                           machine='natedev', cwd='/fixture', requested_by=self.fixture.unit.id,
+                           reason='AWS refused the price read.', waits='Test runs on AWS', concerns='aws',
+                           dedupe_key='aws-price-read', completion='automatic')
+        automatic = for_you.action_row(opened, self.fixture.unit.name)
+        manual = replace(automatic, key=f'action/{uuid4()}', completion='manual')
+        rebuild = replace(automatic, key='rebuild/natedev', kind='rebuild')
+        done_button = b'<button name="outcome" value="done"'
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), ())):
+            snapshot = review_page.build_snapshot(self.root)
+            markup = snapshot.body(automatic.key)
+            self.assertIn(b'<dt>Completion</dt><dd>Automatic</dd>', markup)
+            self.assertIn(done_button, markup)
+            self.assertIn(b'<dt>Completion</dt><dd>Manual</dd>', snapshot.body(manual.key))
+            self.assertIn(done_button, snapshot.body(manual.key))
+            self.assertIn(b'<dt>Completion</dt><dd>Automatic after rebuild</dd>', snapshot.body(rebuild.key))
+            self.assertNotIn(done_button, snapshot.body(rebuild.key))
+            delivery, result = review_page.submit(self.root, self.card_body(snapshot, automatic.key, 'done'),
+                                                  self.status, snapshot=snapshot)
+        self.assertIsInstance(delivery, change_page.NoMessageDelivery)
+        self.assertEqual(result, 'Done')
+        saved = store.get(automatic.key)
+        self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_for_you_notifier_copy_done_and_rebuild_keep_the_review_draft(self) -> None:
+        _ = self.question()
+        opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
+                                   'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
+                                   'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual', '')
+        completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
+        rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed, rebuild), ())):
+            payload = console.for_you_payload()
+            review = browser_markup(self.root)
+        review = review.replace('<head>', r"""<head><script>
+window.copied='';
+Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text;}}});
+window.fetch=async(_url,options)=>options?.method==='POST'
+ ? Response.json({answer:'Done',state:'Done'})
+ : new Response(null,{status:304});
+</script>""", 1)
+        pages = (console.ConsolePage('review', 'Review', 'inbox', 'Review',
+                                     console.AvailablePage('/console/review.html')),
+                 console.ConsolePage('list', 'List', 'list-checks', 'List', console.AvailablePage('/console/list.html')))
+        list_counts = ''.join(list_page.count_link(alias, path+'#showrunner=page-owner', alias)
+                              for alias, path in (('changes', '/console/changes.html'),
+                                                  ('questions', '/console/changes.html?type=questions')))
+        list_html = change_page.document(list_counts+'<img hidden src="/list-load">', 'List fixture')
+        error_html = change_page.document('<p data-review-unavailable>The Review page is not available.</p>')
+        shell = console.render(pages, console.AvailablePage('/console/rebuilds.html')).decode()
+        shell = shell.replace('<head>', r"""<head><script>
+const sendProbe=fetch;
+window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
+ String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
+</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ // The limit only names a stuck step; each wait ends when its condition holds.
+ const until=async(predicate,label)=>{
+  const end=performance.now()+20000;
+  while(!predicate()){
+   if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const frame=document.querySelector('[data-console-page=review]');
+ const review=()=>frame.contentDocument;
+ const row=key=>review().querySelector('[data-list-item][data-key="'+key+'"]');
+ const chip=value=>review().querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const count=value=>Number(chip(value).querySelector('b').textContent);
+ const rows=()=>[...review().querySelectorAll('[data-list-item][data-type="for-you"]:not([hidden])')];
+ const expanded=key=>row(key)?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true';
+ const detail=key=>frame.contentWindow.recordDetails(row(key));
+ const draft=()=>detail('page-owner/C1')?.querySelector('textarea');
+ const words='Keep these unsent words.';
+ const nav=page=>document.querySelector('[data-page='+page+']');
+ const list=()=>document.querySelector('[data-console-page=list]')?.contentDocument;
+ const aliasLink=alias=>list()?.querySelector('a[href*="page='+alias+'&"]');
+ const selectedType=type=>review().querySelector('[data-filter-row="type"] [data-filter-value="'+type+'"][aria-pressed="true"]');
+ try{
+  await until(()=>review().readyState==='complete' && review().querySelector('[data-review-unavailable]'),
+   'the failed Review document');
+  const failed=review();
+  check(typeof frame.contentWindow.consoleNavigate==='undefined','The error page does not register navigation.');
+  nav('list').click();
+  // The console intercepts List links only after its ready handler runs, a task after readyState changes.
+  let listConnected=false;
+  document.querySelector('[data-console-page=list]').addEventListener('console-document-ready',
+   ()=>{listConnected=true;},{once:true});
+  await until(()=>listConnected && list()?.readyState==='interactive' && aliasLink('questions'),
+   'the connected interactive List document');
+  aliasLink('questions').click();
+  await until(()=>review()!==failed && review().querySelector('[data-review-loading]'),'the second Review request');
+  check(review().readyState==='loading','The second Review document waits for the fixture.');
+  check(frame.contentWindow.location.hash.startsWith('#') && !frame.contentWindow.location.search,
+   'The alias reloads Review at a fragment URL.');
+  nav('list').click();
+  aliasLink('questions').click();
+  nav('list').click();
+  aliasLink('changes').click();
+  await fetch('/release-pages');
+  await until(()=>selectedType('change'),'the last requested alias');
+  check(review()!==failed && !frame.hidden,'The alias replaces the 503 document.');
+  const original=review();
+  row('page-owner/C1').querySelector('.list-toggle').click();
+  await until(draft,'the draft field');
+  draft().value=words;
+  draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
+  [...document.querySelectorAll('[data-for-you-toggle]')].find(button=>button.getClientRects().length).click();
+  const cardLink=()=>document.querySelector('[data-for-you-entries] [data-key="'+KEY+'"] a');
+  await until(cardLink,'the notifier card link');
+  cardLink().click();
+  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
+  check(review()===original,'The notifier keeps the Review document.');
+  const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
+  check(chips[0].dataset.filterValue==='all' && chips[1].dataset.filterValue==='for-you','For you follows All.');
+  check(chips[1].getAttribute('aria-pressed')==='true' && chips[1].querySelector('b').textContent==='2',
+        'The notifier selects For you with two open rows.');
+  detail(KEY).querySelector('[data-copy-code]').click();
+  check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
+        'Copy keeps the action open.');
+  check(count('open')===2 && rows().length===2 && count('Done')===1,'The initial counts match the rows.');
+  detail(KEY).querySelector('[value=done]').click();
+  const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
+  await until(()=>notice()==='Saved: Done','the saved notice');
+  check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
+  chip('Done').click();
+  check(count('Done')===2 && rows().length===2 && row(KEY)?.dataset.state==='Done' && row(COMPLETED),
+        'Done gains the completed action and its count.');
+  chip('all').click();
+  check(count('all')===3 && rows().length===3 && row(KEY),'All keeps the completed action.');
+  row(REBUILD).querySelector('.list-toggle').click();
+  const details=()=>detail(REBUILD)?.querySelector('a[target="_top"]');
+  await until(details,'the rebuild details link');
+  details().click();
+  check(new URL(location.href).searchParams.get('page')==='rebuilds' && frame.hidden && review()===original,
+        'Rebuild details selects Rebuilds and keeps the Review frame.');
+  document.querySelector('[data-page=review]').click();
+  check(expanded(REBUILD),'Review keeps the selected rebuild card.');
+  for(const [alias,type] of [['questions','question'],['changes','change']]){
+   nav('list').click();
+   aliasLink(alias).click();
+   await until(()=>selectedType(type),'the Review filter for '+alias);
+   check(new URL(location.href).searchParams.get('page')==='review' && !frame.hidden && review()===original,
+    'The List '+alias+' link selects the existing Review frame.');
+   check(review().querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]').dataset.ownerName==='page-owner',
+    'The List '+alias+' link keeps the selected owner.');
+  }
+  row('page-owner/C1').querySelector('.list-toggle').click();
+  await until(draft,'the restored draft field');
+  check(draft().value===words,'Review keeps the draft after navigation.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
+                            ('REBUILD', rebuild.key)):
+            probe = probe.replace(name, json.dumps(value))
+        shell_html = shell.replace('</body>', probe+'<img hidden src="/complete"></body>', 1).encode()
+        review_head, review_body = review.split('</head>', 1)
+        review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
+        review_end = review_body.removeprefix('<body>').encode()
+        results: list[list[str]] = []
+        review_requests: list[tuple[int, str]] = []
+        released, complete = threading.Event(), threading.Event()
+
+        class Probe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = urlsplit(self.path).path
+                if path == '/complete':
+                    _ = complete.wait(TEST_HANG_GUARD_SECS)
+                elif path == '/list-load':
+                    _ = released.wait(TEST_HANG_GUARD_SECS)
+                elif path == '/release-pages':
+                    released.set()
+                status = 200
+                if path == '/console/review.html':
+                    status = 200 if review_requests else 503
+                    review_requests.append((status, self.path))
+                    body = review_start if status == 200 else error_html
+                else:
+                    body = {'/console/': shell_html, '/console/list.html': list_html,
+                            '/console/rebuilds.html': b'<h1>Rebuilds</h1>'}.get(path, b'')
+                self.send_response(status)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                _ = self.wfile.write(body)
+                if path == '/console/review.html' and status == 200:
+                    _ = released.wait(TEST_HANG_GUARD_SECS)
+                    _ = self.wfile.write(review_end)
+
+            def do_POST(self) -> None:
+                results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                released.set()
+                complete.set()
+                self.send_response(204)
+                self.end_headers()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.run_browser_probe(Probe, complete, route='/console/?page=review')
+        self.assertEqual(results, [[]])
+        self.assertEqual(review_requests, [(503, review_page.PAGE_PATH), (200, review_page.PAGE_PATH)])
+
+    def test_validating_change_has_a_card_and_uses_only_a_saved_handoff_time(self) -> None:
         key = 'page-owner/C1'
         until = datetime.now(user_zone()) + timedelta(days=1)
         review_later.save(key, until)
+        other = 'page-owner/C2'
+        legacy_time = until.replace(tzinfo=None)
+        review_later.save(other, legacy_time)
         with patch.object(time, 'time', return_value=1794902400):
             delivery, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
         change_page.deliver(delivery, self.status)
         with self.subTest(later='cleared by hand-off'):
             self.assertNotIn(key, review_later.times())
+            self.assertEqual(review_later.stored_times(review_later.path())[other], legacy_time.isoformat())
         review_later.save(key, until)
-        for show in ('open', 'Done'):
-            self.assertNotIn(f'data-key="{key}"', review_page.render(self.root, show=show).decode())
-        for show in ('Validating', 'all'):
-            with self.subTest(show=show):
-                markup = review_page.render(self.root, show=show).decode()
-                self.assertTrue(f'data-key="{key}"' in markup, f'{key} is absent from {show}')
-                row = markup.split(f'data-key="{key}"', 1)[1].split('</tbody>', 1)[0]
-                self.assertIn('data-state="Validating"', row)
-                with self.subTest(later='legacy record'):
-                    self.assertIn('data-parked="false"', row.split('<tr', 1)[0])
-                    index = cast(list[review_page.ReviewIndexEntry],
-                                 json.loads(markup.split('data-review-index>', 1)[1].split('</script>', 1)[0]))
-                    self.assertEqual(next(entry['hiddenUntil'] for entry in index if entry['key'] == key), 0)
-                item_cell = row.partition('<td data-label="Item">')[2].partition('</td>')[0]
-                self.assertIn('class="review-handoff"', item_cell)
-                self.assertIn('>page-owner</span> since', item_cell)
-                self.assertIn('Nov 17 03:00 EST', item_cell)
-                self.assertNotIn('<button', row)
+        snapshot = review_page.build_snapshot(self.root)
+        entry = next(item for item in snapshot.entries if item['key'] == key)
+        self.assertEqual(entry['state'], review_items.ReviewState.VALIDATING)
+        self.assertEqual(entry['hiddenUntil'], 0)
+        self.assertEqual(entry['ownerName'], 'page-owner')
+        self.assertEqual(entry.get('handoff', ('', ''))[1], 'Nov 17 03:00 EST')
+        card = snapshot.body(key).decode()
+        for text in ('How to check', 'Proof', 'Log · newest first', 'Your words',
+                     'Ask a question', 'data-validating-age datetime="2026-11-17T03:00:00-05:00"'):
+            self.assertIn(text, card)
+        self.assertRegex(card, r'Sends to <span[^>]*data-color-text="role.showrunner"[^>]*>page-owner</span>')
+        self.assertNotIn('data-later-toggle', card)
+        path = self.status.path(self.fixture.page, 'C1')
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        _ = fields.pop('handed_at')
+        _ = path.write_text(json.dumps(fields))
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertNotIn('handoff', next(item for item in snapshot.entries if item['key'] == key))
+        card = snapshot.body(key).decode()
+        self.assertIn('class="review-handoff">With ', card)
+        self.assertNotIn('Validating for', card)
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
+
+    def test_validating_question_keeps_the_handoff_and_returns_the_answer(self) -> None:
+        key = 'page-owner/C1'
+        check, _ = review_page.submit(self.root, self.body(key, 'validate', 'Check the queued step.'), self.status)
+        assert isinstance(check, change_page.MessageDelivery)
+        change_page.deliver(check, self.status)
+        path = self.status.path(check.page, check.row)
+        handed_at = change_page.read_handed_at(path)
+        validation = self.status.slots(check.page, check.row).validation
+        self.fixture.messages.clear()
+        destination = self.fixture.temporary/'destination.md'
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        question = 'What is holding up validation?'
+        current = cache.get()
+        self.assertEqual(next(entry['ownerName'] for entry in current.entries if entry['key'] == key), 'page-owner')
+        self.assertRegex(current.body(key).decode(), r'Sends to <span[^>]*data-color-text="role.showrunner"[^>]*>page-owner</span>')
+        fields = self.card_body(current, key, 'question', question)
+        sent = cache.save(fields, self.status)
+        self.assertEqual(sent.answer, 'question saved')
+        with patch.object(change_page, 'send_message', side_effect=RuntimeError('The recipient is offline.')):
+            change_page.deliver(sent.delivery, self.status)
+        self.assertEqual(self.fixture.messages, [])
+        reopened_status = change_page.DeliveryStatus(self.root)
+        unsent = reopened_status.slots(check.page, check.row).question
+        assert isinstance(unsent, change_page.OpenQuestion)
+        self.assertIsInstance(unsent.delivery, change_page.DeliveryIntent)
+        self.assertEqual(cache.save(self.card_body(cache.get(), key, 'question', question), self.status).answer,
+                         'question saved')
+        capture = self.fixture.capture_message
+
+        def reject_alert(recipient: str, sender: str, message: str, **_options: str) -> None:
+            if 'delivery needs attention' in message:
+                raise RuntimeError('The alert recipient is offline.')
+            capture(recipient, sender, message)
+
+        with patch.object(change_page, 'send_message', new=reject_alert):
+            change_page.recover_pending(reopened_status)
+            change_page.recover_pending(reopened_status)
+        self.assertEqual(len(self.fixture.messages), 1)
+        target, _, message = self.fixture.messages[0]
+        self.assertEqual(target, 'page-owner')
+        self.assertIn('Question: '+question, message)
+        self.assertIn('Production: page-owner', message)
+        self.assertIn('answer-question --item page-owner/C1', message)
+        slots = self.status.slots(check.page, check.row)
+        self.assertEqual(slots.validation, validation)
+        self.assertEqual(change_page.read_handed_at(path), handed_at)
+        assert isinstance(slots.question, change_page.OpenQuestion)
+        pending, _ = cache.publish_record(cache.get(), key)
+        self.assertEqual(pending.records[key].state, review_items.ReviewState.VALIDATING)
+        pending_card = pending.body(key).decode()
+        validator = r'<span[^>]*data-color-text="role.showrunner"[^>]*>page-owner</span>'
+        self.assertRegex(pending_card, 'Question for ' + validator)
+        self.assertIn(question, pending_card)
+        self.assertNotRegex(pending_card, 'Answer from ' + validator)
+        self.assertEqual([event.words for event in pending.records[key].log][-2:],
+                         ['Asked page-owner to validate', 'Asked a question about validation'])
+        retry = cache.save(self.card_body(pending, key, 'question', question), self.status)
+        self.assertIsInstance(retry.delivery, change_page.NoMessageDelivery)
+        with self.assertRaisesRegex(question_record.AnswerRefused, 'already has an open question'):
+            _ = cache.save(self.card_body(pending, key, 'question', 'Send an update?'), self.status)
+        self.assertEqual(len(self.fixture.messages), 1)
+        words = 'The macOS release build is still running.'
+        self.assertTrue(change_page.answer_item(key, words, slots.question.question_id, self.status))
+        self.assertFalse(change_page.answer_item(key, words, slots.question.question_id, self.status))
+        answered, _ = cache.publish_record(cache.get(), key)
+        self.assertEqual(answered.records[key].state, review_items.ReviewState.VALIDATING)
+        self.assertEqual(self.status.slots(check.page, check.row).validation, validation)
+        self.assertEqual(change_page.read_handed_at(path), handed_at)
+        for snapshot in (answered, review_page.build_snapshot(self.root)):
+            with self.subTest(version=snapshot.version):
+                self.assertEqual(snapshot.records[key].state, review_items.ReviewState.VALIDATING)
+                card = snapshot.body(key).decode()
+                for label in ('Question for ', 'Answer from '):
+                    self.assertEqual(len(re.findall(label + validator, card)), 1)
+                for text in (question, words):
+                    self.assertIn(text, card)
+                    self.assertEqual(card.count(text), 1)
+                self.assertEqual([event.words for event in snapshot.records[key].log][-3:],
+                                 ['Asked page-owner to validate', 'Asked a question about validation',
+                                  'Answered the question'])
+        with self.subTest(state='unread validation answer'):
+            members = staff.snapshot()
+            now = datetime.now(user_zone())
+            self.assertTrue(answered.records[key].for_you(now))
+            self.assertIn(key, {item.key for item in review_items.read_open(self.root)})
+            document = self.fixture.production
+            entries = next_item.read_queue('change', document, record=members).entries
+            self.assertEqual({entry.key for entry in entries}, {'C1'})
+            self.assertEqual(footer_counts.change_counts(document, members), (1, 0))
+            marked = cache.save(self.card_body(answered, key, 'read'), self.status)
+            self.assertEqual(marked.answer, 'marked read')
+            self.assertNotIn(key, {item.key for item in review_items.read_open(self.root)})
+            self.assertEqual(next_item.read_queue('change', document, record=members).entries, [])
+            self.assertEqual(footer_counts.change_counts(document, members), (0, 0))
+        result = change_review.save_verdict(check.page.review_list, check.row, 'works', self.fixture.production,
+                                            validation_id=check.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        closed, item = cache.publish_record(cache.get(), key)
+        assert isinstance(item, review_items.ReviewItem)
+        self.assertEqual(item.state, review_items.ReviewState.DONE)
+        self.assertNotIn(key, closed.records)
+        self.assertNotIn(key, {entry["key"] for entry in closed.entries})
+
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(check.recipients[0]))
+        fault_key = 'page-owner/C2'
+        check, _ = review_page.submit(self.root, self.body(fault_key, 'validate'), self.status)
+        assert isinstance(check, change_page.MessageDelivery)
+        change_page.deliver(check, self.status)
+        current, _ = cache.publish_record(cache.get(), fault_key)
+        pending = cache.save(self.card_body(current, fault_key, 'question', question), self.status)
+        change_page.deliver(pending.delivery, self.status)
+        result = change_review.save_verdict(check.page.review_list, check.row, 'not works: the gate failed',
+                                            self.fixture.production, validation_id=check.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        reopened, _ = cache.publish_record(cache.get(), fault_key)
+        self.assertEqual(reopened.records[fault_key].state, review_items.ReviewState.OPEN)
+        self.assertIsInstance(self.status.slots(check.page, check.row).question, change_page.NoQuestion)
+
+    def test_validation_uses_the_saved_validator_after_an_owner_change(self) -> None:
+        key = 'page-owner/C1'
+        validator = staff.snapshot().by_doc(local_machine(), self.fixture.production)
+        assert validator is not None
+        record = self.status.path(self.fixture.page, 'C1')
+        fields: change_page.StoredDeliverySlots = {'validation': {
+            'attempt': 'a1b2', 'state': 'sent', 'feedback': 'Check the queued step.', 'recipients': [validator.id]}}
+        _ = record.write_text(json.dumps(fields))
+        destination = self.fixture.temporary/'destination.md'
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
+
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].owner, validator.id)
+        self.assertRegex(snapshot.body(key).decode(), r'Sends to <span[^>]*data-color-text="role.showrunner"[^>]*>page-owner</span>')
+        body = self.card_body(snapshot, key, 'question', 'Which check is still running?')
+        question, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        assert isinstance(question, change_page.MessageDelivery)
+        self.assertEqual(question.recipients, (validator.id,))
+        change_page.deliver(question, self.status)
+        self.assertEqual([recipient for recipient, _, _ in self.fixture.messages], ['page-owner'])
+        self.assertEqual(self.status.validators(self.fixture.page, 'C1'), (validator.id,))
+        self.assertEqual(self.status.slots(self.fixture.page, 'C1').validation,
+                         change_page.ValidationRequested('a1b2', 'Check the queued step.'))
 
     def test_change_feedback_returns_after_a_showrunner_note(self) -> None:
         key = 'page-owner/C1'
         delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', 'Adjust the spacing.\n'), self.status)
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = next(item for item in review_items.read(self.root) if item.key == key)
-        with self.subTest(state='active hand-off'):
-            self.assertEqual(pending.state, review_items.ReviewState.VALIDATING)
+        with self.subTest(state='waiting for feedback'):
+            self.assertEqual(pending.state, review_items.ReviewState.WAITING)
+            self.assertEqual(pending.actions, ())
+            snapshot = review_page.build_snapshot(self.root)
+            card = snapshot.body(key).decode()
+            self.assertIn('Adjust the spacing.', card)
+            self.assertNotIn('Ask a question', card)
+            self.assertNotIn('value="question"', card)
         request = self.status.slots(delivery.page, delivery.row).question
         assert isinstance(request, change_page.OpenFeedback)
         change_page.deliver(delivery, self.status)
         now = datetime.now(user_zone())
-        review_later.save(key, now + timedelta(days=1))
+        until = now + timedelta(days=1)
+        review_later.save(key, until)
         self.assertTrue(change_page.answer_item(key, 'The spacing is adjusted.', request.question_id, self.status))
         returned = next(item for item in review_items.read(self.root) if item.key == key)
         self.assertEqual(returned.state, review_items.ReviewState.OPEN)
         with self.subTest(finding='F007'):
             self.assertTrue(returned.for_you(now), 'The returned feedback is visible in Open.')
-            self.assertNotIn(key, review_later.times())
+            # Mark read returns the item to Later.
+            self.assertEqual(review_later.times()[key], until)
         with self.subTest(finding='F008'):
             self.assertEqual([entry.words.rstrip() for entry in returned.log[1:]],
                              ['feedback: Adjust the spacing.', 'Answer: The spacing is adjusted.'])
+        with self.subTest(state='read after Later'):
+            snapshot = review_page.build_snapshot(self.root)
+            entries = unpack_index(review_page.index_json(snapshot.entries))
+            self.assertTrue(next(entry for entry in entries if entry['key'] == key).get('unreadAnswer'))
+            if shutil.which('firefox'):
+                proof = """<script>
+const row=document.querySelector('[data-list-item][data-key="'+KEY+'"]');
+const marked=row && !row.hidden && row.querySelector('[data-new-answer]')?.textContent==='New answer';
+void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Open Change needs a New answer mark.'])});
+</script>""".replace('KEY', json.dumps(key))
+                markup = snapshot.render().replace(b'</body>', proof.encode() + b'</body>')
+                self.assertEqual(self.firefox_probe_results(markup), [[]])
+            body = self.card_body(snapshot, key, 'read')
+            _, result = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+            self.assertEqual(result, 'marked read')
+            read = review_page.build_snapshot(self.root).records[key]
+            self.assertFalse(read.unread_answer)
+            self.assertTrue(read.hidden_until(now))
+            self.assertFalse(read.for_you(now))
+            self.assertEqual(review_later.times()[key], until)
 
     def test_legacy_feedback_gets_a_review_log_on_return(self) -> None:
         key = 'page-owner/C1'
@@ -407,6 +4086,80 @@ class ReviewPageTests(unittest.TestCase):
         events = review_events.decode(row['Review log'])
         self.assertEqual([event.words for event in events],
                          ['feedback: Adjust the spacing.', 'Answer: The spacing is adjusted.'])
+
+    def test_waiting_change_feedback_matches_the_request_id(self) -> None:
+        page = self.fixture.page
+        words = 'Adjust the spacing.'
+        answer = 'The spacing is adjusted.'
+        with self.status.locked():
+            slots = self.status.slots(page, 'C1')
+            legacy = change_page.CompletedFeedback('legacy-feedback', words, answer)
+            self.status.write_slots(page, 'C1', replace(slots, question=legacy))
+        change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + answer, page.production)
+        returned = next(item for item in review_items.read(self.root) if item.key == 'page-owner/C1')
+        self.assertEqual([event.words for event in returned.log[1:]],
+                         ['feedback: ' + words, 'Answer: ' + answer])
+
+        key = 'page-owner/C2'
+        delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', words), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        slots = self.status.slots(delivery.page, delivery.row)
+        request = slots.question
+        assert isinstance(request, change_page.OpenFeedback)
+        waiting = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertEqual([(event.words, event.feedback_request_id) for event in waiting.log[1:]],
+                         [('feedback: ' + words, request.question_id)])
+
+        later = change_page.OpenFeedback('later-feedback', words, change_page.NoDelivery())
+        with self.status.locked():
+            self.status.write_slots(delivery.page, delivery.row, replace(slots, question=later))
+        waiting = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertCountEqual([(event.words, event.feedback_request_id) for event in waiting.log[1:]],
+                              [('feedback: ' + words, request.question_id), ('feedback: ' + words, later.question_id)])
+
+        key = 'page-owner/C3'
+        legacy_open = change_page.OpenFeedback('untagged-feedback', words, change_page.NoDelivery())
+        change_review.record_review_log(page.review_list, 'C3', 'feedback: ' + words, page.production)
+        with self.status.locked():
+            slots = self.status.slots(page, 'C3')
+            self.status.write_slots(page, 'C3', replace(slots, question=legacy_open))
+        waiting = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertEqual([event.words for event in waiting.log[1:]], ['feedback: ' + words])
+        self.assertEqual(review_page.build_snapshot(self.root).body(key).count(words.encode()), 1)
+
+        self.assertTrue(change_page.answer_item(key, answer, legacy_open.question_id, self.status))
+        returned = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertEqual([event.words for event in returned.log[1:]], ['feedback: ' + words, 'Answer: ' + answer])
+        self.assertEqual(review_page.build_snapshot(self.root).body(key).count(words.encode()), 1)
+
+    def test_feedback_send_reuses_the_log_entry_after_a_slot_write_failure(self) -> None:
+        page = self.fixture.page
+        key = 'page-owner/C1'
+        words = 'Adjust the spacing.'
+        before = review_page.build_snapshot(self.root)
+        body = self.card_body(before, key, 'feedback', words)
+        with patch.object(self.status, 'write_slots', side_effect=OSError('The delivery slot cannot be saved.')):
+            with self.assertRaisesRegex(OSError, 'The delivery slot cannot be saved.'):
+                _ = review_page.submit(self.root, body, self.status, snapshot=before)
+        row = change_page.answer_row(page, 'C1')
+        entry, = review_events.decode(row['Review log'])
+        self.assertTrue(entry.feedback_request_id)
+        self.assertIsInstance(self.status.slots(page, 'C1').question, change_page.NoQuestion)
+
+        restarted = change_page.DeliveryStatus(self.root)
+        refreshed = review_page.build_snapshot(self.root)
+        changed = self.card_body(before, key, 'feedback', 'Use a different size.')
+        with self.assertRaises(review_items.ReviewRecordChanged):
+            _ = review_page.submit(self.root, changed, restarted, snapshot=refreshed)
+        delivery, _ = review_page.submit(self.root, body, restarted, snapshot=refreshed)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        request = restarted.slots(page, 'C1').question
+        assert isinstance(request, change_page.OpenFeedback)
+        self.assertEqual(request.question_id, entry.feedback_request_id)
+        row = change_page.answer_row(page, 'C1')
+        self.assertEqual(review_events.decode(row['Review log']), (entry,))
+        waiting = review_page.build_snapshot(self.root)
+        self.assertEqual(waiting.render_body(waiting.records[key], waiting.assets).count(words.encode()), 1)
 
     def test_both_change_pages_refuse_a_second_handoff(self) -> None:
         key = 'page-owner/C1'
@@ -493,10 +4246,11 @@ class ReviewPageTests(unittest.TestCase):
         for label in review_page.HEADERS:
             self.assertIn(label+'<span data-sort-mark',source)
         for kind in ('question','change','investigation'):
-            self.assertIn(f'data-type-chip="{kind}"',source)
+            self.assertIn(f'data-filter-value="{kind}"',source)
+        cards = ''.join(review_page.build_snapshot(self.root).body(item.key).decode() for item in review_items.read(self.root))
         for action in ('Answer','Works','Does not work','Ask showrunner to check','Ask question','Send feedback','Mark read'):
-            self.assertIn('>'+action+'</button>',source)
-        self.assertIn('data-later-toggle>Later <span',source)
+            self.assertIn('>'+action+'</button>',cards)
+        self.assertIn('data-later-toggle>Later <span',cards)
         self.assertIn('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',source)
         self.assertIn('class="lucide lucide-microscope"',source)
         self.assertIn('data-refresh-seconds="15.0"',source)
@@ -509,19 +4263,20 @@ class ReviewPageTests(unittest.TestCase):
         records = review_items.read(self.root)
         actionable = [item for item in records if item.for_you(datetime.now(user_zone()))]
         self.assertEqual(len(actionable), 7, 'The user totals retain all seven actionable records.')
-        self.assertEqual({item.type for item in actionable}, set(review_items.ReviewType))
+        self.assertEqual({item.type.value for item in actionable},
+                         {'question', 'change', 'investigation', 'proposal', 'efficiency'})
         self.assertEqual({item.state.value for item in actionable}, {'Open'})
         self.assertEqual(tuple(state.value for state in review_items.ReviewState), ('Open', 'Validating', 'Waiting', 'Done'))
         self.assertTrue(all(item.actions for item in actionable))
         self.assertEqual(review_items.read(self.root, show='open'), actionable)
         self.assertEqual(review_page.SHOWS,
-                         (('open', 'Open'), ('Validating', 'Validating'), ('Done', 'Done'), ('all', 'All')))
+                         (('all', 'All'), ('open', 'Open'), ('Waiting', 'Waiting'), ('Done', 'Done'), ('Validating', 'Validating')))
         for spelling in ('For you', 'for-you', 'for you'):
             with self.subTest(spelling=spelling):
                 markup = review_page.render(self.root, show=spelling).decode()
                 self.assertIn('data-show="open"', markup)
                 self.assertNotIn('data-state="For you"', markup)
-                self.assertNotIn('data-show-chip="For you"', markup)
+                self.assertNotIn('data-filter-value="For you"', markup)
                 self.assertNotIn('data-state="Waiting"', markup)
 
     def test_open_decisions_keep_their_actions_counts_and_queues(self) -> None:
@@ -544,9 +4299,11 @@ class ReviewPageTests(unittest.TestCase):
                 self.assertIn(item, review_items.read(self.root, show='open'))
                 self.assertIn(item, review_items.read(self.root, show='For you'))
                 markup = review_page.render(self.root).decode()
-                row = markup.partition('data-key="'+key+'"')[2].partition('</tbody>')[0]
-                self.assertIn('data-state="Open"', row)
-                self.assertIn('>Open</span>', row)
+                payload = markup.split('data-review-index>',1)[1].split('</script>',1)[0]
+                row = next(entry for entry in unpack_index(payload) if entry['key']==key)
+                self.assertEqual(row['state'],review_items.ReviewState.OPEN)
+                self.assertTrue(all('value="'+action+'"' in review_page.build_snapshot(self.root).body(key).decode()
+                                    for action in review_items.DECISION_ACTIONS))
                 self.assertIn(key, review_page.render(self.root, show='For you').decode())
         with self.subTest(check='queue and footer totals'):
             counts = footer_counts.read_counts(doc, questions=1, record=members)
@@ -562,18 +4319,43 @@ class ReviewPageTests(unittest.TestCase):
     def test_show_chips_replace_the_review_select(self) -> None:
         _ = self.question()
         _ = self.investigation(False)
+        snapshot = review_page.build_snapshot(self.root)
         for show, _ in review_page.SHOWS:
             with self.subTest(show=show):
-                source = review_page.render(self.root, show=show).decode()
-                group = source.partition('<div class="review-types review-shows"')[2].partition('</div>')[0]
+                source = snapshot.render(show=show).decode()
+                for label in ('Type', 'Show', 'Owner'):
+                    key = label.lower()
+                    self.assertIn(f'<div class="record-filter-row" role="group" aria-label="{label}"'
+                                  + f' data-filter-row="{key}"><span aria-hidden="true">{label}</span>'
+                                  + f'<div id="list-{key}">', source)
+                status = source.index('<p class="page-status"')
+                words = source.index('id="list-search"')
+                self.assertIn('</p><div class="record-filter-words">', source[status:words])
+                self.assertLess(words, source.index('role="group" aria-label="Type"'))
+                self.assertIn('<label class="list-search-label" for="list-search">Search</label>', source)
+                group = source.partition('data-filter-row="show"')[2].partition('</div>')[0]
                 self.assertTrue(group, 'Show has a second chip row')
                 self.assertNotIn('<select id="list-show"', source)
                 self.assertNotIn('<label for="list-show">', source)
                 self.assertEqual(group.count('aria-pressed="true"'), 1)
-                self.assertIn(f'data-show-chip="{show}" aria-pressed="true"', group)
+                self.assertIn(f'data-filter-value="{show}" aria-pressed="true"', group)
                 for value, label in review_page.SHOWS:
-                    self.assertIn(f'type="button" data-show-chip="{value}"', group)
+                    self.assertIn(f'data-filter-value="{value}"', group)
                     self.assertIn('>'+label+' <b', group)
+
+    def test_review_and_list_emit_the_same_owner_chip_markup_for_the_same_input(self) -> None:
+        snapshot = review_page.build_snapshot(self.root)
+        entry = snapshot.entries[0]
+        owner = record_table.Chip(f'staff:{entry["owner"]}', entry['ownerHtml'] or html.escape(entry['ownerName']),
+                                  owner_name=entry['ownerName'])
+        snapshot = replace(snapshot, entries=[entry])
+        review = review_page.render_shell(snapshot, review_page.index_json(snapshot.entries), time.perf_counter(),
+                                          snapshot.read_at).decode()
+        with patch.object(list_page, 'staff_chips', return_value=[owner]):
+            list_markup = list_page.render(self.root, include_counts=False).decode()
+        start = '<div class="record-filter-row" role="group" aria-label="Owner" data-filter-row="owner">'
+        self.assertEqual(list_markup.split(start, 1)[1].split('</div></div>', 1)[0],
+                         review.split(start, 1)[1].split('</div></div>', 1)[0])
 
     def test_filter_index_has_only_filter_and_sort_values(self) -> None:
         _ = self.question('A title with </script><b>text</b> & words?')
@@ -582,41 +4364,64 @@ class ReviewPageTests(unittest.TestCase):
         _ = investigation.mark_read(done.owner, done.id)
         records = review_items.read(self.root)
         members = staff.snapshot()
-        entries = review_page.filter_index(records, members, datetime.now(user_zone()))
-        self.assertEqual(len(entries), len(records))
-        self.assertEqual({entry['state'] for entry in entries}, {'Open', 'Waiting', 'Done'})
+        entries = review_page.filter_index(records, members)
+        active = [item for item in records if item.state != review_items.ReviewState.DONE]
+        self.assertEqual(len(entries), len(active))
+        self.assertEqual({entry['state'] for entry in entries}, {'Open', 'Waiting'})
         self.assertIn(f'investigation/{waiting.owner}/{waiting.id}', {entry['key'] for entry in entries})
         self.assertEqual(set(entries[0]), {'key', 'id', 'type', 'owner', 'sourceOwner', 'ownerName',
-                                        'title', 'state', 'filed', 'updated', 'hiddenUntil'})
-        self.assertEqual([entry['updated'] for entry in entries], [item.times.updated.isoformat() for item in records])
+                                        'title', 'state', 'filed', 'updated', 'hiddenUntil', 'sourceName', 'urgency', 'ownerHtml', 'sourceHtml'})
+        self.assertEqual([entry['updated'] for entry in entries], [item.times.updated.isoformat() for item in active])
         encoded = review_page.index_json(entries)
         self.assertNotIn('<', encoded)
         self.assertNotIn('&', encoded)
-        self.assertEqual(json.loads(encoded), entries)
+        self.assertEqual(unpack_index(encoded), entries)
+        snapshot = review_page.build_snapshot(self.root)
         for show, _ in review_page.SHOWS:
-            source = review_page.render(self.root, show=show).decode()
+            source = snapshot.render(show=show).decode()
             payload = source.split('data-review-index>', 1)[1].split('</script>', 1)[0]
-            self.assertEqual(json.loads(payload), entries, 'Every Show carries the same complete index.')
+            self.assertEqual(unpack_index(payload), entries, 'Every Show carries the same complete index.')
             self.assertNotIn('<span data-list-count', source)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_show_chips_keep_counts_address_reload_and_refresh(self) -> None:
         self.maxDiff: int | None = None
-        _ = self.decisions()
-        _ = self.question()
-        _ = self.investigation()
-        _ = self.investigation(False)
+        proposals = self.decisions()
+        question = self.question()
+        ready = self.investigation()
+        waiting = self.investigation(False)
         finished = self.investigation()
         _ = investigation.mark_read(finished.owner, finished.id)
-        _ = review_page.submit(self.root, self.body('page-owner/C1', 'validate'), self.status)
-        pages = {show: review_page.render(self.root, show=show).decode() for show, _ in review_page.SHOWS}
+        with patch.object(time, 'time', return_value=1794902400):
+            _ = review_page.submit(self.root, self.body('page-owner/C1', 'validate'), self.status)
+        review_later.save('page-owner/C1', datetime.now(user_zone()) + timedelta(days=1))
+        _ = change_review.append_rows(self.fixture.review_list,
+            pictured_changes([change_review.Visible('Check the setup.', 'Follow the setup.', 'It completes.')]),
+            datetime.now(user_zone()).date(), '', self.fixture.production,
+            producers=[self.fixture.unit.id], record=staff.snapshot())
+        waiting_change = 'page-owner/C4'
+        _ = review_page.submit(self.root, self.body(waiting_change, 'question', 'Which setup did you use?'), self.status)
+        validating_keys = ['page-owner/C1']
+        waiting_investigation = f'investigation/{waiting.owner}/{waiting.id}'
+        done_key = f'investigation/{finished.owner}/{finished.id}'
+        open_keys = ['page-owner/C2', 'page-owner/C3', question, f'investigation/{ready.owner}/{ready.id}', *proposals]
+        expected = {'open':open_keys, 'Waiting':[waiting_investigation, waiting_change],
+                    'Validating':validating_keys, 'doneKey':done_key,
+                    'waitingInvestigation':waiting_investigation, 'waitingChange':waiting_change,
+                    'all':open_keys+validating_keys+[waiting_investigation, waiting_change]}
+        pages = browser_pages(review_page.build_snapshot(self.root), [show for show, _ in review_page.SHOWS],
+                              track_refresh=True)
         setup = r"""<script>
 const nativeFetch=fetch,nativeTimeout=setTimeout;
-window.setInterval=()=>0;window.clearInterval=()=>{};
+let reviewClock=1794907200000;
+Date.now=()=>reviewClock;
+let updateAges;
+window.setInterval=callback=>{if(callback.name==='updateHandoffAges') updateAges=callback;return 0;};
+window.clearInterval=()=>{};
 window.refreshRequests=[];
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST') return {ok:true,json:async()=>({answer:'saved'})};
+ if(options?.method==='POST') return {headers:new Headers(),ok:true,json:async()=>({answer:'saved'})};
  window.refreshRequests.push(url);
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  return {ok:true,text:async()=>showPages[show]};
@@ -626,22 +4431,41 @@ window.fetch=async(url,options)=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,80));
- const chip=(value,doc=document)=>doc.querySelector('[data-show-chip="'+value+'"]');
- const pressed=(doc=document)=>[...doc.querySelectorAll('[data-show-chip][aria-pressed="true"]')];
- const selected=(value,doc=document)=>pressed(doc).length===1 && pressed(doc)[0].dataset.showChip===value;
+ const chip=(value,doc=document)=>doc.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const pressed=(doc=document)=>[...doc.querySelectorAll('[data-filter-row="show"] [data-filter-value][aria-pressed="true"]')];
+ const selected=(value,doc=document)=>pressed(doc).length===1 && pressed(doc)[0].dataset.filterValue===value;
  const count=(value,doc=document)=>chip(value,doc)?.querySelector('b');
+ const mounted=(doc=document)=>[...doc.querySelectorAll('[data-list-item]')];
+ const noMountedKey=(key,doc=document)=>mounted(doc).every(row=>row.dataset.key!==key);
+ const noMountedState=(state,doc=document)=>mounted(doc).every(row=>row.dataset.state!==state);
+ const exactKeys=(value,doc=document)=>{
+  const actual=[...doc.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).map(row=>row.dataset.key).sort();
+  return JSON.stringify(actual)===JSON.stringify(EXPECTED[value].slice().sort());
+ };
  try{
   await flush();
-  check([...document.querySelectorAll('[data-show-chip]')].map(button=>button.dataset.showChip).join('|')===
-    'open|Validating|Done|all','Show chips have the required order');
+  check([...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')].map(button=>button.dataset.filterValue).join('|')===
+    'all|open|Waiting|Done|Validating','The Show chips appear in the required order.');
   check(selected('open'),'exactly one Open chip starts pressed');
-  check(count('open')?.textContent==='6' &&
-    count('Validating')?.textContent==='1' && count('Done')?.textContent==='1' && count('all')?.textContent==='8',
-    'Only Validating counts the active check.');
+  check(exactKeys('open'),'F020: Open mounts the exact Open keys');
+  check(noMountedKey(EXPECTED.doneKey),'F064: Open does not mount the Done investigation');
+  check(noMountedKey(EXPECTED.waitingInvestigation),'F064: Open does not mount the Waiting investigation');
+  check(noMountedState('Done'),'F064: the initial Open view mounts no Done rows');
+  check(noMountedKey(EXPECTED.Validating[0]),'Open must not mount the active check.');
+  check(count('open')?.textContent==='6' && count('Waiting')?.textContent==='2' && count('Validating')?.textContent==='1' &&
+    count('Done')?.textContent==='0' && count('all')?.textContent==='9',
+    'F001: Open shows complete counts, including the active check in Validating');
+  check(Number(count('all').textContent)===['open','Waiting','Done','Validating']
+    .reduce((sum,state)=>sum+Number(count(state).textContent),0),
+    'The State counts add up to All.');
   check(chip('Validating') && getComputedStyle(chip('Validating')).opacity==='1',
     'A nonzero Validating chip has full opacity.');
   const search=document.querySelector('#list-search');
+  search.focus();
   search.value='no matching title';search.dispatchEvent(new Event('input'));
+  check(document.activeElement===search && search.type==='search' && search.tabIndex===0 &&
+   new URLSearchParams(location.hash.slice(1)).get('q')==='no matching title',
+   'The search input keeps focus and saves the query in the link.');
   check(count('Validating')?.textContent==='0' && chip('Validating') &&
     Number(getComputedStyle(chip('Validating')).opacity)<1,'A zero Validating chip is dim.');
   search.value='';search.dispatchEvent(new Event('input'));
@@ -650,9 +4474,28 @@ window.fetch=async(url,options)=>{
    const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')];
    check(selected('Validating') && visible.length===1 && visible[0].dataset.state==='Validating' &&
     visible[0].dataset.key==='page-owner/C1','Validating shows only the active check.');
-   check([...document.querySelectorAll('[data-owner-chip] b,[data-type-chip] b')]
-     .every(number=>number.textContent==='0'),'Owner and Type exclude the active check.');
-   const handoff=visible[0]?.querySelector('[data-label="Item"] .review-handoff');
+   check(document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b')?.textContent==='1' &&
+    document.querySelector('[data-filter-row="type"] [data-filter-value="all"] b')?.textContent==='1' &&
+    document.querySelector('[data-filter-row="type"] [data-filter-value="change"] b')?.textContent==='1',
+    'Owner and Type count the active check.');
+   const row=visible[0],toggle=row?.querySelector('.list-toggle');
+   check(row?.dataset.parked==='false' && toggle?.tagName==='BUTTON',
+    'The active check can open without a Later state.');
+   const handoff=row?.querySelector('[data-label="Item"] .review-handoff');
+   check(handoff?.textContent==='With page-owner · Validating for 1 h 20 m',
+    'The row shows the validator and elapsed time.');
+   toggle?.click();
+   const form=await readyReviewCard(row);
+   check(recordIsOpen(row) && form.textContent.includes('Sends to page-owner') &&
+    form.querySelector('[value="question"]')?.textContent==='Ask a question' &&
+    recordDetails(row).querySelector('.review-handoff')?.textContent===handoff?.textContent,
+    'Open the card with the same elapsed time and send label.');
+   reviewClock+=60000;updateAges();
+   check(handoff?.textContent==='With page-owner · Validating for 1 h 21 m' &&
+    recordDetails(row).querySelector('.review-handoff')?.textContent===handoff?.textContent,
+    'The row and card update without a server read.');
+   toggle?.click();
+   reviewClock-=60000;
    const owner=handoff?.querySelector('span');
    check(owner && getComputedStyle(owner).whiteSpace==='nowrap','The showrunner name stays together.');
    if(innerWidth>960) check(handoff &&
@@ -674,49 +4517,83 @@ window.fetch=async(url,options)=>{
     'pressing the selected chip changes nothing');
   chip('all')?.focus();chip('all')?.click();await flush();await flush();
   const handed=document.querySelector('[data-key="page-owner/C1"]');
-  check(handed && !handed.hidden && handed.textContent.includes('With page-owner since') &&
-   !handed.querySelector('button'),'All shows the handed change without buttons.');
-  check(count('all')?.textContent==='8','All excludes the handed change from its count.');
+  check(handed && !handed.hidden && handed.textContent.includes('With page-owner · Validating for') &&
+   handed.querySelector('button.list-toggle'),'All shows the active check and can open its card.');
+  check(count('all')?.textContent==='9','All counts the active records.');
+  check(noMountedKey(EXPECTED.doneKey) &&
+    document.querySelector('[data-filter-row="type"] [data-filter-value="investigation"] b').textContent==='2' &&
+    document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b').textContent==='9',
+    'All excludes the completed investigation from the rows, Type counts and Owner counts.');
   check(document.activeElement===chip('all'),'F002: the pressed Show chip keeps focus after the load');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
+  const ordinary=document.querySelector('[data-key="'+EXPECTED.waitingChange+'"]');
+  ordinary?.querySelector('button.list-toggle')?.click();
+  const ordinaryForm=await readyReviewCard(ordinary);
+  check(ordinary?.dataset.state==='Waiting' && !ordinary.hidden && !ordinaryForm.querySelector('[value="question"]') &&
+   !ordinary.querySelector('.review-handoff'), 'An ordinary question stays in Waiting without validation controls.');
+  ordinary?.querySelector('button.list-toggle')?.click();
+  chip('Validating')?.focus();chip('Validating')?.click();await flush();await flush();
+  check(exactKeys('Validating'),'F020: Validating mounts the exact validation keys');
+  check(count('Validating')?.textContent==='1','F001: Validating retains its complete count after the load');
+  check(document.activeElement===chip('Validating'),'F002: the pressed Show chip keeps focus after the load');
+  chip('all')?.focus();chip('all')?.click();await flush();await flush();
+  await showReview();
   check(document.activeElement===chip('all'),'F002: the Show chip keeps focus after refresh');
-  const typeChip=()=>document.querySelector('[data-type-chip="change"]');
+  const typeChip=()=>document.querySelector('[data-filter-row="type"] [data-filter-value="change"]');
   typeChip().focus();typeChip().click();
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
+  await showReview();
   check(document.activeElement===typeChip(),'F002: the type chip keeps focus after refresh');
-  document.querySelector('[data-type-chip=""]').click();
-  chip('Done')?.click();await flush();await flush();
-  check(selected('Done') && new URLSearchParams(location.hash.slice(1)).get('show')==='Done',
-    'a Show chip changes the pressed state and address');
-  check(document.querySelector('[data-review]').dataset.show==='Done' &&
-    [...document.querySelectorAll('[data-list-item]')].every(row=>row.dataset.state==='Done'),
-    'a Show chip loads only the selected server rows');
-  check(count('Done')?.textContent==='1' && count('open')?.textContent==='6' &&
-    [...document.querySelectorAll('[data-show-chip] b')].every(number=>!number.hidden),
-    'F001: Done retains all complete Show counts');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-  check(selected('Done') && new URL(window.refreshRequests.at(-1),location.href).searchParams.get('show')==='Done',
-    'refresh requests the pressed Show view');
+  document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();
+  chip('Validating')?.click();await flush();await flush();
+  check(selected('Validating') && new URLSearchParams(location.hash.slice(1)).get('show')==='Validating',
+    'A Show chip changes the pressed state and address.');
+  check(exactKeys('Validating'),'Validating shows the active check.');
+  check(['all','open','Waiting','Done','Validating'].map(value=>count(value)?.textContent).join('|')==='9|6|2|0|1',
+    'Show counts exclude the completed investigation.');
+  await showReview();
+  check(selected('Validating') && new URL(window.refreshRequests.at(-1),location.href).searchParams.has('version'),
+    'refresh checks the version and retains the pressed Show view');
   const reload=document.createElement('iframe');reload.src='/reload'+location.hash;
   const loaded=new Promise(resolve=>reload.addEventListener('load',resolve,{once:true}));document.body.append(reload);await loaded;
-  await flush();await flush();
-  check(selected('Done',reload.contentDocument) && reload.contentDocument.querySelector('[data-review]').dataset.show==='Done',
+  check(await waitForReview(()=>selected('Validating',reload.contentDocument) &&
+    reload.contentDocument.querySelector('[data-review]')?.dataset.show==='Validating'),
     'a reload keeps the shared Show address');reload.remove();
-  for(const value of ['all','open']){
+  for(const value of ['Waiting','all','open']){
    chip(value)?.click();await flush();await flush();
    check(selected(value),'exactly one chip stays pressed for '+value);
+   check(exactKeys(value),'F020: the selected view mounts its exact keys for '+value);
+   check(noMountedKey(EXPECTED.doneKey) && noMountedState('Done'),'Done stays hidden under '+value+'.');
    if(value==='open') check(decisions().length===2 && decisions().every(row=>!row.hidden),
     'Open retains the two decision rows after a Show load');
   }
   chip('all')?.click();await flush();await flush();
-  check(['open','Validating','Done','all'].map(value=>count(value)?.textContent).join('|')==='6|1|1|8' &&
-    [...document.querySelectorAll('[data-show-chip] b')].every(number=>!number.hidden),
+  check(['all','open','Waiting','Done','Validating'].map(value=>count(value)?.textContent).join('|')==='9|6|2|0|1' &&
+    [...document.querySelectorAll('[data-filter-row="show"] [data-filter-value] b')].every(number=>!number.hidden),
     'All supplies the count for every Show chip');
-  const groups=[...document.querySelectorAll('.review-types')],buttons=[...document.querySelectorAll('[data-show-chip]')];
+  const rows=[...document.querySelectorAll('[data-review] [data-filter-row]')];
+  const groups=rows.map(row=>row.querySelector(':scope > div'));
+  const buttons=[...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')];
+  const labels=groups.map(group=>group.previousElementSibling);
+  const words=search.getBoundingClientRect(),typeRow=groups[0].parentElement.getBoundingClientRect();
+  const line=document.querySelector('[data-page-status]').getBoundingClientRect();
+  const stacked=matchMedia('(max-width:800px)').matches;
+  check(words.bottom<=typeRow.top && Math.abs(words.right-typeRow.right)<1,
+   'The search input is above Type and ends at the right edge.');
+  check(stacked ? words.top>=line.bottom && Math.abs(words.left-typeRow.left)<1 :
+   words.left>=line.right &&
+   Math.abs((words.top+words.bottom)-(line.top+line.bottom))<2,
+   'The search input shares the status row on desktop and spans the row below the status on a phone.');
+  check(labels.map(label=>label.textContent).join('|')==='Type|Show|Owner' &&
+    rows.every((row,index)=>row.getAttribute('aria-label')===labels[index].textContent),
+    'The three filter rows have visible and accessible labels');
+  const narrow=matchMedia('(max-width:480px)').matches;
+  check(groups.every((group,index)=>{
+    const chips=group.getBoundingClientRect(),label=labels[index].getBoundingClientRect();
+    return narrow ? chips.left===label.left && chips.top>=label.bottom : chips.left>=label.right;
+  }),'Chips align to the right of the label on desktop and below it on narrow screens');
   check(groups.length===3 && groups[1].getBoundingClientRect().top>=groups[0].getBoundingClientRect().bottom &&
     groups[2].getBoundingClientRect().top>=groups[1].getBoundingClientRect().bottom,
     'Show follows Type and Owner follows Show');
-  check(buttons.length===4 && buttons.every(button=>button.type==='button' && button.tabIndex===0),
+  check(buttons.length===5 && buttons.every(button=>button.type==='button' && button.tabIndex===0),
     'Show chips use native keyboard buttons in tab order');
   chip('all')?.focus();
   check(document.activeElement===chip('all'),'a Show chip accepts keyboard focus');
@@ -725,6 +4602,22 @@ window.fetch=async(url,options)=>{
      const box=button.getBoundingClientRect();return box.left>=0 && box.right<=innerWidth;
     })),'the three chip rows wrap with even spacing and no clipping');
 
+  for(const [address,value,ownerSort] of [['?show=Waiting','Waiting'],['?show=validating','Validating'],
+      ['?state=Waiting','Waiting'],['#state=Waiting','Waiting'],['?state=Waiting&show=open','open'],
+      ['?show=Waiting#state=Validating','Waiting'],['?state=Waiting#show=Validating','Waiting'],
+      ['?show=Waiting#show=Validating','Waiting'],
+      ['?show=Waiting&sort=Age&dir=asc#state=Validating&sort=Owner&dir=desc','Waiting',true]]){
+   const linked=document.createElement('iframe');
+   linked.src='/reload'+address;
+   const loaded=new Promise(resolve=>linked.addEventListener('load',resolve,{once:true}));
+   document.body.append(linked);await loaded;await flush();await flush();
+   check(selected(value,linked.contentDocument) && exactKeys(value,linked.contentDocument),
+    'A direct link selects the Show chip and shows its items: '+address);
+   if(ownerSort) check(linked.contentDocument.querySelector('[data-sort="2"]').parentElement
+    .getAttribute('aria-sort')==='descending',
+    'The Review link sorts by Owner in descending order.');
+   linked.remove();
+  }
   for(const spelling of ['For you','for-you','for you','FOR YOU']){
    const legacyShow=document.createElement('iframe');
    legacyShow.src='/reload#'+new URLSearchParams({show:spelling});
@@ -737,46 +4630,54 @@ window.fetch=async(url,options)=>{
     'the legacy Show spelling opens Open: '+spelling);
    legacyShow.remove();
   }
-  const ownerChip=(value,doc=document)=>doc.querySelector('[data-owner-chip="'+value+'"]');
-  const ownerChips=()=>[...document.querySelectorAll('[data-owner-chip]:not([hidden])')];
-  const selectedOwner=(doc=document)=>doc.querySelector('[data-owner-chip][aria-pressed="true"]');
+  const ownerChip=(value,doc=document)=>doc.querySelector('[data-filter-row="owner"] [data-filter-value="'+(value ? CSS.escape(staffChipValue(value)) : 'all')+'"]');
+  const ownerChips=()=>[...document.querySelectorAll('[data-filter-row="owner"] [data-filter-value]:not([hidden])')];
+  const selectedOwner=(doc=document)=>doc.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]');
   const chooseOwner=value=>ownerChip(value).click();
-  const chooseType=value=>document.querySelector('[data-type-chip="'+value+'"]').click();
-  const builder=document.querySelector('[data-type="investigation"]').dataset.sourceOwner;
+  const chooseType=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+(value || 'all')+'"]').click();
   chip('open').click();await flush();await flush();
-  chooseOwner(builder);chooseType('question');
+  const builder=document.querySelector('[data-type="investigation"]').dataset.sourceOwner;
+  const builderChip=ownerChip(builder),builderName=builderChip.querySelector('.staff-name');
+  check(builderName?.dataset.colorText==='role.unit-director' &&
+    getComputedStyle(builderName).color!==getComputedStyle(builderChip).color,
+    'An unselected Owner name uses its role color');
+  chooseOwner(builder);
+  check(builderChip.getAttribute('aria-pressed')==='true' &&
+    getComputedStyle(builderName).color===getComputedStyle(builderChip).color,
+    'A selected Owner name inherits the chip color');
+  chooseType('question');
   check(ownerChips().length===2 && ownerChips()[0].textContent==='All 1' &&
     ownerChips().some(button=>button.textContent==='page-owner 1') &&
     ownerChip(builder).hidden,
     'F007: Owner lists only owners with the selected type and words in any Show.');
-  check(selectedOwner().dataset.ownerChip==='' && !new URLSearchParams(location.hash.slice(1)).get('owner') &&
-    ['open','Done','all'].map(value=>count(value)?.textContent).join('|')==='1|0|1',
+  check(filterControl.ownerId(selectedOwner())==='' && !new URLSearchParams(location.hash.slice(1)).get('owner') &&
+    ['all','open','Waiting','Validating'].map(value=>count(value)?.textContent).join('|')==='1|1|0|0',
     'F007: an owner without the selected type resets to All with matching counts.');
   check([...document.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).length===1,
     'F007: the question appears after the owner resets.');
   chooseType('investigation');
-  check(ownerChips().some(button=>button.dataset.ownerChip===builder) && ownerChips()[0].textContent==='All 1',
+  check(ownerChips().some(button=>filterControl.ownerId(button)===builder) && ownerChips()[0].textContent==='All 1',
     'a type change restores owners and counts');
-  chooseOwner(builder);chip('Done').click();await flush();await flush();
-  check(ownerChips()[0].textContent==='All 1' && selectedOwner().dataset.ownerChip===builder,
+  chooseOwner(builder);chip('all').click();await flush();await flush();
+  check(ownerChips()[0].textContent==='All 2' && filterControl.ownerId(selectedOwner())===builder,
     'Show limits Owner counts and retains an owner with matching loaded rows');
   chip('open').click();await flush();await flush();
-  chooseType('question');chooseOwner(ownerChips().find(button=>button.dataset.ownerName==='page-owner')?.dataset.ownerChip);
-  chip('Done').click();await flush();await flush();
-  check(ownerChips().length===2 && ownerChips()[0].textContent==='All 0' && selectedOwner().dataset.ownerChip!=='' &&
+  chooseType('question');chooseOwner(filterControl.ownerId(ownerChips().find(button=>button.dataset.ownerName==='page-owner')));
+  chip('Validating').click();await flush();await flush();
+  check(ownerChips().length===2 && ownerChips()[0].textContent==='All 0' && filterControl.ownerId(selectedOwner())!=='' &&
     ownerChips()[1].textContent==='page-owner 0',
     'Show retains the selected owner with a zero count.');
   chip('open').click();await flush();await flush();
   check(ownerChips().length===2 && ownerChips()[0].textContent==='All 1','Show restores matching owners');
   chooseType('investigation');chooseOwner(builder);
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-  check(selectedOwner().dataset.ownerChip===builder && ownerChips()[0].textContent==='All 1' &&
+  await showReview();
+  check(filterControl.ownerId(selectedOwner())===builder && ownerChips()[0].textContent==='All 1' &&
     ownerChips().every(button=>button.querySelector('b').textContent!=='0'),'refresh retains the matching owner list and selection');
   const legacy=document.createElement('iframe');
   legacy.src='/reload#'+new URLSearchParams({owner:builder,type:'question',show:'open'});
   const legacyLoaded=new Promise(resolve=>legacy.addEventListener('load',resolve,{once:true}));document.body.append(legacy);
   await legacyLoaded;await flush();await flush();
-  check(selectedOwner(legacy.contentDocument).dataset.ownerChip==='' &&
+  check(filterControl.ownerId(selectedOwner(legacy.contentDocument))==='' &&
     [...legacy.contentDocument.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).length===1 &&
     !new URLSearchParams(legacy.contentWindow.location.hash.slice(1)).get('owner'),
     'F007: a legacy owner without the selected type resets to All.');legacy.remove();
@@ -784,93 +4685,65 @@ window.fetch=async(url,options)=>{
   const navigated=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
   location.hash=new URLSearchParams({owner:'builder-unit',type:'investigation',show:'open'});
   await navigated;await flush();await flush();
-  check(selectedOwner().dataset.ownerChip===builder && [...document.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).length===1,
+  check(filterControl.ownerId(selectedOwner())===builder && [...document.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).length===1,
     'F004: hash navigation resolves an owner name whose chip was hidden by Questions');
   const translated=document.createElement('iframe');
   translated.src='/reload#'+new URLSearchParams({legacy:'investigation',owner:'no-investigations',type:'investigation',show:'not-read'});
   const translatedLoaded=new Promise(resolve=>translated.addEventListener('load',resolve,{once:true}));
   document.body.append(translated);await translatedLoaded;await flush();await flush();
   const translatedPage=translated.contentDocument,translatedAddress=new URLSearchParams(translated.contentWindow.location.hash.slice(1));
-  check(selectedOwner(translatedPage).dataset.ownerChip==='' &&
+  check(filterControl.ownerId(selectedOwner(translatedPage))==='' &&
     selectedOwner(translatedPage).textContent==='All 1' &&
     !translatedAddress.get('owner') && !translatedAddress.has('source-owner') &&
     [...translatedPage.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).length===1 &&
     count('open',translatedPage)?.textContent==='1',
     'F003: a legacy investigation reset clears both owner constraints and shows the All rows');
   translated.remove();
-  chooseType('question');chooseOwner(ownerChips().find(button=>button.dataset.ownerName==='page-owner')?.dataset.ownerChip);
-  const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();
-  const form=question.querySelector('[data-review-form]');form.elements.feedback.value='Use this layout.';
-  form.querySelector('[value="answer"]').click();await new Promise(resolve=>nativeTimeout(resolve,1100));
-  check(ownerChips().length===2 && ownerChips()[0].textContent==='All 0' && selectedOwner().dataset.ownerChip!=='' && question.hidden &&
-    count('Done').textContent==='1',
-    'A save retains the selected owner and moves its count to Done.');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-  check(ownerChips().length===2 && ownerChips()[0].textContent==='All 0' && selectedOwner().dataset.ownerChip!=='' &&
-    count('Done').textContent==='1',
-    'Refresh retains the zero count for the selected owner.');
+  chooseType('question');chooseOwner(filterControl.ownerId(ownerChips().find(button=>button.dataset.ownerName==='page-owner')));
+  const questionOwner=filterControl.ownerId(selectedOwner());
+  const hasEmptyOwnerSelection=()=>ownerChips().length===2 && ownerChips()[0].textContent==='All 0' &&
+   filterControl.ownerId(selectedOwner())===questionOwner && selectedOwner().textContent==='page-owner 0';
+  const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
+  const form=recordDetails(question).querySelector('[data-review-form]');form.elements.feedback.value='Use this layout.';
+  const saved=nextSaveRefresh();form.querySelector('[value="answer"]').click();await saved;
+  check(hasEmptyOwnerSelection() && !question.isConnected && count('all').textContent==='0',
+    'A save removes the completed question from the Owner and Show counts.');
+  await showReview();
+  check(hasEmptyOwnerSelection() && count('all').textContent==='0',
+    'Refresh keeps the completed question out of the counts.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>"""
+})();</script>""".replace('EXPECTED', json.dumps(expected))
+        base = pages['open'].replace('<head>', '<head>'+setup, 1)
+        body = base.replace('</body>', probe+'</body>').encode()
         for width in (1440, 390):
             with self.subTest(width=width):
                 base = pages['open'].replace('<head>', '<head>'+setup, 1)
                 body = base.replace('</body>', probe+'</body>').encode()
-                results: list[list[str]] = []
-                complete = threading.Event()
-
-                class Probe(BaseHTTPRequestHandler):
-                    def do_GET(self) -> None:
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'text/html; charset=utf-8')
-                        self.end_headers()
-                        if self.path == '/complete':
-                            _ = complete.wait(20)
-                        else:
-                            _ = self.wfile.write(base.encode() if self.path == '/reload' else body if self.path == '/page' else
-                                b'<iframe src="/page" style="border:0;width:100vw;height:100vh"></iframe><img hidden src="/complete">')
-
-                    def do_POST(self) -> None:
-                        results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                        complete.set()
-                        self.send_response(204)
-                        self.end_headers()
-
-                    @override
-                    def log_message(self, format: str, *args: object) -> None:
-                        pass
-
-                with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
-                    thread = threading.Thread(target=server.serve_forever, daemon=True)
-                    thread.start()
-                    try:
-                        with tempfile.TemporaryDirectory(dir=self.fixture.temporary) as profile:
-                            done = subprocess.run(['firefox', '--headless', '--no-remote', '--profile', profile,
-                                '--window-size', f'{width},900', '--screenshot', str(self.fixture.temporary/'show-chips.png'),
-                                f'http://127.0.0.1:{server.server_port}/'], capture_output=True, text=True, timeout=30)
-                        self.assertEqual(done.returncode, 0, done.stderr)
-                    finally:
-                        server.shutdown()
-                        thread.join(TEST_HANG_GUARD_SECS)
-                self.assertEqual(results, [[]])
+                self.assertEqual(self.firefox_probe_results(body, width=width, reload_page=base.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_filter_counts_share_the_complete_index(self) -> None:
         _ = self.question()
         _ = self.investigation(False)
+        parked = investigation.file(self.fixture.unit.id, 'Later count fixture', 'Read the log.',
+                                    waiting_why='The owner checks the log.')
+        deadline = datetime(2099, 1, 1, tzinfo=user_zone())
+        review_later.save(f'investigation/{parked.owner}/{parked.id}', deadline)
         _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)
-        pages = {show: review_page.render(self.root, show=show).decode() for show, _ in review_page.SHOWS}
+        pages = browser_pages(review_page.build_snapshot(self.root), [show for show, _ in review_page.SHOWS],
+                              track_refresh=True)
         setup = r"""<script>
 const nativeFetch=fetch,nativeTimeout=setTimeout;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST'){window.didSave=true;return {ok:true,json:async()=>({answer:'saved'})};}
+ if(options?.method==='POST'){window.didSave=true;return {headers:new Headers(),ok:true,json:async()=>({answer:'saved'})};}
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  const page=new DOMParser().parseFromString(showPages[show],'text/html');
  if(window.didSave){const payload=page.querySelector('[data-review-index]'),entries=JSON.parse(payload.textContent);
-  entries.find(entry=>entry.type==='question').state='Done';
-  entries.find(entry=>entry.id==='page-owner/C2').state='Validating';payload.textContent=JSON.stringify(entries);}
+  entries.r=entries.r.filter(entry=>entry[2]!==0);
+  entries.r.find(entry=>entry[0]==='page-owner/C2')[6]=2;payload.textContent=JSON.stringify(entries);}
  return {ok:true,text:async()=>page.documentElement.outerHTML};
 };
 </script>""".replace('PAGES', json.dumps(pages).replace('</', '<\\/'))
@@ -878,113 +4751,278 @@ window.fetch=async(url,options)=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,120));
- const show=value=>document.querySelector('[data-show-chip="'+value+'"]');
- const type=value=>document.querySelector('[data-type-chip="'+value+'"]');
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const type=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
  const counts=selector=>[...document.querySelectorAll(selector+' b')].map(node=>Number(node.textContent)).join('|');
  const search=value=>{const field=document.querySelector('#list-search');field.value=value;field.dispatchEvent(new Event('input'));};
  try{
   await flush();
   check(!document.querySelector('[data-list-count]'),'The Show chips replace the right count text.');
-  check(counts('[data-show-chip]')==='3|0|1|5','The index counts states outside the rendered view.');
-  const ownerChip=value=>document.querySelector('[data-owner-chip="'+value+'"]');
-  const selectedOwner=()=>document.querySelector('[data-owner-chip][aria-pressed="true"]');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='4|3|1|0|0','The index counts states outside the rendered view.');
+  const allCount=show('all').querySelector('b');
+  const nativeNow=Date.now,deadline=Date.parse(LATER_DEADLINE);
+  let crossedDeadline=false;
+  try{
+   Date.now=()=>deadline-1;
+   Object.defineProperty(allCount,'textContent',{configurable:true,set(value){
+    delete this.textContent;
+    this.textContent=value;
+    Date.now=()=>deadline;
+    crossedDeadline=true;
+   }});
+   search('Later count fixture');
+   check(crossedDeadline && counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0|0|0',
+    'Show counts add up when a Later item becomes eligible after the All count.');
+   search('Later count fixture');
+   check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|1|0|0','The next render counts the Waiting item.');
+  }finally{
+   delete allCount.textContent;
+   Date.now=nativeNow;
+   search('');
+  }
+  const ownerChip=value=>document.querySelector('[data-filter-row="owner"] [data-filter-value="'+(value ? CSS.escape(staffChipValue(value)) : 'all')+'"]');
+  const selectedOwner=()=>document.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]');
   const builder=document.querySelector('[data-type="change"]').dataset.sourceOwner;
   const chooseOwner=value=>ownerChip(value).click();
   show('all').click();await flush();await flush();
   chooseOwner(builder);
-  check(counts('[data-show-chip]')==='0|0|0|1','Show counts use the selected owner.');
-  check(type('change').querySelector('b').textContent==='0' && type('investigation').querySelector('b').textContent==='1',
-   'Type counts use the selected owner.');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|1|0|0','Show counts use the selected owner.');
+  check(type('change').querySelector('b').textContent==='2' && type('investigation').querySelector('b').textContent==='1',
+   'Type counts include the rows that appear if the Owner filter returns to All.');
   type('change').click();
-  check(selectedOwner().dataset.ownerChip==='' && counts('[data-show-chip]')==='2|0|1|3',
+  check(filterControl.ownerId(selectedOwner())==='' && counts('[data-filter-row="show"] [data-filter-value]')==='2|2|0|0|0',
    'F007: an owner without the selected type resets to All.');
   type('investigation').click();
   chooseOwner(builder);show('open').click();await flush();await flush();
-  check(selectedOwner().dataset.ownerChip===builder && counts('[data-show-chip]')==='0|0|0|1' &&
+  check(filterControl.ownerId(selectedOwner())===builder && counts('[data-filter-row="show"] [data-filter-value]')==='1|0|1|0|0' &&
    [...document.querySelectorAll('[data-list-item]')].every(row=>row.hidden),
    'F007: the user case keeps an owner with rows in another Show.');
   show('all').click();await flush();await flush();
-  check(counts('[data-show-chip]')==='0|0|0|1','Show counts combine the type and owner.');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|1|0|0','Show counts combine the type and owner.');
   search('gate');
-  check(counts('[data-show-chip]')==='0|0|0|1' && ownerChip('').textContent==='All 1',
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|1|0|0' && ownerChip('').textContent==='All 1',
    'All counts combine the words, owner, type and Show filters.');
-  search('');chooseOwner('');type('').click();show('open').click();await flush();await flush();
+  search('');chooseOwner('');type('all').click();show('open').click();await flush();await flush();
   type('change').click();
-  check(counts('[data-show-chip]')==='2|0|1|3','Show counts use the selected type.');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='2|2|0|0|0','Show counts use the selected type.');
   search('Numbered');
-  check(counts('[data-show-chip]')==='1|0|1|2','Show counts use the words filter.');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='1|1|0|0|0','Show counts use the words filter.');
   check(type('change').querySelector('b').textContent==='1' && type('question').querySelector('b').textContent==='0',
    'Type counts use the words filter and Show.');
   check(selectedOwner().textContent==='All 1',
    'Owner counts use the type, Show and words.');
   search('no matching title');
-  check(counts('[data-show-chip]')==='0|0|0|0' && [...document.querySelectorAll('[data-type-chip] b')].every(n=>n.textContent==='0') &&
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0|0|0' && [...document.querySelectorAll('[data-filter-row="type"] [data-filter-value] b')].every(n=>n.textContent==='0') &&
    selectedOwner().textContent==='All 0',
    'An empty filtered view has zero in every applicable count.');
   search('');show('all').click();await flush();await flush();
-  check(type('change').querySelector('b').textContent==='3','Type counts include the selected Show.');
+  check(type('change').querySelector('b').textContent==='2','Type counts include the selected Show.');
   type('question').click();
   const row=document.querySelector('[data-list-item][data-type="question"]');
-  row.querySelector('.list-toggle').click();
-  const form=row.querySelector('form');form.elements.feedback.value='Use the first layout.';
-  form.requestSubmit(form.querySelector('[value="answer"]'));
-  await new Promise(resolve=>nativeTimeout(resolve,1100));
-  check(counts('[data-show-chip]')==='0|0|1|1','A save moves the index entry to Done.');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
-  await flush();await flush();
-  check(counts('[data-show-chip]')==='0|0|1|1','A refresh retains the saved state from the server index.');
+  row.querySelector('.list-toggle').click();await readyReviewCard(row);
+  const form=recordDetails(row).querySelector('form');form.elements.feedback.value='Use the first layout.';
+  const saved=nextSaveRefresh();
+  form.requestSubmit(form.querySelector('[value="answer"]'));await saved;
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0|0|0','A save removes the completed entry from all Show counts.');
+  await showReview();
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0|0|0','A refresh retains the saved state from the server index.');
   type('change').click();
-  check(counts('[data-show-chip]')==='1|1|1|2','A refresh replaces an unsaved entry in the index.');
+  check(counts('[data-filter-row="show"] [data-filter-value]')==='2|1|0|0|1','A refresh replaces an unsaved entry in the index.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/result',{method:'POST',body:JSON.stringify(failures)});
-})();</script>"""
+})();</script>""".replace('LATER_DEADLINE', json.dumps(deadline.isoformat()))
         for width in (1440, 390):
             with self.subTest(width=width):
                 base = pages['open'].replace('<head>', '<head>'+setup, 1)
                 body = base.replace('</body>', probe+'</body>').encode()
-                results: list[list[str]] = []
-                complete = threading.Event()
+                self.assertEqual(self.firefox_probe_results(body, width=width, reload_page=base.encode()), [[]])
 
-                class Probe(BaseHTTPRequestHandler):
-                    def do_GET(self) -> None:
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'text/html; charset=utf-8')
-                        self.end_headers()
-                        if self.path == '/complete':
-                            _ = complete.wait(20)
-                        else:
-                            _ = self.wfile.write(base.encode() if self.path == '/reload' else body if self.path == '/page' else
-                                b'<iframe src="/page" style="border:0;width:100vw;height:100vh"></iframe><img hidden src="/complete">')
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_question_chip_counts_match_rows_while_a_saved_followup_awaits_refresh(self) -> None:
+        answered = self.question()
+        remaining = self.question('What should the header say?')
+        other_source = fixture_member('unit', name='other-source', parent=self.fixture.unit.parent)
+        _ = self.fixture.file_user_question('What should the footer say?', asker=other_source)
+        other_owner = fixture_member('showrunner', name='other-owner')
+        other_question = self.fixture.file_user_question('Which label should the button use?', asker=other_source)
+        records = [replace(item, owner=other_owner.id) if item.key == other_question else item
+                   for item in review_items.read(self.root)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        place = '#' + urlencode({'show': 'all', 'type': 'question', 'owner': answered.split('/')[1],
+                                  'source-owner': self.fixture.unit.id})
+        setup = '<script>history.replaceState(null, "", '+json.dumps(place)+');</script>'
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const content=document.querySelector('[data-review]'),fetchPage=window.fetch;
+ const answered=ANSWERED,remaining=REMAINING;
+ const rows=()=>[...content.querySelectorAll('[data-list-item]:not([hidden])')];
+ const chip=(kind,value)=>content.querySelector('[data-filter-row="'+kind+'"] [data-filter-value="'+CSS.escape(value)+'"]');
+ const ownerChip=id=>chip('owner',id ? staffChipValue(id) : 'all');
+ const checkCounts=expected=>{
+  const shown=rows().length;
+  check(shown===expected,'Expected '+expected+' visible Questions, got '+shown+'.');
+  for(const kind of ['type','show','owner']){
+   const selected=content.querySelector('[data-filter-row="'+kind+'"] [data-filter-value][aria-pressed="true"]');
+   check(selected?.querySelector('b')?.textContent===String(shown),
+    'The selected '+kind+' chip counts the visible Questions.');
+  }
+ };
+ let releaseRefresh;
+ const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
+   return Promise.resolve(Response.json({answer:'question sent',state:'Waiting',type:'question',later:0}));
+  const params=new URL(url,location.href).searchParams;
+  if(params.has('version') && !params.has('body')) return refreshResponse;
+  return fetchPage(url,options);
+ };
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='720px';
+  check(content.dataset.show==='all' &&
+   chip('type','question').getAttribute('aria-pressed')==='true',
+   'Review starts with Show All and the Question type.');
+  const row=rows().find(item=>item.dataset.key===answered);
+  const owner=ownerChip(row.dataset.owner);
+  check(owner.getAttribute('aria-pressed')==='true' && owner.querySelector('b').textContent==='2',
+   'The selected Owner chip excludes the Question from the other source.');
+  checkCounts(2);
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  const saved=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!form.dataset.sending){observer.disconnect();resolve();}
+   });
+   observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+  });
+  form.elements.feedback.value='Can the compact layout show all controls?';
+  form.requestSubmit(form.querySelector('[value="question"]'));
+  if(!form.dataset.sending) throw new Error('The Question follow-up did not start.');
+  await saved;
+  const status=form.querySelector('[data-send-status]');
+  check(status.textContent==='' && status.hidden,'The saved Question follow-up leaves the status empty and hidden.');
+  check(rows()[0]?.dataset.key===remaining,'The other Question stays visible.');
+  checkCounts(1);
+  check(chip('show','Waiting').querySelector('b').textContent==='0',
+   'The Waiting chip excludes the saved Question until the index arrives.');
+  const other=ownerChip(OTHER_OWNER),all=ownerChip('');
+  const otherCount=Number(other.querySelector('b').textContent),allCount=Number(all.querySelector('b').textContent);
+  check(otherCount===1 && allCount===3,'The other Owner and All counts include Questions from the other source.');
+  other.click();
+  check(other.getAttribute('aria-pressed')==='true' && !new URLSearchParams(location.hash.slice(1)).has('source-owner'),
+   'Selecting another Owner clears the source filter.');
+  check(rows().length===otherCount && rows()[0]?.dataset.key===OTHER_QUESTION,
+   'The other Owner count equals the number of Questions after the click.');
+  all.click();
+  check(rows().length===allCount,'The All count equals the number of Questions after the click.');
+ }catch(error){failures.push(String(error));}
+ finally{releaseRefresh(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('ANSWERED', json.dumps(answered)).replace('REMAINING', json.dumps(remaining)).replace(
+            'OTHER_OWNER', json.dumps(other_owner.id)).replace('OTHER_QUESTION', json.dumps(other_question))
+        page = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
+        self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
-                    def do_POST(self) -> None:
-                        results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                        complete.set()
-                        self.send_response(204)
-                        self.end_headers()
-
-                    @override
-                    def log_message(self, format: str, *args: object) -> None:
-                        pass
-
-                with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
-                    thread = threading.Thread(target=server.serve_forever, daemon=True)
-                    thread.start()
-                    try:
-                        with tempfile.TemporaryDirectory(dir=self.fixture.temporary) as profile:
-                            done = subprocess.run(['firefox', '--headless', '--no-remote', '--profile', profile,
-                                '--window-size', f'{width},900', '--screenshot', str(self.fixture.temporary/'show-chips.png'),
-                                f'http://127.0.0.1:{server.server_port}/'], capture_output=True, text=True, timeout=30)
-                        self.assertEqual(done.returncode, 0, done.stderr)
-                    finally:
-                        server.shutdown()
-                        thread.join(TEST_HANG_GUARD_SECS)
-                self.assertEqual(results, [[]])
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_each_review_chip_counts_the_rows_after_its_click(self) -> None:
+        question = self.question()
+        other_question = self.question('What should the other owner check?')
+        _ = self.investigation(False)
+        _ = self.file_response(self.ready_submission_recipient().id)
+        opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore access', '', 'natedev',
+                                  '/tmp', 'builder-unit', '', '', '2026-11-17T15:00:00+00:00',
+                                  'open', 'manual', '')
+        completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
+        other = fixture_member('showrunner', name='other-owner')
+        records = [replace(item, owner=other.id)
+                   if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
+                   for item in review_items.read(self.root)]
+        with (patch.object(review_items, 'read', return_value=records),
+              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), ()))):
+            markup = browser_markup(self.root, show='all')
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const review=document.querySelector('[data-review]');
+ const rows=()=>[...review.querySelectorAll('[data-list-item]:not([hidden])')];
+ const chip=(group,value)=>review.querySelector('[data-filter-row="'+group+'"] [data-filter-value="'+
+  CSS.escape(group==='owner' ? staffChipValue(value) : value)+'"]');
+ const question=QUESTION,owner=question.split('/')[1];
+ const place=(type='question',show='all')=>{
+  history.replaceState({recordTable:{opened:[]}},'','#'+new URLSearchParams({show,type,owner}));
+  dispatchEvent(new HashChangeEvent('hashchange'));
+ };
+ const clickAndCheck=button=>{
+  const label=button.textContent.trim(),count=Number(button.querySelector('b').textContent);
+  button.click();
+  check(rows().length===count,label+' shows '+rows().length+' rows after the click.');
+ };
+ const fetchPage=window.fetch;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='later')
+   return Promise.resolve(Response.json({answer:'later',state:'Open',later:Date.now()+3600000}));
+  const params=new URL(url,location.href).searchParams;
+  if(params.has('version') && !params.has('body'))
+   return Promise.resolve(Response.json({version:review.dataset.version,facts:pageRefreshFacts()}));
+  return fetchPage(url,options);
+ };
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='900px';
+  window.matchMedia=()=>({matches:true});
+  place();
+  check(rows().length===1 && rows()[0].dataset.key===question,'The Question starts in the selected view.');
+  const buttons=[...review.querySelectorAll('[data-filter-row] [data-filter-value]')].filter(button=>!button.hidden);
+  for(const button of buttons){place();clickAndCheck(button);}
+  place('investigations');clickAndCheck(chip('type','investigations'));
+  place();
+  clickAndCheck(chip('type','for-you'));
+  check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.state==='Open',
+   'For you opens the single Open action from All.');
+  clickAndCheck(chip('show','all'));
+  check(rows().length===2,'For you in All shows both actions.');
+  clickAndCheck(chip('type','for-you'));
+  check(review.dataset.show==='all','The selected For you chip keeps All.');
+  place('question','Validating');
+  clickAndCheck(chip('type','response'));
+  check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.type==='response',
+   'Responses opens the single response from Validating.');
+  place();
+  const [row]=rows();
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  const saved=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!form.dataset.sending){observer.disconnect();resolve();}
+   });
+   observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+  });
+  form.querySelector('[data-later-toggle]').click();
+  form.querySelector('[data-later-preset="soon"]').click();
+  if(!form.dataset.sending) throw new Error('Later did not start.');
+  await saved;
+  check(rows().length===0 && !review.querySelector('[data-empty]').hidden,'Later empties the selected Question view.');
+  for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
+   check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
+    'The selected chip displays zero in the empty view.');
+   clickAndCheck(button);
+  }
+  for(const button of buttons){place();if(!button.hidden) clickAndCheck(button);}
+ }catch(error){failures.push(String(error));}
+ await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('QUESTION', json.dumps(question))
+        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>', 1).encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_owner_counts_follow_the_type_and_show_chips(self) -> None:
         _ = self.decisions()
         _ = self.question()
         _ = self.investigation()
+        _ = investigation.file(self.fixture.unit.id, 'Check the build', 'Which step stopped?',
+                               waiting_why='The owner checks the build.', kind=investigation.InvestigationKind.BUG)
+        owner = self.ready_submission_recipient()
+        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
         examples = {item.type: item for item in review_items.read(self.root)}
         owners = {fixture_member('showrunner', name=name).id: name
                   for name in ('natedev', 'second-owner', 'third-owner')}
@@ -993,7 +5031,8 @@ window.fetch=async(url,options)=>{
         for owner_index, owner in enumerate(owners):
             for type_index, kind in enumerate(review_items.REVIEW_TYPES):
                 active = state_type.VALIDATING if kind == review_items.ReviewType.CHANGE else state_type.WAITING
-                states = (state_type.OPEN, active, state_type.DONE)
+                states = ((state_type.OPEN, state_type.DONE) if kind == review_items.ReviewType.RESPONSE
+                          else (state_type.OPEN, active, state_type.DONE))
                 record_states = list(states)
                 for offset in range(owner_index + type_index):
                     record_states.append(states[(type_index + offset) % len(states)])
@@ -1002,46 +5041,46 @@ window.fetch=async(url,options)=>{
                     records.append(replace(examples[kind], key=key, id=key, owner=owner, source_unit=owner,
                                            state=state, actions=()))
 
-        show_states = {'open': (state_type.OPEN,), 'Done': (state_type.DONE,),
-                       'all': (state_type.OPEN, state_type.WAITING, state_type.DONE)}
+        validating = next(item for item in records if item.state == state_type.VALIDATING)
+        answered_key = 'change/validation-answer'
+        records.append(replace(validating, key=answered_key, id=answered_key, answer_time=datetime.now(user_zone())))
+
+        show_states = {'open': (state_type.OPEN,), 'Validating': (state_type.VALIDATING,),
+                       'all': review_items.selected_states('active')}
         expected: dict[str, dict[str, dict[str, int]]] = {}
         for show, selected_states in show_states.items():
             expected[show] = {}
             for kind in ('', *review_items.REVIEW_TYPES):
-                counts = {str(owner): sum(item.owner == owner and item.state in selected_states and
+                counts = {str(owner): sum(item.owner == owner and
+                                          (item.state in selected_states or show == 'open' and item.key == answered_key) and
                                           (not kind or item.type == kind) for item in records)
                           for owner in owners}
                 expected[show][kind] = {'': sum(counts.values()), **counts}
 
-        def read_fixture(_root: Path, *, owner_options: dict[staff.StaffId, str],
-                         **_filters: object) -> list[review_items.ReviewItem]:
-            owner_options.update(owners)
-            return records
-
-        with patch.object(review_items, 'read', side_effect=read_fixture):
-            pages = {show: review_page.render(self.root, show=show).decode() for show in show_states}
+        active = [item for item in records if item.state != state_type.DONE]
+        with patch.object(review_items, 'read', return_value=active):
+            page = review_page.render(self.root).decode()
 
         setup = r"""<script>
-const nativeFetch=fetch,showPages=PAGES;
+const nativeFetch=fetch;
+let reads=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-window.fetch=async url=>{
- const show=new URL(url,location.href).searchParams.get('show');
- return new Response(showPages[show]);
-};
-</script>""".replace('PAGES', json.dumps(pages).replace('</', '<\\/'))
+window.fetch=async()=>{reads++;throw new Error('An index filter requested the server.');};
+</script>"""
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const expected=EXPECTED;
- const chip=(group,value)=>document.querySelector('[data-'+group+'-chip="'+value+'"]');
- const selected=group=>document.querySelector('[data-'+group+'-chip][aria-pressed="true"]')
-  ?.getAttribute('data-'+group+'-chip');
+ const chip=(group,value)=>document.querySelector('[data-filter-row="'+group+'"] [data-filter-value="'+
+  (group==='owner' && value ? CSS.escape(staffChipValue(value)) : value || 'all')+'"]');
+ const selected=group=>document.querySelector('[data-filter-row="'+group+'"] [data-filter-value][aria-pressed="true"]')
+  ?.dataset.filterValue;
  const count=owner=>chip('owner',owner)?.querySelector('b')?.textContent;
  const counts=()=>Object.keys(expected.open['']).map(count).join('|');
  const checkCounts=(show,type)=>{
   const wanted=expected[show][type];
-  const visible=[...document.querySelectorAll('[data-owner-chip]:not([hidden])')];
-  check(visible.length===Object.keys(wanted).length && visible.every(button=>Object.hasOwn(wanted,button.dataset.ownerChip)),
+  const visible=[...document.querySelectorAll('[data-filter-row="owner"] [data-filter-value]:not([hidden])')];
+  check(visible.length===Object.keys(wanted).length && visible.every(button=>Object.hasOwn(wanted,filterControl.ownerId(button))),
    show+' / '+(type || 'All types')+': the Owner chips match the fixture owners.');
   for(const [owner,total] of Object.entries(wanted)){
    const label=chip('owner',owner)?.dataset.ownerName || owner || 'All';
@@ -1049,14 +5088,9 @@ window.fetch=async url=>{
     show+' / '+(type || 'All types')+' / '+label+': expected '+total+', got '+count(owner));
   }
  };
- const changeShow=async show=>{
-  const replaced=new Promise(resolve=>{
-   const observer=new MutationObserver(()=>{
-    if(document.querySelector('[data-review]').dataset.show===show){observer.disconnect();resolve();}
-   });
-   observer.observe(document.body,{childList:true,subtree:true});
-  });
-  chip('show',show).click();await replaced;
+ const changeShow=show=>{
+  chip('show',show).click();
+  check(document.querySelector('[data-review]').dataset.show===show,'Show updates the current index to '+show+'.');
  };
  try{
   const beforeType=counts();
@@ -1064,7 +5098,7 @@ window.fetch=async url=>{
   check(selected('type')==='change' && selected('show')==='open' && counts()!==beforeType,
    'The Owner counts change when only Type changes.');
   const beforeShow=counts();
-  await changeShow('all');
+  changeShow('all');
   check(selected('type')==='change' && selected('show')==='all' && counts()!==beforeShow,
    'The Owner counts change when only Show changes.');
   checkCounts('all','change');
@@ -1073,42 +5107,68 @@ window.fetch=async url=>{
   chip('type','change').click();checkCounts('all','change');
   check(counts()!==allTypes,'Type alone changes the Owner counts in Show All.');
   const allStates=counts();
-  await changeShow('Done');checkCounts('Done','change');
+  changeShow('Validating');checkCounts('Validating','change');
   check(counts()!==allStates,'Show alone changes the Owner counts for Changes.');
   for(const [show,types] of Object.entries(expected)){
-   if(selected('show')!==show) await changeShow(show);
+   if(show==='Validating' && selected('type')==='response') chip('type','').click();
+   if(selected('show')!==show) changeShow(show);
    for(const type of Object.keys(types)){
+    if(show==='Validating' && type==='response') continue;
     chip('type',type).click();
     checkCounts(show,type);
    }
   }
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  check(reads===0,'Owner counts update without a server request.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>""".replace('EXPECTED', json.dumps(expected))
-        markup = pages['open'].replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
-    def test_server_renders_only_the_selected_show_view(self) -> None:
+    def test_server_supplies_the_selected_show_and_complete_index(self) -> None:
         ready = self.investigation()
         waiting = self.investigation(False)
         _ = investigation.mark_read(ready.owner, ready.id)
         done_key = f'investigation/{ready.owner}/{ready.id}'
         waiting_key = f'investigation/{waiting.owner}/{waiting.id}'
-        opened = review_page.render(self.root).decode()
-        self.assertNotIn(f'data-key="{done_key}"', opened)
-        self.assertNotIn(f'data-key="{waiting_key}"', opened)
-        self.assertNotIn('data-state="Done"', opened)
         done = review_page.render(self.root, show='Done').decode()
-        self.assertIn(f'data-key="{done_key}"', done)
-        self.assertNotIn(f'data-key="{waiting_key}"', done)
-        self.assertNotIn('data-state="For you"', done)
-        self.assertNotIn('data-state="Waiting"', done)
+        self.assertIn('data-show="Done"', done)
+        self.assertIn('data-filter-value="Done" aria-pressed="true"', done)
         all_items = review_page.render(self.root, show='all').decode()
-        self.assertIn(f'data-key="{done_key}"', all_items)
-        self.assertIn(f'data-key="{waiting_key}"', all_items)
-        owner_row = opened.partition('id="list-owner"')[2].partition('</div>')[0]
-        self.assertIn(f'data-owner-chip="{waiting.owner}"', owner_row,
-                      'F002: the unit Owner chip remains when its Show view has no rows')
+        self.assertNotIn(done_key,{entry['key'] for entry in unpack_index(all_items.split('data-review-index>',1)[1].split('</script>',1)[0])})
+        self.assertIn(waiting_key,{entry['key'] for entry in unpack_index(all_items.split('data-review-index>',1)[1].split('</script>',1)[0])})
+        for requested, show in (('open', 'open'), ('Waiting', 'Waiting'), ('Validating', 'Validating'),
+                                ('validating', 'Validating'), ('all', 'all')):
+            with self.subTest(show=requested):
+                source = review_page.render(self.root, show=requested).decode()
+                self.assertIn(f'data-show="{show}"', source)
+                self.assertIn(f'data-filter-value="{show}" aria-pressed="true"', source)
+                owner_menu = source.partition('id="list-owner"')[2].partition('</div>')[0]
+                self.assertIn(f'data-filter-value="staff:{waiting.owner}"', owner_menu,
+                              'F002: the unit Owner option remains when its Show view has no rows')
+
+    def test_completed_bug_stays_in_its_store_and_out_of_review(self) -> None:
+        producer = fixture_member('producer', name='builds')
+        bug = investigation.file(producer.id, 'Check the build', 'Which step stopped?', waiting_why='builds checks the failure.',
+                                 kind=investigation.InvestigationKind.BUG)
+        _ = investigation.answer(bug.owner, bug.id, 'The test step.')
+        key = f'investigation/{bug.owner}/{bug.id}'
+        before = review_page.build_snapshot(self.root)
+        request = console.NewsRequest(self.root)
+        self.assertTrue(any(item.startswith(key+'/') for item in review_page.waiting_items(request, snapshot=before)))
+
+        _ = investigation.mark_read(bug.owner, bug.id)
+        with patch.object(investigation, 'read_review_record', wraps=investigation.read_review_record) as read:
+            after = review_page.build_snapshot(self.root)
+        read.assert_not_called()
+        for show, _ in review_page.SHOWS:
+            page = after.render(show=show)
+            self.assertNotIn(key.encode(), page)
+            self.assertNotIn(f'data-filter-value="staff:{producer.id}"'.encode(), page)
+        waiting = review_page.waiting_items(console.NewsRequest(self.root), snapshot=after)
+        self.assertFalse(any(item.startswith(key+'/') for item in waiting))
+        self.assertEqual(investigation.load(bug.owner, bug.id).state, investigation.InvestigationState.READ)
 
     def test_open_read_skips_done_payloads_and_retains_full_selected_records(self) -> None:
         question_key = self.question()
@@ -1126,7 +5186,7 @@ window.fetch=async url=>{
         owners: dict[staff.StaffId, str] = {}
         with patch.object(review_items, 'change_item', wraps=review_items.change_item) as project_change, patch.object(
                 review_items, 'question_item', wraps=review_items.question_item) as project_question, patch.object(
-                investigation, 'load', wraps=investigation.load) as load_investigation:
+                investigation, 'read_review_record', wraps=investigation.read_review_record) as load_investigation:
             opened = review_items.read(self.root, show='open', owner_options=owners)
         self.assertEqual(opened, [item for item in all_items if item.state == review_items.ReviewState.OPEN])
         self.assertEqual(owners, expected_owners, 'The owner menu includes owners of omitted Done records.')
@@ -1134,14 +5194,14 @@ window.fetch=async url=>{
         self.assertFalse(any(cast(dict[str, str], call.args[1]).get('Verdict') for call in project_change.call_args_list),
                          'An Open read does not project a Done change.')
         self.assertFalse(project_question.called, 'An Open read does not project a closed question.')
-        self.assertNotIn(ready.id, [call.args[1] for call in load_investigation.call_args_list],
+        self.assertNotIn(ready.id, [cast(Path, call.args[0]).stem for call in load_investigation.call_args_list],
                          'An Open read does not load a read investigation.')
         for show in ('Open', 'Done', 'all'):
             with self.subTest(show=show):
                 expected = all_items if show == 'all' else [item for item in all_items if item.state == show]
                 self.assertEqual(review_items.read(self.root, show=show), expected)
 
-    def test_open_allocates_question_id_without_decoding_malformed_closed_registration(self) -> None:
+    def test_native_writer_allocates_question_id_without_decoding_malformed_closed_registration(self) -> None:
         key = self.question()
         identities = update_registration.QuestionStaff.for_record(staff.snapshot())
         record = update_registration.question_records_for_document(self.fixture.production, identities)[0]
@@ -1153,6 +5213,7 @@ window.fetch=async url=>{
         _ = closed.write_text('---\nrecord_type: question\nstatus: closed\n'
             +f'production_id: {record.owner}\nasked_by: {record.asker}\n'
             +'registration: {"review_id": "Q8", invalid}\n---\n')
+        update_registration.write_question_record(record, assign_id=True)
         opened = review_items.read(self.root, show='open')
         self.assertEqual(next(item.id for item in opened if item.key == key), 'page-owner/Q9',
                          'F003: allocate after existing IDs without decoding a malformed closed registration.')
@@ -1247,9 +5308,10 @@ window.fetch=async url=>{
 
         def all_states(kind: review_items.ReviewType, scope: Path | staff.StaffRow,
                        record: staff.StaffSnapshot, *, below: bool = False, sources: list[Path] | None = None,
-                       own: list[Issue] | None = None, show: str = 'all') -> list[review_items.ReviewItem]:
+                       own: list[Issue] | None = None, show: str = 'all',
+                       zone: ZoneInfo | None = None) -> list[review_items.ReviewItem]:
             _ = show
-            return original(kind, scope, record, below=below, sources=sources, own=own)
+            return original(kind, scope, record, below=below, sources=sources, own=own, zone=zone)
 
         def results() -> tuple[footer_counts.FooterCounts, tuple[int, str], list[next_item.Queue], str]:
             counts = footer_counts.read_counts(self.fixture.production, record=members)
@@ -1267,6 +5329,21 @@ window.fetch=async url=>{
         self.assertEqual(review_page.waiting_items(console.NewsRequest(self.root)), expected_news,
                          'Console news and the nav new mark keep the same records and revisions.')
 
+        listing = self.fixture.review_list
+        saved = listing.read_text()
+        _ = listing.write_text(re.sub(r'\| C1 \|[^\n]*', lambda row: row[0].replace('works', '', 1), saved))
+        unrelated = change_routing.delivery_path(self.root, listing, 'C97')
+        for has_delivery in (False, True):
+            with self.subTest(reviewed_without_verdict=True, has_delivery=has_delivery):
+                if has_delivery:
+                    _ = unrelated.write_text('{}')
+                visible = {item.queue_key for item in review_items.read_open(self.root)
+                           if item.type == review_items.ReviewType.CHANGE}
+                self.assertIn('C1', visible)
+                self.assertEqual({entry.key for entry in next_item.read_queue('change', self.fixture.production).entries},
+                                 visible)
+                self.assertEqual(footer_counts.change_counts(self.fixture.production, members), (len(visible), 0))
+
     def test_review_reads_each_store_that_the_page_shows_once(self) -> None:
         with patch.object(review_items, 'proposal_items', return_value=[]) as proposals, patch.object(
                 review_items, 'efficiency_items', return_value=[]) as efficiency:
@@ -1278,9 +5355,10 @@ window.fetch=async url=>{
         _ = self.question()
         _ = self.investigation(False)
         pages = console.read_pages()
+        identities = tuple(page.identity for page in pages)
         self.assertEqual(next(page.icon for page in pages if page.identity == 'review'), 'inbox', 'F009: use the Review icon')
-        self.assertIn('review',[page.identity for page in pages])
-        self.assertFalse({'changes','questions','investigations'} & {page.identity for page in pages})
+        self.assertIn('review', identities)
+        self.assertFalse({'changes','questions','investigations'}.intersection(identities))
         request = console.NewsRequest(self.root)
         waiting = review_page.waiting_items(request)
         self.assertFalse(any(key.startswith('investigation/') for key in waiting))
@@ -1302,37 +5380,49 @@ window.fetch=async url=>{
                 continue
             with self.subTest(kind=item.type):
                 self.assertEqual(item.actions,expected[item.key])
-                form = review_page.form(item,change_page.ReviewBrowser(token,initial),review_page.CardSettings(4,'In 1 hour'))
+                form = review_page.form(item,change_page.ReviewBrowser(token,initial),4,'fixture-revision')
                 self.assertIn('Closes the item',form)
-                heading = 'Sends to showrunner' if item.type == review_items.ReviewType.CHANGE else 'The item returns to you'
-                self.assertIn(heading,form)
+                if item.type == review_items.ReviewType.CHANGE:
+                    self.assertIn('<span>Sends to <span class="staff-name" data-color-text="role.showrunner"'
+                                  + ' style="color:#a379fd">showrunner</span></span>', form)
+                    self.assertIn('value="validate">Ask showrunner to check</button>', form)
+                else:
+                    self.assertIn('The item returns to you', form)
                 self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later',form)
-                for label in ('In 1 hour','This evening','Tomorrow morning','Next week','Choose a time…'):
+                for label in ('1 hour','Tomorrow','Next week','Pick a date…'):
                     self.assertIn('<span>'+label+'</span>',form)
+                self.assertNotIn('Until delivered',form)
                 self.assertNotIn('type="datetime-local"',form)
                 self.assertIn('type="hidden" name="later"',form)
                 self.assertIn('role="grid"',form)
-                self.assertIn('<label class="later-time">Time<input type="text" inputmode="numeric" autocomplete="off" data-later-time></label>',form)
+                self.assertIn('role="combobox" aria-expanded="false" data-later-time',form)
                 self.assertIn('value="later">Save',form)
                 self.assertNotIn('value="skip"',form)
 
-    def test_later_presets_read_their_settings(self) -> None:
-        for minutes, label in ((1,'In 1 minute'),(90,'In 90 minutes'),(60,'In 1 hour'),(120,'In 2 hours')):
-            with self.subTest(minutes=minutes):
-                self.assertEqual(review_page.soon_label(minutes),label)
-        lines = ('# whole: 1..1440','later_soon_minutes=60','later_evening=18:00','later_evening_until=17:00','later_morning=09:00',
-                 'later_week_day=Monday','later_week_time=09:30')
+    def test_review_render_reads_card_motion_settings(self) -> None:
+        before = review_page.build_snapshot(self.root)
+        _ = write_config_fixture(conf.path('review_links'), 'card_fade_out_ms=365\ncard_fade_in_ms=725\n')
+        after = review_page.build_snapshot(self.root)
+        self.assertNotEqual(after.version, before.version)
+        self.assertIn(b'data-card-fade-out-ms="365" data-card-fade-in-ms="725"', after.render())
+        self.assertIn(b'"cardFadeOutMs": 365, "cardFadeInMs": 725', after.index_response())
+
+    def test_park_settings_validate_the_times_weekday_and_step(self) -> None:
+        lines = ('# whole: 1..1440', 'later_soon_minutes=60', 'later_morning=09:30',
+                 'later_week_day=Wednesday', 'later_week_time=10:35', '# whole: 1..60', 'park_time_step_minutes=15')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'review_links.conf'
             _ = path.write_text('\n'.join(lines)+'\n',encoding='utf-8')
-            self.assertEqual(review_page.later_settings(conf.read(path)),
-                             {'soon':60,'evening':1080,'eveningUntil':1020,'morning':540,'weekDay':1,'weekTime':570})
-            for bad in ('later_week_day=Mon','later_morning=9:00'):
+            self.assertEqual(record_table.park_settings(conf.read(path)),
+                             {'soon': 60, 'morning': 570, 'weekDay': 3, 'weekTime': 635, 'step': 15})
+            for bad in ('later_soon_minutes=0', 'later_morning=9:00', 'later_morning=24:00', 'later_week_day=Wed',
+                        'later_week_time=9:00', 'park_time_step_minutes=61'):
                 with self.subTest(bad=bad):
                     key = bad.split('=')[0]
-                    _ = path.write_text('\n'.join(line for line in lines if not line.startswith(key+'='))+'\n'+bad+'\n',encoding='utf-8')
+                    _ = path.write_text('\n'.join(bad if line.startswith(key+'=') else line for line in lines)+'\n',
+                                        encoding='utf-8')
                     with self.assertRaisesRegex(ValueError,key):
-                        _ = review_page.later_settings(conf.read(path))
+                        _ = record_table.park_settings(conf.read(path))
 
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
@@ -1343,23 +5433,26 @@ window.fetch=async url=>{
             with self.subTest(key=key):
                 item = next(item for item in review_items.read(self.root) if item.key == key)
                 delivery, result = review_page.submit(self.root,self.body(key,'question','Check the second case.'),self.status)
-                self.assertEqual(result,'question sent')
+                expected_answer = 'question saved' if item.type == review_items.ReviewType.CHANGE else 'question sent'
+                self.assertEqual(result, expected_answer)
                 self.assertIsInstance(delivery,change_page.MessageDelivery)
                 assert isinstance(delivery,change_page.MessageDelivery)
                 self.assertIn(item.owner,delivery.recipients)
                 self.assertIn('change_page.py answer-question --item '+key,delivery.message)
                 change_page.deliver(delivery,self.status)
                 pending = next(item for item in review_items.read(self.root) if item.key == key)
-                expected_state = (review_items.ReviewState.VALIDATING if item.type == review_items.ReviewType.CHANGE
-                                  else review_items.ReviewState.WAITING)
-                self.assertEqual(pending.state, expected_state)
+                self.assertEqual(pending.state, review_items.ReviewState.WAITING)
+                if item.type == review_items.ReviewType.CHANGE:
+                    self.assertEqual(pending.actions, ())
+                    self.assertNotIn('value="question"', review_page.build_snapshot(self.root).body(key).decode())
                 args = ['answer-question','--item',key,'--text','The second case passes.']
                 request = self.status.slots(delivery.page,delivery.row).question
                 assert isinstance(request,change_page.OpenQuestion)
                 args += ['--question',request.question_id]
                 now = datetime.now(user_zone())
+                until = now + timedelta(days=1)
                 if item.type == review_items.ReviewType.CHANGE:
-                    review_later.save(key, now + timedelta(days=1))
+                    review_later.save(key, until)
                 self.assertEqual(change_page.main(args),0)
                 returned = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(returned.state, review_items.ReviewState.OPEN)
@@ -1367,7 +5460,17 @@ window.fetch=async url=>{
                 self.assertEqual(sum('Check the second case.' in entry.words for entry in returned.log),1)
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertTrue(returned.for_you(now), 'The answered change is visible in Open.')
-                    self.assertNotIn(key, review_later.times())
+                    # Mark read returns the item to Later.
+                    self.assertEqual(review_later.times()[key], until)
+                if key in decisions:
+                    snapshot = review_page.build_snapshot(self.root)
+                    self.assertTrue(snapshot.records[key].unread_answer)
+                    request = self.card_body(snapshot, key, 'read')
+                    _, result = review_page.submit(self.root, request, self.status, snapshot=snapshot)
+                    self.assertEqual(result, 'marked read')
+                    read = review_page.build_snapshot(self.root).records[key]
+                    self.assertFalse(read.unread_answer)
+                    self.assertTrue(read.for_you(now))
 
         with self.subTest(finding='F022'):
             members = staff.snapshot()
@@ -1389,16 +5492,16 @@ window.fetch=async url=>{
             child_record = next(item.source.record for item in review_items.read(self.root)
                                 if item.key == child_key and isinstance(item.source, review_items.QuestionSource))
             child_before = child_record.path.read_bytes()
-            for key in (question, child_key):
+            for key, answer in ((question, "The parent layout is ready."), (child_key, "The child layout is ready.")):
                 item = next(item for item in review_items.read(self.root) if item.key == key)
                 page = review_actions.delivery_page(item, self.status)
                 pending = self.status.slots(page, page.rows[0]).question
                 assert isinstance(pending, change_page.OpenQuestion)
-                self.assertEqual(change_page.main(['answer-question','--item',key,'--question',pending.question_id,'--text','Answer for '+key]),0,
+                self.assertEqual(change_page.main(['answer-question','--item',key,'--question',pending.question_id,'--text',answer]),0,
                                  'F022: the exact item selects its record despite identical subtree text')
                 returned = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(returned.state,review_items.ReviewState.OPEN)
-                self.assertIn('Answer for '+key, returned.log[-1].words)
+                self.assertIn(answer, returned.log[-1].words)
                 if key == question:
                     self.assertEqual(change_page.main(['answer-question','--item',key,'--question',pending.question_id,'--text','Repeat parent answer']),1,
                                      'F022: a repeated parent answer cannot select the child')
@@ -1413,7 +5516,7 @@ window.fetch=async url=>{
         keys = (question, f'investigation/{report.owner}/{report.id}', *decisions)
         token, initial = change_browser.browser_manifest(change_page.console_folder(self.root))
         browser = change_page.ReviewBrowser(token, initial)
-        cards = review_page.CardSettings(conf.read('review_links').whole('review_words_rows'), 'In 1 hour')
+        words_rows = conf.read('review_links').whole('review_words_rows')
         for key in keys:
             opened = next(item for item in review_items.read(self.root) if item.key == key)
             delivery, _ = review_page.submit(self.root, self.body(key, 'question', 'Check the old case.'), self.status)
@@ -1422,7 +5525,8 @@ window.fetch=async url=>{
             with self.subTest(kind=opened.type):
                 self.assertEqual(waiting.state, review_items.ReviewState.WAITING)
                 self.assertEqual(waiting.actions, opened.actions)
-                self.assertEqual(review_page.form(waiting, browser, cards), review_page.form(opened, browser, cards))
+                self.assertEqual(review_page.form(waiting, browser, words_rows, 'fixture-revision'),
+                                 review_page.form(opened, browser, words_rows, 'fixture-revision'))
 
     def waiting_actions(self, kind: review_items.ReviewType, actions: tuple[str, ...], wait: str = 'question') -> None:
         """Use a fresh record for each action and check the displaced answer."""
@@ -1439,8 +5543,7 @@ window.fetch=async url=>{
                     else:
                         proposal, efficiency = case.decisions()
                         key = proposal if kind == review_items.ReviewType.PROPOSAL else efficiency
-                        _ = write_config_fixture(case.fixture.temporary / 'config/nightly_review.conf',
-                            'state_folder=nightly-review\n')
+                        _ = write_config_fixture(conf.path('nightly_review'), 'state_folder=nightly-review\ntitle_characters=90\n')
                     old_id = ''
                     if wait in ('question', 'validate'):
                         delivery, _ = review_page.submit(case.root, case.body(key, wait, 'Check the old case.'), case.status)
@@ -1506,23 +5609,745 @@ window.fetch=async url=>{
         decisions = self.decisions()
         question = self.question()
         ready = self.investigation()
-        keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions)
+        failed = investigation.file(ready.owner, 'Why did the report stop?', 'Read the report.',
+                                    waiting_why='The owner must complete the investigation.')
+        failed = investigation.answer(failed.owner, failed.id, 'The report is ready.')
+        failed_key = f'investigation/{failed.owner}/{failed.id}'
+        keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions,failed_key)
+        write = atomic_file.write_bytes_atomic
+
+        def write_delivery(path: Path, content: bytes, *, mode: int | None = None) -> None:
+            if path.name.startswith(change_page.DELIVERY_PREFIX):
+                fields = cast(change_page.StoredDeliverySlots, json.loads(content))
+                saved = fields.get('review_message')
+                if saved is not None and saved.get('row') == failed.id and saved['saved'] and 'verdict' in fields:
+                    raise OSError('fixture delivery save mark failed')
+            write(path, content, mode=mode)
+
         for key in keys:
-            with self.subTest(key=key):
+            with self.subTest(key=key), patch.object(atomic_file, 'write_bytes_atomic', new=write_delivery):
                 item = next(item for item in review_items.read(self.root) if item.key == key)
                 delivery,result = review_page.submit(self.root,self.body(key,'feedback','Use the second layout.'),self.status)
                 self.assertEqual(result,'feedback sent')
                 assert isinstance(delivery,change_page.MessageDelivery)
                 self.assertIn(item.owner,delivery.recipients)
-                expected = review_items.ReviewState.VALIDATING if item.type == review_items.ReviewType.CHANGE else review_items.ReviewState.DONE
+                expected = review_items.ReviewState.WAITING if item.type == review_items.ReviewType.CHANGE else review_items.ReviewState.DONE
                 self.assertEqual(next(item.state for item in review_items.read(self.root) if item.key == key),expected)
         restarted = change_page.DeliveryStatus(self.root)
-        change_page.recover_pending(restarted)
-        self.assertEqual(sum('Use the second layout.' in message for _,_,message in self.fixture.messages),5,
-                         'Each type sends one feedback message to its owner.')
+        with patch.object(atomic_file, 'write_bytes_atomic', new=write_delivery):
+            change_page.recover_pending(restarted)
+        self.assertEqual(sum('Use the second layout.' in message for _,_,message in self.fixture.messages),6,
+                         'Each request sends one feedback message to its owner.')
         before = len(self.fixture.messages)
         change_page.recover_pending(change_page.DeliveryStatus(self.root))
         self.assertEqual(len(self.fixture.messages),before)
+
+    def file_sent_question(self, recipient: staff.StaffId | None = None) -> str:
+        document = self.fixture.production
+        _ = document.write_text(document.read_text().replace(
+            '# Demo\n', '# Demo\n\n> **Status: PRODUCTION — running.**\n', 1))
+        owner = recipient if recipient is not None else next(
+            row.id for row in staff.snapshot().rows if row.name == 'page-owner')
+        kind = review_submissions.SubmissionKind.QUESTION
+        request_id = f'r1-{"a" * 32}-{kind}-{owner}'
+        filed = review_submissions.submit(review_submissions.NewItemRequest(
+            request_id, kind, owner, 'Which layout should the page use?', review_submissions.NoEvidence()))
+        return f'question/{owner}/{filed.path.name}'
+
+    def file_response(self, owner: staff.StaffId) -> str:
+        request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
+        saved = review_submissions.submit(request)
+        self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
+        return f'question/{owner}/{saved.path.name}'
+
+    def test_sent_question_feedback_recovers_when_the_saved_mark_write_fails(self) -> None:
+        key = self.file_sent_question()
+        words = 'Use the wide layout for the next review.'
+        write = atomic_file.write_bytes_atomic
+
+        def write_delivery(path: Path, content: bytes, *, mode: int | None = None) -> None:
+            if path.name.startswith(change_page.DELIVERY_PREFIX):
+                fields = cast(change_page.StoredDeliverySlots, json.loads(content))
+                saved = fields.get('user_answer')
+                if saved is not None and saved['saved'] and 'verdict' in fields:
+                    raise OSError('fixture delivery save mark failed')
+            write(path, content, mode=mode)
+
+        with patch.object(atomic_file, 'write_bytes_atomic', new=write_delivery):
+            delivery, result = review_page.submit(self.root, self.body(key, 'feedback', words), self.status)
+        self.assertEqual(result, 'feedback sent')
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertIsInstance(delivery.page, change_page.UserQuestionPage)
+        self.assertEqual(self.fixture.messages, [])
+        closed = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertEqual(closed.state, review_items.ReviewState.DONE)
+
+        restarted = change_page.DeliveryStatus(self.root)
+        change_page.recover_pending(restarted)
+        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual([recipient for recipient, _, message in self.fixture.messages if words in message], ['page-owner'])
+        self.assertIsInstance(restarted.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+        self.assertFalse(restarted.review_save_receipt(delivery.page, delivery.row).exists())
+
+    def test_recovery_does_not_send_again_when_the_completion_write_fails(self) -> None:
+        question = self.file_sent_question()
+        record = self.investigation()
+        for key in (question, f'investigation/{record.owner}/{record.id}'):
+            with self.subTest(key=key):
+                status = change_page.DeliveryStatus(self.root)
+                write_slots = status.write_slots
+
+                def fail_saved_mark(page: change_page.ReviewPage, row: str, slots: change_page.DeliverySlots) -> None:
+                    if isinstance(page, (change_page.UserQuestionPage, change_page.ReviewMessagePage)) and page.saved['saved']:
+                        raise OSError('fixture delivery save mark failed')
+                    write_slots(page, row, slots)
+
+                words = f'Use the wider layout for {key}.'
+                with patch.object(status, 'write_slots', new=fail_saved_mark):
+                    delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', words), status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                receipt = status.review_save_receipt(delivery.page, delivery.row)
+                self.assertTrue(receipt.exists())
+                path = status.path(delivery.page, delivery.row)
+                restarted = change_page.DeliveryStatus(self.root)
+                write = atomic_file.write_bytes_atomic
+
+                def fail_completion(target: Path, content: bytes, *, mode: int | None = None) -> None:
+                    if target == path and 'verdict' not in json.loads(content):
+                        raise OSError('fixture delivery completion failed')
+                    write(target, content, mode=mode)
+
+                self.fixture.messages.clear()
+                with patch.object(atomic_file, 'write_bytes_atomic', new=fail_completion):
+                    change_page.recover_pending(restarted)
+                self.assertIsInstance(restarted.slots(delivery.page, delivery.row).verdict, change_page.DeliveryIntent)
+                self.assertTrue(receipt.exists())
+                self.assertEqual(sum(words in message for _, _, message in self.fixture.messages), 1)
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertEqual(sum(words in message for _, _, message in self.fixture.messages), 1)
+                self.assertIsInstance(restarted.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+                self.assertFalse(receipt.exists())
+
+    def test_recovery_sends_after_the_dispatch_marker_sync_fails(self) -> None:
+        question = self.file_sent_question()
+        record = self.investigation()
+        for key in (question, f'investigation/{record.owner}/{record.id}'):
+            with self.subTest(key=key):
+                words = f'Recover the send for {key}.'
+                delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', words), self.status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                mark = self.status.closeout_path(delivery.page, delivery.row)
+                sync = atomic_file.sync_folder
+                failed = False
+
+                def fail_sync(folder: Path) -> None:
+                    nonlocal failed
+                    if folder == mark.parent and mark.exists() and not failed:
+                        failed = True
+                        raise OSError('fixture dispatch directory sync failed')
+                    sync(folder)
+
+                with patch.object(atomic_file, 'sync_folder', new=fail_sync):
+                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertTrue(failed)
+                self.assertFalse(any(words in message for _, _, message in self.fixture.messages))
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertEqual(sum(words in message for _, _, message in self.fixture.messages), 1)
+
+    def test_recovery_alerts_the_showrunner_after_a_failed_send_and_completion_write(self) -> None:
+        producer = fixture_member("producer", name="bob")
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        question = self.file_sent_question(producer.id)
+        open_record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
+                                         waiting_why="The producer checks the gate.")
+        record = investigation.answer(producer.id, open_record.id, "The repair is ready.")
+        cases = ((question, 'feedback'), (f'investigation/{record.owner}/{record.id}', 'feedback'),
+                 (self.file_response(producer.id), 'question'))
+        for key, action in cases:
+            with self.subTest(key=key):
+                words = f'Keep the feedback for {key}.'
+                snapshot = review_page.build_snapshot(self.root)
+                body = self.card_body(snapshot, key, action, words)
+                delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                path = self.status.path(delivery.page, delivery.row)
+                original_message = change_page.outbound_review_message(delivery).text
+                write = atomic_file.write_bytes_atomic
+                send = change_page.send_to_staff
+                original_sends = 0
+
+                def fail_completion(target: Path, content: bytes, *, mode: int | None = None) -> None:
+                    if target == path and 'verdict' not in json.loads(content):
+                        raise OSError('fixture delivery completion failed')
+                    write(target, content, mode=mode)
+
+                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "") -> None:
+                    nonlocal original_sends
+                    if message == original_message:
+                        original_sends += 1
+                        raise RuntimeError('fixture recipient offline')
+                    _ = send(recipient, sender, message, key=key)
+
+                with patch.object(change_page, 'send_to_staff', new=reject_feedback):
+                    with patch.object(atomic_file, 'write_bytes_atomic', new=fail_completion):
+                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    sends_before_recovery = original_sends
+                    self.assertGreater(sends_before_recovery, 0)
+                    self.assertFalse(any(words in message for _, _, message in self.fixture.messages))
+                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertEqual(original_sends, sends_before_recovery)
+                alerts = [(target, message) for target, _, message in self.fixture.messages if words in message]
+                self.assertEqual(len(alerts), 1)
+                target, message = alerts[0]
+                self.assertEqual(target, "page-owner")
+                self.assertIn('Last error: fixture recipient offline', message)
+                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+
+    def test_recovery_reuses_the_send_key_when_the_result_write_fails(self) -> None:
+        sent: dict[str, str] = {}
+        for case in ("investigation", "change", "response"):
+            with self.subTest(case=case):
+                if case == "investigation":
+                    record = self.investigation()
+                    key = f'investigation/{record.owner}/{record.id}'
+                    action = "feedback"
+                elif case == "change":
+                    key, action = "page-owner/C1", "works"
+                else:
+                    key, action = self.file_response(self.ready_submission_recipient().id), "question"
+                words = "Keep the saved layout."
+                snapshot = review_page.build_snapshot(self.root) if case == "response" else None
+                body = self.card_body(snapshot, key, action, words) if snapshot else self.body(key, action, words)
+                delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                file = self.status.closeout_path(delivery.page, delivery.row)
+                write = atomic_file.write_bytes_atomic
+                seen: list[str] = []
+
+                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+                    self.assertTrue(recipient_key)
+                    seen.append(key)
+                    if key not in sent:
+                        sent[key] = message
+
+                def stop(target: Path, content: bytes, *, mode: int | None = None) -> None:
+                    if target == file and seen:
+                        raise OSError("The server stopped before it saved the send result.")
+                    write(target, content, mode=mode)
+
+                with patch.object(change_page, "send_message", new=relay):
+                    with patch.object(atomic_file, "write_bytes_atomic", new=stop):
+                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    if case in ("investigation", "response"):
+                        verdict = self.status.slots(delivery.page, delivery.row).verdict
+                        assert isinstance(verdict, change_page.DeliveryIntent)
+                        self.assertEqual(verdict.attempt, delivery.attempt)
+                    if case == "response":
+                        current = review_page.build_snapshot(self.root)
+                        self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
+                        with patch.object(reply_tokens, 'path', return_value=self.root / 'absent-reply-token.key'):
+                            for source in (current, None):
+                                with self.assertRaises(review_items.ReviewRecordChanged):
+                                    _ = review_page.submit(self.root, body, self.status, snapshot=source)
+                                replayed = self.status.slots(delivery.page, delivery.row).verdict
+                                assert isinstance(replayed, change_page.DeliveryIntent)
+                                self.assertEqual(replayed.attempt, delivery.attempt)
+                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
+                self.assertEqual(seen, [send_key] * 2)
+                if case == "investigation":
+                    self.assertEqual(sum(words in message for message in sent.values()), 1)
+                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+        self.assertEqual(len(sent), 3)
+
+    def test_validating_question_recovers_after_receipt_and_result_write_failures(self) -> None:
+        words = 'Keep the saved layout.'
+        write = atomic_file.write_bytes_atomic
+
+        def fail_result(target: Path, content: bytes, *, mode: int | None = None) -> None:
+            if target == path and self.fixture.messages:
+                raise OSError('fixture send result failed')
+            write(target, content, mode=mode)
+
+        _ = change_review.append_rows(self.fixture.review_list, pictured_changes([
+            change_review.Visible('Retry the Question log', 'Ask the validator.', 'The question arrives.'),
+        ]), datetime.now(user_zone()).date(), '', self.fixture.production, record=staff.snapshot())
+        cases = (('C1', 'closeout'), ('C2', 'slots'), ('C3', 'receipt and slots'), ('C4', 'question log'))
+        write_text = atomic_file.write_text_atomic
+        for row, failed_write in cases:
+            with self.subTest(write=failed_write):
+                self.fixture.messages.clear()
+                key = 'page-owner/'+row
+                check, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
+                assert isinstance(check, change_page.MessageDelivery)
+                change_page.deliver(check, self.status)
+                self.fixture.messages.clear()
+                snapshot = review_page.build_snapshot(self.root)
+                body = self.card_body(snapshot, key, 'question', words)
+                if failed_write == 'question log':
+                    with (patch.object(change_review, 'record_review_log', side_effect=OSError('fixture log write failed')),
+                          self.assertRaisesRegex(OSError, 'fixture log write failed')):
+                        _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                    pending = self.status.slots(check.page, row).question
+                    assert isinstance(pending, change_page.OpenQuestion)
+                    self.assertIsInstance(pending.delivery, change_page.DeliveryIntent)
+                    change_page.recover_pending(self.status)
+                    change_page.recover_pending(self.status)
+                    self.assertEqual(len(self.fixture.messages), 1)
+                    self.assertIn(words, self.fixture.messages[0][2])
+                    self.assertEqual(self.status.slots(check.page, row).question,
+                                     replace(pending, delivery=change_page.NoDelivery()))
+                    continue
+                delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                path = (self.status.closeout_path(delivery.page, row) if failed_write == 'closeout'
+                        else self.status.path(delivery.page, row))
+                pending = self.status.slots(delivery.page, row).question
+                assert isinstance(pending, change_page.OpenQuestion)
+                assert isinstance(pending.delivery, change_page.DeliveryIntent)
+                receipt = self.status.review_save_receipt(delivery.page, row, pending.delivery)
+
+                def fail_receipt(target: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                    if failed_write == 'receipt and slots' and target == receipt:
+                        raise OSError('fixture acceptance receipt write failed')
+                    write_text(target, content, new_file_mode=new_file_mode)
+
+                with (patch.object(atomic_file, 'write_bytes_atomic', new=fail_result),
+                      patch.object(atomic_file, 'write_text_atomic', new=fail_receipt)):
+                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertEqual(len(self.fixture.messages), 1)
+                self.assertEqual(self.status.slots(delivery.page, row).question, pending)
+                self.assertEqual(receipt.exists(), failed_write != 'receipt and slots')
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                self.assertEqual(len(self.fixture.messages), 1)
+                recovered = self.status.slots(delivery.page, row).question
+                self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
+
+    def test_later_refuses_an_expired_deadline_before_writing(self) -> None:
+        snapshot = review_page.build_snapshot(self.root)
+        key = 'page-owner/C1'
+        listing = self.fixture.review_list.read_bytes()
+        times_before = review_later.times()
+        form = self.card_body(snapshot, key, 'later', 'Try this expired time.')
+        for value in ('2026-10-31T09:00', '2026-10-31T09:00:00-04:00'):
+            with self.subTest(value=value):
+                body = form+'&'+urlencode({'later': value})
+                with self.assertRaisesRegex(ValueError, r'^Choose a future parking date\.$'):
+                    _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                self.assertEqual(self.fixture.review_list.read_bytes(), listing)
+                self.assertEqual(review_later.times(), times_before)
+
+    def test_review_projects_legacy_and_positioned_answers(self) -> None:
+        now = datetime.now(user_zone())
+        before = now - timedelta(hours=2)
+        read_at = now - timedelta(hours=1)
+        after = now - timedelta(minutes=30)
+        until = now + timedelta(days=1)
+        expected: list[tuple[str, tuple[str, ...], question_path.Queue, bool]] = []
+        question = 'Does the layout fit?'
+        repeated = 'The layout fits.'
+        old_reply = 'The earlier result passed.'
+        new_reply = 'The current result passed.'
+        for case, positions, log_id, stamps, later, answers, queue, unread in (
+            ('first reply unlogged', {}, 'second', (before, after), True, (old_reply, new_reply),
+             question_path.Queue.NEEDS_ME, True),
+            ('saved position wins', {'1': 1}, 'first', (before, after), True, (repeated, repeated),
+             question_path.Queue.NEEDS_ME, True),
+            ('read after reply', {}, 'second', (before, before), True, (old_reply, new_reply),
+             question_path.Queue.LATER, False),
+            ('read at the reply time', {}, '', (before, read_at), False, (old_reply, new_reply),
+             question_path.Queue.NEEDS_ME, False),
+            ('unnamed log copy', {}, '', (before, after), False, (repeated, repeated),
+             question_path.Queue.NEEDS_ME, True),
+        ):
+            key = self.question(case)
+            path = self.question_path(key)
+            record, = update_registration.selected_question_records([path], (), None)
+            record.item['followups'] = [
+                update_registration.FollowupExchange(followup=question, reply=words,
+                                                     question_id=identifier, replied_at=stamp.isoformat())
+                for identifier, words, stamp in zip(('first', 'second'), answers, stamps, strict=True)
+            ]
+            if positions:
+                record.item['reply_log_positions'] = positions
+            read_words = 'Later until ' + until.isoformat() if later else 'Marked read'
+            record.item['review_log'] = review_events.encode((
+                review_events.ReviewLog(read_at, 'nate', read_words),
+                review_events.ReviewLog(stamps[-1], record.asker, 'Answer: ' + answers[-1], log_id),
+            ))
+            update_registration.write_question_record(record)
+            if later:
+                review_later.save(key, until)
+            shown = (*answers, answers[-1]) if not positions and not log_id else answers
+            expected.append((key, shown, queue, unread))
+
+        def legacy_question(title: str, replies: tuple[str, ...], events: tuple[review_events.ReviewLog, ...],
+                            positions: dict[str, int]) -> str:
+            key = self.question(title)
+            record, = update_registration.selected_question_records([self.question_path(key)], (), None)
+            record.item['followups'] = [
+                update_registration.FollowupExchange(followup=question, reply=reply) for reply in replies]
+            if positions:
+                record.item['reply_log_positions'] = positions
+            record.item['review_log'] = review_events.encode(events)
+            update_registration.write_question_record(record)
+            review_later.save(key, until)
+            return key
+
+        parked = review_events.ReviewLog(read_at, 'nate', 'Later until ' + until.isoformat())
+        owner_answer = review_events.ReviewLog(after, 'page-owner', 'Answer: ' + new_reply)
+        old_answer = review_events.ReviewLog(before, 'page-owner', 'Answer: ' + old_reply)
+        for title, replies, events, positions, shown, queue, unread in (
+            ('undated native reply', (new_reply,), (parked,), {}, (new_reply,), question_path.Queue.LATER, False),
+            ('unnamed answer after Later', (new_reply,), (parked, owner_answer), {}, (new_reply, new_reply),
+             question_path.Queue.NEEDS_ME, True),
+            ('log-only Question', (), (parked, old_answer, owner_answer), {}, (new_reply, old_reply),
+             question_path.Queue.NEEDS_ME, True),
+            ('old reply with a positioned answer', (old_reply, new_reply,), (old_answer, owner_answer, parked),
+             {'1': 1}, (old_reply, new_reply, old_reply), question_path.Queue.NEEDS_ME, True),
+        ):
+            key = legacy_question(title, replies, events, positions)
+            expected.append((key, shown, queue, unread))
+
+        orphan = legacy_question('unowned Question', (), (parked, owner_answer), {})
+        members = staff.snapshot()
+        orphan_owner = next(member for member in members.rows if member.name == 'page-owner')
+        without_owner = replace(members, rows=tuple(member for member in members.rows if member.id != orphan_owner.id))
+        expected.append((orphan, (new_reply,), question_path.Queue.NEEDS_ME, True))
+
+        extra_changes = [
+            change_review.Visible(title, 'Read the log.', 'The result is present.')
+            for title in ('Delayed answer log', 'Named answer without a saved time', 'Repeated Change feedback',
+                          'Answer before the new handoff', 'Answer before the current question',
+                          'Answer while a new question is open', 'Log written after a new handoff')]
+        _ = change_review.append_rows(self.fixture.review_list, pictured_changes(extra_changes), now.date(), '',
+                                      self.fixture.production, record=staff.snapshot())
+        page = self.fixture.page
+
+        class EventClock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                return cls.fromtimestamp(event.time.timestamp(), tz)
+
+        for row, validating, answer_type, saved_time, named, read in (
+            ('C1', False, change_page.AnsweredQuestion, after, False, False),
+            ('C2', True, change_page.AnsweredQuestion, after, False, False),
+            ('C3', False, change_page.AnsweredQuestion, before, False, True),
+            ('C4', False, change_page.AnsweredQuestion, before, True, True),
+            ('C5', False, change_page.AnsweredQuestion, None, True, False),
+            ('C6', False, change_page.CompletedFeedback, after, False, False),
+        ):
+            key = 'page-owner/' + row
+            if validating:
+                event = review_events.ReviewLog(read_at, 'nate', 'validate')
+                with patch.object(change_review, 'datetime', EventClock):
+                    delivery, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
+                change_page.deliver(delivery, self.status)
+            previous = new_reply if row == 'C6' else old_reply
+            events = [review_events.ReviewLog(before, 'page-owner', 'Answer: ' + previous, 'older')]
+            if read:
+                events.append(replace(parked, words='Marked read: current') if row == 'C4' else parked)
+                review_later.save(key, until)
+            elif row in ('C1', 'C6'):
+                review_later.save(key, until)
+            if named:
+                events.append(replace(owner_answer, feedback_request_id=question_path.answer_log_id('current')))
+            for event in events:
+                with patch.object(change_review, 'datetime', EventClock):
+                    change_review.record_review_log(page.review_list, row, event.words, page.production,
+                                                    feedback_request_id=event.feedback_request_id)
+            with self.status.locked():
+                slots = self.status.slots(page, row)
+                self.status.write_slots(page, row, replace(slots,
+                    question=answer_type('current', question, new_reply)))
+            if saved_time is not None:
+                path = self.status.path(page, row)
+                fields = cast(dict[str, object], json.loads(path.read_text()))
+                fields['answered_at'] = saved_time.isoformat()
+                if validating:
+                    fields['handed_at'] = read_at.isoformat()
+                _ = path.write_text(json.dumps(fields))
+            shown = (previous, new_reply) if validating else (new_reply, previous)
+            expected.append((key, shown, question_path.Queue.LATER if read else question_path.Queue.NEEDS_ME, not read))
+
+        for row, reply_time, current_request, expected_answers in (
+            ('C7', before, change_page.NoQuestion(), (old_reply,)),
+            ('C8', read_at + timedelta(minutes=15), change_page.AnsweredQuestion('current', question, new_reply),
+             (old_reply, new_reply)),
+            ('C9', read_at + timedelta(minutes=15), change_page.OpenQuestion('current', question, change_page.NoDelivery()),
+             (old_reply,)),
+        ):
+            key = 'page-owner/' + row
+            event = review_events.ReviewLog(read_at, 'nate', 'validate')
+            with patch.object(change_review, 'datetime', EventClock):
+                delivery, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
+            change_page.deliver(delivery, self.status)
+            events = [replace(old_answer, time=reply_time, feedback_request_id='older')]
+            if row != 'C7':
+                events.append(review_events.ReviewLog(after, 'nate', 'question: ' + question, 'current'))
+            for event in events:
+                with patch.object(change_review, 'datetime', EventClock):
+                    change_review.record_review_log(page.review_list, row, event.words, page.production,
+                                                    feedback_request_id=event.feedback_request_id)
+            with self.status.locked():
+                slots = self.status.slots(page, row)
+                self.status.write_slots(page, row, replace(slots, question=current_request))
+            path = self.status.path(page, row)
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+            fields['handed_at'] = read_at.isoformat()
+            _ = path.write_text(json.dumps(fields))
+            expected.append((key, expected_answers, question_path.Queue.VALIDATING, False))
+
+        key = 'page-owner/C10'
+        _ = self.status.ask(page, 'C10', question)
+        request = self.status.slots(page, 'C10').question
+        assert isinstance(request, change_page.OpenQuestion)
+        save_log = change_review.record_review_log
+
+        def write_delayed_log(path: Path, row: str, words: str, production: Path, who: str = 'nate', *,
+                              feedback_request_id: str = '', **saved_time: datetime) -> None:
+            nonlocal event
+            if row == 'C10' and words == 'Answer: ' + new_reply:
+                event = review_events.ReviewLog(read_at, 'nate', 'validate')
+                with (patch.object(change_review, 'datetime', EventClock),
+                      patch.object(time, 'time', return_value=read_at.timestamp())):
+                    delivery, _ = review_page.submit(self.root, self.body(key, 'validate'), self.status)
+                    change_page.deliver(delivery, self.status)
+                event = replace(owner_answer, time=after)
+            with patch.object(change_review, 'datetime', EventClock):
+                save_log(path, row, words, production, who, feedback_request_id=feedback_request_id, **saved_time)
+
+        event = replace(owner_answer, time=before)
+        with (patch.object(change_page, 'datetime', EventClock),
+              patch.object(change_review, 'record_review_log', new=write_delayed_log)):
+            self.assertTrue(change_page.answer_item(key, new_reply, request.question_id, self.status))
+        expected.append((key, (new_reply,), question_path.Queue.VALIDATING, False))
+
+        for kind, legacy in ((investigation.InvestigationKind.INVESTIGATION, False),
+                             (investigation.InvestigationKind.INVESTIGATION, True),
+                             (investigation.InvestigationKind.BUG, False)):
+            report = investigation.file(self.fixture.unit.id, 'Why did the gate stop?', 'Read the gate log.',
+                                        waiting_why='The owner has the log.', kind=kind)
+            key = f'investigation/{report.owner}/{report.id}'
+            review_later.save(key, until)
+            path = investigation.folder(report.owner) / (report.id + '.md')
+            previous_log = next(line for line in path.read_text().splitlines(keepends=True)
+                                if line.startswith('review_log: '))
+            _ = investigation.answer(report.owner, report.id, new_reply)
+            if legacy:
+                _ = path.write_text(''.join(previous_log if line.startswith('review_log: ') else line
+                                            for line in path.read_text().splitlines(keepends=True)))
+            # Main shows both the native answer and the unnamed log answer.
+            expected.append((key, (new_reply,) if legacy else (new_reply, new_reply), question_path.Queue.NEEDS_ME, True))
+
+        proposal, efficiency = self.decisions()
+        proposal_path = Path(proposal.removeprefix('proposal/'))
+        _ = proposal_issue.record_review(proposal_path, 'Answer: ' + new_reply, review_events.KeepMark(), now.date())
+        review_later.save(proposal, until)
+        expected.append((proposal, (new_reply,), question_path.Queue.NEEDS_ME, True))
+
+        document = self.fixture.production
+        _ = document.write_text(document.read_text().replace(
+            '# Demo\n', '# Demo\n\n> **Status: PRODUCTION — running.**\n', 1))
+        legacy_response = self.file_response(orphan_owner.id)
+        cached_response = self.file_response(orphan_owner.id)
+        for key, response_case in ((cached_response, 'positioned'),
+                                   (self.file_response(orphan_owner.id), 'named exchange'),
+                                   (legacy_response, 'legacy with a named log')):
+            if response_case != 'positioned':
+                record, = update_registration.selected_question_records([self.question_path(key)], (), None)
+                del record.item['reply_log_positions']
+                del record.item['answered_at']
+                assert 'review_log' in record.item and 'followups' in record.item
+                events = review_events.decode(record.item['review_log'])
+                record.item['review_log'] = review_events.encode(
+                    (*events[:-1], replace(events[-1], feedback_request_id=question_path.answer_log_id('current'))))
+                if response_case == 'named exchange':
+                    record.item['followups'][-1]['question_id'] = 'current'
+                update_registration.write_question_record(record)
+            if key in (legacy_response, cached_response):
+                review_later.save(key, until)
+            expected.append((key, ('Use the wide layout.',), question_path.Queue.NEEDS_ME, True))
+
+        ledger = Path(efficiency.removeprefix('efficiency/').rsplit('/', 1)[0])
+        _ = ledger.write_text(''.join(f'- 2026-11-01 tests: Check {number} — proposed\n' for number in range(6)))
+        stored: dict[str, object] = {}
+        for index in range(6):
+            key = f'efficiency/{ledger}/{index}'
+            later = index % 2 == 1
+            events = (
+                review_events.ReviewLog(before.replace(tzinfo=None), 'owner', 'Answer: ' + new_reply),
+                *((review_events.ReviewLog(read_at.replace(tzinfo=None), 'nate', 'Marked read'),) if later else ()),
+            )
+            stored[f'E{index+1}'] = {'log': review_events.rows(events)}
+            if later:
+                review_later.save(key, until)
+            expected.append((key, (new_reply,), question_path.Queue.LATER if later else question_path.Queue.NEEDS_ME,
+                             not later))
+        _ = efficiency_reviews.path(ledger).write_text(json.dumps(stored))
+
+        snapshot = review_page.build_snapshot(self.root)
+        late_event, = [entry for entry in snapshot.records['page-owner/C10'].log
+                       if entry.feedback_request_id == question_path.answer_log_id(request.question_id)]
+        self.assertEqual(late_event.time, before)
+        with patch.object(staff, 'snapshot', return_value=without_owner):
+            orphan_snapshot = review_page.build_snapshot(self.root)
+        self.assertIsInstance(orphan_snapshot.records[orphan].source, review_items.UnownedQuestionSource)
+        answers = re.compile('|'.join(re.escape(word) for word in (old_reply, new_reply, repeated, 'Use the wide layout.')))
+        entries = {entry['key']: entry for entry in unpack_index(review_page.index_json(snapshot.entries))}
+        entries[orphan] = next(entry for entry in unpack_index(review_page.index_json(orphan_snapshot.entries))
+                               if entry['key'] == orphan)
+        for key, words, queue, unread in expected:
+            page_snapshot = orphan_snapshot if key == orphan else snapshot
+            item = page_snapshot.records[key]
+            with self.subTest(record=item.title, key=key):
+                self.assertEqual(tuple(answers.findall(page_snapshot.body(key).decode())), words)
+                self.assertIs(item.queue_at(now), queue)
+                self.assertEqual(bool(entries[key].get('unreadAnswer')), unread)
+
+        for key, submission_snapshot in ((orphan, orphan_snapshot), (legacy_response, None), (cached_response, None)):
+            record_type = 'Question' if key == orphan else 'Response'
+            with self.subTest(record=f'Mark read on an unowned {record_type}', key=key), patch.object(
+                    staff, 'snapshot', return_value=without_owner):
+                card = orphan_snapshot.body(key).decode()
+                self.assertIn('value="read">Mark read</button>', card)
+                if record_type == 'Response':
+                    parser = test_change_page.SavedAnswerForm()
+                    parser.feed(card)
+                    body = urlencode(parser.fields)
+                else:
+                    body = self.card_body(orphan_snapshot, key, 'read')
+                if key == cached_response:
+                    cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+                    self.addCleanup(cache.close)
+                    saved = cache.save(body, self.status)
+                    delivery, answer = saved.delivery, saved.answer
+                else:
+                    delivery, answer = review_page.submit(self.root, body, self.status, snapshot=submission_snapshot)
+                if record_type == 'Response':
+                    self.assertIn('<input type="hidden" name="feedback" value="">', card)
+                self.assertIsInstance(delivery, change_page.NoMessageDelivery)
+                self.assertEqual(answer, 'marked read')
+                updated = review_page.build_snapshot(self.root).records[key]
+                self.assertIs(updated.queue_at(now), question_path.Queue.LATER)
+                self.assertFalse(updated.unread_answer)
+
+        with self.subTest(count='six legacy Efficiency rows'):
+            zone_path = self.fixture.temporary / 'user_zone.conf'
+            _ = zone_path.write_text('zone=America/New_York\n')
+            with (patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)),
+                  patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads):
+                _ = os.environ.pop('USER_ZONE', None)
+                self.assertEqual(review_items.efficiency(document, record=snapshot.members), 3)
+            self.assertEqual(sum(call.args[0] == str(zone_path) for call in reads.call_args_list), 1)
+
+    def test_an_answer_returns_a_later_investigation_until_mark_read(self) -> None:
+        for legacy_answer in (False, True):
+            with self.subTest(legacy_answer=legacy_answer):
+                self.check_later_investigation_answer(legacy_answer)
+
+    def check_later_investigation_answer(self, legacy_answer: bool) -> None:
+        record = self.investigation(False)
+        key = f'investigation/{record.owner}/{record.id}'
+        now = datetime.now(user_zone())
+        until = now + timedelta(days=1)
+        item = review_page.build_snapshot(self.root).records[key]
+        _ = review_actions.later(item, until.isoformat(), '')
+        before = review_page.build_snapshot(self.root)
+        self.assertFalse(before.records[key].for_you(now))
+
+        path = investigation.folder(record.owner) / (record.id + '.md')
+        earlier_log = next(line for line in path.read_text().splitlines() if line.startswith('review_log: '))
+        _ = investigation.answer(record.owner, record.id, 'The gate log has the answer.')
+        if legacy_answer:
+            lines = path.read_text().splitlines(keepends=True)
+            _ = path.write_text(''.join(earlier_log + '\n' if line.startswith('review_log: ') else line for line in lines))
+        zone_path = self.fixture.temporary / 'user_zone.conf'
+        _ = zone_path.write_text('zone=America/New_York\n')
+        with patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)):
+            _ = os.environ.pop('USER_ZONE', None)
+            answered = review_page.build_snapshot(self.root)
+            with patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads:
+                self.assertTrue(answered.records[key].for_you(now))
+                entries = unpack_index(review_page.index_json(answered.entries))
+                self.assertTrue(answered.records[key].unread_answer)
+            self.assertEqual([call for call in reads.call_args_list if call.args[0] == str(zone_path)], [])
+        self.assertTrue(next(entry for entry in entries if entry['key'] == key).get('unreadAnswer'))
+        self.assertIn(b'value="read"', answered.body(key))
+        self.assertEqual(review_later.times()[key], until)
+        if shutil.which('firefox'):
+            proof = """<script>
+const row=document.querySelector('[data-list-item][data-key="'+KEY+'"]');
+const marked=row?.querySelector('[data-new-answer]')?.textContent==='New answer';
+void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Open row needs a New answer mark.'])});
+</script>""".replace('KEY', json.dumps(key))
+            markup = answered.render().replace(b'</body>', proof.encode() + b'</body>')
+            self.assertEqual(self.firefox_probe_results(markup), [[]])
+
+        delivery, result = review_page.submit(self.root, self.card_body(answered, key, 'read'), self.status, snapshot=answered)
+        self.assertIsInstance(delivery, change_page.NoMessageDelivery)
+        self.assertEqual(result, 'marked read')
+        current = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertFalse(current.unread_answer)
+        self.assertTrue(current.hidden_until(now))
+        self.assertEqual(review_later.times()[key], until)
+
+    def test_later_deadlines_during_the_first_dst_hour(self) -> None:
+        zone = ZoneInfo('America/Los_Angeles')
+        now = datetime(2026, 11, 1, 1, 15, tzinfo=zone)
+        first = now.replace(minute=45)
+        second = now.replace(minute=30, fold=1)
+        self.check_later_deadlines(now, ((first, True), (second, True), (second.replace(minute=0), True)), first)
+
+    def test_later_deadlines_during_the_second_dst_hour(self) -> None:
+        zone = ZoneInfo('America/Los_Angeles')
+        now = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+        first = now.replace(minute=45, fold=0)
+        self.check_later_deadlines(now, ((first, False), (now, False)), None)
+
+    def check_later_deadlines(self, now: datetime, cases: tuple[tuple[datetime, bool], ...],
+                              earliest: datetime | None) -> None:
+        key = self.question()
+        snapshot = review_page.build_snapshot(self.root)
+        item = snapshot.records[key]
+        owner = next(member for member in snapshot.members.rows if member.id == item.owner)
+        identities = update_registration.QuestionStaff.for_record(snapshot.members)
+        items = [replace(item, times=replace(item.times, later=deadline)) for deadline, _ in cases]
+        for candidate, (deadline, active) in zip(items, cases, strict=True):
+            with self.subTest(deadline=deadline.isoformat()):
+                self.assertEqual(candidate.hidden_until(now), active)
+        expected = '' if earliest is None else str(int(earliest.timestamp()))
+        stored = {str(i): deadline for i, (deadline, _) in enumerate(cases)}
+        clock = Mock(now=Mock(return_value=now))
+        with (patch.object(review_items, 'read_kind', return_value=items),
+              patch.object(review_items, 'datetime', clock),
+              self.subTest(reader='Question counts')):
+            self.assertEqual(review_items.question_counts(owner, snapshot.zone, identities, None),
+                             (sum(not active for _, active in cases), expected))
+        with (patch.object(review_later, 'times', return_value=stored),
+              patch.object(review_later, 'datetime', clock),
+              self.subTest(reader='Status deadline')):
+            self.assertEqual(review_later.deadline(), expected)
+
+    def test_later_preserves_both_instants_of_a_repeated_wall_time(self) -> None:
+        key = self.question()
+        zone = ZoneInfo('America/Los_Angeles')
+        before_repeat = datetime(2026, 11, 1, 8, 30, tzinfo=ZoneInfo('UTC'))
+        clock = Mock(wraps=datetime, now=Mock(return_value=before_repeat))
+        with (patch.dict(os.environ, {'USER_ZONE': zone.key}),
+              patch.object(review_actions, 'datetime', clock)):
+            for hour, offset in ((8, '-07:00'), (9, '-08:00')):
+                with self.subTest(hour=hour):
+                    item = review_page.build_snapshot(self.root).records[key]
+                    selected = datetime(2026, 11, 1, hour, 45, tzinfo=ZoneInfo('UTC'))
+                    _ = review_actions.later(item, selected.isoformat(), '')
+                    saved = review_later.times()[key]
+                    self.assertEqual(saved.isoformat(), '2026-11-01T01:45:00' + offset)
+                    self.assertEqual(saved.timestamp(), selected.timestamp())
 
     def test_later_hides_each_type_from_the_shared_queue_and_then_returns(self) -> None:
         _ = change_review.append_rows(self.fixture.review_list,
@@ -1537,7 +6362,23 @@ window.fetch=async url=>{
         for key in keys:
             with self.subTest(key=key):
                 item = next(item for item in review_items.read(self.root) if item.key == key)
+                if key == 'page-owner/C1':
+                    delivery, _ = review_page.submit(self.root, self.body(key, 'question', 'Did the check pass?'), self.status)
+                    assert isinstance(delivery, change_page.MessageDelivery)
+                    change_page.deliver(delivery, self.status)
+                    request = self.status.slots(delivery.page, delivery.row).question
+                    assert isinstance(request, change_page.OpenQuestion)
+                    self.assertTrue(change_page.answer_item(key, 'The check passed.', request.question_id, self.status))
+                    item = review_page.build_snapshot(self.root).records[key]
+                    self.assertTrue(item.unread_answer)
                 body = self.body(key,'later','Read this tomorrow.')+'&'+urlencode({'later':until.isoformat()})
+                if key == question:
+                    with (patch.object(review_later, 'write_text_atomic', side_effect=OSError('fixture deadline write failed')),
+                          self.assertRaisesRegex(OSError, 'fixture deadline write failed')):
+                        _ = review_page.submit(self.root, body, self.status)
+                    current = next(current for current in review_items.read(self.root) if current.key == key)
+                    self.assertEqual(current.log, item.log)
+                    self.assertNotIn(key, review_later.times())
                 _,result = review_page.submit(self.root,body,self.status)
                 self.assertIn('later until',result)
                 hidden = next(item for item in review_items.read(self.root) if item.key == key)
@@ -1548,6 +6389,63 @@ window.fetch=async url=>{
                 _,entries = review_items.next_queue(item.type,self.fixture.production,False,staff.snapshot())
                 self.assertNotIn(item.queue_key,[entry.key for entry in entries])
                 self.assertEqual(review_later.times()[key],until)
+        for action, prior_logged_answer in (('read', False), ('later', False), ('read', True), ('later', True)):
+            with self.subTest(legacy_question_reply=True, action=action, prior_logged_answer=prior_logged_answer):
+                key = self.question(f'Review the legacy reply with {action}?')
+                path = self.question_path(key)
+                if prior_logged_answer:
+                    record, = update_registration.selected_question_records([path], (), None)
+                    asked = 'Does the latest layout fit?'
+                    replied = 'The full layout fits.'
+                    earlier = datetime.now(user_zone()).replace(tzinfo=None) - timedelta(minutes=1)
+                    record.item['followups'] = [update_registration.FollowupExchange(
+                        followup=asked, reply=replied, question_id='legacy-layout')]
+                    record.item['reply_log_positions'] = {'0': 1}
+                    record.item['review_log'] = review_events.encode((
+                        review_events.ReviewLog(earlier, 'nate', 'question: ' + asked, 'legacy-layout'),
+                        review_events.ReviewLog(earlier, record.asker, 'Answer: ' + replied),
+                    ))
+                    update_registration.write_question_record(record)
+                item = review_page.build_snapshot(self.root).records[key]
+                _ = review_actions.later(item, until.isoformat(), '')
+                record, = update_registration.selected_question_records([path], (), None)
+                record.item['answered_at'] = datetime.now(user_zone()).isoformat()
+                record.item.setdefault('followups', []).append(update_registration.FollowupExchange(
+                    followup='Does the latest layout fit?', reply='The full layout fits.'))
+                update_registration.write_question_record(record)
+                answered = review_page.build_snapshot(self.root)
+                self.assertIn(key, {item.key for item in review_items.read_open(self.root)})
+                self.assertTrue(next(entry for entry in answered.entries if entry['key'] == key).get('unreadAnswer'))
+                self.assertIn(b'The full layout fits.', answered.body(key))
+                words = [event.words for event in answered.records[key].log]
+                self.assertEqual(words.count('The full layout fits.'), 1)
+                self.assertEqual(words.count('Does the latest layout fit?'), 1)
+                body = self.card_body(answered, key, action, 'Keep this note.' if action == 'later' else '')
+                if action == 'later':
+                    body += '&'+urlencode({'later': (until+timedelta(days=1)).isoformat()})
+                _ = review_page.submit(self.root, body, self.status, snapshot=answered)
+                current = review_page.build_snapshot(self.root).records[key]
+                self.assertFalse(current.unread_answer)
+                self.assertTrue(current.hidden_until(datetime.now(user_zone())))
+                record, = update_registration.selected_question_records([path], (), None)
+                record.item['answered_at'] = datetime.now(user_zone()).isoformat()
+                record.item.setdefault('followups', []).append(update_registration.FollowupExchange(
+                    followup='Did the test keep the control visible?', reply='The control remains visible.'))
+                update_registration.write_question_record(record)
+                current = review_page.build_snapshot(self.root).records[key]
+                self.assertTrue(current.unread_answer)
+                if prior_logged_answer:
+                    record, = update_registration.selected_question_records([path], (), None)
+                    record.item['followup'] = update_registration.PendingFollowup(
+                        text='Does the new layout fit?', sent=datetime.now(user_zone()).strftime('%Y-%m-%dT%H:%M'))
+                    update_registration.record_followup_reply(record.item, 'The full layout fits.', record.asker)
+                    update_registration.write_question_record(record)
+                    current = review_page.build_snapshot(self.root).records[key]
+                    self.assertTrue(current.unread_answer)
+                    words = [event.words for event in current.log]
+                    self.assertEqual(words.count('Answer: The full layout fits.'), 2)
+                    self.assertEqual(words.count('The full layout fits.'), 1)
+
         class AfterLater(datetime):
             @classmethod
             @override
@@ -1607,8 +6505,178 @@ window.fetch=async url=>{
                                 for entry in saved.log))
             self.assertEqual(review_later.times()[key], until)
 
+        with self.subTest(value='delivered'):
+            key = 'page-owner/C2'
+            before = review_later.path().read_bytes()
+            body = self.body(key, 'later')+'&'+urlencode({'later':'delivered'})
+            with self.assertRaisesRegex(question_record.AnswerRefused, r'^Review Later requires a time\.$'):
+                _ = review_page.submit(self.root, body, self.status)
+            self.assertEqual(review_later.path().read_bytes(), before)
+
+    def test_decision_cards_list_current_assignees_in_role_colors(self) -> None:
+        proposal, efficiency = self.decisions()
+        runner = fixture_member('showrunner', name='air', doc=staff.DocUnfilled())
+        worker = fixture_member('worker', name='worker', parent=self.fixture.unit.id)
+        wrapped = fixture_member('showrunner', name='wrapped',
+                                 doc=staff.WrappedDoc(local_machine(), self.fixture.temporary / 'wrapped.md'))
+        snapshot = review_page.build_snapshot(self.root)
+        expected = [
+            (runner.id, f' data-send-receiver="{runner.name}" style="color:#a379fd"', runner.name),
+            (self.fixture.unit.id, f' data-send-receiver="{self.fixture.unit.name}" style="color:#ffaf02"',
+             self.fixture.unit.name),
+            (self.fixture.showrunner_id, ' data-send-receiver="page-owner" style="color:#a379fd"', 'page-owner'),
+        ]
+        for key in (proposal, efficiency):
+            with self.subTest(key=key):
+                body = snapshot.body(key).decode()
+                self.assertIn('>Approve</button><label class="action-select">Assign', body)
+                self.assertEqual(body.count('name="assignee"'), 1)
+                options = body.partition('<select name="assignee">')[2].partition('</select>')[0]
+                self.assertEqual(re.findall(r'<option value="([^"]*)"([^>]*)>([^<]+)</option>', options),
+                                 [('', ' style="color:#a379fd"', 'page-owner decides'), *expected])
+                for member in (worker, wrapped):
+                    self.assertNotIn(member.id, options)
+
+    def test_response_action_heading_colors_the_producer_name(self) -> None:
+        doc = self.fixture.temporary / 'producer.md'
+        _ = doc.write_text('# Producer\n')
+        producer = fixture_member('producer', name='fixture-producer', doc=staff.LiveDoc(local_machine(), doc))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
+        self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.reply_token))
+        card = review_page.build_snapshot(self.root).body(created.key).decode()
+        self.assertRegex(card, r'Sends to <span[^>]*data-color-text="role.producer"'
+                         + r' style="color:#90fe42">fixture-producer</span>')
+
+    def test_explicit_approval_delivers_and_records_the_assignee(self) -> None:
+        proposal, efficiency = self.decisions()
+        path = Path(proposal.removeprefix('proposal/'))
+        second_path = path.with_name('P2.md')
+        _ = second_path.write_text(path.read_text().replace('P1', 'P2'))
+        second_proposal = 'proposal/'+str(second_path)
+        runner = fixture_member('showrunner', name='destination')
+        unit = fixture_member('unit', name='implementation', parent=runner.id)
+        for key, assignee in ((proposal, unit), (second_proposal, runner), (efficiency, runner)):
+            with self.subTest(key=key):
+                snapshot = review_page.build_snapshot(self.root)
+                request = self.card_body(snapshot, key, 'approve')+'&'+urlencode({'assignee': assignee.id})
+                with patch.object(proposal_issue, 'write_issue', wraps=proposal_issue.write_issue) as write:
+                    delivery, answer = review_page.submit(self.root, request, self.status, snapshot=snapshot)
+                expected = 'approved, assigned to '+assignee.name
+                self.assertEqual(answer, expected)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                self.assertEqual(delivery.recipients, (assignee.id,))
+                saved = next(item for item in review_items.read(self.root) if item.key == key)
+                self.assertEqual(saved.state, review_items.ReviewState.DONE)
+                self.assertEqual(saved.log[-1].words, expected)
+                if key == proposal:
+                    write.assert_called_once()
+                    assert isinstance(saved.source, review_items.ProposalSource)
+                    issue = saved.source.record
+                    self.assertEqual(issue.value('unit'), unit.id)
+                    self.assertEqual(issue.value('approved_in'), runner.id)
+                    self.assertEqual(issue.value('approved_by'), 'user')
+                    self.assertEqual([entry.words for entry in proposal_issue.review_log(issue)], [expected])
+                    self.assertIn('The user approved the proposal and assigned it to you.', delivery.message)
+                    self.assertIn('The approval is recorded.', delivery.message)
+                    self.assertNotIn('proposal_issue.py approve', delivery.message)
+                else:
+                    self.assertIn('The user assigned this item to you.', delivery.message)
+                    if key == second_proposal:
+                        assert isinstance(saved.source, review_items.ProposalSource)
+                        self.assertEqual(saved.source.record.value('unit'), '')
+                        self.assertIn('proposal_issue.py approve', delivery.message)
+                        self.assertIn(' --by user --unit <staff id>', delivery.message)
+                    else:
+                        self.assertIn('candidates.py outcome E1 accepted', delivery.message)
+                self.fixture.messages.clear()
+                change_page.deliver(delivery, self.status)
+                self.assertEqual([target for target, _, _ in self.fixture.messages], [assignee.name])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_approve_sends_the_assignment_after_refresh(self) -> None:
+        proposal, _ = self.decisions()
+        source = browser_markup(self.root)
+        setup = r"""<script>
+window.refreshMarkup=MARKUP;
+window.posts=[];
+const nativeFetch=fetch;
+window.fetch=async(url,options={})=>{
+ if(options.method!=='POST') return {ok:true,text:async()=>window.refreshMarkup};
+ if(url==='/results') return nativeFetch(url,options);
+ if(String(url).endsWith('/undo')) return Response.json({});
+ window.posts.push(new URLSearchParams(options.body));
+ return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+};
+</script>""".replace('MARKUP', json.dumps(source).replace('</', '<\\/'))
+        page = source.replace('<script>', setup+'<script>', 1)
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=()=>[...document.querySelectorAll('[data-list-item]')].find(node=>node.dataset.key===KEY);
+ let revision=0;
+ window.transformFixtureBody=(text,key)=>{
+  if(key!==KEY) return text;
+  const panel=document.createElement('template');
+  panel.innerHTML=text;
+  panel.content.querySelector('[name="revision"]').value='fixture-'+revision;
+  if(revision===2 && __REMOVE_OPTION__){
+   const option=[...panel.content.querySelectorAll('[name="assignee"] option')]
+    .find(option=>option.value===ASSIGNEE);
+   option.remove();
+  }
+  return panel.innerHTML;
+ };
+ try{
+  row().querySelector('.list-toggle').click();
+  const original=await readyReviewCard(row());
+  const assignee=original.elements.assignee;
+  check(assignee.value==='' && assignee.selectedOptions[0].textContent==='page-owner decides',
+        'Assign starts with the card owner.');
+  assignee.value=ASSIGNEE;
+  assignee.dispatchEvent(new Event('change',{bubbles:true}));
+  const refresh=async()=>{
+   revision++;
+   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+   const end=performance.now()+8000;
+   while(recordDetails(row())?.querySelector('[name="revision"]')?.value!=='fixture-'+revision){
+    if(performance.now()>end) throw new Error('The refreshed form did not load the assignment.');
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+   }
+   return readyReviewCard(row());
+  };
+  const form=await refresh();
+  check(form!==original && form.elements.assignee.value===ASSIGNEE,'Refresh keeps the assignment.');
+  const name=form.elements.assignee.selectedOptions[0].textContent;
+  const refreshed=await refresh();
+  const unavailable=refreshed.elements.assignee.selectedOptions[0];
+  check(refreshed!==form && unavailable.value===ASSIGNEE &&
+        unavailable.textContent===(__REMOVE_OPTION__ ? name+' — not available' : name),
+        'Refresh keeps the assignee selected.');
+  refreshed.requestSubmit(refreshed.querySelector('[value="approve"]'));
+  check(window.posts.length===1 && window.posts[0].get('outcome')==='approve' &&
+        window.posts[0].get('assignee')===ASSIGNEE,'Approve sends the selected assignee ID.');
+  const until=performance.now()+8000,host=window.top.document;
+  while(!host.querySelector('[data-send-undo]')){
+   if(performance.now()>until) throw new Error('The Approve toast did not show.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+  const toast=host.querySelector('[data-send-undo]');
+  const expected=__REMOVE_OPTION__ ? 'Sending.' : 'Sent to '+name+'.';
+  check(toast.querySelector('span').textContent===expected,'The toast uses the current selected assignee.');
+  toast.querySelector('button').click();
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('KEY', json.dumps(proposal)).replace('ASSIGNEE', json.dumps(self.fixture.unit.id))
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                self.assertEqual(self.firefox_probe_results((page+probe.replace('__REMOVE_OPTION__', json.dumps(removed))).encode()), [[]])
+
     def test_approve_and_decline_close_proposals_and_efficiencies(self) -> None:
-        _ = write_config_fixture(self.fixture.temporary / 'config/nightly_review.conf', 'state_folder=nightly-review\n')
+        _ = write_config_fixture(conf.path('nightly_review'), 'state_folder=nightly-review\ntitle_characters=90\n')
         proposal, efficiency = self.decisions()
         folder = self.fixture.temporary / 'decision-proposals'
         ledger = self.fixture.temporary / 'decision-efficiency.md'
@@ -1617,17 +6685,26 @@ window.fetch=async url=>{
         items = {item.id:item for item in review_items.read(self.root)}
         self.assertEqual(items['page-owner/P1'].key, proposal)
         self.assertEqual(items['page-owner/E1'].key, efficiency)
-        body = review_page.proposal_body(self.root, proposal).decode()
+        body = review_page.build_snapshot(self.root).body(proposal).decode()
         self.assertIn('Run fewer checks.', body, 'The open card loads the issue text.')
         self.assertNotIn('proposal_id', body, 'The issue front matter stays off the card.')
+        efficiency_body = review_page.build_snapshot(self.root).body(efficiency).decode()
+        self.assertIn('&quot;decline&quot;: null', efficiency_body)
+        report = self.investigation()
+        report_body = review_page.build_snapshot(self.root).body(f'investigation/{report.owner}/{report.id}').decode()
+        self.assertIn('&quot;read&quot;: null', report_body)
         commands = {proposal:'proposal_issue.py approve', efficiency:"candidates.py outcome E1 accepted --applied '<repo> <sha>'"}
         for key, command in commands.items():
             with self.subTest(key=key, action='approve'):
-                delivery, result = review_page.submit(self.root, self.body(key, 'approve', 'Use it.'), self.status)
+                request = self.body(key, 'approve', 'Use it.')+'&assignee='
+                delivery, result = review_page.submit(self.root, request, self.status)
                 self.assertEqual(result, 'approved, sent to page-owner')
                 assert isinstance(delivery, change_page.MessageDelivery)
                 self.assertIn('Use it.', delivery.message)
                 self.assertIn(command, delivery.message)
+                self.fixture.messages.clear()
+                change_page.deliver(delivery, self.status)
+                self.assertEqual([target for target, _, _ in self.fixture.messages], ['page-owner'])
                 approved = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(approved.state, review_items.ReviewState.DONE, 'Approve makes the item Done at once.')
                 self.assertEqual(approved.log[-1].words, 'Approve: Use it.')
@@ -1654,6 +6731,24 @@ window.fetch=async url=>{
             self.assertEqual(set(efficiency_reviews.read(ledger)), {'E1', 'E2'}, 'The review file is keyed by the E<n> id.')
             self.assertNotIn('Slower checks', stored, 'The review file never copies the ledger line.')
 
+        with self.subTest(action='decline', kind='efficiency', summary='settings unavailable'):
+            nightly_ledger = ledger.with_name('ledger.md')
+            _ = nightly_ledger.write_text('- 2026-11-03 tests: Slow checks — proposed\n'
+                                          +'- 2026-11-04 tests: Faster checks — proposed\n')
+            doc = self.fixture.production
+            _ = doc.write_text(doc.read_text().replace(str(ledger), str(nightly_ledger)))
+            item = next(item for item in review_items.read(self.root) if item.id == 'page-owner/E1')
+            with (patch.object(candidates, 'state_root', return_value=nightly_ledger.parent),
+                  patch.object(candidates, 'table', side_effect=conf.Unusable('fixture title_characters unavailable')) as summary):
+                delivery, result = review_page.submit(self.root, self.body(item.key, 'decline', 'Too slow.'), self.status)
+            summary.assert_called_once()
+            self.assertEqual(result, 'declined')
+            self.assertIsInstance(delivery, change_page.NoMessageDelivery)
+            self.assertTrue(nightly_ledger.read_text().splitlines()[0].endswith(' — declined'))
+            declined = next(record for record in review_items.read(self.root) if record.key == item.key)
+            self.assertEqual(declined.state, review_items.ReviewState.DONE)
+            self.assertEqual(declined.log[-1].words, 'Decline: Too slow.')
+
     def test_question_answer_words_remain_after_the_answer_archive_expires(self) -> None:
         key = self.question()
         delivery,_ = review_page.submit(self.root,self.body(key,'answer','Keep these exact answer words.'),self.status)
@@ -1667,6 +6762,140 @@ window.fetch=async url=>{
     def test_legacy_links_keep_filters(self) -> None:
         self.assertEqual(review_page.legacy_url('/console/changes.html', 'type=questions&owner=page-owner&show=Waiting&q=layout&sort=Age&dir=desc'),
             '/console/review.html?type=question&owner=page-owner&show=Waiting&q=layout&sort=Age&dir=desc')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_legacy_investigations_bookmark_shows_bugs_and_investigations(self) -> None:
+        _ = self.investigation(False)
+        _ = investigation.file(self.fixture.unit.id, 'Check the build', 'Which step stopped?',
+                               waiting_why='The owner checks the build.', kind=investigation.InvestigationKind.BUG)
+        redirect = review_page.legacy_url('/console/investigations.html', 'show=all')
+        page = browser_markup(self.root, show='all')
+        setup = '<script>history.replaceState(null,"",'+json.dumps(redirect)+');</script>'
+        probe = r"""<script>(async()=>{
+ const failures=[];
+ const mounted=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.type).sort().join(',');
+ const combined=document.querySelector('[data-filter-row="type"] [data-filter-value="investigations"]');
+ if(mounted()!=='bug,investigation') failures.push('The bookmark must show both report types.');
+ if(combined?.hidden || combined?.getAttribute('aria-pressed')!=='true')
+  failures.push('Select the combined filter on the legacy bookmark.');
+ document.querySelector('[data-filter-row="type"] [data-filter-value="investigation"]').click();
+ if(mounted()!=='investigation') failures.push('The Investigation filter must show only Investigations.');
+ document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]').click();
+ if(mounted()!=='bug') failures.push('The Bug filter must show only Bugs.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind, *, matches_filters: bool = False) -> bytes:
+        owner = self.ready_submission_recipient()
+        _ = self.question('Keep this question')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        before = cache.get()
+        request = self.submission_request(kind, owner.id)
+        if matches_filters:
+            request = replace(request, words='Keep this question too.')
+        created = cache.create_submission(request)
+        fresh = cache.get()
+        values = {
+            'owner': owner.id, 'key': created.key, 'id': created.saved.id, 'kind': kind,
+            'words': request.words, 'matches': matches_filters,
+            'body': fresh.body(created.key).decode(), 'snapshot': cast(object, json.loads(fresh.index_response())),
+        }
+        setup = r'''<script>
+const fixture=FIXTURE, nativeFetch=fetch;
+let sent=false;
+const selection={owner:fixture.owner,type:fixture.matches?fixture.kind:'question',
+ show:fixture.matches?'all':'open',q:'keep this question'};
+history.replaceState(null,'','#'+new URLSearchParams(selection));
+window.fetch=async(url,options={})=>{
+ const route=new URL(url,location.href);
+ if(route.pathname==='/console/review/new-item'){
+  if(options.method==='POST'){
+   if(JSON.parse(options.body).page_capture) return Response.json({});
+   sent=true;
+   return Response.json({id:fixture.id,key:fixture.key,version:fixture.snapshot.version});
+  }
+  return Response.json({token:'fixture',page_owner:fixture.owner,
+   recipients:[{id:fixture.owner,name:'page-owner',proposal:true}]});
+ }
+ if(sent && route.searchParams.has('body')) return new Response(fixture.body,{
+  headers:{'X-Review-Version':fixture.snapshot.version}
+ });
+ if(sent && (route.searchParams.has('index') || route.searchParams.has('version')))
+  return Response.json(fixture.snapshot);
+ return nativeFetch(url,options);
+};
+</script>'''.replace('FIXTURE', json.dumps(values).replace('</', '<\\/'))
+        probe = r'''<script>(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const review=document.querySelector('[data-review]'), dialog=document.querySelector('#review-new-item');
+ const params=()=>new URLSearchParams(location.hash.slice(1));
+ try {
+  const previous=history.length, previousHash=location.hash;
+  check(params().get('owner')===fixture.owner, 'The original owner filter is active.');
+  const recipients=dialog.querySelector('[data-recipients]');
+  const ready=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    const recipient=recipients.querySelector('input');
+    if(recipient){observer.disconnect();resolve(recipient);}
+   });
+   observer.observe(recipients,{childList:true});
+  });
+  document.querySelector('[data-owner-new]').click();
+  if(!dialog.open) throw new Error('The owner button must open the dialog.');
+  dialog.querySelector('[name="include_page"]').click();
+  dialog.querySelector('[name="kind"][value="'+fixture.kind+'"]').click();
+  (await ready).click();
+  const words=dialog.querySelector('[name="words"]');
+  words.value=fixture.words;
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  const refreshed=new Promise(resolve=>review.addEventListener('review-refreshed',resolve,{once:true}));
+  const created=new Promise(resolve=>document.addEventListener('review-item-created',resolve,{once:true}));
+  dialog.querySelector('[type="submit"]').click();
+  const event=await created;
+  check(!dialog.open && event.detail.id===fixture.id,'Send closes the dialog and reports the saved ID.');
+  await refreshed;
+  const row=review.querySelector('[data-key="'+CSS.escape(fixture.key)+'"]');
+  check(Object.entries(selection).every(([key,value])=>params().get(key)===value),
+        'Send keeps every filter in the address.');
+  check(review.querySelector('[data-filter-row="show"] [data-filter-value][aria-pressed="true"]').dataset.filterValue===selection.show &&
+   review.querySelector('[data-filter-row="type"] [data-filter-value][aria-pressed="true"]').dataset.filterValue===selection.type &&
+   filterControl.ownerId(review.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]'))===selection.owner &&
+   review.querySelector('#list-search').value===selection.q,'Send keeps each selected control.');
+  if(fixture.matches){
+   check(row && recordIsOpen(row),'The new item opens when it matches the filters.');
+   check(history.length===previous+1,'Opening the item adds one history entry.');
+   if(history.length===previous+1){
+    const restored=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+    history.back();
+    await restored;
+    check(location.hash===previousHash && !params().has('item') &&
+     !recordIsOpen(review.querySelector('[data-key="'+CSS.escape(fixture.key)+'"]')),
+     'Back restores the previous filters and closes the new item.');
+   }
+  }else{
+   check(!row && history.length===previous,'Send keeps a hidden item outside the view.');
+   check(review.querySelector('[data-review-notice]').textContent==='The current filters hide '+fixture.id+'.',
+         'Review explains why the saved item is hidden.');
+  }
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        markup = page_frame.with_owner(before.render(), 'review', owner, staff.StaffSnapshot((owner,)),
+                                       new_item_dialog.render)
+        return markup.replace(b'<head>', b'<head>'+setup.encode(), 1).replace(b'</body>', probe.encode()+b'</body>', 1)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_new_items_keep_every_review_filter(self) -> None:
+        for kind in new_item_dialog.SubmissionKind:
+            with self.subTest(kind=kind):
+                self.assertEqual(self.firefox_probe_results(self.new_item_filter_page(kind)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_new_item_opens_when_it_matches_every_review_filter(self) -> None:
+        page = self.new_item_filter_page(new_item_dialog.SubmissionKind.QUESTION, matches_filters=True)
+        self.assertEqual(self.firefox_probe_results(page), [[]])
 
     def test_the_reader_counts_only_for_you_across_all_five_stores(self) -> None:
         _ = self.investigation()
@@ -1690,7 +6919,8 @@ window.fetch=async url=>{
         self.assertFalse(any(item.title == 'Remind the owner to check the gate' for item in items), 'F011: reminders are not user questions')
         count, _ = review_items.question_counts(owner, user_zone(), identities, None)
         self.assertEqual(count, 1, 'F011: count the question without counting the reminder')
-        self.assertEqual({item.type for item in items},set(review_items.ReviewType))
+        self.assertEqual({item.type.value for item in items},
+                         {'question', 'change', 'investigation', 'proposal', 'efficiency'})
         self.assertEqual(review_items.efficiency(doc),1)
         deferred = next(item for item in items if 'deferred change' in item.title)
         self.assertEqual(deferred.state,review_items.ReviewState.WAITING)
@@ -1760,28 +6990,35 @@ window.fetch=async url=>{
         cases = [equal, code, formatted, same, distinct, paragraphs, spaced, image, *proposals]
         with patch.object(review_items, 'read', return_value=cases), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
-            source = review_page.render(self.root).decode()
-        self.assertIn('<section data-title-fallback hidden>', source)
-        self.assertIn('<p data-title-ignore>Loading proposal…</p>', source)
+            snapshot = review_page.build_snapshot(self.root)
+        source = snapshot.render().decode()
+        cards = {key:snapshot.body(key).decode() for key in snapshot.records}
+        self.assertTrue(all('<section data-title-fallback hidden>' in card for card in cards.values()))
         setup = r'''<script>
-const nativeFetch=fetch,nativeTimeout=setTimeout;
+const nativeFetch=fetch,nativeTimeout=setTimeout,cards=CARDS;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-window.refreshMarkup=MARKUP;window.bodyRequests=[];window.pendingBodies=new Map();
+window.bodyRequests=[];window.pendingBodies=new Map();
+const version=()=>document.querySelector('[data-review]').dataset.version;
+const response=text=>({ok:true,headers:new Headers({'X-Review-Version':version()}),text:async()=>text});
 window.fetch=async(url)=>{
  const key=new URL(url,location.href).searchParams.get('body');
- if(key){
-  window.bodyRequests.push(key);
-  return new Promise(resolve=>window.pendingBodies.set(key,resolve));
- }
- return {ok:true,text:async()=>window.refreshMarkup};
+ if(!key) return {ok:true,json:async()=>({version:version()})};
+ window.bodyRequests.push(key);
+ if(!key.startsWith('proposal/')) return response(cards[key]);
+ return new Promise(resolve=>window.pendingBodies.set(key,body=>{
+  if(body===null){resolve({ok:false,status:503,headers:new Headers(),text:async()=>''});return;}
+  const panel=document.createElement('div');panel.innerHTML=cards[key];
+  panel.querySelector('[data-proposal-body]').innerHTML=body;
+  resolve(response(panel.innerHTML));
+ }));
 };
-</script>'''.replace('MARKUP', json.dumps(source).replace('</', '<\\/'))
+</script>'''.replace('CARDS', json.dumps(cards).replace('</', '<\\/'))
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,80));
  const row=key=>[...document.querySelectorAll('[data-list-item]')].find(row=>row.dataset.key===key);
- const panel=key=>row(key).querySelector('.review-panel');
+ const panel=key=>recordDetails(row(key)).querySelector('.review-panel');
  const fallback=key=>panel(key).querySelector('[data-title-fallback]');
  const open=key=>{const button=row(key).querySelector('.list-toggle');if(button.getAttribute('aria-expanded')!=='true') button.click();};
  const visibleText=key=>{
@@ -1800,19 +7037,20 @@ window.fetch=async(url)=>{
    ['question/formatted',true,'Use wide layout'],
    ['investigation/equal',true,'Why did the gate stop?'],['investigation/distinct',false,'Gate report'],
    ['change/image',false,'Check the blue marker']]){
-   open(key);
+   open(key);await flush();
    check(fallback(key).hidden===hidden,key+': fallback follows rendered text');
    check(visibleText(key).split(title).length-1===1,key+': one visible title');
   }
   check(panel('question/code').querySelector('code').textContent.includes('let x = 1;'),'the code block renders');
+  check(row('question/equal').querySelector('.review-title').textContent==='W'.repeat(100),'the title limit preserves a full title');
   check(panel('question/formatted').querySelector('strong').textContent==='wide','the ask formatting renders');
   check(panel('change/image').querySelector('img').alt.includes('Check the blue marker'),'the image alt contains the title');
-  open('investigation/paragraphs');
+  open('investigation/paragraphs');await flush();
   const paragraphs=[...panel('investigation/paragraphs').querySelectorAll('[data-review-body] p')];
   check(paragraphs.some(p=>p.textContent==='Which check failed?'),'the first question paragraph renders');
   check(paragraphs.some(p=>p.textContent==='Which repair works?'),'the second question paragraph renders');
   check(fallback('investigation/paragraphs').hidden,'paragraph boundaries preserve the title');
-  open('investigation/spaced');
+  open('investigation/spaced');await flush();
   check([...panel('investigation/spaced').querySelectorAll('[data-review-body] p')]
    .some(p=>p.textContent==='Run ab'),'the body keeps the joined word');
   check(!fallback('investigation/spaced').hidden,'different word spacing keeps the fallback visible');
@@ -1821,75 +7059,78 @@ window.fetch=async(url)=>{
    ['proposal/without-title','<p>Use fewer checks.</p>',false],
    ['proposal/empty','',false],['proposal/failure',null,false]];
   for(const [key,body,hidden] of outcomes){
-   check(!fallback(key).hidden,key+': fallback shows before loading');
    open(key);
-   check(!fallback(key).hidden,key+': fallback shows while loading');
-   check(panel(key).querySelector('[data-proposal-body]').textContent.includes('Loading proposal'),key+': loading text');
+   check(recordDetails(row(key)).textContent.includes('Loading the item'),key+': loading text');
+   check(row(key).querySelector('.review-title').textContent.length>0,key+': the title remains visible while loading');
    const resolve=window.pendingBodies.get(key);
    check(typeof resolve==='function',key+': a body request starts');
-   resolve(body===null ? {ok:false,status:503} : {ok:true,text:async()=>body});
+   resolve(body);
    await flush();await flush();
-   check(fallback(key).hidden===hidden,key+': fallback follows the loaded body');
-   if(body===null) check(panel(key).textContent.includes('not available'),key+': failure stays visible');
-   else check(visibleText(key).split(row(key).querySelector('.review-title').textContent).length-1===1,key+': one title after loading');
+   if(body===null) check(document.querySelector('[data-record-error]:not([hidden])')?.textContent.includes('503'),
+    key+': the error appears outside the body');
+   else{
+    check(fallback(key).hidden===hidden,key+': fallback follows the loaded body');
+    check(visibleText(key).split(row(key).querySelector('.review-title').textContent).length-1===1,key+': one title after loading');
+   }
   }
   for(const [key,body,hidden] of outcomes){
    open('question/equal');
-   const before=window.bodyRequests.length;
+   const count=()=>window.bodyRequests.filter(requested=>requested===key).length;
+   const before=count();
    await refresh();open(key);await flush();
    if(body===null){
-    check(window.bodyRequests.length===before+1,key+': refresh retries the failed load');
-    check(!fallback(key).hidden,key+': fallback shows during the retry');
-    window.pendingBodies.get(key)({ok:false,status:503});await flush();
+    check(count()===before+1,key+': refresh retries the failed load');
+    check(row(key).querySelector('.review-title').textContent.length>0,key+': the title shows during the retry');
+    window.pendingBodies.get(key)(null);await flush();
    }else{
-    check(window.bodyRequests.length===before,key+': refresh uses the cached body');
+    check(count()===before,key+': refresh uses the cached body');
     check(panel(key).querySelector('[data-proposal-body]').innerHTML===body,key+': cache replaces the loading text');
    }
-   check(fallback(key).hidden===hidden,key+': fallback follows the refreshed body');
+   if(body!==null) check(fallback(key).hidden===hidden,key+': fallback follows the refreshed body');
   }
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         body = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>').encode()
-        results: list[list[str]] = []
-        complete = threading.Event()
+        image = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
+        self.assertEqual(self.firefox_probe_results(body, width=390, image=image), [[]])
 
-        class Probe(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/html; charset=utf-8')
-                self.end_headers()
-                if self.path == '/complete':
-                    _ = complete.wait(20)
-                elif self.path == '/fixture-image.svg':
-                    _ = self.wfile.write(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
-                else:
-                    _ = self.wfile.write(body if self.path == '/page' else
-                        b'<iframe src="/page" style="width:100vw;height:100vh"></iframe><img hidden src="/complete">')
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_owner_button_is_the_only_title_action(self) -> None:
+        owner = replace(self.ready_submission_recipient(), name='Review and console delivery')
+        markup = page_frame.with_owner(review_page.build_snapshot(self.root).page, 'review', owner,
+                                       staff.StaffSnapshot((owner,)), new_item_dialog.render)
+        probe = b'''<script>
+(async()=>{
+ const failures=[];
+ try{
+  const title=document.querySelector('h1.page-title'), row=title.closest('.page-heading');
+  const actions=document.querySelector('[data-page-actions]');
+  const name=document.querySelector('.page-owner-name'), owner=document.querySelector('[data-owner-new]');
+  const bounds=element=>element.getBoundingClientRect(), center=box=>(box.top+box.bottom)/2;
+  await document.fonts.ready;
+  for(const width of [1280,390,320]){
+   frameElement.style.width=width+'px';
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+   const t=bounds(title), n=bounds(name), o=bounds(owner), r=bounds(row);
+   const beside=Math.abs(center(t)-center(o))<=1;
+   const atRight=Math.abs(o.right-r.right)<=1;
+   if(innerWidth!==width || row.querySelector('button') || actions.querySelectorAll('button').length!==1 ||
+      !actions.contains(owner) ||
+      Math.abs(center(n)-center(o))>1 || o.left<n.right+4 ||
+      n.left<r.left-1 || !atRight ||
+      (beside ? n.left<t.right+4 : width===1280 || o.bottom+4>t.top)){
+    failures.push('The owner button is the only title action and fits at '+width+' px.');
+   }
+   if(width===320 && Math.abs(t.height-parseFloat(getComputedStyle(title).lineHeight))>1){
+    failures.push('The Review title fits on one line at 320 px.');
+   }
 
-            def do_POST(self) -> None:
-                results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                complete.set()
-                self.send_response(204)
-                self.end_headers()
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                with tempfile.TemporaryDirectory(dir=self.fixture.temporary) as profile:
-                    done = subprocess.run(['firefox', '--headless', '--no-remote', '--profile', profile,
-                        '--window-size', '390,900', '--screenshot', str(self.fixture.temporary/'review-titles.png'),
-                        f'http://127.0.0.1:{server.server_port}/'], capture_output=True, text=True, timeout=30)
-                self.assertEqual(done.returncode, 0, done.stderr)
-            finally:
-                server.shutdown()
-                thread.join(TEST_HANG_GUARD_SECS)
-        self.assertEqual(results, [[]])
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
@@ -1898,7 +7139,1043 @@ window.fetch=async(url)=>{
             change_review.Visible(f'Change {number}', 'Read the diff', 'Check the result')
             for number in range(4, 9)
         ]), datetime.now(user_zone()).date(), '', fixture.production, record=staff.snapshot())
-        self.assertEqual(save_notice_failures(review_page.render(self.root), 'works'), [[]])
+        self.assertEqual(save_notice_failures(browser_markup(self.root).encode(), 'works'), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_card_actions_fade_and_slide(self) -> None:
+        source = browser_markup(self.root)
+        setup = r"""<script>
+const realFetch=fetch,posts=[];
+window.setInterval=()=>0;
+window.fetch=(url,options)=>options?.method==='POST'
+ ? (posts.push(new URLSearchParams(options.body).get('outcome')),new Promise(()=>{}))
+ : realFetch(url,options);
+if(REDUCED) window.matchMedia=()=>({matches:true});
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const top=row=>row.getBoundingClientRect().top;
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  const [row,next]=document.querySelectorAll('[data-list-item][data-type="change"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  const first=top(row),start=top(next);
+  const action=ACTION;
+  form.elements.feedback.value='Review these words.';
+  if(action==='later'){
+   form.querySelector('[data-later-toggle]').click();
+   form.querySelector('[data-later-preset="soon"]').click();
+  }else form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
+  if(action==='question' || action==='feedback'){
+   check(posts[0]===action && row.isConnected && recordIsOpen(row),'The action posts and keeps the row open for the reply.');
+   await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+   return;
+  }
+  check(posts[0]===action && !row.isConnected,'The action posts and removes the record.');
+  const motion=()=>document.querySelector('[data-record-motion]');
+  if(REDUCED){
+   check(!motion() && Math.abs(top(next)-first)<2,'Reduced motion moves the next card at once.');
+  }else{
+   const clip=motion()?.querySelector('.record-motion-clip'),exit=clip?.getAnimations()[0];
+   if(!exit) throw new Error('The shared exit animation is missing.');
+   check(motion().querySelector('[data-detail]:not([hidden])'),'The expanded row fades with its summary.');
+   check(exit.effect.getTiming().duration===Number(document.querySelector('[data-review]').dataset.cardFadeOutMs),
+    'The card uses the configured fade time.');
+   exit.pause();exit.currentTime=0;
+   const initialOpacity=Number(getComputedStyle(clip).opacity);
+   check(Math.abs(top(next)-start)<2,'The next card starts in its original position.');
+   exit.currentTime=exit.effect.getTiming().duration/2;
+   const opacity=Number(getComputedStyle(clip).opacity);
+   check(opacity>0 && opacity<initialOpacity,'The motion copy fades before it disappears.');
+   check(top(next)<start && top(next)>first,'The next card moves up during the fade.');
+   const submitter=form.querySelector('button[value="'+action+'"]');
+   form.dispatchEvent(new SubmitEvent('submit',{cancelable:true,submitter}));
+   check(posts.length===1,'A second submit during the fade sends no POST.');
+   exit.finish();await exit.finished;
+   check(!motion() && Math.abs(top(next)-first)<2,'The next card fills the gap when the copy leaves.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        cases = [(action, False) for action in ('works', 'not works', 'validate', 'question', 'feedback', 'later')]
+        for action, reduced in [*cases, ('later', True)]:
+            with self.subTest(action=action, reduced_motion=reduced):
+                markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
+                markup = markup.replace('REDUCED', json.dumps(reduced)).replace('ACTION', json.dumps(action))
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_departing_card_keeps_its_place_in_the_scrolled_window(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
+        with patch.object(review_items, 'read', return_value=records):
+            source = browser_markup(self.root)
+        self.check_card_motion(source, r"""
+ document.querySelector('[data-sort="0"]').click();
+ scrollTo(0,4800);await frame();
+ const row=rows().find(node=>top(node)>120 && top(node)<420);
+ if(!row) throw new Error('A card must be in the viewport.');
+ const panel=motionKey(row),next=row.nextElementSibling;
+ const before=top(row);
+ row.querySelector('.list-toggle').click();
+ const form=await readyReviewCard(row);
+ await frame();
+ const following=top(next);
+ check(near(top(row),before) && following>before+recordDetails(row).getBoundingClientRect().height,
+  'The row opens below its summary and leaves the summary in place.');
+ send(form);
+ const clip=copy(panel);
+ check(clip && near(top(clip),before),'The summary copy starts at the original position.');
+ check(next.isConnected && near(top(next),following),'The visible next card keeps its position.');
+ const exit=clip.getAnimations()[0];
+ halfway(exit);dispatchEvent(new Event('scroll'));await frame();
+ check(near(top(clip),before),'The shrinking copy keeps its place after a redraw.');
+ check(next.isConnected && top(next)<following,'The next card stays mounted while it moves up.');
+ const saveTop=scrollY,height=clip.getBoundingClientRect().height,key=row.dataset.key;
+ let redraws=0;
+ const observer=new MutationObserver(records=>redraws+=records.length);
+ observer.observe(document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b'),{childList:true});
+ scrollBy(0,innerHeight+50);await frame();
+ check(scrollY-saveTop>=innerHeight,'The page scrolls one viewport during the save.');
+ check(copy(panel)===clip && near(clip.getBoundingClientRect().height,height),
+  'A scroll during the save keeps the same fade at the same height.');
+ scrollTo(0,saveTop);await frame();
+ check(redraws===0 && !rows().some(row=>row.dataset.key===key),
+  'The pending card stays out of the window during the fade.');
+ exit.finish();await exit.finished;await frame();
+ check(!copy(panel),'The summary copy disappears when the fade ends.');
+ check(redraws===1,'The deferred redraw runs once after the fade.');
+ observer.disconnect();
+""")
+
+    def last_owner_card_markup(self) -> str:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        other = fixture_member('showrunner', name='builds')
+        origin = change.source
+        assert isinstance(origin, review_items.ChangeSource)
+        change = replace(change, source=replace(origin, row={**origin.row, 'Image': ''}),
+                         log=tuple(replace(entry, who='page-owner') for entry in change.log))
+        records = [
+            replace(change, source_unit=change.owner, title='Review the console layout'),
+            replace(change, key='builds/C1', id='builds/C1', owner=other.id, source_unit=other.id, title='Check the build'),
+        ]
+        with patch.object(review_items, 'read', return_value=records):
+            return browser_markup(self.root)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_later_keeps_the_last_owner_through_the_fade(self) -> None:
+        source = self.last_owner_card_markup()
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.check_card_motion(source, r"""
+ const owner=document.querySelector('[data-owner-name="page-owner"]');
+ const selected=()=>document.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]');
+ document.querySelector('[data-sort="3"]').click();
+ owner.click();
+ const [row]=rows(),panel=motionKey(row);
+ const form=await openCard(row);
+ form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-preset="soon"]').click();
+ const clip=copy(panel),exit=clip.getAnimations()[0];
+ halfway(exit);
+ const position=top(clip);
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'later',state:'Open',later:Date.now()+3600000})});
+ await frame();
+ check(selected()===owner && !owner.hidden,'The last owner stays selected and visible during the fade.');
+ check(copy(panel)===clip && near(top(clip),position) && !rows().length,
+  'The fading card keeps its position and the other owner’s card stays out of view.');
+ if(CANCEL) document.querySelector('[data-sort="3"]').click();
+ else exit.finish();
+ await frame();
+ check(!copy(panel) && selected()===owner && !owner.hidden,
+  'The Owner filter stays selected after the fade.');
+ check(!rows().length && posts.size===1,'Later hides the last card in this view.');
+ check(postCount===1,'Later sends exactly one POST.');
+""".replace('CANCEL', json.dumps(cancel)))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_card_submits_keep_every_filter(self) -> None:
+        _ = self.question('Keep this question')
+        source = browser_markup(self.root)
+        for kind, outcome, state in (
+            ('question', 'answer', 'Done'),
+            ('change', 'works', 'Done'),
+            ('change', 'not works', 'Done'),
+            ('change', 'feedback', 'Validating'),
+            ('change', 'question', 'Validating'),
+            ('change', 'validate', 'Validating'),
+        ):
+            with self.subTest(outcome=outcome):
+                settings = json.dumps({'kind': kind, 'outcome': outcome, 'state': state})
+                self.check_card_motion(source, 'const action='+settings+r""";
+ const initial=rows().find(row=>row.dataset.type===action.kind);
+ const filters={type:action.kind,show:'open',owner:initial.dataset.owner,q:initial.dataset.number};
+ history.replaceState(null,'','#'+new URLSearchParams(filters));
+ dispatchEvent(new HashChangeEvent('hashchange'));
+ const row=rows().find(row=>row.dataset.key===initial.dataset.key);
+ const form=await openCard(row);
+ form.elements.feedback.value='Save these words.';
+ form.requestSubmit(form.querySelector('[value="'+action.outcome+'"]'));
+ const clip=copy(motionKey(row));
+ const motion=clip?.getAnimations()[0];
+ const staysOpen=['feedback','question'].includes(action.outcome);
+ if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
+  throw new Error('The save did not start with the expected row state.');
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',state:action.state,later:0})});
+ motion?.finish();await frame();
+ if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
+  'The completed item leaves Review.');
+ const place=new URLSearchParams(location.hash.slice(1));
+ check(Object.entries(filters).every(([key,value])=>place.get(key)===value),
+  'The card submit keeps every filter in the address.');
+ check(document.querySelector('[data-filter-row="type"] [data-filter-value][aria-pressed="true"]').dataset.filterValue===filters.type &&
+  document.querySelector('[data-filter-row="show"] [data-filter-value][aria-pressed="true"]').dataset.filterValue===filters.show &&
+  filterControl.ownerId(document.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]'))===filters.owner &&
+  document.querySelector('#list-search').value===filters.q,'The card submit keeps each selected control.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_undo_restores_later_and_validate_cards(self) -> None:
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,posts,until,undo}=fixtureUndo();
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')];
+  const key=visible().find(item=>item.dataset.type==='change').dataset.key;
+  const row=()=>visible().find(item=>item.dataset.key===key);
+  row().querySelector('.list-toggle').click();
+  const initial=()=>visible().map(item=>item.dataset.key).join(',');
+  const order=initial(),state=row().dataset.state;
+  for(const action of ['later','validate']){
+   const form=await readyReviewCard(row());
+   form.elements.feedback.value='Keep these words.';
+   if(action==='later'){
+    form.querySelector('[data-later-toggle]').click();
+    form.querySelector('[data-later-preset="soon"]').click();
+   }else form.querySelector('[value="validate"]').click();
+   check(!row(),action+' hides the card at once.');
+   await undo();
+   await until(()=>row() && recordIsOpen(row()) &&
+    recordDetails(row()).querySelector('[value="validate"]:enabled'),action+' did not restore the open card.');
+   check(initial()===order && row().dataset.state===state,action+' restores the card order and state.');
+   check((await readyReviewCard(row())).elements.feedback.value==='Keep these words.',action+' restores the words.');
+   await until(()=>!document.querySelector('[data-record-motion]'),'The return animation did not finish.');
+  }
+  check(posts.map(post=>post.get('outcome')).join(',')==='later,validate','Each action creates one hold.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_scroll_keeps_held_later_and_validate_cards_hidden(self) -> None:
+        _ = write_config_fixture(self.fixture.temporary / "config/review_links.conf", "undo_seconds=30\n")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  const spacer=document.createElement('div');spacer.style.height='400vh';document.body.append(spacer);
+  const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
+  const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]:not([hidden])');
+  row().querySelector('.list-toggle').click();
+  for(const action of ['later','validate']){
+   const form=await readyReviewCard(row());
+   if(action==='later'){
+    form.querySelector('[data-later-toggle]').click();
+    form.querySelector('[data-later-preset="soon"]').click();
+   }else form.querySelector('[value=validate]').click();
+   const top=scrollY;
+   await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Undo did not show.');
+   scrollTo(0,top+innerHeight*2);await frame();
+   if(scrollY-top<innerHeight) failures.push('The page did not scroll far enough.');
+   await until(()=>!document.querySelector('[data-record-motion]'),'The departure animation did not finish.');
+   scrollTo(0,top);await frame();
+   if(row()) failures.push(action+' must stay hidden while held.');
+   await undo();
+   await until(()=>row() && recordIsOpen(row()),'Undo did not restore the card.');
+   await until(()=>!document.querySelector('[data-record-motion]'),'The return animation did not finish.');
+  }
+  if(posts.map(post=>post.get('outcome')).join()!=='later,validate') failures.push('Each action creates one hold.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_undo_keeps_the_card_words_and_a_second_send_posts_again(self) -> None:
+        setup = r"""<script>
+const realFetch=fetch,posts=[];
+window.setInterval=()=>0;
+window.fetch=async(url,options)=>{
+ if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+ posts.push(new URLSearchParams(options.body));
+ if(posts.length===1)
+  return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+ return Response.json({answer:'works',state:'Done',later:0});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const host=window.top.document,words='Keep these words.';
+ const until=async(test,label)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(label);
+   await new Promise(resolve=>setTimeout(resolve,20));
+  }
+ };
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
+  const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  row().querySelector('.list-toggle').click();
+  let form=await readyReviewCard(row());
+  const version=document.querySelector('[data-review]').dataset.version;
+  form.elements.feedback.value=words;
+  form.requestSubmit(form.querySelector('[value="works"]'));
+  await until(()=>host.querySelector('[data-send-undo] button'),'The Undo toast did not show.');
+  check(host.querySelector('[data-send-undo] span').textContent==='Sent to page-owner and builder-unit.',
+        'The toast names every receiver of the verdict with words.');
+  check(!row()?.getClientRects().length,'The verdict card is gone when the Undo toast shows.');
+  host.querySelector('[data-send-undo] button').click();
+  const cardForm=()=>row()?.isConnected && !row().hidden ? recordDetails(row())?.querySelector('[data-review-form]') : null;
+  const undone=()=>cardForm()?.querySelector('[data-send-status]').textContent==='Undone. Edit and send again.';
+  await until(()=>undone() || (row()?.isConnected && !row().hidden && !cardForm()),'Undo did not return the item.');
+  if(!cardForm()) row().querySelector('.list-toggle').click();
+  await until(undone,'The card did not say that the send was undone.');
+  form=cardForm();
+  check(form.elements.feedback.value===words,'After Undo the card keeps the words.');
+  await until(()=>row()?.dataset.bodyVersion && row().dataset.bodyVersion!==version,
+   'The restored card did not receive the new snapshot.');
+  check(cardForm()===form,'A refresh with the same body keeps the restored form.');
+  await until(()=>document.activeElement===form.elements.feedback,'Undo did not focus the feedback field.');
+  await until(()=>!form.querySelector('[value="works"]').disabled,'The card did not enable Send after Undo.');
+  // The row comes back with a short fade, and a Send during that fade does nothing, so Send again until it posts.
+  let next=0;
+  await until(()=>{
+   if(posts.length<2 && performance.now()>next){
+    next=performance.now()+250;cardForm()?.requestSubmit(cardForm().querySelector('[value="works"]'));
+   }
+   return posts.length===2;
+  },'The second Send did not post.');
+  check(posts.every(post=>post.get('outcome')==='works' && post.get('feedback')===words),
+   'The second Send posts the same words again.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = browser_markup(self.root).replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_held_review_question_and_feedback_hide_the_row(self) -> None:
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,posts,until}=fixtureUndo(),failures=[];
+ const check=(ok,label)=>{if(!ok) failures.push(label);};
+ const heldFetch=window.fetch,host=window.top.document;
+ window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
+  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:503})) : heldFetch(url,options);
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
+  const rows=()=>[...document.querySelectorAll('[data-list-item]')].filter(item=>item.getClientRects().length);
+  const row=()=>rows().find(item=>item.dataset.key===key);
+  const before=rows().map(item=>item.dataset.key).join();
+  row().querySelector('.list-toggle').click();
+  const words='Keep the Review draft.';
+  for(const outcome of ['question','feedback']){
+   const form=await readyReviewCard(row());
+   form.elements.feedback.value=words;
+   form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
+   const toast=()=>host.querySelector('[data-send-undo]:has(button)');
+   await until(toast,'The Undo toast did not show.');
+   const motion=document.querySelector('[data-record-motion-key="'+CSS.escape(key)+'"]');
+   check(!row() && !motion?.getClientRects().length,'The row and its animation leave when the toast appears.');
+   if(outcome==='question') toast().querySelector('button').click();
+   else toast().getAnimations()[0].finish();
+   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'Not saved: The Review send failed.';
+   const restored=()=>row() && recordDetails(row()).querySelector('[data-review-form]');
+   await until(()=>restored()?.querySelector('[data-send-status]').textContent===message,'The card did not report the result.');
+   if(outcome==='question')
+    await until(()=>document.activeElement===restored()?.elements.feedback,'Undo did not focus the Review draft.');
+   check(recordIsOpen(row()) && restored().elements.feedback.value===words &&
+    rows().map(item=>item.dataset.key).join()===before,'Undo and failure restore the open row, its order and its draft.');
+  }
+  check(posts.map(post=>post.get('outcome')).join()==='question,feedback','Each Review send creates one hold.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_refused_card_reverses_above_the_next_departing_card(self) -> None:
+        self.check_card_motion(browser_markup(self.root), r"""
+ const [first,second,next]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
+ const firstForm=await openCard(first);send(firstForm);
+ const firstClip=copy(firstPanel);halfway(firstClip.getAnimations()[0]);
+ const secondForm=await openCard(second);send(secondForm);
+ const secondClip=copy(secondPanel);halfway(secondClip.getAnimations()[0]);
+ const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
+ const following=top(next);
+ posts.get(first.dataset.key)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
+ await frame();
+ const restored=copy(firstPanel);
+ check(restored && restored!==firstClip,'The refused card reverses its fade.');
+ check(restored?.getAnimations()[0]?.effect.getTiming().duration===
+   Number(document.querySelector('[data-review]').dataset.cardFadeInMs),'The return uses the configured duration.');
+ check(restored && top(restored)<top(secondClip),'The first card returns above the departing second card.');
+ check(restored && near(restored.getBoundingClientRect().height,height) &&
+   near(Number(getComputedStyle(restored).opacity),opacity,0.01),'The reverse starts at the current height and opacity.');
+ check(near(top(next),following),'The next card does not jump when the fade reverses.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_link_to_a_returning_card_waits_for_both_fades(self) -> None:
+        self.check_card_motion(browser_markup(self.root), r"""
+ const [first,second]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
+ const firstKey=first.dataset.key;
+ send(await openCard(first));
+ const firstExit=copy(firstPanel).getAnimations()[0];
+ halfway(firstExit);
+ send(await openCard(second));
+ const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
+ halfway(secondExit);
+ posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
+ await frame();
+ const returning=copy(firstPanel),returnFade=returning.getAnimations()[0];
+ check(returnFade!==firstExit,'The refused card starts its return fade.');
+ const jumped=()=>rows().find(row=>row.dataset.key===firstKey)?.querySelector('[data-record-highlight]');
+ const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ location.hash=new URLSearchParams({jump:firstKey});
+ await changed;await frame();
+ check(copy(firstPanel)===returning && copy(secondPanel)===secondClip && !jumped(),
+  'The link waits while both cards fade.');
+ returnFade.finish();await returnFade.finished;await frame();
+ check(!copy(firstPanel) && copy(secondPanel)===secondClip && !jumped(),
+  'The link waits for the second card after the first card returns.');
+ if(secondClip.isConnected) secondExit.finish();
+ await frame();
+ check(!copy(secondPanel) && jumped(),'The link opens the first card after both fades end.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
+        self.check_card_motion(browser_markup(self.root), r"""
+ document.querySelector('[data-sort="4"]').click();
+ const [first,row,next]=rows(),panel=motionKey(row);
+ check([first,row,next].every(node=>node.dataset.state==='Open'),'Three open cards are sorted by State.');
+ send(await openCard(row));
+ const clip=copy(panel),exit=clip.getAnimations()[0];
+ halfway(exit);
+ const position=top(clip),following=top(next);
+ check(top(first)<position && position<following,'The departing card starts between its neighbors.');
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',state:'Done',later:0})});
+ await frame();
+ check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
+ check(near(top(next),following),'The next card keeps its position when the save completes.');
+ exit.finish();await exit.finished;await frame();
+ check(!copy(panel) && top(next)<following,'The next card fills the gap when the fade ends.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_completed_card_leaves_after_remount_during_save(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
+        with patch.object(review_items, 'read', return_value=records):
+            source = browser_markup(self.root)
+        self.check_card_motion(source, r"""
+ document.querySelector('[data-sort="0"]').click();
+ const row=rows()[1],key=row.dataset.key,panel=motionKey(row);
+ const current=()=>rows().find(node=>node.dataset.key===key);
+ send(await openCard(row));
+ check(posts.has(key) && !row.isConnected,'The pending save removes the original row.');
+ const firstExit=copy(panel)?.getAnimations()[0];
+ if(!firstExit) throw new Error('The original row must animate when it leaves.');
+ scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await frame();
+ check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
+ firstExit.finish();await firstExit.finished;await frame();
+ check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
+ scrollTo({top:0,behavior:'instant'});await frame();
+ const remounted=current();
+ if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
+ const form=await readyReviewCard(remounted);
+ check(form.dataset.sending==='true','The remounted form shows the pending save.');
+ posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',state:'Done',later:0})});
+ await frame();
+ check(!current(),'The completed row leaves the table.');
+ const exit=copy(panel)?.getAnimations()[0];
+ if(!exit) throw new Error('The remounted row must animate when it leaves.');
+ exit.finish();await exit.finished;await frame();
+ check(!current() && !document.querySelector('[data-record-motion]'),'The animation leaves no row or spacer.');
+""")
+
+    def check_card_motion(self, source: str, steps: str) -> None:
+        setup = r"""<script>
+const realFetch=fetch,posts=new Map(),animate=Element.prototype.animate;
+let postCount=0;
+window.setInterval=()=>0;
+window.fetch=(url,options)=>{
+ if(options?.method!=='POST') return realFetch(url,options);
+ postCount++;
+ return new Promise(resolve=>posts.set(new URLSearchParams(options.body).get('row'),resolve));
+};
+Element.prototype.animate=function(...args){
+ const motion=animate.apply(this,args);
+ if(this.classList.contains('record-motion-clip')){motion.pause();motion.currentTime=0;}
+ return motion;
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const rows=()=>[...document.querySelectorAll('[data-list-item]')];
+ const top=node=>node.getBoundingClientRect().top;
+ const halfway=animation=>{animation.currentTime=animation.effect.getTiming().duration/2;};
+ const near=(a,b,tolerance=2)=>Math.abs(a-b)<tolerance;
+ const motionKey=row=>row.dataset.key;
+ const copy=key=>document.querySelector('[data-record-motion-key="'+CSS.escape(key)+'"] .record-motion-clip');
+ const openCard=async row=>{row.querySelector('.list-toggle').click();return readyReviewCard(row);};
+ const send=form=>form.requestSubmit(form.querySelector('button[value="works"]'));
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  document.documentElement.style.overflowAnchor='none';
+  await frame();
+""" + steps + r"""
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_reload_keeps_a_saved_verdict_and_the_selected_show(self) -> None:
+        setup = r"""<script>
+const sendProbe=fetch;
+window.setInterval=()=>0;
+window.fetch=(url,options={})=>{
+ if(options.method==='POST') return Promise.resolve(Response.json({answer:'works'}));
+ return sendProbe(url,options);
+};
+if(!sessionStorage.getItem('review-reload')) history.replaceState(null,'','#'+new URLSearchParams({item:INITIAL_ITEM}));
+</script>"""
+        count_requests = r"""<script>
+let arrivingReviewRow;
+const removeSavedRow=CASE==='restored' && sessionStorage.getItem('review-reload');
+if(CASE==='appearance' || removeSavedRow){
+ const node=document.querySelector('[data-review-index]'),index=JSON.parse(node.textContent);
+ const key=removeSavedRow ? 'page-owner/C1' : 'page-owner/C2';
+ const [removed]=index.r.splice(index.r.findIndex(entry=>entry[0]===key),1);
+ if(!removeSavedRow){arrivingReviewRow=removed;arrivingReviewRow[1]='builds/C2';}
+ node.textContent=JSON.stringify(index);
+}
+const initialBodyRequests=[],fetchBody=fetch;
+window.fetch=(url,options)=>{
+ const key=new URL(url,location.href).searchParams.get('body');
+ if(key) initialBodyRequests.push(key);
+ return fetchBody(url,options);
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],key='page-owner/C1',otherKey='page-owner/C2';
+ const check=(condition,message)=>{if(!condition) failures.push(message);};
+ const content=document.querySelector('[data-review]');
+ const row=(item=key)=>content.querySelector('[data-key="'+item+'"]');
+ const expanded=item=>row(item)?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true';
+ const notice=content.querySelector('[data-missing-item]');
+ const addressItem=()=>new URLSearchParams(location.hash.slice(1)).get('item');
+ const fetchCard=fetch;
+ window.fetch=(url,options)=>new URL(url,location.href).search==='?version=1'
+  ? Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}))
+  : fetchCard(url,options);
+ const follow=async item=>{
+  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  location.hash=new URLSearchParams({item});
+  await changed;
+ };
+ const refreshIndex=async update=>{
+  const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
+  update(index);
+  const facts=pageRefreshFacts(),version='confirmed';
+  window.fetch=(url,options)=>{
+   const params=new URL(url,location.href).searchParams;
+   if(params.has('index')) return Promise.resolve(Response.json({index,version,facts}));
+   if(params.has('version') && !params.has('body')) return Promise.resolve(Response.json({version,facts}));
+   return fetchCard(url,options);
+  };
+  const refreshed=new Promise(resolve=>content.addEventListener('review-refreshed',resolve,{once:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await refreshed;
+ };
+ try{
+  if(CASE==='appearance'){
+   check(!notice.hidden && addressItem()==='builds/C2' && !row(otherKey),
+    'Review shows the notice while the shown ID is missing.');
+   await refreshIndex(index=>index.r.push(arrivingReviewRow));
+   await readyReviewCard(row(otherKey));
+   check(expanded(otherKey) && notice.hidden && addressItem()===otherKey,
+    'A refresh resolves the missing shown ID and opens its card.');
+  }else if(!sessionStorage.getItem('review-reload')){
+   if(CASE==='verdict'){
+    const form=await readyReviewCard(row());
+    check(expanded(key) && notice.hidden,
+     'A link opens the Change by its shown ID with different letter case.');
+    check(addressItem()===key,'The address uses the row key after the shown ID resolves.');
+    check(initialBodyRequests.length===1 && initialBodyRequests[0]===key,
+     'The first card request uses the row key and loads the body once.');
+    const saved=new Promise(resolve=>{
+     const observer=new MutationObserver(()=>{
+      if(!form.dataset.sending){observer.disconnect();resolve();}
+     });
+     observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+    });
+    form.requestSubmit(form.querySelector('[value="works"]'));
+    await saved;
+    history.replaceState(null,'','#item=page-owner%2FC1');
+   }else if(CASE==='restored'){
+    check(expanded(key) && notice.hidden && history.state?.recordTable?.linkedItem===key,
+     'Review saves the key of the open card.');
+   }else content.querySelector('[data-filter-row="show"] [data-filter-value="open"]').click();
+   if(!failures.length){
+    sessionStorage.setItem('review-reload','1');
+    location.reload();return;
+   }
+  }else if(CASE==='verdict'){
+   const savedKey='review-saved-verdicts:'+location.pathname;
+   check(!row() && !notice.hidden && sessionStorage.getItem(savedKey),
+    'A reload hides the completed Change while the snapshot still contains it.');
+   await refreshIndex(index=>{index.r=index.r.filter(entry=>entry[0]!==key);});
+   check(!row() && !sessionStorage.getItem(savedKey),
+    'The new snapshot confirms the removal and clears the saved verdict marker.');
+   await follow('BUILDS/c2');
+   check(expanded(otherKey) && notice.hidden && addressItem()===otherKey,
+    'A new link resolves the shown ID and clears the missing item notice.');
+   await follow('unknown/C1');
+   check(!notice.hidden && notice.textContent==='This review is no longer on the Review page.',
+    'An unknown ID shows the missing item notice.');
+  }else if(CASE==='restored'){
+   check(!row() && row(otherKey) && !expanded(otherKey) && !notice.hidden && addressItem()===key,
+    'A missing saved key does not open a card with the same shown ID.');
+   check(initialBodyRequests.length===0,'Review does not request a card for the missing saved key.');
+  }else{
+   check(content.dataset.show==='open' && !row(),'A reload restores Open when the address names a Done Change.');
+  }
+ }catch(error){failures.push(String(error));}
+ await sendProbe('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        for case in ('verdict', 'restored', 'appearance', 'show'):
+            with self.subTest(case=case):
+                if case == 'show':
+                    _ = change_review.record_verdict(self.fixture.review_list, 'C1', 'works',
+                                                     datetime.now(user_zone()).date(), self.fixture.production)
+                shown_ids = {'page-owner/C1': 'builds/C1', 'page-owner/C2': 'builds/C2'} if case == 'verdict' else {}
+                if case == 'restored':
+                    shown_ids = {'page-owner/C2': 'page-owner/C1'}
+                if shown_ids:
+                    records = [replace(item, id=shown_ids[item.key]) if item.key in shown_ids else item
+                               for item in review_items.read(self.root)]
+                    with patch.object(review_items, 'read', return_value=records):
+                        page = browser_markup(self.root)
+                else:
+                    page = browser_markup(self.root)
+                item = {'verdict': 'BUILDS/c1', 'appearance': 'builds/C2'}.get(case, 'page-owner/C1')
+                page = page.replace('<head>', '<head>'+setup.replace('INITIAL_ITEM', json.dumps(item)), 1)
+                request_script = '<script>'+review_page.CARD_REQUEST_SCRIPT
+                page = page.replace(request_script, count_requests.replace('CASE', json.dumps(case))+request_script, 1)
+                page = page.replace('</body>', probe.replace('CASE', json.dumps(case))+'</body>', 1)
+                self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_back_during_a_save_keeps_the_link_for_a_change_and_question(self) -> None:
+        _ = self.question()
+        setup = r"""<script>
+const sendProbe=fetch;
+let finishSave,savedState;
+window.setInterval=()=>0;
+window.fetch=(url,options={})=>{
+ if(options.method!=='POST') return sendProbe(url,options);
+ return new Promise(resolve=>{finishSave=()=>resolve(Response.json({answer:'saved',state:savedState}));});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const content=document.querySelector('[data-review]');
+ const row=key=>content.querySelector('[data-key="'+key+'"]');
+ const fetchCard=fetch;
+ let snapshot;
+ window.fetch=(url,options)=>{
+  const params=new URL(url,location.href).searchParams;
+  if(params.has('index') && snapshot) return Promise.resolve(Response.json(snapshot));
+  if(params.has('version') && !params.has('body'))
+   return Promise.resolve(Response.json({version:snapshot?.version ?? content.dataset.version,facts:pageRefreshFacts()}));
+  return fetchCard(url,options);
+ };
+ const afterHash=()=>new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ const follow=async key=>{
+  const changed=afterHash();
+  location.hash=new URLSearchParams({item:key});
+  await changed;
+ };
+ try{
+  const question=content.querySelector('[data-type="question"][data-list-item]').dataset.key;
+  for(const [key,action] of [['page-owner/C1','works'],[question,'answer'],['page-owner/C3','validate']]){
+   await follow(key);
+   const form=await readyReviewCard(row(key));
+   form.elements.feedback.value='The saved words.';
+   const previous={href:location.href,state:history.state};
+   const saved=new Promise(resolve=>{
+    const observer=new MutationObserver(()=>{
+     if(!form.dataset.sending){observer.disconnect();resolve();}
+    });
+    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+   });
+   form.requestSubmit(form.querySelector('[value="'+action+'"]'));
+   await follow('page-owner/C2');
+   const oldURL=location.href;
+   history.replaceState(previous.state,'',previous.href);
+   dispatchEvent(new PopStateEvent('popstate',{state:previous.state}));
+   dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:previous.href}));
+   savedState=action==='validate' ? 'Validating' : 'Done';
+   const refreshed=new Promise(resolve=>content.addEventListener('review-refreshed',resolve,{once:true}));
+   if(action==='validate'){
+    const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
+    snapshot={index,version:'handoff-publication-pending',facts:pageRefreshFacts()};
+   }
+   finishSave();await saved;
+   await refreshed;
+   const target=row(key),item=new URLSearchParams(location.hash.slice(1)).get('item');
+   if(action==='validate'){
+    if(item!==key || content.dataset.version!==snapshot.version || target)
+     failures.push('The deferred link keeps the Validating marker when a new snapshot still shows the old Change.');
+    continue;
+   }
+   if(item!==key || target || content.querySelector('[data-missing-item]').hidden)
+    failures.push('Back keeps the link and reports the completed item as unavailable: '+key+'.');
+  }
+ }catch(error){failures.push(String(error));}
+ await sendProbe('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = browser_markup(self.root).replace('<head>', '<head>'+setup, 1)
+        page = page.replace('</body>', probe+'</body>', 1)
+        self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_back_and_forward_defer_the_link_to_its_own_pending_save(self) -> None:
+        _ = self.question()
+        setup = r"""<script>
+const sendProbe=fetch,finishSave=new Map();
+history.scrollRestoration='manual';
+window.setInterval=()=>0;
+window.fetch=(url,options={})=>{
+ if(options.method!=='POST') return sendProbe(url,options);
+ const key=new URLSearchParams(options.body).get('row');
+ return new Promise(resolve=>finishSave.set(key,resolve));
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const content=document.querySelector('[data-review]');
+ const row=key=>content.querySelector('[data-key="'+key+'"]');
+ const fetchCard=fetch;
+ window.fetch=(url,options)=>new URL(url,location.href).search==='?version=1'
+  ? Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}))
+  : fetchCard(url,options);
+ const afterHash=step=>new Promise((resolve,reject)=>{
+  const timeout=setTimeout(()=>reject(new Error('The history entry did not change during '+step+'.')),5000);
+  addEventListener('hashchange',()=>{clearTimeout(timeout);resolve();},{once:true});
+ });
+ const item=()=>new URLSearchParams(location.hash.slice(1)).get('item');
+ async function start(key,action){
+  const changed=afterHash('link to '+key);location.hash=new URLSearchParams({item:key});await changed;
+  const form=await readyReviewCard(row(key));
+  form.elements.feedback.value='The saved words.';
+  form.requestSubmit(form.querySelector('[value="'+action+'"]'));
+  return form;
+ }
+ async function settle(key,form,response=Response.json({answer:'saved',state:'Done'})){
+  finishSave.get(key)(response);
+  while(form.dataset.sending) await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+ const afterFades=async()=>{
+  const fades=[...content.querySelectorAll('.record-motion-clip')].flatMap(node=>node.getAnimations());
+  await Promise.allSettled(fades.map(animation=>animation.finished));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ };
+ try{
+  if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
+  frameElement.style.width='1280px';frameElement.style.height='820px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const change='page-owner/C1',question=content.querySelector('[data-type="question"][data-list-item]').dataset.key;
+  const changeForm=await start(change,'works'),questionForm=await start(question,'answer');
+  const panel=recordFromDetail(questionForm).dataset.key;
+  const clip=content.querySelector('[data-record-motion-key="'+CSS.escape(panel)+'"] .record-motion-clip')
+   ?.closest('.record-motion-clip');
+  const exit=clip?.getAnimations()[0];
+  if(!exit) throw new Error('The Question must fade during the save.');
+  exit.pause();exit.currentTime=exit.effect.getTiming().duration/2;
+  const back=afterHash('Back');history.back();await back;
+  if(item()!==change) failures.push('Back restores the pending Change link.');
+  if(REFUSE_QUESTION){
+   await settle(change,changeForm);
+   if(!clip.isConnected || row(change)) throw new Error('The Change link must wait for the Question fade.');
+   let returning;
+   const animate=Element.prototype.animate;
+   Element.prototype.animate=function(keyframes,options){
+    const motion=animate.call(this,keyframes,options);
+    if(this.classList.contains('record-motion-clip') && keyframes.at(-1).opacity===1){
+     motion.pause();motion.currentTime=motion.effect.getTiming().duration/2;returning={clip:this,motion};
+    }
+    return motion;
+   };
+   await settle(question,questionForm,Response.json({reason:'Try again.'},{status:503}));
+   Element.prototype.animate=animate;
+   if(!returning) throw new Error('The refused Question must start a return fade.');
+   if(!returning.clip.isConnected || row(change))
+    failures.push('F007: The deferred Change link waits for the Question return fade.');
+   if(returning.clip.isConnected) returning.motion.finish();
+  }else{
+   const forward=afterHash('Forward');history.forward();await forward;
+   if(item()!==question) failures.push('Forward restores the pending Question link.');
+   await settle(change,changeForm);
+   if(!questionForm.dataset.sending || item()!==question)
+    failures.push('The Change save leaves the Question link pending.');
+   await settle(question,questionForm);
+   if(!clip.isConnected || row(question))
+    failures.push('The Question link waits for the fade after the save. Fade mounted: '+clip.isConnected+'.');
+   exit.finish();
+  }
+  await afterFades();
+  const linked=REFUSE_QUESTION ? change : question,target=row(linked);
+   if(item()!==linked || target || content.querySelector('[data-missing-item]').hidden)
+    failures.push('The restored link reports the completed item as unavailable after the fades.');
+ }catch(error){failures.push(String(error));}
+ await sendProbe('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = browser_markup(self.root).replace('<head>', '<head>'+setup, 1)
+        for refuse_question in (False, True):
+            with self.subTest(refuse_question=refuse_question):
+                script = probe.replace('REFUSE_QUESTION', json.dumps(refuse_question))
+                self.assertEqual(self.firefox_probe_results(page.replace('</body>', script+'</body>', 1).encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_console_reload_preserves_show_and_an_explicit_link_opens_the_card(self) -> None:
+        _ = change_review.record_verdict(self.fixture.review_list, 'C1', 'works',
+                                         datetime.now(user_zone()).date(), self.fixture.production)
+        review = browser_markup(self.root)
+        pages = (console.ConsolePage('review', 'Review', 'inbox', 'Review',
+                                     console.AvailablePage('/console/review.html')),)
+        shell = console.render(pages, console.UnavailablePage()).decode()
+        shell = shell.replace('</head>', '''<script>
+const sendProbe=fetch;
+window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
+ Promise.resolve(Response.json({available:true,count:0,entries:[],new:[]}));
+</script></head>''', 1)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],stage=sessionStorage.getItem('console-reload');
+ const frame=document.querySelector('iframe'),open='page-owner/C2',done='page-owner/C1';
+ const explicit='/console/review.html?show=all&item='+encodeURIComponent(open);
+ const row=key=>frame.contentDocument.querySelector('[data-key="'+key+'"]');
+ const show=()=>frame.contentDocument.querySelector('[data-review]')?.dataset.show;
+ const until=async (predicate,label)=>{
+  const end=performance.now()+8000;
+  while(!predicate()){
+   if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ try{
+  if(!stage){
+   sessionStorage.setItem('console-reload','linked');
+   location.search=new URLSearchParams({'page':'review','at.review':explicit});return;
+  }
+  await until(()=>frame.contentWindow.history.state?.recordTable,'Review to load');
+  if(stage==='linked'){
+   if(show()!=='all' || !frame.contentWindow.recordIsOpen(row(open)) || row(done))
+    failures.push('An explicit link opens the active Change under All and leaves the completed Change hidden.');
+   frame.contentDocument.querySelector('[data-filter-row="show"] [data-filter-value="open"]').click();
+   await until(()=>new URLSearchParams(location.search).get('at.review')==='/console/review.html'+
+    frame.contentWindow.location.hash,'Console to record Open');
+   sessionStorage.setItem('console-reload','reloaded');location.reload();return;
+  }
+  if(show()!=='open' || row(done)) failures.push('A Console reload keeps Open and hides the completed Change.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        shell = shell.replace('</body>', probe+'</body>', 1)
+        review_html, shell_html = (json.dumps(page).replace('</', '<\\/') for page in (review, shell))
+        router = f'<script>document.write(location.pathname.endsWith("review.html") ? {review_html} : {shell_html});</script>'
+        self.assertEqual(self.firefox_probe_results(router.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_links_keep_completed_changes_and_questions_hidden(self) -> None:
+        _ = self.question()
+        setup = r"""<script>
+const nativeFetch=fetch;
+let finishVerdict;
+history.replaceState(null,'','#show=all');
+window.setInterval=()=>0;
+window.fetch=(url,options={})=>{
+ if(options.method!=='POST') return nativeFetch(url,options);
+ const fields=new URLSearchParams(options.body);
+ if(fields.get('row').startsWith('question/') && fields.get('outcome')==='answer')
+  return Promise.resolve(Response.json({answer:'answered',state:'Done'}));
+ if(!['page-owner/C1','page-owner/C2'].includes(fields.get('row')) || fields.get('outcome')!=='works')
+  throw new Error('The form did not submit a verdict for the expected Change.');
+ const result=()=>Response.json({answer:'works',state:'Done'});
+ if(fields.get('row')==='page-owner/C1') return new Promise(resolve=>{finishVerdict=()=>resolve(result());});
+ return Promise.resolve(result());
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const change=key=>document.querySelector('[data-key="'+key+'"]');
+ const read=fetch;
+ window.fetch=(url,options)=>new URL(url,location.href).search==='?version=1'
+  ? Promise.resolve(Response.json({version:document.querySelector('[data-review]').dataset.version,facts:pageRefreshFacts()}))
+  : read(url,options);
+ const review=document.querySelector('[data-review]');
+ const selectShow=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ const selectedOwner=()=>filterControl.ownerId(document.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]'));
+ const follow=async(params,key='page-owner/C1')=>{
+  const link=document.createElement('a');
+  link.href='#'+new URLSearchParams({item:key,...params});
+  link.textContent='Open review item';
+  document.body.append(link);
+  const navigated=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  link.click();
+  await navigated;
+  link.remove();
+  return change(key);
+ };
+ const savedForm=form=>new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(form.dataset.sending) return;
+   observer.disconnect();resolve();
+  });
+  observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+ });
+ const expanded=(row,state)=>row?.dataset.state===state && !row.hidden && recordIsOpen(row);
+ try{
+  const owner=change('page-owner/C1').dataset.owner;
+  document.querySelector('[data-filter-row="owner"] [data-filter-value="'+CSS.escape(staffChipValue(owner))+'"]').click();
+  selectShow('open');
+  if(selectedOwner()!==owner) document.querySelector('[data-filter-row="owner"] [data-filter-value="'+CSS.escape(staffChipValue(owner))+'"]').click();
+  check(expanded(await follow({}),'Open') && review.dataset.show==='open' && selectedOwner()===owner,
+   'F003: A bare link preserves the matching Show and Owner filters.');
+  const jump=document.createElement('a');
+  jump.dataset.recordJump='';
+  review.append(jump);
+  jump.href='#item=page-owner%2FC99';jump.click();
+  const missing=document.querySelector('[data-record-link-notice]'),missingHash=location.hash;
+  jump.href='#item=page-owner%2FC2';jump.click();
+  jump.remove();
+  check(expanded(change('page-owner/C2'),'Open') && missing.hidden,'A valid review link clears the notice.');
+  const restored=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  history.back();await restored;
+  check(location.hash===missingHash && expanded(change('page-owner/C1'),'Open') &&
+   !expanded(change('page-owner/C2'),'Open') && !missing.hidden &&
+   missing.textContent==='This review is no longer on the Review page.',
+   'Back restores the open review and the notice for the missing review.');
+  change('page-owner/C1').querySelector('.list-toggle').click();
+
+  for(const key of ['page-owner/C2','page-owner/C1']){
+   const row=change(key);
+   check(row && !row.hidden,key+' is visible before the save.');
+   row.querySelector('.list-toggle').click();
+   const form=await readyReviewCard(row);
+   const saved=savedForm(form);
+   form.requestSubmit(form.querySelector('button[value="works"]'));
+   if(!form.dataset.sending) throw new Error('The save did not start for '+key+'.');
+   if(key==='page-owner/C1'){
+    const clip=document.querySelector('[data-record-motion-key="'+
+     CSS.escape(row.dataset.key)+'"]')?.querySelector('.record-motion-clip');
+    const exit=clip?.getAnimations()[0];
+    if(!exit) throw new Error('The Change must fade during the save.');
+    const midpoint=exit.effect.getTiming().duration/2;
+    exit.pause();exit.currentTime=midpoint;
+    await follow({show:'all',owner});
+    finishVerdict();
+    await saved;
+    check(clip.isConnected && exit.currentTime===midpoint && !change(key),
+     'The link waits for the fade after the save.');
+    if(clip.isConnected){
+     exit.finish();await exit.finished;
+     await new Promise(resolve=>requestAnimationFrame(resolve));
+    }
+   }
+   await saved;
+   check(!form.querySelector('[data-send-status]').textContent,key+' saves without action status.');
+   check(!change(key),'The save removes '+key+'.');
+   if(key==='page-owner/C2'){
+    const fades=[...review.querySelectorAll('.record-motion-clip')].flatMap(node=>node.getAnimations());
+    await Promise.allSettled(fades.map(animation=>animation.finished));
+   }
+  }
+  check(!change('page-owner/C1') && selectedOwner()===owner,
+   'A link during a save keeps the completed Change hidden and preserves the owner.');
+  check(!(await follow({show:'all'})) && review.dataset.show==='all',
+   'A same-tab link cannot reopen the completed Change under All.');
+  selectShow('open');
+  check(!(await follow({show:'open'})) && review.dataset.show==='open',
+   'A same-tab link cannot reopen the completed Change under Open.');
+  check(!change('page-owner/C2'),'The other completed Change stays hidden.');
+
+  const question=document.querySelector('[data-type="question"][data-list-item]');
+  question.querySelector('.list-toggle').click();
+  const answerForm=await readyReviewCard(question),answered=savedForm(answerForm);
+  answerForm.elements.feedback.value='Use the wide layout.';
+  answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));
+  if(!answerForm.dataset.sending) throw new Error('The Question save did not start.');
+  await answered;
+  selectShow('all');
+  check(!(await follow({},question.dataset.key)) && review.dataset.show==='all',
+   'A link cannot reopen the answered Question.');
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = browser_markup(self.root, show='all')
+        page = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
+        with self.subTest(navigation='same tab'):
+            self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+        fixture = self.fixture
+        _ = change_review.record_verdict(fixture.review_list, 'C1', 'works', datetime.now(user_zone()).date(),
+                                         fixture.production)
+        markup = browser_markup(self.root)
+        initial_link = '<script>history.replaceState(null, "", "#show=open&item=page-owner%2FC1");</script>'
+        initial_probe = r"""<script>
+const review=document.querySelector('[data-review]'),row=review.querySelector('[data-key="page-owner/C1"]');
+const hidden=!row && !review.querySelector('[data-missing-item]').hidden;
+void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.dataset.show==='open' ? [] :
+ ['F004: A fresh link reports that the completed Change is unavailable.'])});
+</script>"""
+        page = markup.replace('<head>', '<head>'+initial_link, 1).replace('</body>', initial_probe+'</body>', 1)
+        with self.subTest(navigation='fresh load'):
+            self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_filters_single_card_refresh_drafts_and_saved_row_removal(self) -> None:
@@ -1908,34 +8185,39 @@ window.fetch=async(url)=>{
         question_item.source.record.item['parts'] = update_registration.QuestionParts(
             ask='Which layout should the page use?',context='Choose a layout.',items=[],
             recommend='',choices=['Compact layout','Wide layout'])
-        update_registration.write_question_record(question_item.source.record)
+        update_registration.write_question_record(question_item.source.record, assign_id=True)
         _ = self.investigation()
         _ = self.investigation(False)
         for _ in range(3):
             done = self.investigation()
             _ = investigation.mark_read(done.owner, done.id)
-        source = review_page.render(self.root).decode()
-        done_source = review_page.render(self.root, show='Done').decode()
+        snapshot = review_page.build_snapshot(self.root)
+        source = browser_pages(snapshot, ('open',), track_refresh=True)['open']
         setup = r"""<script>
 const nativeFetch=fetch, nativeTimeout=setTimeout, original=MARKUP;
-window.doneMarkup=DONE_MARKUP;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-const refreshed=new DOMParser().parseFromString(original,'text/html');
-const refreshedForm=refreshed.querySelector('[data-type="question"] form');
-refreshedForm.elements.token.value+='-refreshed';refreshedForm.elements.row.value+='-refreshed';
-window.refreshMarkup=refreshed.documentElement.outerHTML;
+window.refreshMarkup=original;
+let heldBody;
+window.transformFixtureBody=async(text,key)=>{
+ if(heldBody?.key===key) await heldBody.ready;
+ const panel=document.createElement('div');panel.innerHTML=text;
+ if(key.startsWith('question/')){
+  const form=panel.querySelector('form');form.elements.token.value+='-refreshed';
+ }
+ return panel.innerHTML;
+};
 window.refreshRequests=[];
 window.posts=[];
 let nextPost;
 window.fetch=async(_url,options={})=>{
  if(options.method==='POST'){
   window.posts.push(new URLSearchParams(options.body));
-  if(nextPost){const response=nextPost;nextPost=null;return response;}
-  return {ok:true,json:async()=>({answer:'works'})};
+  if(nextPost){const post=nextPost;nextPost=null;return post;}
+  return {headers:new Headers(),ok:true,json:async()=>({answer:'works'})};
  }
  window.refreshRequests.push(_url);return {ok:true,text:async()=>window.refreshMarkup};
 };
-</script>""".replace('DONE_MARKUP',json.dumps(done_source).replace('</','<\\/')).replace('MARKUP',json.dumps(source).replace('</','<\\/'))
+</script>""".replace('MARKUP',json.dumps(source).replace('</','<\\/'))
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -1943,136 +8225,130 @@ window.fetch=async(_url,options={})=>{
  const rows=()=>[...document.querySelectorAll('[data-list-item]')];
  const shown=()=>rows().filter(row=>!row.hidden);
  const holdPost=()=>{
-  let resolve,reject;
-  nextPost=new Promise((resolvePost,rejectPost)=>{resolve=resolvePost;reject=rejectPost;});
-  return {
-   save:()=>resolve({ok:true,json:async()=>({answer:'works'})}),
-   fail:reason=>reject(new Error(reason))
-  };
+  let finish;nextPost=new Promise(resolve=>{finish=resolve;});
+  return {save:()=>finish({headers:new Headers(),ok:true,json:async()=>({answer:'works'})}),
+   refuse:reason=>finish({headers:new Headers(),ok:false,json:async()=>({reason})})};
  };
- const submitPending=row=>{
-  const response=holdPost();
-  const form=row.querySelector('form');
-  form.requestSubmit(form.querySelector('[value="works"]'));
-  return response.fail;
- };
- const expanded=row=>!row.querySelector('[data-detail]').hidden;
- const leavingNow=row=>row.hidden && row.nextElementSibling?.matches('[data-record-motion]') &&
-  row.nextElementSibling.getAnimations({subtree:true}).length>0;
- const visibleStatus=text=>{
-  const status=document.querySelector('[data-hidden-action-status]');
-  return status.getClientRects().length>0 && status.textContent.includes(text);
- };
+ const visibleStatus=text=>[...document.querySelectorAll('[data-send-status],[data-hidden-action-status]')]
+   .some(node=>node.textContent.includes(text) && node.getClientRects().length);
+ const leavingNow=row=>!row.isConnected && Boolean(document.querySelector('[data-record-motion]'));
+ const selectedOwner=(doc=document)=>doc.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]');
  const choose=(id,value,event='change')=>{
-  if(id==='list-show'){document.querySelector('[data-show-chip="'+value+'"]').click();return;}
-  if(id==='list-owner'){document.querySelector('[data-owner-chip="'+value+'"]').click();return;}
+  if(id==='list-owner'){document.querySelector('[data-filter-row="owner"] [data-filter-value="'+(value ? CSS.escape(staffChipValue(value)) : 'all')+'"]').click();return;}
+  if(id==='list-show'){document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();return;}
   const field=document.getElementById(id);field.value=value;field.dispatchEvent(new Event(event,{bubbles:true}));
  };
- const showValue=(doc=document)=>doc.querySelector('[data-show-chip][aria-pressed="true"]').dataset.showChip;
- const selectedOwner=(doc=document)=>doc.querySelector('[data-owner-chip][aria-pressed="true"]');
+ const showValue=(doc=document)=>doc.querySelector('[data-filter-row="show"] [data-filter-value][aria-pressed="true"]').dataset.filterValue;
+ WAIT_FOR_BROWSER_STATE
+ const readyReviewCard=async row=>{
+  const form=()=>recordDetails(row).querySelector('[data-review-form]');
+  await until(form,'the open card '+row.dataset.key);
+  return form();
+ };
  try{
   await flush();
   check(shown().length===5 && shown().every(row=>row.dataset.state==='Open'),'Open includes only Open records');
-  check(document.querySelector('[data-show-chip="open"] b').textContent==='5',
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='5',
     'F007: Open counts only Open records');
-  check(document.querySelector('[data-show-chip="Validating"]'),
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="Validating"]'),
     'The Show row includes Validating.');
-  document.querySelector('[data-type-chip="question"]').click();
+  document.querySelector('[data-filter-row="type"] [data-filter-value="question"]').click();
   choose('list-search','Q1','input');check(shown().length===1,'type and ID filters');
-  choose('list-search','','input');document.querySelector('[data-type-chip=""]').click();
-  const question=rows().find(row=>row.dataset.type==='question');question.querySelector('.list-toggle').click();
+  choose('list-search','','input');document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();
+  const question=rows().find(row=>row.dataset.type==='question');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   const title=question.querySelector('.review-title'),titleHeight=title.getBoundingClientRect().height;
   title.textContent='A long review title '.repeat(20);
   check(title.getBoundingClientRect().height===titleHeight && title.scrollWidth>title.clientWidth,
     'a long row title stays on one line and hides its overflow');
-  const change=rows().find(row=>row.dataset.type==='change');change.querySelector('.list-toggle').click();
-  check(question.querySelector('[data-detail]').hidden,'only one card opens');
-  question.querySelector('.list-toggle').click();
-  const draftLater=question.querySelector('[name="later"]');draftLater.value='2098-12-31T16:30';
+  const change=rows().find(row=>row.dataset.type==='change');change.querySelector('.list-toggle').click();await readyReviewCard(change);
+  check(!recordIsOpen(question),'only one card opens');
+  question.querySelector('.list-toggle').click();await readyReviewCard(question);
+  const draftLater=recordDetails(question).querySelector('[name="later"]');draftLater.value='2098-12-31T16:30';
   draftLater.dispatchEvent(new Event('change',{bubbles:true}));
-  const picked=question.querySelector('input[name=choice]');picked.click();
-  const draft=question.querySelector('textarea');draft.value='Keep this draft';draft.dispatchEvent(new Event('input'));
+  const picked=recordDetails(question).querySelector('input[name=choice]');picked.click();
+  const draft=recordDetails(question).querySelector('textarea');draft.value='Keep this draft';draft.dispatchEvent(new Event('input'));
   draft.focus();draft.setSelectionRange(2,7,'backward');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-  let fresh=rows().find(row=>row.dataset.type==='question');
-  check(!fresh.querySelector('[data-detail]').hidden && fresh.querySelector('textarea').value==='Keep this draft','refresh keeps the card and draft');
-  const refreshedDraft=fresh.querySelector('textarea');
+  await showReview();
+  const currentQuestion=()=>rows().find(row=>row.dataset.type==='question');
+  await until(()=>recordDetails(currentQuestion())?.querySelector('[name="token"]')?.value.endsWith('-refreshed'),
+   'the revised question');
+  let fresh=currentQuestion();
+  const refreshedDraft=recordDetails(fresh).querySelector('textarea');
+  check(recordIsOpen(fresh) && refreshedDraft.value==='Keep this draft','Refresh keeps the card and draft.');
   check(document.activeElement===refreshedDraft && refreshedDraft.selectionStart===2 &&
     refreshedDraft.selectionEnd===7 && refreshedDraft.selectionDirection==='backward','refresh keeps focus and selection');
-  check(fresh.querySelector('[name="later"]').value==='2098-12-31T16:30','F018: refresh keeps the picked Later date and time');
-  check(fresh.querySelector('input[name=choice]:checked')?.value===picked.value,'F018: refresh keeps the selected choice');
-  check(fresh.querySelector('form').elements.row.value===fresh.dataset.key+'-refreshed' &&
-    fresh.querySelector('form').elements.token.value.endsWith('-refreshed'),'F018: refresh supplies the row and token');
-  const [target,other]=rows().filter(row=>row.dataset.type==='change');
-  target.querySelector('.list-toggle').click();
-  const rejectFirst=submitPending(target);
+  check(recordDetails(fresh).querySelector('[name="later"]').value==='2098-12-31T16:30','F018: refresh keeps the picked Later date and time');
+  check(recordDetails(fresh).querySelector('input[name=choice]:checked')?.value===picked.value,'F018: refresh keeps the selected choice');
+  check(recordDetails(fresh).querySelector('form').elements.row.value===fresh.dataset.key &&
+    recordDetails(fresh).querySelector('form').elements.token.value.endsWith('-refreshed'),'F018: refresh supplies the row and token');
+  const [initialTarget,other]=rows().filter(row=>row.dataset.type==='change');
+  const liveRow=key=>rows().find(row=>row.dataset.key===key);
   other.querySelector('.list-toggle').click();
-  rejectFirst('Fixture first refusal');await flush();
-  check(!target.hidden && !expanded(target) && expanded(other),'F003: a late failure keeps the newer card open');
-  check(visibleStatus('Not saved: Fixture first refusal'),'F003: the closed card has a visible reason');
-
-  target.querySelector('.list-toggle').click();
-  const rejectTarget=submitPending(target);
-  other.querySelector('.list-toggle').click();
-  const rejectOther=submitPending(other);
-  rejectTarget('Fixture overlapping refusal');rejectOther('Fixture newer refusal');await flush();
-  const targetMotion=target.nextElementSibling;
-  check(targetMotion?.matches('[data-record-motion]') &&
-    !targetMotion.querySelector('[data-detail]:not([hidden])'),
-    'F003: overlapping failures keep the returning copy of the older card closed');
-  check(!expanded(target) && expanded(other),'F003: overlapping failures keep the newer card open');
-
-  target.querySelector('.list-toggle').click();
-  const form=target.querySelector('form'),works=form.querySelector('[value="works"]');
-  const losePost=submitPending(target);
-  const leaving=target.nextElementSibling;
-  check(target.hidden && leaving?.getAnimations({subtree:true}).length,'Review starts the shared animation before the response');
-  check(leaving?.querySelector('[data-detail]:not([hidden])'),'Review fades the open details with the row');
-  losePost('Fixture lost Review response');await flush();
-  const returning=target.nextElementSibling;
-  check(!target.hidden && returning && returning!==leaving,'a lost Review response slides the card back');
-  check(!target.querySelector('[data-detail]').hidden && !works.disabled &&
-    form.querySelector('[data-send-status]').textContent==='Not saved: Fixture lost Review response',
-    'the restored Review card shows its reason and enables a retry');
-  other.querySelector('.list-toggle').click();
-  check(!expanded(target) && !target.nextElementSibling.querySelector('[data-detail]:not([hidden])'),
-    'F003: opening a card updates the copy of the returning card');
-  target.querySelector('.list-toggle').click();
-  form.requestSubmit(works);
-  await flush();check(form.querySelector('[data-send-status]').textContent==='Saved: works','the row shows the saved result');
-  check(!visibleStatus('Saved: works'),'a successful save adds no notice above the table');
+  let otherForm=await readyReviewCard(other);
+  let rejected=holdPost();
+  otherForm.requestSubmit(otherForm.querySelector('[value="works"]'));
+  check(leavingNow(other),'The row starts to leave before the response.');
+  let releaseBody;
+  heldBody={key:other.dataset.key,ready:new Promise(resolve=>{releaseBody=resolve;})};
+  let refreshed=nextSaveRefresh();rejected.refuse('Fixture older refusal');await refreshed;
+  const returnedOther=liveRow(other.dataset.key);
+  otherForm=await readyReviewCard(returnedOther);
+  const retainedWorks=otherForm.querySelector('[value="works"]');
+  check(retainedWorks.disabled && !otherForm.elements.feedback.disabled,
+   'During refresh the retained form disables actions and keeps the draft editable.');
+  const postCount=posts.length;
+  retainedWorks.click();
+  check(posts.length===postCount,'Clicking the disabled action sends no request.');
+  releaseBody();heldBody=null;
+  const works=()=>recordDetails(returnedOther).querySelector('[value="works"]:enabled:not([aria-disabled="true"])');
+  await until(works,'the actions in the returned card');
+  check(visibleStatus('Not saved: Fixture older refusal'),'A refused row shows the reason.');
+  rejected=holdPost();works().click();
+  refreshed=nextSaveRefresh();rejected.refuse('Fixture newer refusal');await refreshed;
+  check(!visibleStatus('Not saved: Fixture older refusal'),'A later refusal replaces the previous reason.');
+  const targetKey=initialTarget.dataset.key;
+  liveRow(targetKey).querySelector('.list-toggle').click();
+  await until(()=>recordDetails(liveRow(targetKey))?.querySelector('[data-review-form]'),
+   'the target Change body');
+  const target=liveRow(targetKey);
+  const form=recordDetails(target).querySelector('form'),savedResponse=holdPost();
+  form.requestSubmit(form.querySelector('[value="works"]'));
+  check(leavingNow(target),'A save starts the departure before the response.');
+  refreshed=nextSaveRefresh();savedResponse.save();
+  await flush();
+  check(!form.querySelector('[data-send-status]').textContent,'The saved row shows no action status.');
+  const status=document.querySelector('[data-hidden-action-status]');
+  check(status.hidden && !status.textContent,'The hidden row leaves no action status.');
   check(!visibleStatus('Not saved: Fixture newer refusal'),'saving another card clears the failure notice');
-  await new Promise(resolve=>nativeTimeout(resolve,950));
+  await refreshed;
   check(target.hidden,'the saved row leaves the view');
-  check(!visibleStatus('Saved: works'),'no save notice appears after the animation');
-  check(document.querySelector('[data-show-chip="open"] b').textContent==='4','the count excludes the saved row');
-  check(rows().every(row=>row.querySelector('[data-detail]').hidden),'no next card opens');
+  check(status.hidden && !status.textContent,'The animation leaves no action status.');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='4','the count excludes the saved row');
+  check(rows().every(row=>!recordIsOpen(row)),'no next card opens');
   choose('list-show','all');
-  const allTarget=rows().find(row=>row.dataset.type==='change' && row!==target);allTarget.querySelector('.list-toggle').click();
-  const allForm=allTarget.querySelector('form');allForm.elements.feedback.value='Use this change.';
-  const feedbackResponse=holdPost();
-  allForm.requestSubmit(allForm.querySelector('[value="feedback"]'));
-  check(window.posts.at(-1).get('outcome')==='feedback' && leavingNow(allTarget),
-    'Send feedback starts the departure before the response');
-  feedbackResponse.save();
-  await new Promise(resolve=>nativeTimeout(resolve,1000));
+  const allTarget=rows().find(row=>row.dataset.type==='change' && row!==target);allTarget.querySelector('.list-toggle').click();await readyReviewCard(allTarget);
+  const allForm=recordDetails(allTarget).querySelector('form');
+  refreshed=nextSaveRefresh();allForm.requestSubmit(allForm.querySelector('[value="works"]'));await refreshed;
   check(allTarget.hidden,'F010: the saved row leaves All');
   location.hash=new URLSearchParams({item:target.dataset.key});await flush();
-  check(target.hidden,'F010: a fragment change keeps the saved row hidden');
+  const reopened=liveRow(target.dataset.key);
+  check(!reopened, 'A same-tab link keeps the completed Change hidden.');
+  check(!liveRow(allTarget.dataset.key),'F010: the unlinked saved Change stays hidden in All.');
   const reloaded=document.createElement('iframe');reloaded.src='/console/review.html#'+new URLSearchParams({item:target.dataset.key});
   const reloadComplete=new Promise(resolve=>reloaded.addEventListener('load',resolve,{once:true}));document.body.append(reloaded);await reloadComplete;
   const linkedTarget=reloaded.contentDocument.querySelector('[data-key="'+target.dataset.key+'"]');
-  check(!linkedTarget.hidden && !linkedTarget.querySelector('[data-detail]').hidden,'a Review item link shows the saved row');
-  check(showValue(reloaded.contentDocument)==='all' && selectedOwner(reloaded.contentDocument).dataset.ownerChip==='' &&
-    reloaded.contentDocument.getElementById('list-search').value==='','a Review item link clears filters');
+  check(linkedTarget.dataset.state==='Open' && !linkedTarget.hidden && recordIsOpen(linkedTarget),
+   'The fixture still shows the Change as Open on a fresh load.');
+  check(showValue(reloaded.contentDocument)==='open' && filterControl.ownerId(selectedOwner(reloaded.contentDocument))==='' &&
+    reloaded.contentDocument.getElementById('list-search').value==='','A bare link keeps the default filters for an Open Change.');
   reloaded.remove();
   const retained={item:fresh.dataset.key,type:'question',owner:fresh.dataset.owner,show:'open',q:'Q1',sort:'Age',dir:'desc'};
   location.hash=new URLSearchParams(retained);await flush();
   fresh=rows().find(row=>row.dataset.type==='question');
-  check(selectedOwner().dataset.ownerChip===retained.owner && showValue()==='open' &&
-    document.getElementById('list-search').value==='Q1' && document.querySelector('[data-type-chip="question"]').getAttribute('aria-pressed')==='true',
+  check(filterControl.ownerId(selectedOwner())===retained.owner && showValue()==='open' &&
+    document.getElementById('list-search').value==='Q1' && document.querySelector('[data-filter-row="type"] [data-filter-value="question"]').getAttribute('aria-pressed')==='true',
     'F014: restore the filters with an open row');
-  check(!fresh.hidden && !fresh.querySelector('[data-detail]').hidden,'F014: restore the open row');
+  check(!fresh.hidden && recordIsOpen(fresh),'F014: restore the open row');
   check(document.querySelector('[data-sort="5"]').parentElement.getAttribute('aria-sort')==='descending','F014: restore the sort');
 
   const legacy=document.createElement('iframe');
@@ -2080,43 +8356,49 @@ window.fetch=async(_url,options={})=>{
   const loaded=new Promise(resolve=>legacy.addEventListener('load',resolve,{once:true}));document.body.append(legacy);await loaded;
   await flush();await flush();
   const restored=legacy.contentDocument;
-  check(selectedOwner(restored).dataset.ownerChip===fresh.dataset.owner &&
-    selectedOwner(restored).textContent==='page-owner 1' && showValue(restored)==='all' &&
-    restored.getElementById('list-search').value==='layout' && restored.querySelector('[data-type-chip="question"]').getAttribute('aria-pressed')==='true',
-    'F012: a legacy link selects All and retains the other filters.');
+  check(filterControl.ownerId(selectedOwner(restored))===fresh.dataset.owner &&
+    selectedOwner(restored).textContent==='page-owner 0' && showValue(restored)==='Waiting' &&
+    restored.getElementById('list-search').value==='layout' && restored.querySelector('[data-filter-row="type"] [data-filter-value="question"]').getAttribute('aria-pressed')==='true',
+    'F012: a legacy link selects Waiting and retains the other filters.');
   check(restored.querySelector('[data-sort="5"]').parentElement.getAttribute('aria-sort')==='descending','F012: the legacy link keeps its sort');
   legacy.remove();
 
   check(document.documentElement.scrollWidth<=innerWidth,'no horizontal overflow');
   if(innerWidth<960) check(getComputedStyle(shown()[0]).display==='block','phone rows are cards');
-  const laterToggle=fresh.querySelector('[data-later-toggle]'),laterMenu=fresh.querySelector('[data-later-menu]');
+  await readyReviewCard(fresh);
+  const laterToggle=recordDetails(fresh).querySelector('[data-later-toggle]'),laterMenu=recordDetails(fresh).querySelector('[data-later-menu]');
+  const menuNow=Date.now;Date.now=()=>Date.parse('2026-11-23T04:53:00Z');
   laterToggle.click();
+  Date.now=menuNow;
   const menuItems=()=>[...laterMenu.querySelectorAll('[role=menuitem]')].filter(item=>!item.hidden);
   const presetTime=name=>laterMenu.querySelector('[data-later-preset="'+name+'"] small').textContent;
   check(!laterMenu.hidden && laterToggle.getAttribute('aria-expanded')==='true' && document.activeElement===menuItems()[0],
     'Later opens its menu with the first preset in focus');
-  check(/^[A-Z][a-z]{2} [0-9]{2}:[0-9]{2}$/.test(presetTime('soon')) && /^[A-Z][a-z]{2} 09:00$/.test(presetTime('morning')) &&
-    /^Mon 09:00$/.test(presetTime('week')),'each preset shows its resolved time in the user zone');
+  check(presetTime('soon')==='' && presetTime('morning')==='09:00' &&
+    presetTime('week')==='Mon 09:00','Later shows relative choices without dates');
   menuItems()[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
   check(document.activeElement===menuItems().at(-1),'ArrowUp moves from the first item to the last');
   menuItems().at(-1).dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
   check(document.activeElement===menuItems()[0],'ArrowDown moves from the last item to the first');
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
   check(fresh.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
-  const chooserDraft=fresh.querySelector('[name="later"]');chooserDraft.value='';
+  const chooserDraft=recordDetails(fresh).querySelector('[name="later"]');chooserDraft.value='';
   chooserDraft.dispatchEvent(new Event('input',{bubbles:true}));
   const chooserNow=Date.now;Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   laterMenu.querySelector('[data-later-choose]').click();
   const calendar=laterMenu.querySelector('[role=grid]'),timeField=laterMenu.querySelector('[data-later-time]');
   check(!laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===calendar?.querySelector('[tabindex="0"]'),
-    'Choose a time shows the calendar with the selected day in focus');
+    'Pick a date shows the calendar with the selected day in focus');
+  const times=document.getElementById(timeField.getAttribute('aria-controls'));
+  check([...times.children].slice(0,3).map(option=>option.textContent).join()==='10:15,10:30,10:45',
+    'The time list starts at the next quarter hour');
   const chooserChecks=['the grid opens on tomorrow in the user zone','arrows move the selected day across months',
     'a past day cannot be picked','Save is disabled for a time before now','the summary shows the selected wall time',
     'the chooser fits within the menu and viewport'];
   let submitter='';const watch=event=>{submitter=event.submitter.value;event.preventDefault();event.stopImmediatePropagation();};
-  fresh.querySelector('form').addEventListener('submit',watch,{capture:true});
+  recordDetails(fresh).querySelector('form').addEventListener('submit',watch,{capture:true});
   if(calendar){
-   const wall=()=>fresh.querySelector('[name="later"]').value;
+   const wall=()=>recordDetails(fresh).querySelector('[name="later"]').value;
    const selected=()=>calendar.querySelector('[tabindex="0"]');
    check(wall()==='2026-12-01T09:00' && timeField.value==='09:00',chooserChecks[0]);
    selected().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
@@ -2140,150 +8422,108 @@ window.fetch=async(_url,options={})=>{
    document.activeElement.value='2099-01-01T09:00';
    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
   }
-  fresh.querySelector('form').removeEventListener('submit',watch,{capture:true});
+  recordDetails(fresh).querySelector('form').removeEventListener('submit',watch,{capture:true});
   check(submitter==='later','Enter in the chooser saves it as Later');
   document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
   check(laterMenu.hidden && laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===laterToggle,
     'Escape closes the menu and returns focus to Later');
-  Date.now=chooserNow;
-  laterToggle.click();const week=laterMenu.querySelector('[data-later-preset="week"]'),weekAt=Number(week.dataset.at);
+  laterToggle.click();
+  // The Review card is a modal dialog, so the focus goes to a field in the card outside the Later menu.
+  const outside=[...recordDetails(fresh).querySelectorAll('textarea,input[type=text]')]
+   .find(field=>!laterMenu.contains(field) && field.getClientRects().length),previous=document.activeElement;
+  outside.focus();
+  // Firefox screenshot mode moves focus without sending focus events.
+  if(!document.hasFocus()) previous.dispatchEvent(new FocusEvent('focusout',{bubbles:true,relatedTarget:outside}));
+  check(laterMenu.hidden && document.activeElement===outside && !dateTimePickerOpen(fresh),
+    'Focus outside Later closes the menu and releases the refresh hold');
+  Date.now=()=>Date.parse('2026-11-23T04:59:00Z');
+  laterToggle.click();
+  const week=laterMenu.querySelector('[data-later-preset="week"]'),laterPosts=window.posts.length;
+  check(presetTime('week')==='Mon 09:00','The relative choice shows Monday at 09:00 before midnight');
+  Date.now=()=>Date.parse('2026-11-23T05:01:00Z');
   const laterResponse=holdPost();
   week.click();
+  check(laterMenu.hidden && window.posts.length===laterPosts+1,'One click after midnight submits Later');
+  Date.now=chooserNow;
   check(leavingNow(fresh),'Later starts the departure before the response');
-  check(document.querySelector('[data-show-chip="open"] b').textContent==='0' &&
-    selectedOwner().dataset.ownerChip===retained.owner,'Later updates the count and keeps the owner while the request runs');
-  laterResponse.save();
-  await new Promise(resolve=>nativeTimeout(resolve,1000));
-  check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')===new Date(weekAt).toISOString(),
-    'a preset sends its time at once');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0' &&
+    filterControl.ownerId(selectedOwner())===retained.owner,'Later updates the count and keeps the owner while the request runs');
+  refreshed=nextSaveRefresh();laterResponse.save();await refreshed;
+  check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')==='2026-11-30T14:00:00.000Z',
+    'The first click sends the deadline for the new day');
   check(fresh.hidden,'Later removes the question from the page');
-  check(document.querySelector('[data-show-chip="open"] b').textContent==='0','Later removes the question from the filtered count');
-  const laterOwner=selectedOwner().dataset.ownerChip;
-  choose('list-search','','input');choose('list-owner','');
-  document.querySelector('[data-type-chip=""]').click();
-  check(document.querySelector('[data-show-chip="open"] b').textContent==='2','Later removes the question from the count');
-  document.querySelector('[data-type-chip="question"]').click();
-  choose('list-owner',laterOwner);choose('list-search',retained.q,'input');
-  const nativeNow=Date.now;Date.now=()=>weekAt+1000;
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0','Later removes the question from the filtered count');
+  const nativeNow=Date.now;Date.now=()=>new Date('2099-01-01T09:00').getTime()+1000;
+  await showReview();
   let returned=rows().find(row=>row.dataset.type==='question');
   check(!returned.hidden && returned.dataset.state==='Open','Later returns the question with its original state');
   Date.now=nativeNow;
-  returned.querySelector('.list-toggle').click();
-  Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
-  returned.querySelector('[data-later-toggle]').click();returned.querySelector('[data-later-choose]').click();
-  const customGrid=returned.querySelector('[role=grid]');
-  if(customGrid){
-   customGrid.querySelector('[tabindex="0"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
-   await new Promise(resolve=>nativeTimeout(resolve,1000));
-   check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')==='2026-12-01T14:00:00.000Z',
-     'Enter posts Later with the expected ISO UTC time');
-   Date.now=()=>Date.parse('2026-12-01T14:00:01Z');
-   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-   returned=rows().find(row=>row.dataset.type==='question');returned.querySelector('.list-toggle').click();
-  }else{
-   check(false,'Enter posts Later with the expected ISO UTC time');
-   returned.querySelector('[data-later-toggle]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-   returned.querySelector('[data-later-menu]').querySelector('[data-later-choose]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-  }
-  Date.now=nativeNow;
-  const answerForm=returned.querySelector('form');answerForm.elements.later.value='';
+  returned.querySelector('.list-toggle').click();await readyReviewCard(returned);
+  const answerForm=recordDetails(returned).querySelector('form');
+  check(answerForm.elements.feedback.value==='' && answerForm.elements.later.value==='',
+    'F081: a successful save and unmount discard the submitted draft.');
+  answerForm.elements.later.value='';
   answerForm.requestSubmit(answerForm.querySelector('[value="later"]'));await flush();
-  answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));await flush();
-  check(answerForm.querySelector('[data-send-status]').textContent==='Saved: works',
-    'F023: an empty Later does not block Answer');
-  await new Promise(resolve=>nativeTimeout(resolve,1000));
+  refreshed=nextSaveRefresh();answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));await flush();
+  check(!answerForm.querySelector('[data-send-status]').textContent,
+    'F023: Answer leaves no action status after an empty Later.');
+  await refreshed;
   choose('list-show','open');choose('list-search','','input');choose('list-owner','');
-  document.querySelector('[data-type-chip=""]').click();
+  document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();
   const pending=rows().find(row=>row.dataset.number==='page-owner/c3'),pendingKey=pending.dataset.key;
-  pending.querySelector('.list-toggle').click();
-  const pendingForm=pending.querySelector('form');pendingForm.elements.feedback.value='Wait for a new answer.';
-  const initialCount=Number(document.querySelector('[data-show-chip="open"] b').textContent);
+  pending.querySelector('.list-toggle').click();await readyReviewCard(pending);
+  const pendingForm=recordDetails(pending).querySelector('form');pendingForm.elements.feedback.value='Wait for a new answer.';
+  const initialCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const questionResponse=holdPost();
   pendingForm.requestSubmit(pendingForm.querySelector('[value="question"]'));
-  check(window.posts.at(-1).get('outcome')==='question' && leavingNow(pending) &&
-    Number(document.querySelector('[data-show-chip="open"] b').textContent)===initialCount-1,
-    'Ask question starts the departure and updates the count before the response');
-  questionResponse.save();
-  await new Promise(resolve=>nativeTimeout(resolve,1000));
+  check(window.posts.at(-1).get('outcome')==='question' && recordIsOpen(pending) &&
+    Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent)===initialCount-1,
+    'Ask question keeps the row open and updates the count before the response');
+  const heldRefresh=showReview().then(()=>false,error=>error.message==='The requested Review refresh did not apply.');
+  refreshed=nextSaveRefresh();questionResponse.save();await refreshed;
+  check(await heldRefresh,'A later save refresh does not satisfy the refresh that the pending save held.');
+  const sent=liveRow(pendingKey);
+  if(recordIsOpen(sent)) sent.querySelector('.list-toggle').click();
   const revision=pending.dataset.updated;
   for(const [state,updated,revealed] of [
     ['Open',revision,false],['Validating',revision,false],
     ['Validating','2099-02-01T09:00:00+00:00',false],['Open','2099-02-01T10:00:00+00:00',true]]){
    const update=new DOMParser().parseFromString(original,'text/html');
-   const updatedRow=update.querySelector('[data-key="'+pendingKey+'"]');
-   updatedRow.dataset.state=state;updatedRow.dataset.updated=updated;
    const payload=update.querySelector('[data-review-index]'),entries=JSON.parse(payload.textContent);
-   const entry=entries.find(entry=>entry.key===pendingKey);entry.state=state;entry.updated=updated;
+   const entry=entries.r.find(entry=>entry[0]===pendingKey);entry[6]=['Open','Waiting','Validating'].indexOf(state);entry[8]=updated;
    payload.textContent=JSON.stringify(entries);
    window.refreshMarkup=update.documentElement.outerHTML;
-   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
+   await showReview();
    const shownPending=rows().find(row=>row.dataset.key===pendingKey);
-   check(shownPending.hidden!==revealed,'F021: state and revision control return for '+state+' '+updated);
-   check(Number(document.querySelector('[data-show-chip="open"] b').textContent)===initialCount-(revealed?0:1),
+   check(Boolean(shownPending && !shownPending.hidden)===revealed,'F021: state and revision control return for '+state+' '+updated);
+   check(Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent)===initialCount-(revealed?0:1),
      'F021: only the new Open response restores the count');
   }
-  window.refreshMarkup=window.doneMarkup;
-  choose('list-show','Done');await flush();await flush();
-  check(document.querySelector('[data-show-chip="Done"] b').textContent==='5',
-    'Done counts the three server records and two saved verdicts.');
-  check(new URL(window.refreshRequests.at(-1),location.href).searchParams.get('show')==='Done',
-    'the Show chips request the selected rows');
-  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-  check(new URL(window.refreshRequests.at(-1),location.href).searchParams.get('show')==='Done' &&
-    showValue()==='Done','the refresh keeps the selected Show view');
+  const beforeShowRequests=window.refreshRequests.length;
+  choose('list-show','all');await flush();await flush();
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="all"] b').textContent==='3' &&
+    rows().every(row=>row.dataset.state!=='Done'),
+    'All excludes completed records, saved verdicts and the saved answer.');
+  check(window.refreshRequests.length===beforeShowRequests,
+    'the Show chips select rows without a request');
+  await showReview();
+  check(new URL(window.refreshRequests.at(-1),location.href).searchParams.has('version') &&
+    showValue()==='all','the refresh keeps the selected Show view');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        self_root = self.root
-        body = source.replace('<head>','<head>'+setup,1).replace('</body>',probe+'</body>').encode()
-        for width in (1440,390):
+        probe = probe.replace('WAIT_FOR_BROWSER_STATE', WAIT_FOR_BROWSER_STATE)
+        body = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>').encode()
+        legacy_pages = {show: snapshot.render(show=show) for show, _ in review_page.SHOWS}
+        for width in (1440, 390):
             with self.subTest(width=width):
-                results: list[list[str]] = []
-                complete = threading.Event()
-                class Probe(BaseHTTPRequestHandler):
-                    def do_GET(self) -> None:
-                        if self.path.startswith('/console/changes.html'):
-                            self.send_response(303)
-                            self.send_header('Location', review_page.legacy_url('/console/changes.html', self.path.partition('?')[2]))
-                            self.end_headers()
-                            return
-                        self.send_response(200)
-                        self.send_header('Content-Type','text/html; charset=utf-8')
-                        self.end_headers()
-                        if self.path == '/complete':
-                            _ = complete.wait(20)
-                        else:
-                            _ = self.wfile.write(review_page.render(self_root, show=parse_qs(self.path.partition('?')[2]).get('show', ['open'])[0])
-                                if self.path.startswith('/console/review.html') else
-                                body if self.path == '/page' else b'<iframe src="/page" style="border:0;width:100vw;height:100vh"></iframe><img hidden src="/complete">')
-                    def do_POST(self) -> None:
-                        results.append(cast(list[str],json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                        complete.set()
-                        self.send_response(204)
-                        self.end_headers()
-                    @override
-                    def log_message(self, format: str, *args: object) -> None:
-                        pass
-                with ThreadingHTTPServer(('127.0.0.1',0),Probe) as server:
-                    thread=threading.Thread(target=server.serve_forever,daemon=True)
-                    thread.start()
-                    try:
-                        with tempfile.TemporaryDirectory(dir=self.fixture.temporary) as profile:
-                            done=subprocess.run(['firefox','--headless','--no-remote','--profile',profile,
-                                '--window-size',f'{width},900','--screenshot',str(self.fixture.temporary/f'review-{width}.png'),
-                                f'http://127.0.0.1:{server.server_port}/'],capture_output=True,text=True,timeout=30)
-                        self.assertEqual(done.returncode,0,done.stderr)
-                    finally:
-                        server.shutdown()
-                        thread.join(TEST_HANG_GUARD_SECS)
-                self.assertEqual(results,[[]])
+                self.assertEqual(self.firefox_probe_results(body, width=width, legacy_pages=legacy_pages), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_focus_moves_to_the_calendar_when_previous_month_disables(self) -> None:
         _ = self.question()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
-            source = review_page.render(self.root).decode()
+            source = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;
 Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
@@ -2294,7 +8534,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  try{
   const row=document.querySelector('[data-type="question"]');
   row.querySelector('.list-toggle').click();
-  const form=row.querySelector('form');
+  const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
   form.querySelector('[data-later-choose]').click();
   const previous=form.querySelector('[data-later-month-step="-1"]');
@@ -2309,13 +8549,13 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
         _ = self.question()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
-            source = review_page.render(self.root).decode()
+            source = browser_markup(self.root)
         setup = r"""<script>
 const nativeFetch=fetch,posts=[];
 window.setInterval=()=>0;
@@ -2330,8 +8570,8 @@ window.fetch=async(_url,options={})=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
   const row=document.querySelector('[data-type="question"]');
-  row.querySelector('.list-toggle').click();
-  const form=row.querySelector('form');
+  row.querySelector('.list-toggle').click();await readyReviewCard(row);
+  const form=recordDetails(row).querySelector('form');
   const field=form.querySelector('[data-later-time]'),save=form.querySelector('[value="later"]');
   form.elements.later.value='2026-12-01T17:30';
   form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();
@@ -2339,13 +8579,20 @@ window.fetch=async(_url,options={})=>{
    'The 17:30 draft shows 17:30 without AM or PM (input type: '+field.type+')');
   const key=name=>field.dispatchEvent(new KeyboardEvent('keydown',{key:name,bubbles:true,cancelable:true}));
   const type=value=>{field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
-  field.focus();key('ArrowUp');
-  check(field.value==='17:45' && form.elements.later.value==='2026-12-01T17:45','ArrowUp adds 15 minutes');
-  key('ArrowDown');check(field.value==='17:30','ArrowDown subtracts 15 minutes');
-  type('23:45');key('ArrowUp');
-  check(field.value==='00:00' && form.elements.later.value==='2026-12-01T00:00','ArrowUp wraps at midnight');
+  const times=form.querySelector('[data-later-times]'),menu=form.querySelector('[data-later-menu]');
+  check(field.getAttribute('aria-controls')===times.id && times.hidden && !field.form,
+   'Time controls the suggestion list and has no implicit form action');
+  field.focus();
   key('ArrowDown');
-  check(field.value==='23:45' && form.elements.later.value==='2026-12-01T23:45','ArrowDown wraps at midnight');
+  for(const name of ['ArrowLeft','ArrowRight','Home','End','Tab']){
+   check(key(name) && field.value==='17:30' && form.elements.later.value==='2026-12-01T17:30',
+    'The page leaves '+name+' to the browser and keeps the draft');
+  }
+  key('Escape');
+  check(times.hidden && !menu.hidden && !posts.length,'Escape closes only the suggestion list');
+  key('ArrowDown');key('Enter');
+  check(times.hidden && !menu.hidden && field.value==='15:15' && !posts.length,
+   'Enter accepts the active suggestion without saving the draft');
   for(const value of ['9:00','0900','09:00']){
    field.focus();type(value);
    check(field.getAttribute('aria-invalid')==='false' && !save.disabled &&
@@ -2357,32 +8604,30 @@ window.fetch=async(_url,options={})=>{
   for(const value of ['','24:00','12:60','9:00 AM','17:30:00']){
    type(value);key('Enter');
    check(field.getAttribute('aria-invalid')==='true' && save.disabled && !form.elements.later.value && !posts.length,
-    'An invalid time blocks Save and Enter: '+JSON.stringify(value));
+    'An invalid time disables Save: '+JSON.stringify(value));
   }
   const error=document.createElement('span');error.style.color='var(--error)';form.append(error);
   const errorColor=getComputedStyle(error).color,style=getComputedStyle(field);
   check(style.color===errorColor && style.borderTopColor===errorColor,'An invalid time uses the console error color');
   type('1730');
-  let submitted=false;
-  form.addEventListener('submit',event=>{
-   event.preventDefault();event.stopImmediatePropagation();submitted=event.submitter===save;
-  },{capture:true,once:true});
-  key('Enter');
-  check(field.value==='17:30' && field.getAttribute('aria-invalid')==='false' && !save.disabled && submitted,
-   'Enter shows 17:30 and submits Save');
-  save.click();
-  check(posts.at(-1)?.get('later')==='2026-12-01T17:30:00.000Z','Save sends T17:30 in UTC');
+  save.focus();
+  if(!document.hasFocus()) field.dispatchEvent(new FocusEvent('blur',{relatedTarget:save}));
+  check(field.value==='17:30' && field.getAttribute('aria-invalid')==='false' && !save.disabled && !posts.length,
+   'Moving from Time to Save formats 17:30 and enables Save');
+  field.focus();key('Enter');
+  check(posts.length===1 && posts[0].get('later')==='2026-12-01T17:30:00.000Z',
+   'Enter in Time sends T17:30 in UTC when the list is closed');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_retains_drafts_and_resolves_daylight_saving_times(self) -> None:
         _ = self.question()
         with patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
-            source = review_page.render(self.root).decode()
+            source = browser_markup(self.root)
         setup = r"""<script>
 const nativeFetch=fetch,nativeTimeout=setTimeout;
 window.setInterval=()=>0;window.clearInterval=()=>{};
@@ -2400,12 +8645,14 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,60));
- const form=()=>document.querySelector('[data-type="question"] form');
+ const form=()=>recordDetails(document.querySelector('[data-type="question"]')).querySelector('[data-review-form]');
  const open=()=>{form().querySelector('[data-later-toggle]').click();form().querySelector('[data-later-choose]').click();};
- const close=()=>form().querySelector('[data-later-time]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ const close=()=>form().querySelector('[data-later-grid] [tabindex="0"]')
+  .dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  const time=value=>{const field=form().querySelector('[data-later-time]');field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
  const selected=()=>form().querySelector('[role=grid] [aria-selected="true"]')?.dataset.date;
  try{
+  const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   check(document.querySelector('[data-review]').dataset.zone==='America/New_York','the fixture sets America/New_York');
   if(SCENARIO==='draft'){
    open();
@@ -2417,6 +8664,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
    const restored=form().elements.later.value;
    close();
    dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
+   await readyReviewCard(document.querySelector('[data-type="question"]'));
    check(form().elements.later.value===restored,'F004: refresh restores the Later draft');
    open();
    check(form().elements.later.value===restored && selected()===restored.slice(0,10) &&
@@ -2428,7 +8676,8 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
    settings.morning=gap ? 150 : 90;content.dataset.later=JSON.stringify(settings);
    form().querySelector('[data-later-toggle]').click();
    const preset=form().querySelector('[data-later-preset="morning"]');
-   check(new Date(Number(preset.dataset.at)).toISOString()===expected,'F005: '+SCENARIO+' preset uses compatible resolution');
+   const at=parkPresetTime(preset.dataset.laterPreset,Date.now(),content.dataset.zone,settings);
+   check(new Date(at).toISOString()===expected,'F005: '+SCENARIO+' preset resolves at activation');
    form().querySelector('[data-later-choose]').click();time(clock);
    check(form().querySelector('[data-later-summary]').textContent===
     (gap ? 'Hides until Sun 14 Mar 03:30' : 'Hides until Sun 7 Nov 01:30'),
@@ -2443,54 +8692,18 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
             with self.subTest(scenario=scenario):
                 page = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
                 body = page.replace('SCENARIO', json.dumps(scenario)).encode()
-                results: list[list[str]] = []
-                complete = threading.Event()
-
-                class Probe(BaseHTTPRequestHandler):
-                    def do_GET(self) -> None:
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'text/html; charset=utf-8')
-                        self.end_headers()
-                        if self.path == '/complete':
-                            _ = complete.wait(20)
-                        else:
-                            _ = self.wfile.write(body if self.path == '/page' else
-                                b'<iframe src="/page" style="width:100vw;height:100vh"></iframe><img hidden src="/complete">')
-
-                    def do_POST(self) -> None:
-                        results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                        complete.set()
-                        self.send_response(204)
-                        self.end_headers()
-
-                    @override
-                    def log_message(self, format: str, *args: object) -> None:
-                        pass
-
-                with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
-                    thread = threading.Thread(target=server.serve_forever, daemon=True)
-                    thread.start()
-                    try:
-                        with tempfile.TemporaryDirectory(dir=self.fixture.temporary) as profile:
-                            done = subprocess.run(['firefox', '--headless', '--no-remote', '--profile', profile,
-                                '--window-size', '1440,900', '--screenshot', str(self.fixture.temporary/'later-time.png'),
-                                f'http://127.0.0.1:{server.server_port}/'], capture_output=True, text=True, timeout=30)
-                        self.assertEqual(done.returncode, 0, done.stderr)
-                    finally:
-                        server.shutdown()
-                        thread.join(TEST_HANG_GUARD_SECS)
-                self.assertEqual(results, [[]])
+                self.assertEqual(self.firefox_probe_results(body, width=1440), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_chooser_validates_restored_drafts(self) -> None:
         _ = self.question()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
-            source = review_page.render(self.root).decode()
+            source = browser_markup(self.root)
         setup = r"""<script>
 const nativeFetch=fetch;
 window.setInterval=()=>0;
 Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
-window.fetch=async()=>({ok:true,text:async()=>MARKUP});
+window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
 </script>""".replace('MARKUP', json.dumps(source).replace('</', '<\\/'))
         probe = r"""<script>
 (async()=>{
@@ -2498,17 +8711,23 @@ window.fetch=async()=>({ok:true,text:async()=>MARKUP});
  const row=()=>document.querySelector('[data-type="question"]');
  addEventListener('error',event=>errors.push(event.error?.name || event.message));
  try{
-  row().querySelector('.list-toggle').click();
+  row().querySelector('.list-toggle').click();await readyReviewCard(row());
   const fallback='2026-12-01T09:00';
   for(const [draft,expected] of [
    ['2026-12-08T7',fallback],['2026-12-08T24:00',fallback],['2026-12-08T23:60',fallback],
    ['2026-12-08T',fallback],['2027-02-29T09:00',fallback],['2026-12-08T1730','2026-12-08T17:30']
   ]){
-   const original=row(),wall=original.querySelector('[name="later"]');
+   const original=row(),version=original.dataset.bodyVersion;
+   const wall=recordDetails(original).querySelector('[name="later"]');
    wall.value=draft;wall.dispatchEvent(new Event('input',{bubbles:true}));
    dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
-   await new Promise(resolve=>setTimeout(resolve,60));
-   const current=row(),form=current.querySelector('form');
+   const end=performance.now()+8000;
+   while(row().dataset.bodyLoaded!=='true' || row().dataset.bodyVersion===version){
+    if(performance.now()>end) throw new Error('The card did not refresh.');
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+   }
+   const current=row(),form=await readyReviewCard(current);
+   check(form===wall.form,'Refresh keeps the Later form.');
    check(current!==original && form.elements.later.value===draft,'Refresh restores '+draft);
    const toggle=form.querySelector('[data-later-toggle]'),chooser=form.querySelector('[data-later-custom]');
    toggle.click();form.querySelector('[data-later-choose]').click();
@@ -2523,13 +8742,43 @@ window.fetch=async()=>({ok:true,text:async()=>MARKUP});
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_draws_the_same_body_as_the_single_card(self) -> None:
+        key = 'page-owner/C1'
+        snapshot = review_page.build_snapshot(self.root)
+        single = snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()
+        expected = single.split('<template data-card-body>', 1)[1].split('</template>', 1)[0]
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  const row=document.querySelector('[data-key="page-owner/C1"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  const template=document.createElement('template');
+  template.innerHTML=EXPECTED;
+  const rendered=recordDetails(row).cloneNode(true);
+  // The picker adds the suggestion list ID when it binds the form.
+  rendered.querySelector('[data-later-time]').removeAttribute('aria-controls');
+  rendered.querySelector('[data-later-times]').removeAttribute('id');
+  for(const selector of ['[data-review-body]','.list-log','.review-actions']){
+   if(rendered.querySelector(selector).innerHTML!==template.content.querySelector(selector).innerHTML)
+    failures.push('Review and the single card draw different '+selector+'.');
+  }
+  if(!form.elements.revision.value) failures.push('The Review action has no revision.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>""".replace("EXPECTED", json.dumps(expected).replace('</', '<\\/'))
+        markup = browser_pages(snapshot, ('open',))['open'].replace('</body>', probe + '</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:
         _ = self.question()
         _ = self.investigation()
-        assert_status_states(self, review_page.render(self.root).decode(),15)
+        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_browser_probe)
 
 
 if __name__ == '__main__':

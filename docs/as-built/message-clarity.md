@@ -41,11 +41,113 @@ The prefix also applies after leading spaces. Generated stamp lines keep their o
 Queue records and logs keep the raw caller text.
 These fields do not change the recipient, reply name, or message key.
 
+### Messages during an ad hoc review
+
+`/adhoc_review join <staff name>` opens the owner's review on the same machine.
+The owner keeps the decision document from the solo workflow.
+If sharing cannot start, the owner continues the solo review.
+The helper stores the shared record at `~/.local/state/adhoc_review/.shared/<owner-session-id>.md` with mode `0600`.
+One file lock covers changes to the item list, claims, and decisions in the shared record.
+The owner uses `claim` and `decide`. A joined session uses `next` and `record`.
+Both claim commands return items in review order with stable IDs and saved decisions.
+Without `--item`, `next` returns the current item or claims the first available item.
+`leave` releases a joined session's claim.
+The helper requires a verified process start to save a joined session's PID and start.
+A joined session keeps its claim while the saved PID runs with the saved start time.
+The helper releases the claim when the shared reader reports a zombie.
+The helper checks existing claims without reading the registry or a socket.
+Joined sessions can claim items, save decisions, and release claims while the owner is absent.
+The owner's claim stays with the owner.
+The owner's `end` freezes the shared record and returns the final decisions.
+Only the owner's `end --finish` removes the shared record. The owner saves the decisions first.
+Each session keeps its own message hold and item count.
+Joined sessions apply the count after `join`, `next`, and `record`.
+
+`review_hold=off` in `config/send.conf` disables message holding for all sessions.
+The next prompt or session start delivers any messages still held.
+Use `/tune` to set `review_hold=on` when message holding can resume.
+
+`send.py` keeps local messages during an open review and returns `KEPT` with the held messages file path.
+The hold ends when the review ends (count 0), or after `review_hold_idle_minutes` with no user prompt.
+Each user prompt restarts that time.
+`scripts/message/review_hold.py end-now` ends the current session's hold and uses the idle release.
+The command keeps the review item count.
+The next user prompt delivers any pending messages and starts the hold again while the review has open items.
+A release appends the held messages to `~/.local/state/adhoc_review/.holds/<session>.held.md` (mode 0600).
+Each release starts with a `Released at HH:MM:SS <zone>` line, and its entries start again at 1, oldest first.
+Each entry keeps the sender, the Sent line, the `Sender native id:` line and the text.
+The session then gets one short notice: `N held messages from the review in <path>, under "Released at HH:MM:SS <zone>". Read them at your own pace.` (`Read it` for one message.)
+A send that ends a hold puts the notice above the new message.
+A failed append keeps the messages held. A send that carries a new message fails; other paths print one stderr line.
+When an urgent message replaces every held message by its key, nothing is filed and the urgent message goes plain.
+An unconfirmed delivery cuts the file back to its size before the append and keeps the messages held.
+If the file changed after the append, the file stays as it is and stderr gets one line.
+No code deletes the file; the agent reads it.
+The sender hook refuses native `SendMessage` calls to other sessions, including urgent calls.
+It matches bare socket paths, `uds:` addresses, `session:` addresses, and live local registry names.
+It ignores case and differences in spacing when it compares names.
+For a unique name match, it gives a `session:` address.
+For multiple matches, it lists the session IDs so the sender can choose one.
+The hook allows names with no live local match, including remote session names and local helpers.
+Use `send.py` for messages to other sessions. Add `--urgent` for an URGENT message.
+The hook works only after its `PreToolUse` entry is in `settings.json`.
+
+When the receiver keeps a native prompt, it blocks the prompt with "Kept for the end of the review."
+The block tells Claude Code to omit the original prompt text.
+A release batch passes an open hold: a line that starts with this session's held messages notice marks it.
+The session-start hook preserves the state and pending messages while the review hold is open.
+It delivers pending messages after the hold ends.
+
 ### Replies to relay sockets
 
-The headless relay uses the session name `relay/<sender>`. Session lookups identify a relay only when its saved sender and process start identity match the live process; on Linux the boot ID must also match. A real session with the same name form, or a reused PID, stays visible. Its message body names the real sender in `Shown sender:`. The name rule and its readers are described in [session-roster.md](session-roster.md). Before the headless relay starts Claude, it atomically publishes the process lifetime and sender in `message/relay_senders/<pid>.identity`, then the plain sender name in `message/relay_senders/<pid>`. The plain sender remains available after the process exits for reply recovery. It then execs Claude with that same PID, which owns `cc-socks/<pid>.sock`. A reply to a missing socket, or one whose delivery connect returns `ENOENT` or `ECONNREFUSED`, checks the saved name through staff. A staff sender uses its current session. A non-staff sender uses the live registry. Send and drain share this rule; a live socket takes only its delivery connect. Without a saved name or a live session, `send.py` reports `FAILED` (exit 3), names the address and sender on stderr, and keeps no raw socket queue. A queued message uses the session ID found at the queue decision, even if that session then exits.
+The headless Claude relay uses the session name `relay/<sender>`. Before Claude starts, the launcher records the sender and process start in `message/relay_senders/<pid>.identity`.
+On Linux, it also records the boot ID. The launcher saves the sender name in `message/relay_senders/<pid>`.
+Claude runs with the same PID and owns `cc-socks/<pid>.sock`.
 
-`send.py drain-sockets` recovers old raw `uds__*.sock.jsonl` queues. It delivers each message in a file whose newest entry is under 24 hours old to the named live session, marked `Stuck message from <original time>:`. Recovery uses the relay record, then queued recipient metadata (`to_name`, `to-name`, `recipient_name`, or a named `to`). Each stable recovery ID gets a flushed and fsynced attempt in `message/socket-recovery-attempts.jsonl` before delivery, followed by its durable result in `message/log.jsonl`. The message log keeps one row per result; attempts do not count as messages. A rerun skips confirmed sends. An attempt without a result is archived without resending: `UNCONFIRMED: stuck reply from <time> to <name> may have arrived; archived, not resent` (exit 3); a later run has nothing to repeat. Known failed sends remain for retry, without another queued copy. Unresolved or unreadable files stay in place and are reported by path (exit 3); other files still run. Older files move intact to `message/socket-queue-archive/`; one line gives the file count and oldest and newest message times. Archive names never overwrite another item, and a retry reuses an identical uncertain entry's archive. `UNCONFIRMED` and `SENT` lines are printed and flushed before removing the queue entry; a rerun may repeat the report, without sending again. The old-file summary (`archiving <n> socket queue files: …`) is printed and flushed before any of its files move, so an interrupted move cannot hide the count; a rerun names only the files still to move.
+A native session or registered socket selects one conversation from the routing registry read.
+The sender uses the same owner check as the unit report.
+A staff name or `staff:<id>` selects a staff recipient.
+Only a staff recipient can select a successor when the sender prepares another attempt.
+A reply to an active relay selects its process generation.
+After confirmed absence, the relay's saved sender can supply a fallback conversation.
+A retry to a native conversation can use a new process generation for that conversation.
+
+The sender checks the owner before connecting.
+The private proxy checks the peer PID, process start, registry conversation, and socket immediately before forwarding on the same connection.
+A pre-tool hook permits one `SendMessage` call with the private address and expected message.
+The proxy buffers the request until the relay closes its write side.
+Before it writes any bytes, the proxy compares the decoded body with the exact encoding of the approved text.
+The encoder matches the two tag escape passes in Claude Code 2.1.319.
+The sender uses the tool ID from the completed proxy write to find the approved call and its result.
+The sender requires a complete forward of the approved text and one explicit success result for that tool ID.
+The `SENT` line reports how many SendMessage calls the relay made and that the proxy forwarded one.
+A possible write without confirmed acceptance leaves delivery unconfirmed and retains the claim.
+Claude's socket protocol has no expected conversation field.
+The race window extends from the final registry check until the receiver accepts the request.
+The sender closes its cleanup pipe on exit. The cleanup process removes the private directory.
+
+A queue entry stores the native conversation or staff ID and the process generation when available.
+The queue reader checks the current native owner before it prints the message.
+An explicit staff queue request reads the queue for that staff ID.
+The reader preserves the original bytes of entries with invalid, ambiguous, or conflicting recipient fields.
+An unknown owner or a peer mismatch fails the send.
+An offline staff queue requires proof of absence.
+SSH forwards native session addresses as conversations and staff addresses as staff IDs.
+
+Registered Claude delivery uses the checked relay. The Python postmaster records include the recipient PID and process start.
+New postmaster receipts must match that recipient. Postmaster stays disabled for registered sends until its mod validates the generation.
+Existing receipts without recipient evidence can settle earlier claims that also lack that evidence.
+A staff retry checks legacy reservations under its current or original conversation.
+The retry stays pending until a definite result resolves the legacy reservation.
+
+`send.py drain-sockets` can recover a raw socket queue when its entry proves the recipient.
+An entry with conflicting recipient fields stays in the file for inspection.
+A proved reply expires after 24 hours and moves to `message/socket-queue-archive/`.
+The drain moves the file intact when all of its replies qualify.
+The drain retains entries that need inspection in the original file.
+The drain records each attempt in `message/socket-recovery-attempts.jsonl` before delivery. It records the result in `message/log.jsonl` before removing the entry.
+An interrupted or unconfirmed attempt moves to the archive. A confirmed failure keeps the entry for retry.
+The drain prints and flushes each completed result before it removes the entry.
 
 ### The message guide
 
@@ -65,7 +167,7 @@ The headless relay uses the session name `relay/<sender>`. Session lookups ident
 - The loader is `zsh ~/.claude/scripts/ux_style/load-ux-style.sh --guide <dir> [--tags t1,t2] [--checklist]`, the same loader the UX guide uses. It prints each rule body, then a `=== UX_CHECKLIST ===` block with one `stem — title — test` line per rule. The header name only matters for display.
 - `commands/message_style.md` runs the loader on the whole guide and confirms the rule count. `/alert_user`, `/message`, `/message_review` and the `<Notify>` section of `commands/showrunner/produce.md` load it before their first message to the user in a session.
 - Push form:
-  - The first line is `Action: <what the user does>` or `No action needed.`, with an optional `Session: <name>` line above it. Every order rule in the guide applies after these lines.
+  - The header starts with `Session: <name>` when a session is present. It includes `Action: <what the user does>` when there is an action. Every order rule in the guide applies to the body.
   - The title is under 45 characters, names what is at stake and has no fixed prefix.
   - The first 150 characters make sense on their own.
   - The header plus body is under 500 characters.
@@ -140,7 +242,8 @@ The gate permits only an exact match. A missing template id or failed gate check
 | --- | --- |
 | `check --title T (--action A \| --no-action) --text B [--priority N]` | Dry full review (including the second check). Prints the outcome and logs `dry`. Exits 0. A `Session:` line at the start of `--text` is kept. |
 | `replay [--limit N]` | Reviews sent pushes again from `pushover.jsonl`, newest first. Logs `replay`. Posts nothing. |
-| `texts [--id X]… [--approve [--user-spec SOURCE]]` | Dry-reviews every catalog example. Exits 1 if any fails. See the catalog section. |
+| `texts [--id X]… [--approve [--user-spec SOURCE]]` | Reviews each selected example. Uses any current user approval when `--approve` has no `--user-spec`. Exits 1 if any review fails. |
+| `texts --ask --id X` | Prints each example and saves an approval request for the current herdr pane and Claude session. |
 | `sample <transcripts…> [--limit 20] [--since ISO]` | Dry-reviews recent replies. See the nightly section. |
 | `release --identity I -- SOURCE` | Prints one `ReleaseOutcome` word. |
 | `due` | Posts expired holds (legacy, see below). |
@@ -219,12 +322,39 @@ Legacy failure records remain readable by the existing tools.
 - An auto-mode refusal uses `--text-id auto_mode.refused`. A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
   A resend with the template is not skipped by `--repeat-minutes`.
-  The three rca.py pushes in `RCA_TEXTS` are exempt: `permission.rca_started`, `permission.rca_fixed` and `permission.rca_fixed_rewritten`.
-  They describe permission stops or refusals. A cause can name an auto-mode refusal.
-- Paid credit use goes only through `--text-id quota.paid_credits`. A free-text or agent-written push (`nate.adhoc`) whose title, text or action has `paid credits` or `codex_credit_accounts` is held the same way (`wrong_template()`). Other registered `quota.*` pushes that name paid credits are not held.
-- `--text-id quota.paid_credits`: the caller gives `account`, `machine`, `credits`, `refill` and `next_reset`. `paid_credits_values()` fills `sender` from the session's own record; with no record (a script such as `quota_alert.py` on its timer, or the far side of `--machine`), it uses `--value sender`, then `--from`, and refuses a run with none.
-- `--text-id auto_mode.refused`: the session gives `session`, `machine`, one `command` for each refused command (in order), `waits` and an optional `rule`. `command` is the only key that can repeat, and only for this template; `parse()` collects the items in a list. `auto_mode_values()` fills `sender` from the session's own record (`own_session_name()`), `action` from the commands' first words (`rca.action_of()`: `a file change`, `a shell command`, `an action`, `2 shell commands`, or `2 actions` for mixed kinds), `refused` from the commands (one per line), `waits_line` from `waits` (`rca.waits_line()`), `noun` and `this` from the number of commands, and `rule_line` from `rule`. It drops the final periods from `waits` and cuts a command longer than 90 characters to its first 89 and `…`. A send with no `--key` gets the key `auto-mode:<session>:<first 12 hex of the sha256 of the sorted one-line commands>` (`auto_mode_key()`), so `rca.py fixed` can retire the alert. The waits sentence is a value the session writes, so `send()` keeps it only when the cold-read review approves the whole alert within `WAITS_REVIEW_SECONDS` (30 s, `review.review(…, limit=30)`; `reviewed_waits()`). A timeout or a `Failed`, `Rewritten`, `Withheld` or `Unreviewed` verdict sends the alert without it and prints why to stderr. With the review off the alert goes as given. It refuses no command, an empty command, a `waits` that has a thing to type or names a pane or session (`waits` says only what waits; the Action line says what the user does), `--value sender`, `--from`, `--machine` and a run with no session record. `send.py --help` lists the registered pushes (`SESSION_TEMPLATES`): the templates a session sends, and the three rca.py pushes with the rca.py call that sends them. `Options.commands` keeps each `command` value as given, before the cut, for the rca.py case.
-  The send rule lives beside `auto_mode.refused` in `send.py --help`. The session applies it before sending; no program checks it.
+- For a paid credit decision, use `--text-id quota.paid_credits` or `--text-id quota.paid_credits_queued`.
+  `wrong_template()` holds a free-text or `nate.adhoc` push whose title, text, or action reports paid credit use.
+- The ordinary decision accepts `account`, `machine`, `credits`, `refill`, `next_reset`, and `credit_accounts`.
+  The queued decision omits `next_reset`. Older callers can omit `credit_accounts` to use the live config.
+  `paid_credits_values()` uses the session name as the sender. Without a session record, it uses `--value sender`, then `--from`.
+  It refuses the call if it has no sender.
+- Use `--text-id auto_mode.refused` for an auto-mode refusal.
+  Give `session`, `machine` and one `command` for each refused command.
+  Give `waits` and `rule` when applicable.
+  For this template, `parse()` accepts repeated `command` values in the order given.
+  Give at least one command and make each command nonempty.
+  Describe only the work that waits in `waits`.
+  Put the user's instruction in the Action line.
+  `parse()` rejects `waits` values that tell the user what to type.
+  It also rejects `waits` values that name a pane or session.
+  It also rejects `--value sender`, `--from`, `--machine` and a send without a session record.
+  `auto_mode_values()` uses the sending session's name as the sender.
+  It counts the commands, selects the singular or plural noun and removes final periods from `waits`.
+  The template shows the count in the title and the target session on the Session line.
+  It adds `waits` to the title if the result fits within 44 characters.
+  `Options.commands` keeps each original command for the RCA case.
+  If the caller omits `--key`, `auto_mode_key()` uses the session and a hash of the commands.
+  It collapses whitespace, removes duplicates and sorts the commands before computing the SHA-256 hash.
+  The key uses `auto-mode:<session>:<first 12 hex digits>`.
+  `rca.py fixed` uses this key to retire the alert.
+  `reviewed_waits()` reviews the clause with the alert title and action.
+  The `waits_review_seconds` setting gives the review 30 seconds by default.
+  The send keeps the clause if the review approves it or flags only the fixed title or header.
+  Otherwise, the send omits the clause and prints the reason to stderr.
+  If review is off, the send uses the clause as given.
+  `send.py --help` lists the templates in `SESSION_TEMPLATES`.
+  The help for `auto_mode.refused` gives the send rule.
+  Apply that rule before sending.
 - After `parse()` renders a registered text, it refuses the run when `action_conflicts()` gives a reason: `<id> gives a second action: <reasons>`. A template value cannot add a second action. Registered texts other than agent-written ids are sent as rendered and skip live review when approved (2026-10-23: a `waits` value told the user to type `! kill …` in a second session).
 - `--text-id session.needs_go`: the session gives `session`, `machine`, `go`, `why` and `does`. `needs_go_values()` fills `sender` from the session's own record and drops a final period from `why` and `does`. It refuses the same things as `auto_mode.refused`. A free-text or agent-written push (`nate.adhoc`) whose title, text or action has `type: Go:`, `until you allow`, `until you type` or `waits for your go` is held (`wrong_template()`).
 - `user()` passes the message's `--key` to `pushover.py`, in the free-text and the `--text-id` forms, so a kept push with the same key from the same sender replaces the older kept one, and a `--need blocked` push carries the key's tag. `remote()` forwards `--key` to the far `send.py`. `push_texts.user_send_argv(…, key=)` adds `--key`.
@@ -279,23 +409,42 @@ New escalate holds retain their registered template and values.
 ### Script push texts
 
 - `scripts/notify/push_texts.py`:
-  - `PushText(id, sender, need, title, action: ActionTemplate | NoActionNeeded, body, examples: tuple[PushExample, ...], purpose, session: SessionTemplate | NoSessionLine, header: bool = True, agent_written: bool = False)` and `PushExample(name, values)`. `purpose` is one line (72 characters at most) that says when the push goes out. It is not part of the fingerprint, so a change to it moves no approval. With `header=False` the phone shows only the title and the body, with no `No action needed.` line. `catalog()` refuses `header=False` on an entry that has an action or a session. `nate.adhoc` uses it, and `fingerprint` includes it only when it is False. `nate.adhoc`, `alert.blocked`, `alert.decision`, `decision.choices`, and `review_watch.acknowledge` have `agent_written=True`; this field is excluded from the fingerprint. `agent_written(text_id: str) -> bool` returns False for unknown ids.
+  - `PushText(id, sender, need, title, action: ActionTemplate | NoActionNeeded, body, examples: tuple[PushExample, ...], purpose, session: SessionTemplate | NoSessionLine, header: bool = True, agent_written: bool = False, one_line: bool = False)` and `PushExample(name, values)`.
+    The `purpose` field says when the script sends the push. It has one line of at most 72 characters.
+    The fingerprint excludes `purpose`. An edit to `purpose` keeps the approval.
+    With `header=False`, the phone shows only the title and the body.
+    `catalog()` refuses `header=False` on an entry with an action or a session.
+    `nate.adhoc` uses `header=False`. The fingerprint includes `header` only when it is False.
+    `nate.adhoc`, `alert.blocked`, `alert.decision`, and `decision.choices` have `agent_written=True`.
+    The fingerprint excludes `agent_written`. `agent_written(text_id: str) -> bool` returns False for unknown IDs.
+  - With `one_line=True` (item 172, 2026-11-22), the phone shows the app name as its title. The message shows the rendered title and the `Sent by:` footer. `catalog()` refuses `one_line` on an entry with an action, a session or a body. `RenderedPush.posted_title` is empty, and `posted_body` holds the rendered title. `pushover.parse` and `review.py texts` build the draft from these fields. `pushover.fields` leaves out an empty `title`. `shown()` and `texts --ask` print `Title: none (the phone shows the app name)`. `fingerprint` includes `one_line` only when it is True. `quota.codex_next_move` and `quota.codex_workers_stay` set it.
   - `render(id, **values)` and `render_entry(entry, values) -> RenderedPush`. An unknown id, a missing value or an extra value raises `ValueError`.
   - `user_send_argv(rendered, *, sender, machine, priority, timeout)` builds the `send.py --to user --from … --need … --text-id … --value …` argv. User-send wrappers take a rendered push, never a string.
   - `fingerprint(entry)` is the sha256 over the templates and every example's values and filled text.
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
-- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor`, `codex.reset_ready` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.
+- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.
+- `shutdown.restart_failed` uses the title `{session} did not start on {account}`.
+  The title uses an ellipsis when it shortens a long name or account.
+  The title fits 44 characters.
+  An unnamed session appears as `A session` in the title.
+  The action is `In the natedev session, run: /agents resume {session} --to {account}`.
+  The command uses the full name when it is unique.
+  The command uses the session ID when the name is missing or shared.
+  The push has no body.
+  At silence release, Pushover reads the session and account from the old saved text and renders the current push.
+  Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
 - `nightly.result` reports the branch, finish time, type result and full test result.
-  `nightly.not_run` reports the reason that the checks could not start.
+  `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   Both texts use sender `nightly`, need `note`, and key `nightly-result`.
-  The result requires no action. The failure text includes an action.
-  The gate says the next nightly run tries again. The cold credentials example directs the user to run `github-warmup`.
+  The gate sends `nightly.not_run` with an empty action.
+  `ActionTemplate(omit_when_empty=True)` omits the action line when its value is empty.
+  The timer keeps the `github-warmup` action line when GitHub credentials are cold.
   Silence keeps only the newest push and delivers it when silence ends.
-  The gate reads `nightly_result_push=on` and `nightly_result_modules=8` from `merge_gate.conf` at use.
+  The gate reads `nightly_result_push=on` and `nightly_result_modules=8` from `gate.conf` at use.
   `off` disables both pushes. The module limit controls how many failed modules the result names.
-  A run that never reaches merge_gate.py sends no push unless the timer script sends one.
+  The timer script handles notifications for failures before `gate.py` starts.
 - `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
   Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.
   Action: `On {machine}, in the {session} pane, type: Go: run the refused {noun}`.
@@ -304,11 +453,25 @@ New escalate holds retain their registered template and values.
   `Go: the session runs {this} {noun} now, and auto mode can refuse {this} {noun} again.`
   `Allow rule: auto mode lets {this} {noun} run from then on.{rule_line}`.
 - `session.needs_go` (user approved 2026-10-21, need `decision`): title `{sender}: {session} waits for your go`, `Session: {session}`, Action `On {machine}, in the {session} pane, type: {go}`, then `{why}.` and `Your go {does}.`
-- `quota.paid_credits` (user approved 2026-10-21, need `decision`): title `{sender}: {account} now uses paid credits`, Action `To stop it, remove {account} from codex_credit_accounts in ~/.claude/config/accounts.conf on {machine}` (changed 2026-11-13: the setting moved to the accounts config), then the credits and refill line, `Leave on (recommended):` and `Turn off:`. `quota_alert.py` sends this id, or `quota.paid_credits_queued` while a workers move is queued. The old paid-credits ids are no longer sent.
-- `quota.paid_credits_queued` (agreed with accounts 2026-10-21 under the user's approval): the same title, Action, need and sender rule as `quota.paid_credits`, for when the user queued a workers move. Workers never go to Claude: `Leave on` spends credits until the queued move runs, and `Turn off` stops the workers until it runs. Values: `sender`, `account`, `machine`, `credits`, `refill` (no `next_reset`). `paid_credits_values()` fills its sender, and the paid-credit hold detail names both calls.
+- `quota.codex_workers_moved` has only a title. It names the exhausted account and the account that takes the work.
+  The title says when the target spends paid credits.
+- `quota.paid_credits` shows `<account> now spends paid credits: <balance> left` for a known balance.
+  Its action gives the `/tune accounts codex_credit_accounts` command to run in a natedev Claude session.
+  The command lists the other accounts from the live config or gives `none` for an empty list.
+- `quota.paid_credits_queued` uses the same action. For a known balance, its title is `<account> uses credits until move: <balance> left`.
+  The alert uses this decision while a workers move is queued. The held-push message names both send commands.
 - `scripts/notify/push_texts_reviewed.json` has the form `{text_id: {example_name: {sha256, time, reviewer, objections?}}}`:
   - It is read only through `review.text_approvals()`.
-  - `texts --approve` writes passing examples only.
+  - `texts --approve` writes approvals for examples that pass review or have a current user approval.
+  - `texts --ask --id X` saves one request per pane under `text-asks` in the notify state folder.
+    The command saves the request before it shows the examples. If the save fails, the command clears the request for the pane.
+  - `text_asks.answer()` accepts a typed approval from the focused pane and session that made the request.
+    The request expires after `text_ask_minutes`. The prompt must start with yes, go, ok, approve or approved and contain no negation.
+    The function refuses approval after a script sends printable keys to the pane during the request or within one request time limit before it.
+    The function deletes the request before it saves the user's exact words under `text-approvals`.
+    The prompt hook still needs to call this function before it can record live approvals.
+  - A matching text ID and fingerprint let `texts --approve --id X` skip the reviewer.
+    The command records `user-prompt: <words> (<session>, <time>)` and an empty list of objections for each example.
   - `--approve --user-spec SOURCE` writes every example whatever the verdict. The `reviewer` field is `user-spec: <source>; reviewer: <model>` and `objections` lists `{rule, quote}`. The command still exits 1 when there are objections.
   - Approving an id keeps records only for its current examples.
   - Hand-written user-spec entries use `push_texts.fingerprint(entry)`.
@@ -324,7 +487,16 @@ New escalate holds retain their registered template and values.
 
 `repeat_guard` counts a resolved recipient once across send.py and detached result routes. A director fallback counts at the director boundary. The first two exact copies pass. Later exact copies to the same receiver are held. Arbitrary prose compares literally, including times, timestamps, PIDs, socket paths, message IDs and placeholders: these may be meaningful. Counter identity version 2 retires the old masked counters without dropping unfinished notices. Exact-text replay retained all 746 historical watchdog holds, so no producer-specific repeat key is needed.
 
-`config/send_repeat_guard.conf` owns holding policy and notice deadlines. The caller has a fixed I/O-free 250 ms safety ceiling; it reads no configuration at import. Policy reads, state I/O, nonblocking locks and publication run inside an isolated checker. Errors, busy locks, corrupt state and timeout admit the message and print a diagnostic. Person and phone exemptions precede worker launch. Lock identity is independent of reloadable capacity; records and previews are bounded.
+`config/send_repeat_guard.conf` owns holding policy and notice deadlines.
+The caller uses a fixed 750 ms deadline for checks and events.
+The caller reads no configuration file.
+The check and event workers use Python `-I -S` to skip site hooks.
+They load local modules from the checkout that contains the worker.
+The worker reads policy and state, takes nonblocking locks, and publishes state.
+Errors, busy locks, corrupt state, and timeouts admit the message and print a diagnostic.
+Person and phone exemptions precede worker launch.
+Lock identity is independent of reloadable capacity.
+The guard limits record and preview sizes.
 
 Recipient counters and aggregate `(sender, literal text)` episodes expire after a full window without a copy.
 The sender record holds one owner notice per literal-repeat flood across receivers.
@@ -358,35 +530,72 @@ The notifier detaches one supervised notice job with explicit HOME, XDG, configu
 
 With recurring jobs that have enough budget to admit work, accessible state, and notices still within retention, rotation gives later senders and notices their turn despite interrupted attempts. It cannot guarantee acceptance by an unavailable destination or service before expiry under an arbitrary backlog.
 
-`scripts/lib/py scripts/message/repeats.py` reports observed send-log totals here and on the peer through existing SSH selection. `--here --replay` instead simulates decisions without sends or state writes. Independent `safety` labels in replay records check distinct-message holds; historical records without labels have unknown distinctness coverage. Older records without human provenance also have unknown coverage; neither is presented as proven zero. All known phone and person traffic remains protected. Peer reporting requires this command on both machines.
-
 ### Permission root cause: `scripts/message/rca.py`
 
-The user asked for this on 2026-10-23: each permission alert starts a root cause analysis, and the user gets one push when it starts and one when it is fixed, so the same command never stops a session again.
+A permission alert can open a case.
+A later permission alert can join an open or started case with the same session and commands.
+The `start` and `fixed` commands send no follow-up push.
 
-- A case is one JSON file, `<id>.json`, in `$XDG_STATE_HOME/message/rca` (else `~/.local/state/message/rca`), with a `.lock` for `flock`. Its fields are `id`, `session`, `machine`, `production` (or `""`), `commands`, `kind` (`prompt` or `auto_mode`), `transcript`, `opened` (UTC ISO time), `status` (`open`, `started` or `fixed`), `owner`, `cause`, `fix`, `commit`, `reminded`, `alerts`, `stopped` (UTC ISO time of the permission stop or refusal; `opened` when the report gives none), `waits` (the waits sentence the alert showed, or `""`), `alert_source` and `alert_key` (the alert's sender and key, `""` when it had no key) and `refusals` (how many times the push review refused the fixed text). `read_case()` gives a case file from before a field existed that field's default (`stopped` reads `opened`). The id is the date in the user's zone and a counter: `261023-1` is the first case of 2026-10-23. Each machine keeps its own cases, so the rca.py commands run on the machine that opened the case.
+- Each machine stores its own case files in `$XDG_STATE_HOME/message/rca` or `~/.local/state/message/rca`.
+  Run the `rca.py` commands on the machine that opened the case.
+  Each case uses one JSON file named `<id>.json`.
+  The case ID uses the date in the user's time zone and a counter.
+  For example, `261023-1` is the first case of 2026-10-23.
+  Updates take an exclusive lock on `.lock`.
+  A case records `id`, `session`, `machine`, `production`, `commands`, `kind`, `transcript` and `opened`.
+  It also records `status`, `owner`, `cause`, `fix`, `commit`, `reminded`, `owner_told` and `alerts`.
+  The status can be `open`, `started` or `fixed`.
+  The kind can be `prompt` or `auto_mode`.
+  The case stores the event time in `stopped` and the alert's waits sentence in `waits`.
+  It stores the alert's sender and key in `alert_source` and `alert_key`.
+  If an older case has no event time, `read_case()` uses `opened`.
+  It supplies empty strings for missing alert fields.
 - `rca.py open --session S --machine M --kind K [--command C …] [--transcript P] [--production <showrunner name>]` makes a case, or, when an open or started case has the same session and the same set of commands (whitespace collapsed, order ignored), adds 1 to its `alerts`. It prints `rca: opened <id>` or `rca: joined <id>`. `open_case(Report)` never raises and the command always exits 0: the alert already went out, so an error only prints `rca: no case opened: …` to stderr.
 - The transcript belongs to the selected session. The current staff row supplies its production and unit labels.
 - The owner message says `stopped at a permission prompt` for a prompt case.
   For an auto-mode case, it says `had a command refused by auto mode`.
   Both forms say `Find why this happened and fix the source.`
-- The owner is the production's showrunner (`showrunners.current_address(name)`). With no production, or when its showrunner does not run, the owner is the `natedev` session. A new case sends the owner one message: `send.py --to <owner> --from rca --key rca-<id> --text …`. The message names the case, session, machine, commands and transcript (no `Transcript:` line when the case has none), and gives four steps: run `~/.claude/scripts/lib/py ~/.claude/scripts/message/rca.py start <id> --owner <unit>`; find where the command came from (a work order, a helper prompt, a skill or a script); route the fix to the unit that owns that source, so the command never needs a prompt (an allow rule only when the command is safe and expected); after the fix merges, run `rca.py fixed <id> --cause … --fix … --commit <sha>`, with cause and fix in plain words for a reader who does not know the code (no file names, commands or shas), rewritten once when the push review refuses them. `tell_owner()` waits through the shared `send(argv)` path and appends the UTC time, key and completed outcome to `owner.log`. New cases persist `owner_told=false` before delivery and set it true only after success. The watcher and the auto-mode refusal send defer owner delivery until the next concurrent RCA batch; first notices, due reminders, owner socket lookups and case locks share the remaining 110-second tick budget, below the notifier’s 120-second watchdog. Failed or timed-out notices remain in their cases for the next pass. Direct RCA calls retain the 300-second send limit.
-- `rca.py start <id> --owner <unit>` sets `started` and the owner, and sends `permission.rca_started`. `rca.py fixed <id> --cause TEXT --fix TEXT --commit SHA` first runs the cold-read push review (`review.review()`, as pushover.py runs it) on the whole rendered `permission.rca_fixed`, since cause and fix are free text. On the first refusal (`Rewritten`, `Failed` or `Withheld`) it sends nothing, adds 1 to `refusals`, prints `rca: not sent: the push review refused this text:` with the text, the reviewer's failures, questions and rewrite, and exits 1, so the owner writes cause and fix again once. On a second refusal it sends the reviewer's rewrite as `permission.rca_fixed_rewritten`, or the owner's text when the reviewer gave no rewrite. With no reviewer (`Unreviewed`) or the review off, the owner's text goes. When the text goes, `fixed` sets `fixed` and the commit, then retires the case's alert by its sender and key (`send.py retire --to user --from <alert_source> --key <alert_key>`, `push_texts.user_retire_argv`), and then sends the push; a case with no `alert_key` skips the retire. So a kept alert never goes out at silence end, and an emergency alert stops repeating. Each push goes through `push_texts.user_send_argv` and `send.py --to user --text-id … --from <sender> --key rca-<id>`, so while silence is on the fixed push replaces the kept started one. The sender is the production, or `messaging` when there is none. A fixed case takes no `start`; `fixed` can run again to send its push again. A push that send.py does not send exits 1 and keeps the new status; a first refusal exits 1 and keeps the old status; an unknown id exits 2.
-- `rca.py list` prints one line per open or started case. `rca.py remind`, and `rca.remind()` at the end of each `stall_watch.py` pass, sends the owner one reminder (`--key rca-<id>-remind`) for each case still `open` 30 minutes after it opened. First notices still pending and due reminders run concurrently, wait for delivery and mark `owner_told` or `reminded` only on exit 0; a failure retries on the next pass. The `start` and `fixed` pushes wait for send.py (`SEND_SECONDS`, 300 s) and print its outcome, because a showrunner runs them by hand and reads it.
-- The three texts have need `note` and no action. They name no owner, file, command or commit.
-  The commit stays in the case and `owner.log`.
-  `story()` fills `time` from `silence.shown(stopped)` and `stop` from the case.
-  The stop text is `auto mode refused <kind>` or `the session asked you to allow <kind>`.
-  `rca.action_of()` supplies the kind: `a file change`, `a shell command`, `an action`, `2 shell commands` or `2 actions`.
-  Only send.py cuts refused commands.
-  - `permission.rca_started` title: `{sender}: finding why {session} hit a check`.
-    Body: `At {time} in the {session} session, {stop}.{waits_line} A session now finds the cause and fixes it, so this does not happen again. A second push comes when the fix is in.`
-    `waits_line` is the case's waits sentence, or `""`.
-  - `permission.rca_fixed` title: `{sender}: fixed why {session} hit a check`.
-    The body has three lines: `At {time} in the {session} session, {stop}.`, `Why: {cause}.` and `Now: {fix}.`
-    The fixed push has no waits sentence. rca.py puts cause and fix on one line each and removes their final periods.
-  - `permission.rca_fixed_rewritten`: title `{title}`, body `{body}`: the reviewer's rewrite of a fixed text it refused twice.
+- The production's showrunner receives the owner message.
+  When the production has no active showrunner, the `natedev` session receives it.
+  A new case sends one message with `send.py --to <owner> --from rca --key rca-<id> --text …`.
+  The message gives the case ID, session, machine, commands and transcript path when available.
+  It gives the owner four steps.
+
+  1. Run `rca.py start <id> --owner <unit>` on the machine that opened the case.
+  2. Find the source of the command.
+  3. Assign the fix to the unit that owns the source.
+  4. Run `rca.py fixed <id> --cause TEXT --fix TEXT --commit SHA` after the fix merges.
+
+  Use an allow rule only for a safe and expected command.
+  `tell_owner()` waits for `send(argv)` and records the UTC time, key and outcome in `owner.log`.
+  A new case starts with `owner_told=false`.
+  It sets `owner_told=true` only after successful delivery.
+  The watcher and the auto-mode refusal send defer owner delivery to the next concurrent RCA batch.
+  The batch shares the time that remains in the 110-second tick budget.
+  The outer watchdog allows 120 seconds.
+  Failed and timed-out owner notices remain pending for the next pass.
+  Direct owner sends use the configured send limit of 300 seconds.
+- `rca.py start <id> --owner <unit>` sets the status to `started` and records the owner.
+  `rca.py fixed <id> --cause TEXT --fix TEXT --commit SHA` sets the status to `fixed` and records the cause, fix and commit.
+  It then runs `send.py retire --to user --from <alert_source> --key <alert_key>` if the case has an alert key.
+  It prints the retirement result.
+  Retirement removes a kept alert and stops an emergency alert from repeating.
+  If retirement fails, `fixed` exits 1 and keeps the saved cause, fix and commit.
+  The alert can still repeat.
+  Run `fixed` again to retry retirement.
+  An unknown case ID exits 2.
+  A `start` command for a fixed case also exits 2.
+- `rca.py list` prints one line per open or started case.
+  `rca.py remind` sends one owner reminder for each case still open after 30 minutes.
+  Its key is `rca-<id>-remind`.
+  The watcher calls `rca.remind()` at the end of each pass.
+  First notices and due reminders run concurrently.
+  They set `owner_told` or `reminded` after a successful send.
+  A failed send stays pending for the next pass.
 - Hooks:
+  - `stall_watch.permission_prompt` uses the title `<unit> is stuck at a permission prompt` and keeps the Session line.
+    The action tells the user to open the unit's herdr tab and answer its prompt.
+    The body shows the request in one line.
   - `stall_watch.py`: after a 60-second prompt wait, its owner receives the unit, machine and request first. The saved `told` mark stops repeated owner notices. The prompt start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf` determines user escalation, even if owner delivery keeps failing. Missing or invalid grace is reported and uses zero grace. A prompt that clears before that deadline sends no push. A prompt alert's `Delivery` carries an `rca.Report` (`prompt_report()`: the unit, the machine, kind `prompt`, the pending Bash call's command or else the pending tool's name, the session's transcript, the showrunner staff name, `stopped` (the wait's start), source `stall-watch` and key `stall-watch:prompt:<showrunner name>:<unit>`). `send_all()` immediately saves a successful alert's `alerted` flag and its report as `case_pending` in the prompt state. After the batch, `retry_cases()` attempts each pending case and clears its report only when the case opened or joined. A failed case retries on later ticks without another alert. When the prompt clears, its alert is retired as usual; successful retirement atomically moves a prompt with a pending case to `<report hash>.case.json` in the same stall-watch state directory. This saved snapshot is solely a case obligation, so a new prompt starts its own wait and can alert while the old case still fails. `retry_cases()` also reads these case files and removes each only after its case opened or joined. With no pending case, retirement deletes the prompt state. Failed alerts still retry with the same alert key.
   - `send.py`: when a local `auto_mode.refused` push ends `sent` or `kept` (silence on), `send()` opens a case with `refusal_report()`: the `session` value (the session with refused commands, not the sender), the `machine` value, kind `auto_mode`, each `--value command=` as given (`Options.commands`, not cut), the waits sentence the alert showed (`""` when the review dropped it), and the alert's sender and key. It defers owner delivery to the next `rca.remind()` pass, so completing the refusal send does not wait for the owner. It gives no transcript, so rca.py finds that session's transcript by the `session` value. A held, replaced, refused or failed push opens no case. `auto_mode.refused` takes no `--machine`, so no remote send opens one.
 
@@ -402,6 +611,8 @@ The user asked for this on 2026-10-23: each permission alert starts a root cause
     A stored text that fails the check prints `questions: reword — <text>: …` but permits the write.
     Read-time checks were removed on 2026-10-18 because one stored word blocked every update to hana's list.
   - Each new question is reviewed once with `review.review_question(QuestionKey(name, text), question, revision=False) -> QuestionOutcome`. This uses guide tags `question,all`, no push header parsing, no length limits and no `withhold`.
+  - The Console question review reuses approval when the key, title, body, Console kind, rules, caption layout, date, and time zone match.
+    The review reads saved approval before it selects the account, binary, or model.
   - Outcomes:
     - `QuestionAccepted(question)`: the original, or the rewrite if it passed a second check.
     - `QuestionAwaitingFacts(question, questions)`
@@ -460,7 +671,7 @@ The user asked for this on 2026-10-23: each permission alert starts a root cause
 | `questions/<digest>.json` | Held registration questions |
 | `template-fixes/`, `template-fix-errors.jsonl` | Daily template-fix stamps and errors |
 
-- `config/notify.conf` holds `REVIEW_TIMEOUT_SECONDS=60` and an optional `TEMPLATE_FIX_SESSION`. `review.NOTIFY_CONFIG` is a module constant, and tests patch it.
+- `config/notify.conf` holds `review_timeout_seconds=60` and an optional `TEMPLATE_FIX_SESSION`. `review.NOTIFY_CONFIG` is a module constant, and tests patch it.
 - Worker agents are called "workers", not "seats". Worker naming and its migration are in `docs/as-built/long-lived-workers.md` and `docs/accounts.md`, not here.
 
 ## Invariants
@@ -483,7 +694,7 @@ The user asked for this on 2026-10-23: each permission alert starts a root cause
 
 ## Calibration and gotchas
 
-**Time limits** (R = `REVIEW_TIMEOUT_SECONDS`, default 60; P = `pushover.TIMEOUT_S`, 15), all from `review.delivery_waits()`:
+**Time limits** (R = `review_timeout_seconds`, default 60; P = `pushover.TIMEOUT_S`, 15), all from `review.delivery_waits()`:
 
 | Helper | Formula | At R=60 |
 | --- | --- | --- |
@@ -517,8 +728,8 @@ The user asked for this on 2026-10-23: each permission alert starts a root cause
 
 **Reviewer behaviour:**
 - Without explicit instruction the reviewer repeats the action line at the top of the body. `validate` removes it, along with an `Action: ` prefix on the action.
-- The reviewer is not deterministic and not always stable on its own rewrite. Approve a catalog text only after three passing runs. Example values decide the verdict as much as templates do: names that are unrealistic or contradict each other fail review.
-- Changing a template or an example value invalidates its approval. Rerun `review.py texts --id <id>`, then `--approve`.
+- Reviewer results can vary between runs. For reviewer approval, wait for three passing runs. Use realistic and consistent example values.
+- A change to a template or example value invalidates its approval. Get a new approval for the new fingerprint.
 - `--user-spec` without `--approve`, or with an empty source, is a usage error. The reviewer objects to the user's four-line holdout text on every run, and those objections are recorded, never applied.
 
 **Holds and the gate:**
@@ -572,7 +783,8 @@ At release, a closed question drops its push.
 An open question with a different `since` also drops its push.
 A same-minute reopening keeps `since`, so release sends the push because the question is open again.
 A missing or unreadable question record permits delivery and adds an anomaly to `pushover.jsonl`.
-A kept `review_watch.acknowledge` push drops when `review_regime.acknowledged()` reports acknowledgment.
 Legacy kept pushes without a reference still release.
 The release output counts delivered pushes and dropped pushes separately.
 Immediate delivery does not apply these release checks.
+
+The 2026-11-24 change removed the review watch and its push.

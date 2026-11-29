@@ -26,11 +26,13 @@ from scripts.lib import atomic_file, legacy_identity
 from scripts.production import staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
-KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", PROBE_ENV})
+BERTH_SESSION_ENV = "CARGO_BERTH_SESSION_ID"
+KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
 NAME_FLAGS = frozenset({"-n", "--name"})
 MODEL_FLAGS = frozenset({"--model"})
 PRODUCER_LAUNCH_REQUEST_ENV = "HERDR_PRODUCER_LAUNCH_REQUEST"
+CLAUDE_FORK_NAME_ENV = "CLAUDE_DEFER_FORK_PUBLICATION"
 
 
 class LaunchOptions(TypedDict):
@@ -49,6 +51,7 @@ class LaunchOptions(TypedDict):
     pid: NotRequired[int]
     proc_start: NotRequired[str]
     producer_binding: NotRequired[bool]
+    implicit_claude_home: NotRequired[str]
 
 
 class StaffPaneLaunch(LaunchOptions):
@@ -74,6 +77,44 @@ class CurrentLaunch(NativePaneLaunch):
 
 
 PaneLaunch = StaffPaneLaunch | NativePaneLaunch
+
+
+@dataclass(frozen=True)
+class ImplicitClaudeHome:
+    """Claude uses this HOME with no CLAUDE_CONFIG_DIR."""
+
+    home: Path
+
+    @property
+    def config_dir(self) -> Path:
+        return self.home / ".claude"
+
+    @property
+    def settings_file(self) -> Path:
+        return self.home / ".claude.json"
+
+    def environment(self, base: Mapping[str, str]) -> dict[str, str]:
+        environment = {**base, "HOME": str(self.home)}
+        _ = environment.pop("CLAUDE_CONFIG_DIR", None)
+        return environment
+
+
+class SelectedClaudeAccount(Enum):
+    USE_SELECTION = "use the selected account"
+
+
+def implicit_claude_home(entry: PaneLaunch) -> ImplicitClaudeHome | SelectedClaudeAccount:
+    if home := entry.get("implicit_claude_home"):
+        return ImplicitClaudeHome(Path(home))
+    return SelectedClaudeAccount.USE_SELECTION
+
+
+def retain_implicit_claude_home(entry: CurrentLaunch, environment: Mapping[str, str]) -> None:
+    """Keep the home of a standalone Claude session without storing credentials."""
+    home = Path(environment.get("HOME", ""))
+    if saved_kind(entry) == "claude" and "CLAUDE_CONFIG_DIR" not in environment and home.is_absolute():
+        entry["implicit_claude_home"] = str(home)
+        entry["config_dir"] = str(ImplicitClaudeHome(home).config_dir)
 
 
 class CurrentProcessEvidence(Protocol):
@@ -214,10 +255,15 @@ class ReadNativePanes(Enum):
     CURRENT = "read the current native processes"
 
 
+class PaneProcessUnreadable(ValueError):
+    """The retained pane's current process could not be read."""
+
+
 def reference_panes(reference: StaffLaunchReference | NativeLaunchReference,
                     record: staff.StaffSnapshot, client: NativePaneServer,
                     entries: Mapping[str, PaneLaunch], *,
-                    evidence: NativePaneEvidence | ReadNativePanes = ReadNativePanes.CURRENT) -> list[dict[str, object]]:
+                    evidence: NativePaneEvidence | ReadNativePanes = ReadNativePanes.CURRENT,
+                    strict_retained_reads: bool = False) -> list[dict[str, object]]:
     """Select the current native pane, or its newest retained shell after the process stops."""
     owner = record.by_id(reference.id) if isinstance(reference, StaffLaunchReference) else None
     if isinstance(reference, StaffLaunchReference) and owner is None:
@@ -248,60 +294,80 @@ def reference_panes(reference: StaffLaunchReference | NativeLaunchReference,
     candidates = [pane for pane in panes
                   if str(pane["pane_id"]) in retained and str(pane["pane_id"]) not in occupied
                   and (owner is None or owner.kind != "worker" or str(pane["pane_id"]) not in unknown)]
-    if owner is not None:
-        retained_matches = [dict(pane) for pane in candidates
-                            if (_retained_shell(client, pane) if str(pane["pane_id"]) in unknown else
-                                _retained_native_owner(client, pane, owner, record))]
-    else:
-        retained_matches = [dict(pane) for pane in candidates
-                            if (_retained_shell(client, pane) if str(pane["pane_id"]) in unknown else
-                                not decoded[str(pane["pane_id"])])]
+    retained_matches: list[dict[str, object]] = []
+    for pane in candidates:
+        identity = str(pane["pane_id"])
+        try:
+            if identity in unknown:
+                matches_retained = _retained_shell(client, pane, strict=strict_retained_reads)
+            elif owner is not None:
+                matches_retained = _retained_native_owner(client, pane, owner, record)
+            else:
+                matches_retained = not decoded[identity]
+        except (herdr_types.HerdrFailure, OSError, ValueError) as error:
+            if strict_retained_reads:
+                raise PaneProcessUnreadable(f"{identity}: {error}") from error
+            continue
+        if matches_retained:
+            retained_matches.append(dict(pane))
     return sorted(retained_matches, key=lambda pane: entries[str(pane["pane_id"])]["written_at"], reverse=True)[:1]
 
 
-class NativePaneDecoder(Protocol):
-    def is_codex_process(self, arguments: Sequence[str]) -> bool: ...
-    def is_claude_process(self, arguments: Sequence[str]) -> bool: ...
-    def pane_native_process(self, info: dict[str, object], kind: str,
-                            pane: Mapping[str, object]) -> CurrentProcessEvidence: ...
+@dataclass(frozen=True)
+class ProvedPaneConversation:
+    identity: str
+    kind: Literal["claude", "codex"]
+    pid: int
+
+
+class NoForegroundConversation(Enum):
+    FOUND = "no foreground conversation"
+
+
+class NativePaneReader(Protocol):
+    def foreground_pane_conversation(
+        self, info: object, pane: Mapping[str, object],
+    ) -> ProvedPaneConversation | NoForegroundConversation: ...
+    def shared_session(self) -> str: ...
+    def Herdr(self, session: str) -> NativePaneServer: ...
+    def codex_resume_thread(self, pid: int) -> str: ...
 
 
 def native_sessions(client: NativePaneServer, pane: Mapping[str, object]) -> set[str]:
-    info = cast(dict[str, object], client.result("pane", "process-info", "--pane", str(pane["pane_id"]))["process_info"])
-    return _native_sessions(info, pane)
+    return _native_sessions(_process_info(client, pane), pane)
+
+
+def _process_info(client: NativePaneServer, pane: Mapping[str, object]) -> dict[str, object]:
+    info = client.result("pane", "process-info", "--pane", str(pane["pane_id"])).get("process_info")
+    if not isinstance(info, dict):
+        raise ValueError("expected pane process information")
+    process = cast(dict[str, object], info)
+    pids = (process.get("shell_pid"), process.get("foreground_process_group_id"))
+    if any(isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 for pid in pids):
+        raise ValueError("expected positive pane process ids")
+    return process
 
 
 def _native_sessions(info: dict[str, object], pane: Mapping[str, object]) -> set[str]:
-    decoder = cast(NativePaneDecoder, cast(object, import_module("scripts.herdr.herdr")))
-    identities: set[str] = set()
-    for process in cast(list[dict[str, object]], info.get("foreground_processes", [])):
-        arguments = cast(list[str], process.get("argv", []))
-        kind = "codex" if decoder.is_codex_process(arguments) else "claude" if decoder.is_claude_process(arguments) else ""
-        if kind:
-            identities.add(decoder.pane_native_process(info, kind, pane).current_identity)
-    return identities
+    reader = cast(NativePaneReader, cast(object, import_module("scripts.herdr.herdr")))
+    conversation = reader.foreground_pane_conversation(info, pane)
+    return {conversation.identity} if isinstance(conversation, ProvedPaneConversation) else set()
 
 
-def _retained_shell(client: NativePaneServer, pane: Mapping[str, object]) -> bool:
+def _retained_shell(client: NativePaneServer, pane: Mapping[str, object], *, strict: bool) -> bool:
     """Refresh a retained unknown pane once after its agent can exit."""
-    try:
-        info = cast(dict[str, object], client.result("pane", "process-info", "--pane", str(pane["pane_id"]))["process_info"])
-        shell = info.get("shell_pid")
-        return (isinstance(shell, int) and shell > 0 and info.get("foreground_process_group_id") == shell
-                and not _native_sessions(info, pane))
-    except (OSError, ValueError, herdr_types.HerdrFailure):
-        return False
+    info = _process_info(client, pane)
+    at_shell = info["foreground_process_group_id"] == info["shell_pid"]
+    if strict or at_shell:
+        return not _native_sessions(info, pane) and at_shell
+    return False
 
 
 def _retained_native_owner(client: NativePaneServer, pane: Mapping[str, object],
                            owner: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
     """Keep readable retained panes unless another staffed owner runs there."""
-    try:
-        identities = native_sessions(client, pane)
-    except (herdr_types.HerdrFailure, OSError, ValueError):
-        return False
     return all(current is None or current.id == owner.id
-               for identity in identities
+               for identity in native_sessions(client, pane)
                for current in (record.by_member_reference(identity),))
 
 
@@ -342,48 +408,26 @@ def retained_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> PaneLaunc
     return cast(StaffPaneLaunch, cast(object, retained))
 
 
-class NativeBackendPanes(Protocol):
-    def panes(self) -> list[dict[str, object]]: ...
-    def result(self, *arguments: str) -> dict[str, object]: ...
-
-
 def native_kind(row: staff.StaffRow) -> str:
-    """Read the current backend from its native pane or Claude registry."""
-    module = import_module("scripts.herdr.herdr")
-    session = cast(Callable[[], str], module.shared_session)()
+    """Read the current backend from its proved pane owner or process registry."""
+    reader = cast(NativePaneReader, cast(object, import_module("scripts.herdr.herdr")))
     try:
-        client = cast(Callable[[str], NativeBackendPanes], module.Herdr)(session)
-        native = cast(Callable[[int, str], CurrentProcessEvidence], module.native_process)
-        codex = cast(Callable[[Sequence[str]], bool], module.is_codex_process)
-        claude = cast(Callable[[Sequence[str]], bool], module.is_claude_process)
+        client = reader.Herdr(reader.shared_session())
         for pane in client.panes():
             report = pane.get("agent_session")
             identity = pane.get("session_id", cast(dict[str, object], report).get("value") if isinstance(report, dict) else "")
             if identity != row.current_session:
                 continue
             reply = client.result("pane", "process-info", "--pane", str(pane["pane_id"]))
-            info = cast(dict[str, object], reply.get("process_info", {}))
-            for value in cast(list[dict[str, object]], info.get("foreground_processes", [])):
-                arguments = cast(list[str], value.get("argv", []))
-                family = "codex" if codex(arguments) else "claude" if claude(arguments) else ""
-                pid = value.get("pid")
-                if family and isinstance(pid, int):
-                    if family == "codex":
-                        resume_thread = cast(Callable[[int], str], module.codex_resume_thread)
-                        try:
-                            if resume_thread(pid) == row.current_session:
-                                return family
-                        except (OSError, ValueError):
-                            pass
-                    if native(pid, family).current_identity == row.current_session:
-                        return family
+            conversation = reader.foreground_pane_conversation(reply.get("process_info"), pane)
+            if isinstance(conversation, ProvedPaneConversation) and conversation.identity == row.current_session:
+                return conversation.kind
     except (OSError, ValueError, herdr_types.HerdrFailure):
         pass
     observed = sessions.session_liveness(row.current_session)
     if isinstance(observed, sessions.LiveSessionProcess):
-        resume_thread = cast(Callable[[int], str], module.codex_resume_thread)
         try:
-            if resume_thread(observed.pid) == row.current_session:
+            if reader.codex_resume_thread(observed.pid) == row.current_session:
                 return "codex"
         except (OSError, ValueError):
             pass
@@ -430,7 +474,7 @@ def config_home(entry: Mapping[str, object], *, record: staff.StaffSnapshot | No
     return staff.SessionHome(Path(directory)) if isinstance(directory, str) and directory else staff.HomeUnknown()
 
 
-def _record_home(entry: CurrentLaunch) -> CurrentLaunch:
+def _record_home(entry: CurrentLaunch, environment: Mapping[str, str]) -> CurrentLaunch:
     """Publish the pane's home through the staff writer when membership exists."""
     try:
         record = staff.initial_snapshot()
@@ -440,6 +484,8 @@ def _record_home(entry: CurrentLaunch) -> CurrentLaunch:
             return entry
         current = entry.copy()
         current["staff_id"] = row.id
+        if row.kind == "session":
+            retain_implicit_claude_home(current, environment)
         directory = current.pop("config_dir", "")
         if directory:
             home = staff.SessionHome(Path(directory).absolute())
@@ -456,7 +502,8 @@ def staff_admitted(row: staff.StaffRow) -> staff.StaffRow:
     try:
         publication = newest_publication(record_directory(), (row.current_session,))
         if publication is not None and "config_dir" in publication.entry:
-            write(publication.path, _record_home(cast(CurrentLaunch, publication.entry)), sources=tuple(publication.path.parent.glob("*.json")))
+            entry = cast(CurrentLaunch, publication.entry)
+            write(publication.path, _record_home(entry, entry["environment"]), sources=tuple(publication.path.parent.glob("*.json")))
             return staff.by_id(row.id) or row
     except (OSError, ValueError, staff.StaffNotFound) as error:
         print(f"anomaly: {row.id}: pane publication is unavailable: {error}", file=sys.stderr)
@@ -515,6 +562,10 @@ def _validated_launch(path: Path, pane_id: str, value: object, *, required_strin
             continue
         if not isinstance(launch.get(field), bool):
             raise ValueError(f"{location}: {field} must be a boolean")
+    if "implicit_claude_home" in launch:
+        home = launch["implicit_claude_home"]
+        if not isinstance(home, str) or not Path(home).is_absolute():
+            raise ValueError(f"{location}: implicit_claude_home must be an absolute path")
     environment = launch.get("environment")
     if (not isinstance(environment, dict)
             or not all(isinstance(name, str) and isinstance(setting, str)
@@ -1042,11 +1093,18 @@ CLAUDE_VALUE_FLAGS = frozenset({"--resume", "-r", "--remote-control", "--setting
 RESUME_FLAGS = frozenset({"--resume", "-r"})
 
 
-def parse_claude_arguments(arguments: Sequence[str]) -> ClaudeArguments:
+LaunchArguments = list[str] | tuple[str, ...]
+
+
+def parse_claude_arguments(arguments: LaunchArguments) -> ClaudeArguments:
+    return parse_claude_flags(arguments[1:])
+
+
+def parse_claude_flags(arguments: Sequence[str]) -> ClaudeArguments:
     values: dict[str, str] = {}
     prompt = False
     plugin_directories: list[str] = []
-    index = 1
+    index = 0
     while index < len(arguments):
         argument = arguments[index]
         index += 1
@@ -1068,7 +1126,7 @@ def parse_claude_arguments(arguments: Sequence[str]) -> ClaudeArguments:
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],
-           arguments: Sequence[str], *, kind: Literal["claude", "codex"] = "claude") -> CurrentLaunch:
+           arguments: LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> CurrentLaunch:
     config_dir = (environment.get("CODEX_HOME") or str(Path.home() / ".codex") if kind == "codex"
                   else environment.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude"))
     parsed = parse_claude_arguments(arguments)
@@ -1099,4 +1157,4 @@ def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, st
                 if option != "-c" or not value.startswith("projects="):
                     policy.extend((option, value))
         entry["codex_policy"] = policy
-    return _record_home(entry)
+    return _record_home(entry, environment)

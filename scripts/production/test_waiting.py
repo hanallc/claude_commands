@@ -50,6 +50,7 @@ from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.message import sessions
 
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
@@ -104,7 +105,7 @@ def setUpModule() -> None:
 class LiteralScratchCommandTests(unittest.TestCase):
     def test_only_literal_command_words_can_use_admission_before_the_slot(self) -> None:
         literal = ('bash verify.sh check sample', 'bash "verify.sh" check "sample package"',
-                   "python3 targeted_test.py --type-dirs scripts/production")
+                   "python3 gate.py --affected --repo scripts/production")
         shell = ('bash verify.sh check "$PKG"', 'bash verify.sh check ${PKG}',
                  'bash verify.sh check $(printf sample)', 'bash verify.sh check `printf sample`',
                  'bash verify.sh check sample*', 'bash verify.sh check sample?',
@@ -210,7 +211,7 @@ class WaitingTests(unittest.TestCase):
         # as its name. Tests that call the tool in this process read the same stand-ins.
         (self.root / "sessions").mkdir()
         self.write(self.root / "showrunners.json", json.dumps({
-            "threshold_percent": 2, "repeat_minutes": 30, "stall_minutes": 5, "faults_to": "natedev",
+            "threshold_percent": 2, "stall_minutes": 5, "faults_to": "natedev",
             "always": []}))
         self.write(self.root / "herdr-responses.json", json.dumps({
             "default": CommandResponse(stdout="", code=1),
@@ -299,6 +300,7 @@ class WaitingTests(unittest.TestCase):
         if not path.exists():
             held = socket.socket(socket.AF_UNIX)
             held.bind(str(path))
+            held.listen(128)
             self.addCleanup(held.close)
         if pane not in self.host_pids:
             self.host_pids[pane] = fake_unit_host.live_pid(self)
@@ -306,9 +308,12 @@ class WaitingTests(unittest.TestCase):
         process = Path(os.environ["HERDR_PROC"]) / str(pid) / "environ"
         if not process.exists():
             fake_unit_host.place_process(os.environ, pid, pane, exec_shell=True)
-        self.write(self.root / "sessions" / f"{pane.removeprefix("w").split(":")[0]}.json", json.dumps({
-            "pid": pid, "sessionId": unit_membership("showrunner-example", (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]).id, "name": name, "messagingSocketPath": str(path),
-            "updatedAt": 1, "tmux": ""}))
+        unit = (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]
+        self.write(self.root / "sessions" / f"{pid}.json", json.dumps({
+            "pid": pid, "procStart": sessions.process_start(pid),
+            "sessionId": unit_membership("showrunner-example", unit).id,
+            "name": name, "messagingSocketPath": str(path), "updatedAt": 1, "tmux": "",
+        }))
 
     def write_production_doc(self) -> None:
         self.write(self.doc, "\n".join((
@@ -353,7 +358,8 @@ class WaitingTests(unittest.TestCase):
 
     def assert_scratch_clean(self, worktrees: str, unit_tip: str, merge_tip: str,
                              local_refs: str, origin_refs: str) -> None:
-        slots = sorted(path for path in (self.root / "slots").glob("*-slot*") if path.is_dir())
+        parent = self.root / "build/origin/showrunner-example"
+        slots = [parent / str(number) for number, exists in build_folders.copy_numbers(parent).items() if exists]
         expected = worktrees.split("\n\n")
         for slot in slots:
             expected.append(f"worktree {slot}\nHEAD {self.git('rev-parse', 'HEAD', cwd=slot)}\ndetached")

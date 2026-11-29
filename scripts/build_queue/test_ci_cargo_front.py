@@ -1,7 +1,9 @@
 """CI cargo jobs share the admission queue and release their grants."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
@@ -10,15 +12,21 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 from typing import TextIO, cast
 import unittest
+from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
 from scripts.build_queue import admission_records as records
-from scripts.build_queue import ci_cargo_front
+from scripts.build_queue import ci_cargo_front, ci_job_start
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
+from scripts.lib import process_stat
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 DENIED_HOME_CLIENT = """
@@ -128,7 +136,12 @@ class CargoLifetimeTests(unittest.TestCase):
                 prefix = f"build-admission-ci-{os.getuid()}-"
                 if use_shared:
                     with subprocess.Popen([sys.executable, "-c", "pass"]) as finished:
-                        self.assertEqual(finished.wait(timeout=3), 0)
+                        try:
+                            status = finished.wait(timeout=TEST_HANG_GUARD_SECS)
+                        except subprocess.TimeoutExpired:
+                            finished.kill()
+                            self.fail("The stale Cargo fixture process did not exit.")
+                        self.assertEqual(status, 0)
                     live_start = records.process_start_time(os.getpid())
                     self.assertIsNotNone(live_start)
                     live_folder = shared / f"{prefix}{os.getpid()}-{live_start}-live"
@@ -153,7 +166,7 @@ class CargoLifetimeTests(unittest.TestCase):
                     + ", 'a') as output:\n    output.write('\\n'.join(os.environ[name] for name in"
                     + " ('PATH', 'TMPDIR', 'PYTHONPATH')) + '\\n')\ndescendant = 0"))
                 cargo.chmod(0o755)
-                environment = {**os.environ, "BUILD_QUEUE_LOCAL_REASON": reason,
+                environment = {**os.environ, "BUILD_QUEUE_LOCAL_REASON": reason, "GITHUB_ACTIONS": "",
                     "PYTHONPATH": "job-module-path", "TMPDIR": str(job_temporary),
                     "PATH": os.pathsep.join((str(front_dir), str(devshell_dir), str(shim_dir),
                                               str(cargo_dir), os.environ["PATH"]))}
@@ -171,7 +184,10 @@ class CargoLifetimeTests(unittest.TestCase):
                         self.assertTrue(Path(record.sidecar).parent.name.startswith(
                             f"{prefix}{child.pid}-{record.owner.start_time}-"))
                 os.kill(int(str(data["pid"])), signal.SIGUSR1)
-                output, errors = child.communicate(timeout=8)
+                try:
+                    output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+                except subprocess.TimeoutExpired:
+                    self.fail("The Cargo wrapper did not exit after SIGUSR1.")
                 self.assertEqual(child.returncode, 0, output + errors)
                 paths, temporary, module_path = calls.read_text().splitlines()
                 self.assertNotIn(str(front_dir), paths.split(os.pathsep))
@@ -212,7 +228,7 @@ class CargoLifetimeTests(unittest.TestCase):
         environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
-            "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile"}
+            "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
         child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
             "--cargo", str(cargo), "--", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment, cwd=fixture.root)
@@ -230,7 +246,8 @@ class CargoLifetimeTests(unittest.TestCase):
 
     def started(self, child: subprocess.Popen[str]) -> dict[str, object]:
         stream = cast(TextIO, child.stdout)
-        self.assertTrue(select.select([stream], [], [], 8)[0])
+        self.assertTrue(select.select([stream], [], [], TEST_HANG_GUARD_SECS)[0],
+                        "the Cargo wrapper did not report startup")
         return cast(dict[str, object], json.loads(stream.readline()))
 
     def supply_front_memory(self, fixture: AdmissionFixture, child: subprocess.Popen[str]) -> None:
@@ -258,7 +275,7 @@ class CargoLifetimeTests(unittest.TestCase):
                     self.assertEqual(data["progress"], "always")
                     self.assertEqual(data["width"], "80")
                     os.kill(int(str(data["pid"])), signal.SIGUSR1)
-                    output, errors = child.communicate(timeout=8)
+                    output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(child.returncode, 0, output + errors)
                 with fixture.loop_turn():
                     self.assertFalse(fixture.server.reservations)
@@ -270,7 +287,7 @@ class CargoLifetimeTests(unittest.TestCase):
             with self.subTest(arguments=arguments), AdmissionFixture() as fixture:
                 fixture.kill_socket_server()
                 child = self.start_front(fixture, *arguments)
-                output, errors = child.communicate(timeout=8)
+                output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(child.returncode, 0, errors)
                 data = cast(dict[str, object], json.loads(output))
                 self.assertEqual(data["argv"], arguments)
@@ -287,18 +304,19 @@ class CargoLifetimeTests(unittest.TestCase):
                 fixture.allow_next_start()
                 second = self.start_front(fixture, "build")
                 errors = cast(TextIO, second.stderr)
-                self.assertTrue(select.select([errors], [], [], 8)[0])
+                self.assertTrue(select.select([errors], [], [], TEST_HANG_GUARD_SECS)[0],
+                                "the second Cargo wrapper did not report its memory wait")
                 self.assertIn("memory", errors.readline())
                 with fixture.loop_turn():
                     self.assertEqual(len(fixture.server.reservations), 1)
                     self.assertEqual(len(fixture.server.waiters), 1)
                 os.kill(int(str(first_data["pid"])), signal.SIGUSR1)
-                first_output, first_errors = first.communicate(timeout=8)
+                first_output, first_errors = first.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(first.returncode, 0, first_output + first_errors)
                 fixture.allow_next_start()
                 second_data = self.started(second)
                 os.kill(int(str(second_data["pid"])), signal.SIGUSR1)
-                second_output, second_errors = second.communicate(timeout=8)
+                second_output, second_errors = second.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(second.returncode, 0, second_output + second_errors)
                 with fixture.loop_turn():
                     self.assertFalse(fixture.server.reservations)
@@ -310,7 +328,7 @@ class CargoLifetimeTests(unittest.TestCase):
             _ = self.started(child)
             self.supply_front_memory(fixture, child)
             child.terminate()
-            output, errors = child.communicate(timeout=8)
+            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(child.returncode, 143, output + errors)
             with fixture.loop_turn():
                 self.assertFalse(fixture.server.reservations)
@@ -332,11 +350,11 @@ class CargoLifetimeTests(unittest.TestCase):
                         self.assertEqual(len(fixture.server.reservations), 1)
                     os.kill(int(str(data["pid"])), signal.SIGUSR1)
                     try:
-                        output, errors = child.communicate(timeout=8)
+                        output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                     except subprocess.TimeoutExpired:
                         os.kill(child.pid, signal.SIGUSR2)
                         os.kill(descendant, signal.SIGKILL)
-                        output, errors = child.communicate(timeout=8)
+                        output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                         self.fail("the cargo front did not finish descendant cleanup: " + output + errors)
                     self.assertEqual(child.returncode, 0, output + errors)
                     self.assertTrue(select.select([descriptor], [], [], 0)[0])
@@ -348,6 +366,121 @@ class CargoLifetimeTests(unittest.TestCase):
                         os.kill(descendant, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+
+class JobStartTests(unittest.TestCase):
+    def test_job_start_is_the_start_of_the_runner_worker_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            write_process(proc, 50, parent=1, start="40", name="Runner.Listener")
+            write_process(proc, 100, parent=50, start="12345", name="Runner.Worker")
+            write_process(proc, 200, parent=100, start="12400", name="bash")
+            write_process(proc, 300, parent=200, start="12500", name="a) (b c")
+            self.assertEqual(ci_job_start.job_start(300, proc), 12345 / os.sysconf("SC_CLK_TCK"))
+
+    def test_a_missing_parent_stat_means_no_job_start(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            write_process(proc, 300, parent=200, start="12500", name="python3")
+            self.assertIsNone(ci_job_start.job_start(300, proc))
+
+    def test_a_parent_cycle_without_a_runner_worker_means_no_job_start(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            write_process(proc, 200, parent=300, start="12400", name="bash")
+            write_process(proc, 300, parent=200, start="12500", name="python3")
+            self.assertIsNone(ci_job_start.job_start(300, proc))
+
+    def test_no_runner_worker_ancestor_warns_only_in_a_github_job(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder) / "proc"
+            write_process(proc, os.getpid(), parent=200, name="python3")
+            write_process(proc, 200, parent=1, name="bash")
+            write_process(proc, 1, parent=0, name="systemd")
+            self.assertIsNone(ci_job_start.job_start(os.getpid(), proc))
+            for actions, warning in (("", ""), ("true", "::warning::build queue: no readable Runner.Worker ancestor")):
+                held = mock.Mock(side_effect=queue_place.QueuePlaceRefused("stopped by the test"))
+                errors = io.StringIO()
+                with self.subTest(actions=actions), mock.patch.object(ci_cargo_front, "PROC_ROOT", proc), \
+                     mock.patch.object(queue_place, "held_reservation", held), \
+                     mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), redirect_stderr(errors):
+                    status = ci_cargo_front.run_cargo("cargo", ["build"], "", Path(folder))
+                self.assertEqual(status, 1)
+                held.assert_called_once()
+                self.assertEqual(errors.getvalue().count("::warning::"), 1 if warning else 0, errors.getvalue())
+                if warning:
+                    self.assertTrue(errors.getvalue().startswith(warning), errors.getvalue())
+
+    def test_queue_job_start_converts_boot_time_to_the_queue_clock(self) -> None:
+        self.assertEqual(ci_job_start.queue_job_start(100.0, now=1_000_000.0, boot_now=400.0),
+                         records.JobStart(999_700.0))
+        self.assertEqual(ci_job_start.queue_job_start(None, now=1_000_000.0, boot_now=400.0), records.NO_JOB_START)
+
+    def test_the_service_reader_puts_the_job_start_on_the_system_clock(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            boot_start = time.clock_gettime(time.CLOCK_BOOTTIME) - 900
+            worker_start = int(boot_start * os.sysconf("SC_CLK_TCK"))
+            write_process(proc, 100, parent=1, start=str(worker_start), name="Runner.Worker")
+            write_process(proc, 300, parent=100, start=str(worker_start + 1), name="python3")
+            before = time.time()
+            started = ci_job_start.read_queue_job_start(300, str(worker_start + 1), proc)
+            assert isinstance(started, records.JobStart)
+            self.assertAlmostEqual(started.started_at, before - 900, delta=2)
+            self.assertEqual(ci_job_start.read_queue_job_start(100_000, "1", proc), records.NO_JOB_START)
+
+    def test_a_reused_pid_gives_no_job_start(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            write_process(proc, 100, parent=1, start="12345", name="Runner.Worker")
+            write_process(proc, 300, parent=100, start="12500", name="python3")
+            # The request process started at 12400, so pid 300 now belongs to another process.
+            self.assertEqual(ci_job_start.read_queue_job_start(300, "12400", proc), records.NO_JOB_START)
+            # A Runner.Worker that started after the process below it took a reused parent pid.
+            write_process(proc, 100, parent=1, start="12600", name="Runner.Worker")
+            self.assertIsNone(ci_job_start.job_start(300, proc))
+
+    def test_a_parent_link_that_changes_between_reads_gives_no_job_start(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            write_process(proc, 100, parent=1, start="12500", name="Runner.Worker")
+            write_process(proc, 300, parent=100, start="12500", name="python3")
+            real = process_stat.name_and_fields
+
+            def reparent_after_parent_read(pid: int, root: Path) -> tuple[str, list[str]]:
+                # pid 100 exits in the start tick of pid 300 and a new Runner.Worker takes pid 100.
+                read = real(pid, root)
+                if pid == 100:
+                    write_process(proc, 300, parent=1, start="12500", name="python3")
+                return read
+
+            with mock.patch.object(process_stat, "name_and_fields", reparent_after_parent_read):
+                self.assertIsNone(ci_job_start.job_start(300, proc))
+            write_process(proc, 300, parent=100, start="12500", name="python3")
+            self.assertEqual(ci_job_start.job_start(300, proc), 12500 / os.sysconf("SC_CLK_TCK"))
+
+    def test_a_ci_step_reads_its_job_start_once_and_sends_it_on_the_queue_clock(self) -> None:
+        class FixedClock:
+            def now(self) -> float:
+                return 1_000_000.0
+
+        sent: list[wire.ServiceEstimateRequest] = []
+
+        def refuse(request: wire.ServiceEstimateRequest) -> None:
+            sent.append(request)
+            raise queue_place.QueuePlaceRefused("stopped by the test")
+
+        read = mock.Mock(return_value=100.0)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(ci_cargo_front, "job_start", read), \
+             mock.patch.object(admission_client, "CLOCK", FixedClock()), \
+             mock.patch.object(time, "clock_gettime", return_value=400.0), \
+             mock.patch.object(queue_place, "held_reservation", side_effect=refuse), \
+             mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), redirect_stderr(io.StringIO()):
+            self.assertEqual(ci_cargo_front.run_cargo("cargo", ["build"], "", Path(folder)), 1)
+        read.assert_called_once()
+        request, = sent
+        self.assertEqual(request.since, 1_000_000.0)
+        self.assertEqual(request.job_start, records.JobStart(999_700.0))
 
 
 class RunnerHomeTests(unittest.TestCase):

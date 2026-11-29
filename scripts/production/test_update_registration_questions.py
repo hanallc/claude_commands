@@ -7,16 +7,17 @@ from scripts.agents import remote
 import hashlib
 import json
 import os
+import subprocess
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 
 from scripts.production import proposal_issue, proposals_folder, staff
-from scripts.review_links import new_item_dialog
+from scripts.review_links import new_item_dialog, reply_tokens
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -27,6 +28,8 @@ from scripts.production.update_registration_test_support import setUpModule as s
 
 
 class RegistrationTests(RegistrationFixture):
+    seed_admission: ClassVar[bool] = False
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -34,16 +37,22 @@ class RegistrationTests(RegistrationFixture):
         config.mkdir()
         _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
         self.env["CONF_DIR"] = str(config)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
+        self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
+        self.env["XDG_STATE_HOME"] = str(self.root / "key-state")
+        _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
+            "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
 
     def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
+        token = "r" + "b" * 42
 
         def file(title: str, before_write: Callable[[str, Path], None]) -> registration.QuestionRecord:
             nonce = hashlib.sha256(title.encode()).hexdigest()[:32]
             request = f"r1-{nonce}-question-{self.owner_id}"
-            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (), "a" * 43)
+            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (), token)
             parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
             return registration.ask(
                 scope, title, parts, "", registration.Ranking(), identities=identities,
@@ -65,6 +74,9 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(collision.read_bytes(), original)
         self.assertEqual(saved.path, collision.with_stem(collision.stem + "-2"))
         self.assertEqual(saved.item.get("review_id"), "Q2")
+        note = saved.path.read_text(encoding="utf-8")
+        self.assertNotIn(token, note)
+        self.assertIn(reply_tokens.digest(token), note)
 
     def test_f072_question_numbering_scans_the_former_folder(self) -> None:
         identities = registration.QuestionStaff.read()
@@ -306,6 +318,7 @@ class RegistrationTests(RegistrationFixture):
         owner_id = self.fixture_staff_id()
         asker_id = self.fixture_staff_id("alpha")
         _ = staff.set_doc(owner_id, staff.LiveDoc(remote.local_machine(), owner / relative))
+        self.capture_fixture_admission()
         self.checkout = unit
         self.doc = unit / relative
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep this layout?")):
@@ -379,6 +392,7 @@ class RegistrationTests(RegistrationFixture):
         _ = self.git("worktree", "add", "-b", "owner-copy", str(owner))
         _ = self.git("worktree", "add", "-b", "unit-copy", str(unit))
         _ = staff.set_doc(owner_id, staff.LiveDoc(remote.local_machine(), owner / relative))
+        self.capture_fixture_admission()
         asker = staff.by_id(asker_id)
         assert asker is not None
         _ = staff.set_worktree(asker_id, staff.PresentWorktree(remote.local_machine(), unit), expected=asker.worktree)
@@ -472,6 +486,42 @@ class RegistrationTests(RegistrationFixture):
         listed_after_answer = self.run_command("questions-table")
         self.assertEqual(listed_after_answer.returncode, 0, listed_after_answer.stdout + listed_after_answer.stderr)
         self.assertEqual(listed_after_answer.stdout.strip(), "no open questions")
+
+    def test_producer_closes_its_own_questions_without_a_production(self) -> None:
+        producer = fixture_member("producer", name="dwight")
+        environment = {**self.env, "CLAUDE_CODE_SESSION_ID": producer.current_session, "CODEX_THREAD_ID": ""}
+        showrunner = staff.snapshot().by_id(self.owner_id)
+        assert showrunner is not None
+        showrunner_environment = {**environment, "CLAUDE_CODE_SESSION_ID": showrunner.current_session}
+        folder = self.state / "showrunner" / producer.id / "questions"
+
+        def run(*arguments: str, env: dict[str, str] = environment) -> subprocess.CompletedProcess[str]:
+            return invoke_cli(registration, registration.main, list(arguments), env, self.checkout, production_state=True)
+
+        for action, title in (("answer", "Choose the layout"), ("withdraw", "Choose the colors")):
+            with self.subTest(action=action):
+                question = title + "?"
+                with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(question)):
+                    filed = run("ask", "--ask", question, "--text", title)
+                self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+                listed = run("questions-table")
+                self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+                self.assertIn(title, listed.stdout)
+
+                refused = run(action, "--item", title, env=showrunner_environment)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                self.assertIn("the following arguments are required: --production", refused.stderr)
+
+                closed = run(action, "--item", title)
+                self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+                self.assertIn(f"{action}: ok — dwight: {title}", closed.stdout)
+                listed_after_close = run("questions-table")
+                self.assertEqual(listed_after_close.returncode, 0, listed_after_close.stdout + listed_after_close.stderr)
+                self.assertNotIn(title, listed_after_close.stdout)
+                records = registration.question_records_for_document(producer, registration.QuestionStaff.read())
+                record, = (record for record in records if record.item["text"] == title)
+                self.assertEqual(record.path.parent, folder)
+                self.assertEqual(record.status, "closed")
 
     def test_ask_refuses_to_replace_an_open_legacy_question_from_the_same_asker(self) -> None:
         title = "Choose the layout"
@@ -692,7 +742,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertIn("questions: failed", result.stdout)
         self.assertEqual(outstanding.read_bytes(), before)
 
-    def test_a_stored_item_with_plumbing_is_named_and_a_new_one_is_refused(self) -> None:
+    def test_title_words_do_not_block_questions_or_the_model_review(self) -> None:
         outstanding = self.outstanding()
         _ = outstanding.write_text('[{"since":"2026-10-01T08:00","text":"free the cargo-berth on the Mac"}]\n',
                                    encoding="utf-8")
@@ -701,17 +751,41 @@ class RegistrationTests(RegistrationFixture):
                              encoding="utf-8")
         kept = self.run_command("questions", "--state", str(state))
         self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
-        self.assertIn("questions: reword — free the cargo-berth on the Mac: 'berth' is the production's own plumbing",
-                      kept.stdout)
+        self.assertNotIn("questions: reword", kept.stdout)
         entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
         self.assertEqual([entry["text"] for entry in entries], ["free the cargo-berth on the Mac", "review colors"])
-        before = outstanding.read_bytes()
         _ = state.write_text(json.dumps({"open_for_user": ["review colors", "release the writers"]}), encoding="utf-8")
-        refused = self.run_command("questions", "--state", str(state))
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("questions: failed — release the writers: 'writers' is the production's own plumbing",
-                      refused.stdout)
-        self.assertEqual(outstanding.read_bytes(), before)
+        replaced = self.run_command("questions", "--state", str(state))
+        self.assertEqual(replaced.returncode, 0, replaced.stdout + replaced.stderr)
+        entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        self.assertEqual([entry["text"] for entry in entries], ["review colors", "release the writers"])
+
+        title = "Do writers see the new button?"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(title)) as reviewer:
+            filed = self.run_command("ask", "--ask", title)
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        reviewer.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), title,
+                                         console_kind="question")
+
+    def test_questions_uses_the_console_check_before_filing_a_new_question(self) -> None:
+        title = "Keep the layout?"
+        body = "Read ../notes/proof. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        with mock.patch.object(review, "review_question") as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("omit-file-path: ../notes/proof", result.stdout)
+            reader.assert_not_called()
+        self.assertEqual(self.open_rows(), [])
+
+        body = "The labels stay visible. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        draft = f"## {title}\n\n{body}"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(draft)) as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), draft, console_kind="question")
+        self.assertEqual(self.open_rows()[0]["question"], body)
 
     def test_questions_store_what_waits_on_the_user_and_print_one_line(self) -> None:
         outstanding = self.outstanding()

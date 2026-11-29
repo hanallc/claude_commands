@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
+from enum import Enum
 import base64
 import fcntl
 import json
@@ -16,12 +17,13 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from scripts.aws_target import admin_secrets, hana_box as box, hana_guest, ledger, remote, s3_presign
-from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, AwsUnavailable, aws_error_code, execute_command
+from scripts.aws_target.aws_cli import (KEY_REFUSED_CODES, AwsCli, AwsExecutor, AwsUnavailable, aws_error_code,
+                                       execute_command)
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 
 if TYPE_CHECKING:
-    from scripts.aws_target.hana_execution import HanaExecutionAccess, HanaExecutionEnvelope, HanaCommandObservation
+    from scripts.aws_target.hana_protocol import HanaExecutionAccess, HanaExecutionObservation
     from scripts.aws_target.hana_result import HanaAttemptKey
 
 # Use this mapping for provider calls and policy coverage tests.
@@ -49,13 +51,42 @@ class ProviderPending(RuntimeError):
     """The provider has no settled response for the saved operation."""
 
 
+class ProviderStartRefused(ProviderPending):
+    """EC2 explicitly refused the start request."""
+
+    def __init__(self, code: str) -> None:
+        self.code: str = code
+        super().__init__(f'Hana provider call failed: ec2:StartInstances ({code})')
+
+
+class ProviderKeyRefused(ProviderPending):
+    """AWS refused the key, so no later call can pass until a person acts."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code: str = code
+        super().__init__(message)
+
+
+class ProviderTimedOut(ProviderPending):
+    """The AWS request exceeded its time limit."""
+
+
+class MutationMilestone(Enum):
+    DISPATCHED = 'dispatched'
+    DIRECT_ACCEPTANCE = 'direct'
+    OBSERVED_ACCEPTANCE = 'observed'
+    CANCELLED = 'cancelled'
+    START_ABANDONED = 'start-abandoned'
+
+
 class AwsHanaProvider:
     def __init__(self, api: AwsCli, directory: Path, bucket: str, url_seconds: int,
-                 *, clock: Callable[[], float] = time.time):
+                 *, result_transfer_timeout_s: int, clock: Callable[[], float] = time.time):
         self.api: AwsCli = api
         self.directory: Path = directory / 'hana' / 'provider'
         self.bucket: str = bucket
         self.url_seconds: int = url_seconds
+        self.result_transfer_timeout_s: int = result_transfer_timeout_s
         self.clock: Callable[[], float] = clock
 
     @classmethod
@@ -74,39 +105,56 @@ class AwsHanaProvider:
         def scaler(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                    check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             _ = env
-            return execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=environment)
+            call_environment = environment
+            if tuple(arguments[5:7]) == ('ec2', 'start-instances') and '--dry-run' not in arguments:
+                # A later refusal cannot settle an earlier attempt with a lost reply.
+                call_environment = {**environment, 'AWS_MAX_ATTEMPTS': '1'}
+            return execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check,
+                           env=call_environment)
 
         path = directory / 'hana' / 'setup.json'
         saved = remote.read_record(path) if path.exists() else {}
         return cls(AwsCli(account.text('credentials_profile'), workload.text('region'), timeout, scaler), directory,
-            str(saved.get('bucket', '')), seconds)
+            str(saved.get('bucket', '')), seconds, result_transfer_timeout_s=workload.whole('result_transfer_timeout_s'))
 
-    def _call(self, operation: str, *arguments: str) -> dict[str, object]:
+    def _call(self, operation: str, *arguments: str, timeout_s: float | None = None) -> dict[str, object]:
         action = PROVIDER_OPERATIONS[operation]
         try:
-            return self.api.call(operation, *arguments, service='s3api' if action.startswith('s3:') else 'ec2')
+            return self.api.call(operation, *arguments, service='s3api' if action.startswith('s3:') else 'ec2',
+                                 timeout_s=timeout_s)
+        except subprocess.TimeoutExpired:
+            raise ProviderTimedOut('Hana provider call failed: ' + action) from None
         except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
             message = 'Hana provider call failed: ' + action
             if isinstance(error, AwsUnavailable):
+                if operation == 'start-instances':
+                    refusal = aws_error_code(error, first_attempt_of='StartInstances')
+                    if refusal in remote.START_REFUSAL_CODES:
+                        raise ProviderStartRefused(refusal) from None
                 code = aws_error_code(error)
                 if code:
                     message += f' ({code})'
+                if code in KEY_REFUSED_CODES:
+                    raise ProviderKeyRefused(code, message) from None
             raise ProviderPending(message) from None
 
     def signing_key(self) -> s3_presign.SigningKey:
-        credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
+        try:
+            credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
+        except subprocess.TimeoutExpired:
+            raise ProviderTimedOut('The Hana signing credential request timed out') from None
         return s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
                                     str(credentials.get('SessionToken', '')))
 
-    def _object(self, key: str, document: dict[str, object] | None = None) -> dict[str, object]:
+    def _object(self, key: str, content: bytes | None = None) -> dict[str, object]:
         if not self.bucket:
             raise ProviderPending('Hana setup has no control bucket')
         with tempfile.TemporaryDirectory(prefix='hana-object-', dir=self.directory) as folder:
             path = Path(folder) / 'object.json'
-            if document is not None:
-                _ = path.write_text(json.dumps(document))
+            if content is not None:
+                _ = path.write_bytes(content)
                 _ = self._call('put-object', '--bucket', self.bucket, '--key', key, '--body', str(path))
-                return document
+                return {}
             _ = self._call('get-object', '--bucket', self.bucket, '--key', key, str(path))
             return remote.read_record(path)
 
@@ -127,7 +175,7 @@ class AwsHanaProvider:
 
     def execution_access(self, key: HanaAttemptKey) -> HanaExecutionAccess:
         """Grant bounded root publication access for this exact execution."""
-        from scripts.aws_target.hana_execution import HanaExecutionAccess
+        from scripts.aws_target.hana_protocol import HanaExecutionAccess
 
         prefix = self._execution_prefix(key)
         signing = self.signing_key()
@@ -137,39 +185,59 @@ class AwsHanaProvider:
                 prefix + suffix, self.api.region, signing, datetime.fromtimestamp(now, UTC), self.url_seconds)
         return HanaExecutionAccess(signed('/observation.json'), signed('/result.json'), now + self.url_seconds)
 
-    def publish_execution(self, envelope: HanaExecutionEnvelope) -> None:
-        """Publish one bounded command or an idempotent exact-attempt fence."""
-        from scripts.aws_target.hana_execution import HanaCommandEnvelope, HanaFenceEnvelope, encode_envelope
+    def boot_control_deadline(self, key: HanaAttemptKey) -> int:
+        """Read the deadline of the URLs installed at this boot."""
+        for path in self.directory.glob('*.json'):
+            try:
+                row = remote.read_record(path)
+                if row.get('action') != box.Action.BOOTSTRAP:
+                    continue
+                descriptor = ledger.mapping(row['descriptor'])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            expires = descriptor.get('expires')
+            if (descriptor.get('deployment') == key.generation.deployment
+                    and descriptor.get('start_token') == key.generation.start_token and type(expires) is int):
+                return expires
+        raise ProviderPending('The Hana boot control deadline is unavailable')
 
-        content = encode_envelope(envelope)
+    def publish_execution(self, content: bytes) -> None:
+        """Publish one bounded command or an idempotent exact-attempt fence."""
+        from scripts.aws_target.hana_protocol import HanaCommandEnvelope, HanaFenceEnvelope, decode_envelope
+
+        envelope = decode_envelope(content)
         key = envelope.request.key if isinstance(envelope, HanaCommandEnvelope) else envelope.key
         _ = self._execution_prefix(key)
         prefix = 'control/' + key.generation.deployment + '/' + key.generation.start_token
         suffix = '/fence.json' if isinstance(envelope, HanaFenceEnvelope) else '/command.json'
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _ = self._object(prefix + suffix, ledger.mapping(cast(object, json.loads(content))))
+        _ = self._object(prefix + suffix, content)
 
-    def _execution_bytes(self, key: HanaAttemptKey, suffix: str, maximum: int) -> bytes:
+    def _execution_bytes(self, key: HanaAttemptKey, suffix: str, maximum: int, timeout_s: float) -> bytes:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.TemporaryDirectory(prefix='hana-execution-', dir=self.directory) as folder:
             path = Path(folder) / 'object.json'
             _ = self._call('get-object', '--bucket', self.bucket, '--key', self._execution_prefix(key) + suffix,
-                           '--range', f'bytes=0-{maximum}', str(path))
+                           '--range', f'bytes=0-{maximum}', str(path), timeout_s=timeout_s)
             if path.stat().st_size > maximum:
                 raise ProviderPending('The Hana execution object exceeds its protocol bound')
             return path.read_bytes()
 
-    def observe_execution(self, key: HanaAttemptKey) -> HanaCommandObservation:
+    def observe_execution(self, key: HanaAttemptKey, *, timeout_s: float | None = None) -> HanaExecutionObservation:
         """Read execution evidence without repeating command publication."""
-        from scripts.aws_target.hana_execution import CONTROL_MAX_BYTES, decode_observation
+        from scripts.aws_target.hana_protocol import CONTROL_MAX_BYTES, decode_observation
 
-        return decode_observation(self._execution_bytes(key, '/observation.json', CONTROL_MAX_BYTES))
+        timeout = self.api.timeout_s if timeout_s is None else min(self.api.timeout_s, timeout_s)
+        return decode_observation(self._execution_bytes(key, '/observation.json', CONTROL_MAX_BYTES, timeout))
 
     def execution_result(self, key: HanaAttemptKey) -> bytes:
         """Read the bounded result after the guest publishes its terminal observation."""
-        from scripts.aws_target.hana_result import RESULT_MAX_BYTES
+        from scripts.aws_target.hana_result import RESULT_MAX_BYTES, HanaResultDownloadTimedOut
 
-        return self._execution_bytes(key, '/result.json', RESULT_MAX_BYTES)
+        try:
+            return self._execution_bytes(key, '/result.json', RESULT_MAX_BYTES, self.result_transfer_timeout_s)
+        except ProviderTimedOut:
+            raise HanaResultDownloadTimedOut(self.result_transfer_timeout_s) from None
 
     def _prefix(self, identity: box.DeploymentIdentity, start: box.DemandStart) -> str:
         if not all(re.fullmatch(r'[A-Za-z0-9_-]+', name) for name in (identity.deployment, start.token)):
@@ -208,6 +276,8 @@ class AwsHanaProvider:
                 if (report.get('deployment') == identity.deployment and report.get('start_token') == start.token
                         and report.get('boot_id') and ledger.instant(report, 'at') >= start.at):
                     boot = box.VerifiedBoot(ledger.text(report, 'boot_id'), start.token)
+            except ProviderKeyRefused:
+                raise
             except ProviderPending:
                 pass
         return box.BoxObservation(identity, int(self.clock()), cast(ledger.InstanceState, state), boot, cause)
@@ -232,7 +302,7 @@ class AwsHanaProvider:
             raise ValueError('The saved Hana bootstrap progress is invalid')
         descriptor = ledger.mapping(saved['descriptor'])
         for index, (suffix, document) in enumerate(BOOTSTRAP_OBJECTS[completed:], start=completed + 1):
-            _ = self._object(prefix + suffix, document)
+            _ = self._object(prefix + suffix, json.dumps(document).encode())
             # Save each write so the next tick can continue after a timeout.
             saved['bootstrap_puts'] = index
             self._save_mutation(path, saved)
@@ -242,6 +312,22 @@ class AwsHanaProvider:
 
     def _save_mutation(self, path: Path, saved: dict[str, object]) -> None:
         write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n', new_file_mode=0o600)
+
+    def _record_milestone(self, path: Path, saved: dict[str, object], operation: box.PendingOperation,
+                          milestone: MutationMilestone) -> None:
+        saved['generation'] = operation.generation
+        saved['action'] = operation.action.value
+        now = self.clock()
+        if milestone == MutationMilestone.DISPATCHED:
+            saved['dispatched_at'] = int(now)
+        elif milestone in (MutationMilestone.CANCELLED, MutationMilestone.START_ABANDONED):
+            saved['cancellation_at'] = int(now)
+            if milestone == MutationMilestone.START_ABANDONED:
+                saved['cancelled_at'] = float(now)
+        elif 'accepted_at' not in saved:
+            saved['accepted_at'] = int(now)
+            saved['acceptance_source'] = milestone.value
+        self._save_mutation(path, saved)
 
     def step(self, identity: box.DeploymentIdentity, start: box.DemandStart | box.NoDemandStart,
              operation: box.PendingOperation) -> box.ProviderReply:
@@ -256,15 +342,21 @@ class AwsHanaProvider:
                     raise ProviderPending('The Hana ' + operation.action.value + ' operation is cancelled')
                 if saved.get('accepted') is True:
                     return self._accepted(identity, start, operation)
+                acceptance = MutationMilestone.DIRECT_ACCEPTANCE
                 if saved:
                     recovered = self._recover(identity, start, operation, path, saved)
                     if isinstance(recovered, box.MutationUnresolved):
-                        if (operation.action != box.Action.BOOTSTRAP or recovered.observed.state != 'stopped'
-                                or not isinstance(start, box.DemandStart)):
+                        if operation.action == box.Action.STOP:
+                            self._dispatch(identity, start, operation, path, saved)
+                        elif (operation.action == box.Action.BOOTSTRAP and recovered.observed.state == 'stopped'
+                              and isinstance(start, box.DemandStart)):
+                            self._write_bootstrap(identity, start, path, saved)
+                        else:
                             raise ProviderPending('The Hana ' + operation.action.value + ' operation remains unresolved')
-                        self._write_bootstrap(identity, start, path, saved)
                     elif operation.action != box.Action.BOOTSTRAP:
                         return self._accepted(identity, start, operation)
+                    else:
+                        acceptance = MutationMilestone.OBSERVED_ACCEPTANCE
                 else:
                     saved = {'version': 1, 'token': operation.token, 'action': operation.action.value,
                         'deployment': identity.deployment, 'dispatched': True}
@@ -273,10 +365,10 @@ class AwsHanaProvider:
                             raise ValueError('Hana bootstrap needs a demand start')
                         saved['descriptor'] = self._bootstrap(identity, start)
                         saved['bootstrap_puts'] = 0
-                    self._save_mutation(path, saved)
+                    self._record_milestone(path, saved, operation, MutationMilestone.DISPATCHED)
                     self._dispatch(identity, start, operation, path, saved)
                 saved['accepted'] = True
-                self._save_mutation(path, saved)
+                self._record_milestone(path, saved, operation, acceptance)
                 return self._accepted(identity, start, operation)
             except (OSError, AwsUnavailable, subprocess.SubprocessError):
                 raise ProviderPending('The Hana ' + operation.action.value + ' response is unavailable') from None
@@ -289,16 +381,21 @@ class AwsHanaProvider:
             assert isinstance(start, box.DemandStart)
             self._write_bootstrap(identity, start, path, saved)
         elif operation.action == box.Action.START:
-            _ = self._call('start-instances', '--instance-ids', identity.instance)
+            try:
+                _ = self._call('start-instances', '--instance-ids', identity.instance)
+            except ProviderStartRefused as refusal:
+                saved['start_refusal_code'] = refusal.code
+                self._save_mutation(path, saved)
+                raise
         elif operation.action == box.Action.STOP:
             _ = self._call('stop-instances', '--instance-ids', identity.instance)
         elif operation.action == box.Action.PUBLISH:
             if not isinstance(start, box.DemandStart) or not isinstance(operation.permit, hana_guest.WorkPermit):
                 raise ValueError('Hana publication needs a boot permit')
-            _ = self._object(self._prefix(identity, start) + '/permit.json', {
+            _ = self._object(self._prefix(identity, start) + '/permit.json', json.dumps({
                 'token': operation.token, 'deployment': identity.deployment, 'start_token': start.token,
                 'permit': asdict(operation.permit), 'expected_generation': operation.expected_generation,
-                'execution': operation.execution})
+                'execution': operation.execution}).encode())
 
     def _accepted(self, identity: box.DeploymentIdentity, start: box.DemandStart | box.NoDemandStart,
                   operation: box.PendingOperation) -> box.ProviderReply:
@@ -328,11 +425,10 @@ class AwsHanaProvider:
                 saved = remote.read_record(path) if path.exists() else {}
                 if abandon_start:
                     read_started_at = self.clock()
-                    observed = self._observation(identity, start)
+                    observed = self._recovery_observation(identity, start, path, saved)
                     if saved.get('cancelled') is not True:
-                        saved = {**saved, 'version': 1, 'token': operation.token,
-                            'cancelled': True, 'cancelled_at': float(self.clock())}
-                        self._save_mutation(path, saved)
+                        saved = {**saved, 'version': 1, 'token': operation.token, 'cancelled': True}
+                        self._record_milestone(path, saved, operation, MutationMilestone.START_ABANDONED)
                     if operation.action == box.Action.START and observed.state == 'stopped':
                         if saved.get('accepted') is True:
                             return box.StartMayBeRunning(operation.token, observed)
@@ -342,6 +438,14 @@ class AwsHanaProvider:
                 return self._recover(identity, start, operation, path, saved)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _recovery_observation(self, identity: box.DeploymentIdentity, start: box.DemandStart | box.NoDemandStart,
+                              path: Path, saved: dict[str, object]) -> box.BoxObservation:
+        observed = self._observation(identity, start)
+        if remote.start_was_refused(saved) and observed.state not in ('stopped', 'terminated'):
+            saved['observed_active_at'] = observed.at
+            self._save_mutation(path, saved)
+        return observed
 
     def _recover_fenced_start(self, path: Path, operation: box.PendingOperation, saved: dict[str, object],
                               observed: box.BoxObservation, read_started_at: float) -> box.MutationRecovery:
@@ -356,9 +460,11 @@ class AwsHanaProvider:
     def _recover(self, identity: box.DeploymentIdentity, start: box.DemandStart | box.NoDemandStart,
                  operation: box.PendingOperation, path: Path, saved: dict[str, object]) -> box.MutationRecovery:
         if not saved:
-            self._save_mutation(path, {'version': 1, 'token': operation.token, 'cancelled': True})
+            self._record_milestone(path, {'version': 1, 'token': operation.token, 'cancelled': True},
+                operation, MutationMilestone.CANCELLED)
         read_started_at = self.clock()
-        observed = self._observation(identity, box.NoDemandStart() if operation.action == box.Action.BOOTSTRAP else start)
+        observed = self._recovery_observation(
+            identity, box.NoDemandStart() if operation.action == box.Action.BOOTSTRAP else start, path, saved)
         if (operation.action == box.Action.START and observed.state == 'stopped'
                 and saved.get('dispatched') is True and saved.get('accepted') is not True
                 and saved.get('cancelled') is True):
