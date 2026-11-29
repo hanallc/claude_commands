@@ -20,7 +20,7 @@ import tempfile
 import time
 import traceback
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -597,6 +597,20 @@ def observe_operation_lock() -> None:
         original(lock_file, operation)
 
     _ = mock.patch("fcntl.flock", side_effect=report_then_lock).start()
+
+
+@contextmanager
+def stop_at_staff_write(verb: Literal["rename", "move"], *, after: bool) -> Generator[None]:
+    """Stop one writer just before or just after its real staff transaction."""
+    original = cast(Callable[..., staff.StaffRow], getattr(staff, verb))
+
+    def stop(*args: object, **kwargs: object) -> staff.StaffRow:
+        if after:
+            _ = original(*args, **kwargs)
+        raise OSError("stopped at staff step")
+
+    with mock.patch.object(staff, verb, side_effect=stop):
+        yield
 
 
 @contextmanager

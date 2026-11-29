@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
-from collections.abc import Callable, Generator, Sequence, Mapping
+from collections.abc import Generator, Sequence, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
@@ -458,20 +458,6 @@ def run_rename(arguments: list[str], environment: dict[str, str], cwd: Path,
             return shutdown.main(arguments)
 
         return invoke_cli(shutdown, main, arguments, environment, cwd)
-
-
-@contextmanager
-def stop_at_staff_write(verb: Literal["rename", "move"], *, after: bool) -> Generator[None]:
-    """Stop one writer just before or just after its real staff transaction."""
-    original = cast(Callable[..., staff.StaffRow], getattr(staff, verb))
-
-    def stop(*args: object, **kwargs: object) -> staff.StaffRow:
-        if after:
-            _ = original(*args, **kwargs)
-        raise OSError("stopped at staff step")
-
-    with mock.patch.object(staff, verb, side_effect=stop):
-        yield
 
 
 EMPTY_LOCATIONS: Mapping[tuple[str, str], Path] = {}
