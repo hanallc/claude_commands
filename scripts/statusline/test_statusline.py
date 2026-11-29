@@ -909,10 +909,10 @@ class ForYouStatusTests(unittest.TestCase):
 
     def test_review_and_for_you_show_separate_rows_with_both_rebuilds(self) -> None:
         rebuilds = rebuild_row.rebuild_names(("natedev", "mac", "natedev"))
-        lines = status_lines({"session_id": "sid"}, counts="sid Review: 1 question, 2 changes, 1 investigation",
+        lines = status_lines({"session_id": "sid"}, counts="sid Review: 1 question, 2 changes",
                              adhoc="3 adhoc items", for_you="0", rebuild=rebuilds)
         plain = [ANSI.sub("", line) for line in lines]
-        self.assertIn("Review: 3 adhoc items, 1 question, 2 changes, 1 investigation", plain)
+        self.assertIn("Review: 3 adhoc items, 1 question, 2 changes", plain)
         self.assertIn("For you: rebuild natedev, rebuild mac", plain)
 
     def test_rebuild_and_other_action_share_the_for_you_row(self) -> None:
@@ -1926,7 +1926,15 @@ class CountsRowTests(ConfiguredShellTests):
                 item = investigation.mark_read(owner.id, item.id)
             return item
 
-    def test_investigations_count_the_showrunner_and_its_units_only(self) -> None:
+    def test_a_producer_with_only_an_answered_investigation_has_no_review_row(self) -> None:
+        record = self.home / ".local/state/staff/staff.json"
+        _ = record.write_text(staff_text(PRODUCER), encoding="utf-8")
+        _ = self.file_investigation(PRODUCER, answered=True)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(PRODUCER.current_session, shell=shell)))
+
+    def test_footer_omits_investigations_for_a_showrunner_unit_and_producer(self) -> None:
         doc = self.home / "docs/plans/show-production.md"
         child = replace(OWNER, id=staff.StaffId("8895d721-c144-467b-a5c6-3de002566337"), name="child",
                         parent=staff.ReportsTo(OWNER.id), current_session=staff.StaffId("8895d721-c144-467b-a5c6-3de002566337"))
@@ -1941,16 +1949,16 @@ class CountsRowTests(ConfiguredShellTests):
             _ = self.file_investigation(excluded, answered=True)
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 2 investigations")
-                self.assertEqual(self.lines(UNIT.current_session, shell=shell)[-1], "Review: 1 investigation")
-                self.assertEqual(self.lines(PRODUCER.current_session, shell=shell)[-1], "Review: 1 investigation")
+                for identity in (OWNER.current_session, UNIT.current_session, PRODUCER.current_session):
+                    with self.subTest(session=identity):
+                        self.assertFalse(any(line.startswith("Review:") for line in self.lines(identity, shell=shell)))
         sources = self.cache.read_text().splitlines()[2:]
         state = self.home / ".local/state/showrunner"
-        self.assertIn(str(state / OWNER.id / "investigations"), sources)
-        self.assertIn(str(state / UNIT.id / "investigations"), sources)
+        self.assertNotIn(str(state / OWNER.id / "investigations"), sources)
+        self.assertNotIn(str(state / UNIT.id / "investigations"), sources)
         self.assertNotIn(str(state / child.id / "investigations"), sources)
 
-    def test_investigation_cache_refreshes_for_new_records_and_read_answers(self) -> None:
+    def test_footer_cache_ignores_new_investigation_records_and_read_answers(self) -> None:
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
@@ -1960,32 +1968,33 @@ class CountsRowTests(ConfiguredShellTests):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 self.assertEqual(self.cache.stat().st_mtime_ns, built)
                 other = self.file_investigation(OWNER, answered=True)
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.home / ".local/state/showrunner")}):
                     _ = investigation.answer(OWNER.id, item.id, "The cause is known.")
                     _ = investigation.mark_read(OWNER.id, item.id)
-                    self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                    self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                     _ = investigation.mark_read(OWNER.id, other.id)
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
+                self.assertEqual(self.cache.stat().st_mtime_ns, built)
 
-    def test_investigation_counts_follow_questions_in_the_line(self) -> None:
-        self.assertEqual(footer_counts.counts_line(footer_counts.FooterCounts(questions=1, investigations=2, changes=3)),
-                         "Review: 1 question, 2 investigations, 3 changes")
-        self.assertEqual(footer_counts.total([footer_counts.FooterCounts(investigations=1),
-                                             footer_counts.FooterCounts(investigations=2)]).investigations, 3)
+    def test_questions_precede_changes_in_the_combined_footer_counts(self) -> None:
+        counts = footer_counts.total([footer_counts.FooterCounts(questions=1, changes=3),
+                                      footer_counts.FooterCounts(questions=2)])
+        self.assertEqual(counts.questions, 3)
+        self.assertEqual(footer_counts.counts_line(counts), "Review: 3 questions, 3 changes")
 
-    def test_a_showrunner_without_a_document_counts_and_watches_its_investigations(self) -> None:
+    def test_a_showrunner_without_a_document_ignores_its_investigations(self) -> None:
         _ = (self.home / ".local/state/staff/staff.json").write_text(staff_text(OWNER, UNIT))
         _ = self.file_investigation(UNIT, answered=True)
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 item = self.file_investigation(OWNER, answered=True)
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 path = self.home / ".local/state/showrunner" / OWNER.id / "investigations"
                 sources = self.cache.read_text().splitlines()[2:]
-                self.assertIn(str(path), sources)
-                self.assertIn(str(path / f"{item.id}.md"), sources)
+                self.assertNotIn(str(path), sources)
+                self.assertNotIn(str(path / f"{item.id}.md"), sources)
                 (path / f"{item.id}.md").unlink()
 
 

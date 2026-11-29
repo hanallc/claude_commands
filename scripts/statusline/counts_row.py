@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.hooks import showrunner_footer  # noqa: E402
 from scripts.production import staff
-from scripts.review_links import review_items, review_later
+from scripts.review_links import review_later
 from scripts.production.update_registration import QuestionStaff
 from scripts.statusline.rebuild_row import write_status_cache as write_cache
 from scripts.lib.user_zone import user_zone
@@ -66,20 +66,14 @@ def row(instance: Path, sources: list[Path], *, identities: QuestionStaff | None
     if member is not None and member.kind == "producer":
         identities = identities if identities is not None else QuestionStaff.for_record(record)
         questions, deadline = question_counts(member, user_zone(), identities, sources)
-        count = review_items.ready_investigations(member.id, sources=sources)
-        counts = footer_counts.FooterCounts(questions=questions, investigations=count)
+        counts = footer_counts.FooterCounts(questions=questions)
         return footer_counts.counts_line(counts) or "", deadline
     doc = showrunner_footer.production_doc(instance)
     if doc is not None:
         sources.append(doc)
     production = showrunner_footer.read_production(instance)
     if production is None:
-        if not source:
-            if member is None or member.kind != "showrunner":
-                return "", ""
-            source = member.id
-        count = review_items.ready_investigations(staff.StaffId(source), sources=sources)
-        return footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
+        return "", ""
     from scripts.production.update_registration import RegistrationFailure
     if identities is None:
         identities = QuestionStaff.read() if read_sources is None else QuestionStaff.read(sources=read_sources)
@@ -148,9 +142,7 @@ def write_unit(identity: str) -> Path:
         if owner is None:
             if unit is None:
                 raise ValueError(f"{identity}: no staff row")
-            from scripts.production import footer_counts
-            count = review_items.ready_investigations(unit.id, sources=sources)
-            line, due = footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
+            line, due = "", ""
         else:
             instance = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier") / f"showrunner-{owner.id}"
             sources.append(instance / "conf")
