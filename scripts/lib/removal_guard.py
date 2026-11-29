@@ -304,6 +304,15 @@ def _configured_path_templates(value: str) -> tuple[tuple[Path, Form], ...]:
     return tuple(result)
 
 
+def platform_mount_points() -> tuple[Path, ...]:
+    """Read the local mount table."""
+    if sys.platform == "darwin":
+        return _mac_mount_points()
+    if sys.platform == "linux":
+        return _linux_mount_points()
+    raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
+
+
 def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
          build_top: Path | None = None, names: KnownNames | None = None) -> RemovalGuard:
     """Read the path templates and mount table once."""
@@ -322,15 +331,9 @@ def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
             raise Refused(RefusalReason.INVALID_ROOT, str(top))
     except (OSError, RuntimeError, ValueError) as error:
         raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
-    if mount_reader is None:
-        if sys.platform == "darwin":
-            mount_reader = _mac_mount_points
-        elif sys.platform == "linux":
-            mount_reader = _linux_mount_points
-        else:
-            raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
     return RemovalGuard(home, resolved, identity(info), protected,
-                        tuple(form for _, form in setting.value), names or known_names(), mount_snapshot(mount_reader))
+                        tuple(form for _, form in setting.value), names or known_names(),
+                        mount_snapshot(mount_reader or platform_mount_points))
 
 
 class BuildRemoval(Enum):

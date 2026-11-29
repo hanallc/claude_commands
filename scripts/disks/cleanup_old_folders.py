@@ -422,6 +422,7 @@ class CleanupBounds:
     repositories: frozenset[str]
     gate: Path | GateRootNotSelected = GateRootNotSelected.NOT_SELECTED
     gate_device: int | GateDeviceUnavailable = GateDeviceUnavailable.UNKNOWN
+    assigned_output: Path | None = None
 
     def is_gate_child(self, path: Path) -> bool:
         return path.parent == self.gate
@@ -494,6 +495,8 @@ class CleanupBounds:
         return path.is_relative_to(self.build) and any(self.is_model_folder(part) for part in (path, *path.parents))
 
     def is_model_folder(self, path: Path) -> bool:
+        if path == self.assigned_output:
+            return False
         form = build_folders.parse_resolved_form(path, self.build)
         return isinstance(form, (
             build_folders.BuildCopy, build_folders.MainOutput, build_folders.CiOutput,

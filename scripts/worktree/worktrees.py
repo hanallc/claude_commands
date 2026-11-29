@@ -3509,7 +3509,7 @@ def _run_ssh(command: tuple[str, ...]) -> int:
         return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
 
 
-def _hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
+def hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
     """Hold every Cargo lock in the target folder and give their descriptors, or give the lock that is held."""
     from scripts.lint import sweep
 
@@ -3540,7 +3540,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
     with ExitStack() as held:
         if real:
             # The flocks come first: a cargo that waits on one keeps the lock file open, so the scan finds it.
-            locks = _hold_idle_target(target, held)
+            locks = hold_idle_target(target, held)
             if isinstance(locks, str):
                 progress.kept[checkout] = locks
                 return False
