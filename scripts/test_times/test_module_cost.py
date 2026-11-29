@@ -98,6 +98,20 @@ class ModuleCostTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(task_cpu.command_name(arguments), expected)
 
+    def test_python_code_text_shows_its_first_import_outside_the_standard_library(self) -> None:
+        samples = [
+            ("from scripts.build_queue.queue_place import main; raise SystemExit(main())",
+             "python3 -c scripts.build_queue.queue_place"),
+            ("from __future__ import annotations\nimport sys\nfrom scripts.lib import conf", "python3 -c scripts.lib"),
+            ("import os, signal; signal.pause()", "python3 -c os"),
+            ("from . import sibling", "python3 -c"),
+            ("raise SystemExit(", "python3 -c"),
+        ]
+        for code, expected in samples:
+            with self.subTest(code=code):
+                self.assertEqual(task_cpu.command_name(["python3", "-c", code]), expected)
+        self.assertEqual(task_cpu.command_name(["bash", "-c", "python3 -c 'import os'"]), "bash -c")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_command_leftover_limit_names_and_stops_a_live_orphan(self) -> None:
         _ = adopt_descendants()
