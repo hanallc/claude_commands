@@ -20,9 +20,6 @@ from unittest import mock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).with_name("pre-tool-use-checkpoint-doc-gate.py")
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
-BYTECODE = tempfile.TemporaryDirectory(prefix="checkpoint-doc-gate-bytecode-")
 CHECKPOINT = 'git commit -m "checkpoint(efficiency): phase 1"'
 DOC_COMMAND = "~/.claude/scripts/direct/verify.sh doc"
 DECIDE = cast(Callable[[str], str], runpy.run_path(str(HOOK))["decide"])
@@ -69,8 +66,7 @@ class CheckpointDocGateTests(unittest.TestCase):
             name: value for name, value in os.environ.items()
             if not name.startswith("GIT_")
         }
-        # The gate turns bytecode writes off; the hook starts write to the module folder.
-        self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name, "PYTHONDONTWRITEBYTECODE": "",
+        self.environment.update({"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
                                  "XDG_STATE_HOME": str(self.root / "xdg-state"),
                                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
 
@@ -1073,10 +1069,6 @@ assert not loaded, loaded
         self.environment["PATH"] = f"{tools}{os.pathsep}{os.environ['PATH']}"
         reason = self.assert_denied(CHECKPOINT)
         self.assertIn("fixture index read failed", reason)
-
-
-def tearDownModule() -> None:
-    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":
