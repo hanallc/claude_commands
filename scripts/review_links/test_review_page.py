@@ -6,6 +6,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import pictured_changes
 
 import shutil
+import base64
 import html
 import json
 import re
@@ -4086,7 +4087,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         card = waiting.body(key).decode()
         for control in ('name="feedback"', 'value="works"', 'value="question"', 'data-later-toggle'):
             self.assertIn(control, card)
-        self.assertIn('data-saved-words="'+html.escape(words, quote=True)+'"', card)
+        self.assertIn('data-saved-words="'+base64.b64encode(words.encode()).decode()+'"', card)
+        self.assertEqual(card.count(html.escape(words)), 1, 'The card shows the question words once.')
 
         with self.assertRaisesRegex(question_record.AnswerRefused, 'enter a question'):
             _ = review_page.submit(self.root, self.card_body(waiting, key, 'question'), self.status, snapshot=waiting)
@@ -4600,8 +4602,8 @@ window.fetch=async(url,options)=>{
   const ordinary=document.querySelector('[data-key="'+EXPECTED.waitingChange+'"]');
   ordinary?.querySelector('button.list-toggle')?.click();
   const ordinaryForm=await readyReviewCard(ordinary);
-  check(ordinary?.dataset.state==='Waiting' && !ordinary.hidden && !ordinaryForm.querySelector('[value="question"]') &&
-   !ordinary.querySelector('.review-handoff'), 'An ordinary question stays in Waiting without validation controls.');
+  check(ordinary?.dataset.state==='Waiting' && !ordinary.hidden && ordinaryForm.querySelector('[value="question"]') &&
+   !ordinary.querySelector('.review-handoff'), 'A change that waits for an answer stays in Waiting and keeps its buttons.');
   ordinary?.querySelector('button.list-toggle')?.click();
   chip('Validating')?.focus();chip('Validating')?.click();await flush();await flush();
   check(exactKeys('Validating'),'F020: Validating mounts the exact validation keys');
@@ -7752,31 +7754,30 @@ window.fetch=async(url,options)=>{
                                       snapshot=before)
         assert isinstance(asked, change_page.MessageDelivery)
         change_page.deliver(asked, self.status)
-        # The page kept the words as a draft, as it does when the reply of a held send is lost.
-        draft = {'edit': {'draft': {'feedback': words, 'later': '', 'assignee': '', 'assigneeName': '', 'choice': ''}},
-                 'message': '', 'notice': None}
-        seed = ('<script>frameElement.linkedReviewDrafts=new Map([['+json.dumps(key)+','
-                + json.dumps(draft)+']]);</script>')
         probe = r"""<script>
 (async()=>{
  const failures=[],key=KEY;
  try{
-  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  // The page kept the words as a draft, as it does when the reply of a held send is lost.
+  reviewDrafts.set(key,{edit:{draft:{feedback:WORDS,later:'',assignee:'',assigneeName:'',choice:''}},message:'',notice:null});
+  const find=()=>document.querySelector('[data-key="'+CSS.escape(key)+'"]');
+  await waitForReview(find);
+  const row=find();
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   if(form.elements.feedback.value!=='') failures.push('The words box is empty after a saved send.');
   if(!form.querySelector('[value="works"]') || !form.querySelector('[value="question"]'))
    failures.push('The waiting change keeps its buttons.');
-  if(frameElement.linkedReviewDrafts.has(key)) failures.push('The saved words leave the drafts.');
+  if(reviewDrafts.has(key)) failures.push('The saved words leave the drafts.');
   const unsaved=[...document.querySelectorAll('label')].some(label=>
    label.textContent==='Your unsaved words' && label.getClientRects().length);
   if(unsaved) failures.push('The saved words never show as Your unsaved words.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>""".replace('KEY', json.dumps(key))
-        markup = browser_markup(self.root, show='all').replace('<head>', '<head>'+seed, 1).replace('</body>', probe+'</body>')
+</script>""".replace('KEY', json.dumps(key)).replace('WORDS', json.dumps(words))
+        markup = browser_markup(self.root, show='all').replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')

@@ -1,6 +1,7 @@
 """Show Review items from their native stores in one table."""
 from __future__ import annotations
 
+import base64
 import html
 import hashlib
 import gzip
@@ -1191,7 +1192,9 @@ def saved_words_attribute(item: ReviewItem) -> str:
     question = source.slots.question
     if not isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)):
         return ''
-    return ' data-saved-words="'+html.escape(question.text, quote=True)+'"'
+    # Base64 keeps the words out of the card text, so the card shows them once.
+    encoded = base64.b64encode(question.text.strip().encode()).decode()
+    return ' data-saved-words="'+encoded+'"'
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
@@ -1763,9 +1766,10 @@ function clearReviewDraft(key){
  reviewDrafts.delete(key);
 }
 // The server saved these words, so they never show as unsaved words.
-function forgetSavedReviewWords(key,words){
- const draft=reviewDraftWords(key);
- if(draft && draft.trim()===words.trim()) clearReviewDraft(key);
+// The card names them in Base64 of their UTF-8 bytes.
+function forgetSavedReviewWords(key,encoded){
+ const draft=reviewDraftWords(key).trim();
+ if(draft && btoa(String.fromCharCode(...new TextEncoder().encode(draft)))===encoded) clearReviewDraft(key);
 }
 function confirmReviewDraft(key,submitted,words,form){
  const stored=reviewDrafts.get(key);

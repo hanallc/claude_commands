@@ -2860,7 +2860,9 @@ Review keeps the draft when the server saves the record and reports a delivery f
 Response sends report delivery failures when Undo is off.
 When Review hides or removes a card, the notice shows its unsaved words.
 Words that the server saved never show as unsaved words, and the words box is empty after a saved send.
-A change card names the words of its saved question in `data-saved-words`; the page drops a draft with the same words.
+A change card names the words of its saved question or feedback in `data-saved-words`.
+The attribute holds Base64 of the UTF-8 bytes, so the card shows the words once.
+The page drops a draft with the same words.
 The notice uses the current draft. A confirmed retry clears the refusal for that draft.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.
