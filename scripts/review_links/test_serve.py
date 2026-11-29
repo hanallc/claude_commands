@@ -80,7 +80,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
-from scripts.whoami import usage_store
+from scripts.whoami import agent_accounts, usage_store
 
 
 ROLE_COLOR_CONFIG = (
@@ -471,7 +471,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(configuration),
                                       "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
                                       "XDG_STATE_HOME": str(self.root.parent / "state")}),
-              patch.object(accounts_page, "TUNE", (sys.executable, "-c", "pass")),
+              patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()),
+              patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root.parent / "agents")}),
               patch.object(self.server, "RequestHandlerClass", StaffCacheFixtureHandler),
               patch.object(self.server, "verified_tailscale_address", self.server.bound_address)):
             cache = self.server.review_cache
@@ -8892,6 +8893,18 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
         save.assert_called_once_with("codex2", "off")
 
+    def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for live, expected in (
+                (agent_accounts.CreditsOn(), {"credit_use": True}),
+                (agent_accounts.CreditsOff(), {"credit_use": False}),
+                (conf.UnavailableValue("The setting is unavailable."), {}),
+            ):
+                with (self.subTest(live=live), patch.object(accounts_page, "save_credit_use",
+                        return_value=accounts_page.CreditUseSaveFailed("Fixture failure.", live))):
+                    status, content = self.post(accounts_page.PAGE_PATH, "credit_account=codex2&credit_use=on")
+                    self.assertEqual((status, json.loads(content)), (503, {"reason": "Fixture failure.", **expected}))
+
     def test_accounts_post_refuses_a_mixed_credit_and_color_request(self) -> None:
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts_page, "save_credit_use") as credit, patch.object(accounts_page, "save_color") as color):
@@ -8907,7 +8920,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         host = f"other.invalid:{self.port}"
         with (patch.object(self.server, "verified_tailscale_address", self.server.bound_address),
               patch.dict(os.environ, {"REVIEW_LINKS_HOST": ""}),
-              patch.object(accounts_page, "subprocess", Mock(wraps=subprocess, run=tune))):
+              patch.object(console_tune, "subprocess", Mock(wraps=subprocess, run=tune))):
             status, _ = self.post(accounts_page.PAGE_PATH, body, headers={"Host": host, "Origin": f"http://{host}"})
             self.assertEqual(status, 403)
             tune.assert_not_called()
@@ -9178,7 +9191,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         form = {"page": "aws_machines", "key": key, "value": "1.50"}
         with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console_tune, "run") as publish):
+              patch.object(subprocess, "run") as publish):
             token_reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(token_reply.status, 200)
             token = cast(dict[str, str], json.loads(token_reply.body))["token"]
@@ -9210,7 +9223,7 @@ class ReviewLinksServerTests(unittest.TestCase):
 
         with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console_tune, "run", side_effect=fail_after_change) as publish):
+              patch.object(subprocess, "run", side_effect=fail_after_change) as publish):
             for page, field, value, reason, live in (
                 ("aws", key, "1.50", "This page cannot change that setting.", None),
                 ("aws_machines", "other", "1.50", "This page cannot change that setting.", None),
@@ -9226,7 +9239,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
             self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
-            publish.assert_called_once_with((*accounts_page.TUNE, document, key, "1.50",
+            publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
                 "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page"),
                 capture_output=True, text=True, check=False)

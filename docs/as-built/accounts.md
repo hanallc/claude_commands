@@ -635,10 +635,11 @@ If a reading has no reset time, Clear keeps the last reset time in the account's
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
 The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
-The Enabled column has a switch for each Codex account.
+The Enabled column has a switch for each configured Codex account.
 Select the switch or press Space or Enter when it has focus to change credit use.
 The switch shows the requested state while the save runs.
-On a failed save, the switch returns to its prior state and the page status shows the reason.
+If a save fails, the switch shows the live state when the server can read it.
+The page status shows the reason for the failure.
 Each role on an account has a row with its color swatch.
 When rows for one account are next to each other, the first row shows the account details.
 When sorting separates those rows, the account details appear at the start of each group.

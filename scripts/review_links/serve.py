@@ -47,7 +47,7 @@ from scripts.production import change_routing, change_review, record_store, staf
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.whoami import usage_store
+from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
@@ -2412,10 +2412,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                   else accounts_page.save_next_move(fields["group"][0], fields["to"][0]))
         if isinstance(result, accounts_page.Refused):
             self.json_response(400, {"reason": result.reason})
+        elif isinstance(result, accounts_page.CreditUseSaveFailed):
+            reply: dict[str, object] = {"reason": result.reason}
+            if not isinstance(result.live, conf.UnavailableValue):
+                reply["credit_use"] = isinstance(result.live, agent_accounts.CreditsOn)
+                server.accounts_cache = AccountsPageCache()
+            self.json_response(503, reply)
         elif isinstance(result, accounts_page.SaveFailed):
             self.json_response(503, {"reason": result.reason})
         else:
-            cast(ReviewLinksServer, self.server).accounts_cache = AccountsPageCache()
+            server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
 
     def list_counts(self, *, include_linked_reviews: bool) -> None:

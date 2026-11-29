@@ -13,13 +13,13 @@ from pathlib import Path
 from statistics import median
 import subprocess
 import sys
-from threading import Lock
 import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import accounts, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, waiting_rows
-from scripts.review_links import change_page, console_theme, page_frame, review_link
+from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, review_link
+from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -28,26 +28,14 @@ PAGE_NAME = "accounts.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 CHILD = (str(Path(__file__).resolve().parents[1] / "lib/py"), "-m", "scripts.review_links.accounts_page")
-TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
-        str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
-_credit_use_lock = Lock()
 
 
 @dataclass(frozen=True)
-class Saved:
-    """The page change is saved."""
+class CreditUseSaveFailed:
+    """The tune failure and the live credit use read after it."""
 
-
-@dataclass(frozen=True)
-class Refused:
-    """The request names an unsupported account, color or group."""
     reason: str
-
-
-@dataclass(frozen=True)
-class SaveFailed:
-    """The checked change could not be saved."""
-    reason: str
+    live: agent_accounts.CodexCreditsSetting | conf.UnavailableValue
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -240,42 +228,31 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
-    return _tune_setting("statusline", key, value,
+    return console_tune.publish_setting("statusline", key, value,
         why="The user chose this color with the Accounts page color chooser.",
         user_words=f"{key} set to {value} with Save on the console Accounts page")
 
 
-def _tune_setting(file: str, key: str, value: str, *, why: str, user_words: str) -> Saved | SaveFailed:
-    try:
-        done = subprocess.run((*TUNE, file, key, value, "--why", why, "--user-words", user_words),
-            capture_output=True, text=True, check=False)
-    except OSError as error:
-        return SaveFailed(" ".join(str(error).split()))
-    if done.returncode:
-        lines = done.stderr.strip().splitlines()
-        return SaveFailed(" ".join(lines[-1].split()) if lines else f"Tune exited {done.returncode}.")
-    return Saved()
-
-
-def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed:
+def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
     """Save credit use for one Codex account on the page."""
     if on not in ("on", "off"):
         return Refused("Use on or off for credit use.")
-    if label == "none" or label.split() != [label]:
-        return Refused("The credit setting requires one account label.")
-    with _credit_use_lock:
-        try:
-            if label not in accounts.codex_status_labels():
-                return Refused("The page has no Codex account with that label.")
-            current = agent_accounts.codex_credit_accounts()
-        except (OSError, ValueError) as error:
-            return SaveFailed(" ".join(str(error).split()))
-        updated = current | {label} if on == "on" else current - {label}
-        if updated == current:
-            return Saved()
-        return _tune_setting("accounts", "codex_credit_accounts", " ".join(sorted(updated)) or "none",
-            why="The user switched credit use on the console Accounts page.",
-            user_words=f"{label} credit use {on} with the switch on the console Accounts page")
+    try:
+        if not live_settings.is_codex_credit_label(label) or label not in accounts.codex_status_labels():
+            return Refused("The page has no Codex account with that label.")
+    except (OSError, ValueError) as error:
+        return SaveFailed(" ".join(str(error).split()))
+    result = console_tune.publish_setting("accounts", "codex_credit_accounts", on,
+        why="The user switched credit use on the console Accounts page.",
+        user_words=f"{label} credit use {on} with the switch on the console Accounts page",
+        arguments=("--credit-use-for", label))
+    if isinstance(result, Saved):
+        return result
+    try:
+        live = agent_accounts.codex_credits_setting(label)
+    except (OSError, ValueError) as error:
+        return CreditUseSaveFailed(result.reason, conf.UnavailableValue(" ".join(str(error).split())))
+    return CreditUseSaveFailed(result.reason, live)
 
 
 def save_next_move(group: str, target: str) -> Saved | Refused | SaveFailed:
@@ -582,7 +559,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right")
             + _cell(f"{rate:.1f}%" if rate is not None else no_rate, "right") + _cell(empty_text)
         )
-        enabled = _credit_switch(row) if row.tool == "codex" else _spans(cells["enabled"])
+        enabled = (_credit_switch(row) if row.tool == "codex" and live_settings.is_codex_credit_label(label)
+                   else _spans(cells["enabled"]))
         account_end = _cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right") + _cell(enabled)
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
@@ -1482,15 +1460,19 @@ document.addEventListener('click',async event=>{
  showActionFailure(message);
  updates.abandon();
  let saved=false;
+ let live=previous;
  try{
   const response=await fetch(location.pathname,{method:'POST',
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
   const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'Credit use could not be saved.');
+  if(!response.ok){
+   if(typeof result.credit_use==='boolean') live=String(result.credit_use);
+   throw new Error(result.reason || 'Credit use could not be saved.');
+  }
   saved=true;
  }catch(error){
-  for(const item of switches) item.setAttribute('aria-checked',previous);
+  for(const item of switches) item.setAttribute('aria-checked',live);
   showActionFailure(message,creditAccount+': '+(error.message || 'Credit use could not be saved.'));
  }finally{
   pendingCreditChanges.delete(creditAccount);

@@ -28,8 +28,11 @@ from scripts.lib.waiting_rows import (
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
 )
 from scripts.production import producer_map_rows
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 SAVE_ORDER_ENV = "LIVE_SETTINGS_SAVE_ORDER"
+CREDIT_USE_STEM = "accounts"
+CREDIT_USE_KEY = "codex_credit_accounts"
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,14 @@ class StagedSave:
 @dataclass(frozen=True)
 class UnchangedSave:
     """The requested value is already live under the journal lock."""
+
+
+@dataclass(frozen=True)
+class StagedCreditUse:
+    """The live credit account list and its Save order."""
+
+    value: str
+    order: int
 
 
 def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
@@ -120,13 +131,49 @@ def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None =
         current = None if isinstance(setting, NewModelColor) else setting.value
         if current == value:
             return UnchangedSave()
-        old = "<missing>" if current is None else current
-        order = pending.last_order + 1
-        _ = pending.accept(stem, key, AcceptedSave(order, value))
-        message = change.message if describe is None else describe(old)
-        pending.changes.append(replace(change, message=message, save_order=order))
-        pending.save()
-        return StagedSave(_write_setting(stem, key, value, setting), order)
+        if describe is not None:
+            change = replace(change, message=describe("<missing>" if current is None else current))
+        return _record_save(pending, change, setting)
+
+
+def is_codex_credit_label(label: str) -> bool:
+    """Check the numbered Codex label used in the credit list."""
+    try:
+        parsed = parse_account_label(label)
+    except ValueError:
+        return False
+    return isinstance(parsed, NumberedAccountLabel) and parsed.tool == "codex" and parsed.label == label
+
+
+def stage_credit_use(label: str, enabled: bool, *,
+                     describe: Callable[[str, str], str]) -> StagedCreditUse | UnchangedSave:
+    """Change one account in the live list under the settings journal lock."""
+    if not is_codex_credit_label(label):
+        raise conf.Unusable("Use a codexN label for credit use.")
+    stem, key = CREDIT_USE_STEM, CREDIT_USE_KEY
+    checkout = main_publish.checkout_of(conf.path(stem))
+    with locked_journal(journal_path()) as pending:
+        pending.restore(checkout, "HEAD")
+        line, current = conf.editable_line(stem, key)
+        labels = set(current.split()) - {"none"}
+        if (label in labels) == enabled:
+            return UnchangedSave()
+        updated = labels | {label} if enabled else labels - {label}
+        value = " ".join(sorted(updated)) or "none"
+        conf.check(stem, key, value)
+        change = WaitingChange(stem, key, value, describe(current, value))
+        saved = _record_save(pending, change, ExistingSetting(line, current))
+        return StagedCreditUse(value, saved.order)
+
+
+def _record_save(pending: LockedJournal, change: WaitingChange,
+                 setting: ExistingSetting | NewModelColor | NamedRow) -> StagedSave:
+    stem, key, value = change.stem, change.key, change.value
+    order = pending.last_order + 1
+    _ = pending.accept(stem, key, AcceptedSave(order, value))
+    pending.changes.append(replace(change, save_order=order))
+    pending.save()
+    return StagedSave(_write_setting(stem, key, value, setting), order)
 
 
 def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: SaveOrders, pending: LockedJournal) -> None:
