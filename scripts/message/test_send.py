@@ -8766,6 +8766,16 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             blocked = binaries / command
             _ = blocked.write_text("#!/bin/sh\necho 'unexpected external tool' >&2\nexit 91\n")
             blocked.chmod(0o755)
+        # Without herdr on PATH, installed_tool would find the live herdr in the system profile.
+        # This herdr gives the reply of the live herdr for a home with no running session.
+        herdr = binaries / "herdr"
+        listing = ('{"sessions":[{"default":true,"name":"default","running":false,'
+                   + '"session_dir":"%s/.config/herdr","socket_path":"%s/.config/herdr/herdr.sock"}]}')
+        _ = herdr.write_text("\n".join((
+            "#!/bin/sh",
+            f'[ "$*" = "--session default session list --json" ] && printf \'{listing}\\n\' "$HOME" "$HOME" && exit 0',
+            "echo 'unexpected external tool' >&2", "exit 91", "")))
+        herdr.chmod(0o755)
         for command in ("bash", "dirname"):
             program = shutil.which(command)
             assert program is not None
