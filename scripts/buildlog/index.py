@@ -1303,11 +1303,35 @@ def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
     return True
 
 
+def read_started_after(path: Path, requested: float) -> bool:
+    """Return whether a completed update of the index started its reads after the request time."""
+    if not path.exists():
+        return False
+    try:
+        connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+        try:
+            started = cast(tuple[str] | None, connection.execute(
+                "SELECT value FROM meta WHERE key = 'read_started_at'"
+            ).fetchone())
+        finally:
+            connection.close()
+        return started is not None and float(started[0]) > requested
+    except (sqlite3.Error, ValueError):
+        return False
+
+
 def update_in(root: Path) -> int:
-    """Update the index in the selected build log root."""
+    """Update the index in the selected build log root.
+
+    A caller that waited for the lock while another update read every file after the caller's request
+    reads nothing: that update already holds each line written before the request.
+    """
     root.mkdir(parents=True, exist_ok=True)
+    requested = time.time()
     with update_lock_in(root):
         current = index_path_in(root)
+        if read_started_after(current, requested):
+            return 0
         connection = open_for_update(current)
         try:
             now = time.time()
@@ -1339,6 +1363,9 @@ def update_in(root: Path) -> int:
             if connection.total_changes or not has_numeric_update_time(connection):
                 _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
                                        (str(time.time()),))
+            # BEGIN IMMEDIATE came before the first file read, so the reads hold every line written before now.
+            _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('read_started_at', ?)",
+                                   (str(now),))
             _ = connection.execute("COMMIT")
         except BaseException:
             if connection.in_transaction:
