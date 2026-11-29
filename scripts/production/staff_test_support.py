@@ -38,6 +38,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.environment_test_support import exact_environment, patched_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import fake_ssh, staff
 from scripts.herdr import pane_launch
@@ -64,7 +65,7 @@ def foreign_hostname() -> Generator[None]:
               mock.patch.object(production_lifecycle, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(socket, "gethostname", return_value="gate-fixture"),
-              mock.patch.dict(os.environ, {"PYTHONPATH": pythonpath})):
+              patched_environment({"PYTHONPATH": pythonpath})):
             yield
 
 
@@ -443,7 +444,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
         environment["CONF_DIR"] = configured
-        _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+        _ = contexts.enter_context(cast(AbstractContextManager[object], patched_environment({
             "STAFF_FILE": str(path),
             "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
             "NOTIFIER_STATE_DIR": environment["NOTIFIER_STATE_DIR"],
@@ -974,7 +975,7 @@ class StaffTestCase(unittest.TestCase):
         ssh = binaries / "ssh"
         write_text_atomic(ssh, f"#!{sys.executable}\n{FAKE_SSH}")
         ssh.chmod(0o755)
-        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+        _ = self.enterContext(cast(AbstractContextManager[object], exact_environment({
             **fixture_git_environment(self.root),
             "HOME": str(self.root / "home"),
             **interpreter_cache_environment(self.root / "cache"),
@@ -990,7 +991,7 @@ class StaffTestCase(unittest.TestCase):
             "STAFF_TEST_OWNER_SOURCE": str(self.root / "natedev-sources"),
             "STAFF_TEST_LOCK_NOTICE": "",
             "PYTHONDONTWRITEBYTECODE": "1",
-        }, clear=True)))
+        })))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
         _ = self.enterContext(self.machine("natedev"))
@@ -1018,7 +1019,7 @@ class StaffTestCase(unittest.TestCase):
             _ = contexts.enter_context(isolated_staff_file(
                 self.staff_file if machine == "natedev" else self.mac_file, environment,
             ))
-            _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
+            _ = contexts.enter_context(cast(AbstractContextManager[object], patched_environment(environment)))
             _ = contexts.enter_context(mock.patch(
                 "scripts.agents.remote.other_machine", return_value="mac" if machine == "natedev" else "natedev",
             ))
