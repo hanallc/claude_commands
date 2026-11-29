@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.agents.test_support import write_machine_config
+from scripts.agents.test_support import write_committed_config_fixtures, write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.rename_test_support import FolderMoveFixture
 from scripts.herdr import herdr_types
@@ -233,8 +233,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(accounts, "role_account", side_effect=role_account))
         configuration = self.root / "configuration"
         configuration.mkdir()
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
         registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
@@ -390,8 +389,7 @@ class PaneMoveRecoveryTests(FolderMoveFixture):
         _ = self.enterContext(mock.patch.object(accounts, "role_account", side_effect=role_account))
         configuration = self.root / "configuration"
         configuration.mkdir()
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         registry = write_registry(configuration / "models.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",

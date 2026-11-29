@@ -29,6 +29,26 @@ from scripts.production.staff_test_support import isolated_staff_file, showrunne
 from scripts.lint.memory_test_support import write_config_fixture
 
 
+COMMITTED_CONFIGS = tuple(sorted((Path(__file__).resolve().parents[2] / "config").glob("*.conf")))
+# A missing fixture file always gets the same text for a committed config; compute each text once per process.
+_COMMITTED_CONFIG_TEXT: dict[str, str] = {}
+
+
+def write_committed_config_fixtures(configuration: Path) -> None:
+    """Write each committed config as write_config_fixture writes it; a file that already exists takes the full merge."""
+    configuration.mkdir(parents=True, exist_ok=True)
+    for source in COMMITTED_CONFIGS:
+        target = configuration / source.name
+        existed = target.exists()
+        text = None if existed else _COMMITTED_CONFIG_TEXT.get(source.name)
+        if text is not None:
+            _ = target.write_text(text, encoding="utf-8")
+            continue
+        _ = write_config_fixture(target)
+        if not existed:
+            _COMMITTED_CONFIG_TEXT[source.name] = target.read_text(encoding="utf-8")
+
+
 def write_machine_config(directory: Path) -> None:
     """Set the private workstation routes used by the tests."""
     directory.mkdir(parents=True, exist_ok=True)
