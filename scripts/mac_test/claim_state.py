@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 from subprocess import SubprocessError
 import sys
+import time
 from urllib.parse import unquote
 from typing import TYPE_CHECKING, Literal, NotRequired, Self, TypedDict, cast, override
 from uuid import uuid4
@@ -665,6 +666,17 @@ def read_retired_mac_reservation(
                    if "reservation_file" in values else UnrecordedReservationPath())
     return RetiredMacReservation(path, record["pid"], record["proc_start"], record["submitting_session"],
                                  record["worktree"], reservation)
+
+
+
+@dataclass(frozen=True)
+class ClaimReleaseDeadline:
+    """The monotonic deadline for the release helper and its SSH work."""
+
+    expires_at: float
+
+    def remaining(self) -> float:
+        return max(0.0, self.expires_at - time.monotonic())
 
 
 def claim_owner_ended(record: RunRecord) -> bool:

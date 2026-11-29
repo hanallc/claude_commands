@@ -40,7 +40,7 @@ from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_protocol
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state
-from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, WaitClaimCheck, claim_worktree_path
+from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, ClaimReleaseDeadline, WaitClaimCheck, claim_worktree_path
 from scripts.mac_test.claim_state import pending_start_key as pending_start_key
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records as records, placement
@@ -989,16 +989,6 @@ class CommandTimeLimit:
     """Maximum seconds allowed for one child command."""
 
     seconds: float
-
-
-@dataclass(frozen=True)
-class ClaimReleaseDeadline:
-    """The monotonic deadline for the release helper and its SSH work."""
-
-    expires_at: float
-
-    def remaining(self) -> float:
-        return max(0.0, self.expires_at - time.monotonic())
 
 
 class NoCommandTimeLimit:
