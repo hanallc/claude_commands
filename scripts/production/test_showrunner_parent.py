@@ -14,8 +14,7 @@ from unittest import mock
 
 
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase
-from scripts.production.rename_test_support import stop_at_staff_write
+from scripts.production.staff_test_support import StaffTestCase, stop_at_staff_write
 from scripts.production import showrunner_parent
 from scripts.production import showrunners
 from scripts.production import showrunner_tree

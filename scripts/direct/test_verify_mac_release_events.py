@@ -14,7 +14,7 @@ import threading
 from dataclasses import replace
 from unittest import mock
 from scripts.build_queue import admission_protocol as wire, placement
-from scripts.build_queue.test_placement import local_candidate, placement_request
+from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 

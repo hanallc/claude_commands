@@ -12,7 +12,7 @@ from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct import step_record
 from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, consume_permission, placement_request, publish_candidate,
 )
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope

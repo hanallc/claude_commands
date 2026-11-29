@@ -569,8 +569,8 @@ def run_guest(root, links, result):
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode,
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
-                stub = '#!' + sys.executable + '\n' + r'''import json, os, pathlib, shutil, signal, subprocess, sys
-from urllib.parse import urlsplit
+                # Isolated mode, no site import and late imports keep each stub start small.
+                stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def event(value):
@@ -580,6 +580,7 @@ def fail(stage, url=''):
     if os.environ['FAIL_STAGE'] == stage and not marker.exists():
         marker.touch()
         if url:
+            from urllib.parse import urlsplit
             parsed = urlsplit(url)
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
@@ -592,12 +593,14 @@ if name == 'nix' and 'path-info' in args:
     sys.exit(0)
 event(name)
 if name == 'nix':
+    import subprocess
     command = args[args.index('--command') + 1:]
     event('tools shell')
     if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
     fail('tools shell')
     sys.exit(subprocess.call(command))
 elif name == 'curl':
+    import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
     url = json.loads(config.read_text().partition('= ')[2])
@@ -650,6 +653,7 @@ elif name == 'curl':
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
+    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
@@ -668,6 +672,7 @@ elif name == 'useradd':
 elif name == 'git' and args[0] == 'clone':
     fail('source ready')
     print('Cloning the fixture repository.')
+    import shutil
     shutil.copytree(root / 'repo', args[-1])
 elif name == 'git' and 'fetch' in args:
     event('fetch ' + args[-1])

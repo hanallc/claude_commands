@@ -31,7 +31,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Event, current_thread
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -54,6 +54,7 @@ from scripts.message import roster, send, send_later, sessions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
@@ -69,9 +70,27 @@ DEAD_PID = 2 ** 22 + 12345
 PASS_COMPLETION_ID = "pass-1-2"
 
 
+_SOURCE_SCANS: dict[Path, dict[str, detached_runs.CompletionSourceLoader]] = {}
+
+
+@final
+class SharedCompletionSources(detached_runs.CompletionSources):
+    """Scan the source tree one time per module run; each supervisor still skips modules that are already imported."""
+
+    def __init__(self, root: Path) -> None:
+        scan = _SOURCE_SCANS.get(root)
+        if scan is None:
+            super().__init__(root)
+            _SOURCE_SCANS[root] = dict(self.modules)
+        else:
+            self.modules = {module: loader for module, loader in scan.items() if module not in sys.modules}
+
+
 def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
+    _ = unittest.enterModuleContext(patch.object(detached_runs, "CompletionSources", SharedCompletionSources))
+    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 def private_supervisor(test: unittest.TestCase, path: Path) -> int:
