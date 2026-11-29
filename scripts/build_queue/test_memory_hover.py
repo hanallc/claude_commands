@@ -163,6 +163,16 @@ def aws_cost_fixture() -> dict[str, object]:
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
 
+def write_page_proof_fixture(folder: Path) -> None:
+    """Write every fixture file of the browser proof: the readings, the RAM legend, the AWS costs and the framed page."""
+    test_memory_feed.write_browser_fixture(folder)
+    _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
+    _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
+    page = folder / "memory_live.html"
+    _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
+                                               staff.StaffSnapshot(()), new_item_dialog.render))
+
+
 class MemoryHoverTests(unittest.TestCase):
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),

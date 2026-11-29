@@ -27,11 +27,13 @@
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
 // Use --kill-shot or --kill-control as the third argument for the Kill fixture.
+// Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
+// The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {accessSync, constants, statSync} from 'node:fs';
-import {readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
+import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -85,7 +87,7 @@ const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
 const killShot = previousPage === '--kill-shot';
 const killControlProof = previousPage === '--kill-control';
-const killCellProof = previousPage === '--kill-cell' ? comparison : undefined;
+const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
@@ -278,8 +280,16 @@ async function assertRowCenters(evaluate) {
 const folder = callerFolder ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
-  const fixtureOutput = liveAwsCostSource ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'from pathlib import Path; import json,sys; from scripts.build_queue.test_memory_feed import write_browser_fixture; write_browser_fixture(Path(sys.argv[1])); from scripts.build_queue.test_memory_hover import RAM_FIXTURE, aws_cost_fixture; (Path(sys.argv[1]) / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE)); (Path(sys.argv[1]) / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture())); from scripts.review_links import new_item_dialog, page_frame; from scripts.production import staff; page = Path(sys.argv[1]) / "memory_live.html"; page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(), staff.StaffSnapshot(()), new_item_dialog.render))' + (focusedProof || awsCostShots ? '' : '; from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())'), folder],
+  // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
+  const sharedFixture = liveAwsCostSource ? undefined : process.env.PAGE_PROOF_FIXTURE;
+  if (sharedFixture) {
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
+      await copyFile(join(sharedFixture, name), join(folder, name));
+  }
+  const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
+  const systemRootRead = focusedProof || awsCostShots ? '' : 'from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())';
+  const fixtureOutput = liveAwsCostSource || !(fixtureBuild || systemRootRead) ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
+    'from pathlib import Path; import sys; ' + fixtureBuild + systemRootRead, folder],
     {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}).trim();
   const systemTemporaryRoot = focusedProof || awsCostShots ? tmpdir() : fixtureOutput;
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
@@ -937,8 +947,27 @@ try {
               assert.deepEqual(actual, expected);
               console.log(JSON.stringify({pass:true, cells}));
             } else {
-              await checkCell(killCellProof);
-              console.log(JSON.stringify({pass:true, cell:killCellProof}));
+              // Each cell starts on a fresh page with the start state of the Kill fixture.
+              const cells = {};
+              for (const name of killCellProof) {
+                killResults = [];
+                retainedKillResults = [];
+                killReadReferences = new Set();
+                killReadFailed = false;
+                killReadCount = 0;
+                killRowListed = true;
+                killOfferAvailable = true;
+                killPost = undefined;
+                killPostReply = undefined;
+                await navigate('memory_live.html');
+                try {
+                  await checkCell(name);
+                  cells[name] = 'pass';
+                } catch (error) {
+                  cells[name] = String(error?.stack ?? error);
+                }
+              }
+              console.log(JSON.stringify({pass:true, cells}));
             }
             break browserProof;
           }
