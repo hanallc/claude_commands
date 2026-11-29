@@ -22,7 +22,7 @@ from pathlib import Path
 
 from scripts.lib import build_folders, process_group
 from types import MappingProxyType
-from typing import Literal, TypedDict, cast
+from typing import Literal, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -36,6 +36,7 @@ from scripts.style import style_ledger
 from scripts.style import rules as rule_catalog
 from scripts.style import style_config
 from scripts.style import style_plan
+from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
 from scripts.style.unit_files import changed_files
 from scripts.lib.process_failure import failure_detail
 from scripts.lib import scratch
@@ -48,13 +49,6 @@ VERIFY = SCRIPTS / "direct/verify.sh"
 TOOLS: tuple[style_ledger.LintTool, ...] = ("clippy", "mend", "rustfmt")
 # Each lint run owns one `style-sync-lint-*` dir here; a later run removes the dir of a run that was killed.
 LINT_TEMP_PARENT: Path | build_folders.InheritedTemporaryParent = build_folders.InheritedTemporaryParent()
-OWNER_FILE = "owner.json"
-# The verifier records its group before it starts verify.sh.
-VERIFIER_FILE = "verifier.pgid"
-# Publishes its group, then runs verify.sh only while the owner lives: a sweep that found the owner dead
-# either reads the group (and keeps the dir) or this check stops the wrapper before verify.sh starts.
-VERIFIER_WRAPPER = ('printf %s "$$" > "$1.part" && mv "$1.part" "$1" && kill -0 "$2" 2>/dev/null'
-                    ' && shift 2 && exec "$@"')
 CHILD_STOP_SECONDS = 5.0
 # send.py's QUEUED (exit 1) keeps the notice for the parent's session, so it arrives later.
 HandoffDelivery = Literal["sent", "queued"]
@@ -174,11 +168,6 @@ def notify(repo_dir: Path, branch: str, tip: str) -> None:
         print("style_sync: notify: " + detail)
 
 
-def lint_prefix() -> str:
-    """Name the start of each style lint folder; its sweep finds stopped runs by it."""
-    return "style-sync-lint-"
-
-
 def lint_temp_parent() -> Path:
     """Read the current temporary parent unless a test supplies its own parent."""
     if isinstance(LINT_TEMP_PARENT, Path):
@@ -212,14 +201,6 @@ def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
             name = path.as_posix().removeprefix("./")
             diagnostics[active][name] = diagnostics[active].get(name, 0) + 1
     return tuple(ToolLintRecord(tool, passed[tool], MappingProxyType(diagnostics[tool])) for tool in TOOLS)
-
-
-def git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False,
-                            pass_fds=copies.COMMAND_LOCKS.get())
-    if result.returncode:
-        raise Refusal(result.stderr.strip() or f"git {' '.join(arguments)} failed")
-    return result.stdout.strip()
 
 
 def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
@@ -269,30 +250,6 @@ def probe(send: Callable[[int, int], None], target: int) -> bool:
     return True
 
 
-@dataclass(frozen=True)
-class OwnerRecord:
-    """Who owns a lint dir, and the git dir its checkout is registered in."""
-    owner: int
-    repo: Path
-
-    def write(self, directory: Path) -> None:
-        """One rename replaces the record, so a sweep never reads half a pid."""
-        part = directory / f"{OWNER_FILE}.part"
-        _ = part.write_text(json.dumps({"owner": self.owner, "repo": str(self.repo)}))
-        _ = part.replace(directory / OWNER_FILE)
-
-    @staticmethod
-    def read(directory: Path) -> OwnerRecord:
-        payload = cast(object, json.loads((directory / OWNER_FILE).read_text()))
-        if not isinstance(payload, dict):
-            raise ValueError("owner record is not an object")
-        fields = cast(dict[str, object], payload)
-        owner, repo = fields.get("owner"), fields.get("repo")
-        if not (isinstance(owner, int) and owner > 0 and isinstance(repo, str)):
-            raise ValueError("owner record fields are invalid")
-        return OwnerRecord(owner, Path(repo))
-
-
 def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     """The sweep only probes the verifier group: a reused group id must never get a signal."""
     # Order: owner dead first, then read verifier.pgid, then the caller deletes (see VERIFIER_WRAPPER).
@@ -307,26 +264,10 @@ def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     return probe(process_group.send_process_group, group)
 
 
-def verifier_command(directory: Path, owner: int, *, verify: Path) -> list[str]:
-    return ["sh", "-c", VERIFIER_WRAPPER, "sh", str(directory / VERIFIER_FILE), str(owner),
-            "bash", str(verify), "lint", "--check", "--no-cache"]
-
-
 @dataclass(frozen=True)
 class LintSession:
     start: Callable[[], None]
     read: Callable[[], str]
-
-
-class LintCompleted(TypedDict):
-    status: int
-    output: str
-    rewritten: bool
-    checkout: str
-
-
-class LintPreparationFailed(TypedDict):
-    error: str
 
 
 @contextmanager
@@ -446,14 +387,6 @@ def gate_owner(repo: Path) -> str:
         return str(unit_lookup.doc_owner(standing.doc, staff.local_snapshot()).id)
     row = staff.local_snapshot().owner_of(staff.caller_identity())
     return str(row.id) if row is not None else copies.fallback_owner("style")
-
-
-def target_identity(path: Path) -> tuple[int, int]:
-    """Identify a real target directory by device and inode."""
-    status = path.lstat()
-    if not stat.S_ISDIR(status.st_mode):
-        raise Refusal(f"{path}: expected a real target directory")
-    return status.st_dev, status.st_ino
 
 
 def lint(repo: Path, checkout: Path, tip: str) -> int:

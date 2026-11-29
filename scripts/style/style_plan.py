@@ -15,7 +15,6 @@ import os
 import posixpath
 import re
 import select
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -23,8 +22,8 @@ import tempfile
 import time
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -39,8 +38,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.copies import copies
 from scripts.direct import phase_reservation
-from scripts.lib import berth_board, build_folders, process_group, unit_runs
-from scripts.lib.descendants import adopt_descendants
+from scripts.lib import berth_board, build_folders, unit_runs
 from scripts.whoami import quota_state
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.process_failure import failure_detail
@@ -56,6 +54,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import rules, style_config
 from scripts.style import style_ledger
+from scripts.style.worker_group import worker_group
 from scripts.style import style_reader
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
 from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
@@ -4317,61 +4316,6 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
             category = "ready"
         counts[category] += 1
     return style_ledger.RecordedSplit(counts["ready"], counts["changed"], counts["structure"], counts["other"], measured_at)
-
-
-@dataclass(frozen=True)
-class StyleWorkerGroup:
-    """A worker group and a pipe that closes when the worker exits."""
-
-    pid: int
-    ended: IO[bytes]
-
-    def send(self, signum: int) -> None:
-        with suppress(ProcessLookupError):
-            process_group.send_process_group(self.pid, signum)
-
-
-def child_process_ids() -> set[int]:
-    children = Path(f"/proc/self/task/{os.getpid()}/children")
-    return {int(pid) for pid in children.read_text().split()}
-
-
-def stop_adopted_children() -> None:
-    """Stop and reap descendants that left the worker group."""
-    while pids := child_process_ids():
-        for pid in pids:
-            with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        for pid in pids:
-            with suppress(ChildProcessError):
-                _ = os.waitpid(pid, 0)
-
-
-@contextmanager
-def worker_group(work: Callable[[], None]) -> Generator[StyleWorkerGroup]:
-    adopted = adopt_descendants()
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as ended, os.fdopen(write_fd, "wb") as finished:
-        pid = os.fork()
-        if pid == 0:
-            try:
-                ended.close()
-                os.setpgid(0, 0)
-                work()
-            finally:
-                os._exit(0)
-        finished.close()
-        worker = StyleWorkerGroup(pid, ended)
-        try:
-            # Either process can establish the group before the first wait.
-            with suppress(ProcessLookupError):
-                os.setpgid(pid, pid)
-            yield worker
-        finally:
-            worker.send(signal.SIGKILL)
-            _ = os.waitpid(pid, 0)
-            if adopted:
-                stop_adopted_children()
 
 
 @contextmanager
