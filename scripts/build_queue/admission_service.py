@@ -5395,7 +5395,9 @@ class AdmissionServer:
             session_id = record["submitting_session"]
             session = OwningSession(session_id) if session_id else NoOwningSession()
             if record.get("cleanup_pending", False):
-                cleanup.append(placement.RetainedCleanupClaim(reference, "provider cleanup remains unresolved"))
+                owner = (placement.CleanupOwner.ENDED if paths.platform == "macos" and claim_state.claim_owner_ended(record)
+                         else placement.CleanupOwner.LIVE)
+                cleanup.append(placement.RetainedCleanupClaim(reference, "provider cleanup remains unresolved", owner))
                 executions.append((reference, execution_identity.ExecutionEvidenceUnavailable("provider cleanup remains unresolved", self.clock.now())))
                 continue
             adopted.append(placement.AdoptedProviderClaim(reference,
@@ -5911,6 +5913,38 @@ done
                 return placement.RetryAt(0)
         return retry
 
+    def retained_claim_eligibility(self, episode: str, destination: placement.PlacementDestination,
+                                    evidence: placement.FreshHostEvidence, allowed: placement.AllowedHost
+                                    ) -> placement.HostEligibility:
+        """Keep a step off a provider resource that a retained claim still holds.
+
+        A cleanup claim whose saved owner ended lets one step through to take over the cleanup.
+        Other steps wait while that step holds an open assignment on the same resource. A claim
+        with a closed refused attempt waits until the claim goes.
+        """
+        from scripts.mac_test.mac_test import scopes_overlap
+
+        retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+            for report in (attempt.terminal_report,)
+            if isinstance(attempt.state, placement.ClosedAssignment)
+            and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, BeforeLaunchRefusal)
+            and isinstance(attempt.provider, placement.ProviderClaimReference)
+            and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
+            and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
+        taker_open = any(saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
+                         and same_remote_resource(saved.assignment.destination, destination)
+                         for saved in self.assignments.values())
+        if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
+                and (isinstance(claim, placement.RetainedCleanupClaim)
+                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open)
+                     or any(claim.reference == item[0] for item in retained))
+                for claim in (*evidence.cleanup_claims, *evidence.claims)):
+            return placement.TemporaryExclusion("busy")
+        if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
+            return placement.EvidenceNeeded("provider evidence predates the retained claim report")
+        return allowed
+
     def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
@@ -5956,23 +5990,7 @@ done
                         and self._cloud_slots_full()):
                     permitted = placement.TemporaryExclusion("cloud slots full")
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
-                    from scripts.mac_test.mac_test import scopes_overlap
-
-                    retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
-                        for report in (attempt.terminal_report,)
-                        if isinstance(attempt.state, placement.ClosedAssignment)
-                        and isinstance(report, placement.TerminalAttemptReport)
-                        and isinstance(report.outcome, BeforeLaunchRefusal)
-                        and isinstance(attempt.provider, placement.ProviderClaimReference)
-                        and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
-                        and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
-                    if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
-                            and (isinstance(claim, placement.RetainedCleanupClaim)
-                                 or any(claim.reference == item[0] for item in retained))
-                            for claim in (*evidence.cleanup_claims, *evidence.claims)):
-                        permitted = placement.TemporaryExclusion("busy")
-                    elif evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
-                        permitted = placement.EvidenceNeeded("provider evidence predates the retained claim report")
+                    permitted = self.retained_claim_eligibility(request.episode, destination, evidence, permitted)
                 fence = self.mac_outages.get(destination.target)
                 if fence is not None:
                     after_outage = (evidence if isinstance(evidence, placement.FreshHostEvidence)

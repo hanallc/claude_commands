@@ -52,6 +52,7 @@ from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
 
 from scripts.lib import atomic_file, conf
+from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
@@ -2851,6 +2852,91 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(evidence.holder, placement.ResourceHolderSession("live-holder"))
             self.assertEqual([claim.reference.claim_id for claim in evidence.cleanup_claims], ["older-kept"])
             self.assertEqual([claim.reference.claim_id for claim in evidence.claims], ["newer-live"])
+
+    def kept_claim_evidence(self, fixture: AdmissionFixture, owner: process_identity.ProcessStart
+                            ) -> tuple[wire.PlacementRequest, placement.PlacementDestination, placement.FreshHostEvidence]:
+        """Read Mac evidence for one claim kept for cleanup whose saved owner gives this start."""
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets import build_targets, target_config
+        from scripts.mac_test import claim_state, mac_test
+
+        target = target_config.SshTarget("mac", "macos", fixture.root / "mac_test.conf")
+        request = placement_request(fixture)
+        candidate, = request.constraints.candidates
+        repo_key = "https://fixture.invalid/team/hana"
+        destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
+        request = replace(request, constraints=replace(request.constraints,
+            candidates=(replace(candidate, destination=destination),)))
+        paths = claim_state.StatePaths(fixture.root / "claims")
+        paths.claims.mkdir(parents=True, exist_ok=True)
+        kept: claim_state.RemoteJobClaim = {
+            "claim_id": "kept", "episode": "old", "attempt": "old-attempt",
+            "submitting_session": "old-session", "holder_session": "old-holder",
+            "pid": 4242, "proc_start": "owner-start", "remote_host": destination.host,
+            "what": "kept check", "worktree": str(fixture.root), "since": "2026-11-29T09:46:00+00:00",
+            "cleanup_pending": True, "repo_name": "hana", "repo_key": repo_key}
+        mac_test.write_json(paths.claims / "kept.json", kept)
+        with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
+             mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.EligibleTarget(target)), \
+             mock.patch.object(claim_state, "state_paths", return_value=paths), \
+             mock.patch.object(mac_test, "free_now", return_value="free"), \
+             mock.patch.object(process_identity, "process_start", return_value=owner), \
+             mock.patch.object(fixture.server, "_observe_provider_execution", return_value=execution_identity.ExecutionNotStarted()):
+            key = fixture.server.host_evidence_key(request, destination)
+            fixture.server.host_requests[key] = request
+            evidence = fixture.server.read_provider_evidence(key)
+        assert isinstance(evidence, placement.FreshHostEvidence)
+        return request, destination, evidence
+
+    def open_assignment(self, fixture: AdmissionFixture, request: wire.PlacementRequest, episode: str,
+                        destination: placement.PlacementDestination) -> str:
+        """Save a current assignment of another step on the destination and return its key."""
+        assignment = placement.PlacementAssignment(episode, "attempt", destination, request.constraints.source_key,
+            request.owner, request.constraints.session, request.since)
+        key = execution_identity.attempt_key(episode, assignment.attempt)
+        fixture.server.assignments[key] = records.SavedPlacementAssignment(assignment)
+        return key
+
+    def test_a_kept_claim_with_an_ended_owner_lets_one_step_take_over_its_cleanup(self) -> None:
+        with AdmissionFixture() as fixture:
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            self.assertIs(claim.owner, placement.CleanupOwner.ENDED)
+            server = fixture.server
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+            _ = self.open_assignment(fixture, request, "taker", destination)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            self.assertEqual(server.retained_claim_eligibility("taker", destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+
+    def test_a_kept_claim_with_a_live_owner_is_busy(self) -> None:
+        for owner in (process_identity.Started("owner-start"), process_identity.Unreadable("no proc entry")):
+            with self.subTest(owner=owner), AdmissionFixture() as fixture:
+                request, destination, evidence = self.kept_claim_evidence(fixture, owner)
+                claim, = evidence.cleanup_claims
+                self.assertIs(claim.owner, placement.CleanupOwner.LIVE)
+                self.assertEqual(
+                    fixture.server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                    placement.TemporaryExclusion("busy"))
+
+    def test_a_failed_takeover_keeps_the_other_steps_busy_until_the_claim_goes(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            key = self.open_assignment(fixture, request, "taker", destination)
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("leftovers"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(server.assignments[key], state=placement.ClosedAssignment("leftovers"),
+                provider=claim.reference, terminal_report=refused)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            fixture.clock.advance(1)
+            released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
+                             placement.AllowedHost())
 
     def test_a_busy_mac_is_a_busy_exclusion_and_a_free_mac_is_allowed(self) -> None:
         from scripts.build_queue import placement
