@@ -402,6 +402,17 @@ assert "scripts.lib.conf_reads" not in sys.modules
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_startup_only_checkout_runs_a_direct_test_without_a_config_reader(self) -> None:
+        library = self.root / "scripts/lib"
+        library.mkdir(parents=True)
+        (library / "py").touch()
+        result = self.invoke(sys.executable, "-c", """
+import unittest
+
+unittest.defaultTestLoader.loadTestsFromName("direct_case.Example.test_short")
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_two_startup_hooks_share_one_direct_limit(self) -> None:
         copy = self.root / "copy"
         copy_test_runner(copy)

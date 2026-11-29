@@ -63,17 +63,19 @@ try:
 except json.JSONDecodeError:
     sys.exit("Invalid workflow syntax")
 '''
-GIT_SSH_STUB = '''#!__PYTHON__
-import os
-import shlex
-import sys
-
-host, request = sys.argv[-2:]
-command, path = shlex.split(request)
-if (host not in ("git@github.com", "git@ssh.github.com") or path.lstrip("/") != "example/example.git"
-        or command not in ("git-receive-pack", "git-upload-pack")):
-    sys.exit("Unexpected Git SSH request")
-os.execvp(command, [command, os.environ["CI_POINTS_TEST_ORIGIN"]])
+# A shell stub: each fetch and push of a test runs it, and sh starts fast. Git quotes the path in single quotes.
+GIT_SSH_STUB = r'''#!/bin/sh
+eval "host=\${$(($# - 1))} request=\${$#}"
+case "$host" in
+    git@github.com|git@ssh.github.com) ;;
+    *) echo "Unexpected Git SSH request" >&2; exit 1 ;;
+esac
+case "$request" in
+    "git-receive-pack 'example/example.git'"|"git-receive-pack '/example/example.git'") command=git-receive-pack ;;
+    "git-upload-pack 'example/example.git'"|"git-upload-pack '/example/example.git'") command=git-upload-pack ;;
+    *) echo "Unexpected Git SSH request" >&2; exit 1 ;;
+esac
+exec "$command" "$CI_POINTS_TEST_ORIGIN"
 '''
 GH_STUB = r'''#!/bin/bash
 set -euo pipefail
