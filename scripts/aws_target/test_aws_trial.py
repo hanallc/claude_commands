@@ -42,6 +42,7 @@ from scripts.lint.memory_test_support import config_environment
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -866,7 +867,9 @@ else:
             reply = subprocess.run([sys.executable, '-c', script, str(self.repo), self.base, self.changed,
                                     str(self.state), str(self.settings), str(pids), str(int(interrupt))],
                                    capture_output=True, text=True,
-                                   env={**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH']},
+                                   # The startup hook gives the child the dataclass code cache, as scripts/lib/py does.
+                                   env={**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                                        'PYTHONPATH': startup_pythonpath(os.environ.get('PYTHONPATH', ''))},
                                    timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(reply.returncode, 0, reply.stderr)
             if not interrupt:
@@ -1384,6 +1387,7 @@ with mock.patch.object(aws_trial.subprocess, 'call', side_effect=lambda command:
     stop.assert_called_once_with(['systemctl', '--user', 'stop', 'fixture-unit'], check=False)
 '''
             reply = subprocess.run([sys.executable, '-c', script, str(number)], capture_output=True, text=True,
+                                   env={**os.environ, 'PYTHONPATH': startup_pythonpath(os.environ.get('PYTHONPATH', ''))},
                                    timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(reply.returncode, 0, reply.stderr)
 
