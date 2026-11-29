@@ -39,6 +39,12 @@ from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+
+
+def hook_environment() -> dict[str, str]:
+    """The startup hook gives the copies children the dataclass code cache, as scripts/lib/py does."""
+    return {**os.environ, "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", ""))}
 
 
 def expected_remote_lease_columns(state: str, session: str, holder_pid: str) -> tuple[str, str, str]:
@@ -543,7 +549,7 @@ class RemoteCopiesTests(unittest.TestCase):
             "mirror=copies.RemoteMirror('alpha',copies.SelectedRepository('repository'),'host','mirror/repository','cancel-session'); "
             "lease=copies.remote_lease(mirror); lease.__enter__(); copies.register_remote(mirror); print('ready',flush=True); signal.pause()"
         )
-        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True)
+        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True, env=hook_environment())
         try:
             self.assertIsNotNone(child.stdout)
             if child.stdout is None:
@@ -592,7 +598,8 @@ class RemoteCopiesTests(unittest.TestCase):
             "Path(sys.argv[2]).write_text(str(child.pid))"
         )
         answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
-                                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
+                                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10,
+                                env=hook_environment())
         self.assertEqual(answer.returncode, 0, answer.stderr)
         pid = int(ready.read_text())
         try:
@@ -619,7 +626,7 @@ signal.pause()
 """
         unrelated = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
         receiver: subprocess.Popen[str] = subprocess.Popen(self.mirror_receiver("cut-session", sys.executable, "-c", program),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=hook_environment())
         children: tuple[int, ...] = ()
         try:
             assert receiver.stdin is not None and receiver.stdout is not None
@@ -645,7 +652,7 @@ signal.pause()
             self.assertIsNone(unrelated.poll())
 
             with subprocess.Popen(self.mirror_receiver("next-session", sys.executable, "-c", "pass"), stdin=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True) as next_receiver:
+                                  stderr=subprocess.PIPE, text=True, env=hook_environment()) as next_receiver:
                 try:
                     self.assertEqual(next_receiver.wait(timeout=TEST_HANG_GUARD_SECS), 0)
                 finally:
@@ -682,7 +689,7 @@ signal.pause()
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
         command = self.mirror_receiver("cut-session", sys.executable, "-c", program)
-        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as receiver,
+        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=hook_environment()) as receiver,
               ExitStack() as descriptors):
             try:
                 assert receiver.stdin is not None and receiver.stdout is not None
