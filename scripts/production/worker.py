@@ -36,7 +36,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents import detached_runs, pane_record, shutdown_record, worker_lifecycle
-from scripts.herdr import herdr_types, pane_launch, pass_notices
+from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import worker_panes
@@ -2800,6 +2800,9 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
                                                      ids=receipt.runs, membership=record)
     if not released.count:
         return _refuse_answer(name, "the ended pass has no verified finished run to forward", ExitCode.UNCERTAIN)
+    # The notice record imports send, so load it only on this path.
+    from scripts.herdr import pass_notices
+
     for key in released.notice_keys:
         _ = after_unlock.callback(pass_notices.retry_result, run, instance, key)
     if released.notice_keys:
