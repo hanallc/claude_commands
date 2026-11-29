@@ -2574,6 +2574,11 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
             self.fake.has_log = elapsed >= 2
             if elapsed == 6:
                 self.fake.log += 'fixture/test_ok.py exit=0 seconds=1.00\n'
+                # The box log push: the guest gate pid, then two timeline lines; the newest memory use counts.
+                self.fake.log += 'gate_pid=4321\n' + ''.join(
+                    f'2026-11-29T05:00:0{index}Z loadavg=1.00 1.00 1.00 1/200 300 MemAvailable:    1024 kB '
+                    + f'processes=200 cpu_busy_percent=50.00 memory_used_bytes={used}\n'
+                    for index, used in enumerate((1 << 30, 2 << 30)))
             self.fake.has_result = elapsed >= 10
 
         sidecar = self.folder / 'reservation.cgroup'
@@ -2597,9 +2602,18 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
             for counter in (started_counter, finished_counter, finished_counter)])
         use = remote_use.read(sidecar)
         assert isinstance(use, remote_use.RemoteUse)
-        self.assertEqual((use.vcpus, use.used, use.pid, use.at),
-                         (worker.size_vcpus, remote_use.UnknownUse(), remote_use.PidNotReported(), self.now))
+        self.assertEqual((use.vcpus, use.used, use.pid, use.at, use.region),
+                         (worker.size_vcpus, 2 << 30, 4321, self.now, worker.box_region))
         self.assertGreater(worker.size_vcpus, 0)
+        self.assertTrue(worker.box_region)
+
+    def test_box_use_reads_the_newest_memory_line_and_the_gate_pid_or_reports_them_unknown(self) -> None:
+        self.assertEqual(cloud_gate.log_box_use(''), (remote_use.UnknownUse(), remote_use.PidNotReported()))
+        text = ('2026-11-29T05:00:00Z stage=tests start\ngate_pid=77\n'
+                + '2026-11-29T05:00:05Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=100\n'
+                + '2026-11-29T05:00:10Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=300\n'
+                + ' 12  0.1  900 python3 gate_pid=5 memory_used_bytes=9\n')
+        self.assertEqual(cloud_gate.log_box_use(text), (300, 77))
 
     def test_request_publishes_module_count_before_the_box_starts(self) -> None:
         sidecar = self.root / 'first-counter.cgroup'

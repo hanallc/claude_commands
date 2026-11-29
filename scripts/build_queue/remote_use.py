@@ -1,4 +1,4 @@
-"""The use record of a remote gate run: vCPU count, memory use and pid.
+"""The use record of a remote gate run: vCPU count, memory use, pid and AWS region.
 
 The guest gate on the Mac and the AWS gate write the record beside the placement sidecar.
 The admission service reads it for each guest and scaler row on the Builds page.
@@ -32,12 +32,18 @@ class PidNotReported:
 
 
 @dataclass(frozen=True)
+class RegionNotReported:
+    """The remote run reported no AWS region: it is not on an AWS machine, or its record is older."""
+
+
+@dataclass(frozen=True)
 class RemoteUse:
-    """The remote run reported this vCPU count, memory use in bytes and pid at this time."""
+    """The remote run reported this vCPU count, memory use in bytes, pid and AWS region at this time."""
     vcpus: int | UnknownVcpus
     used: int | UnknownUse
     pid: int | PidNotReported
     at: float
+    region: str | RegionNotReported = RegionNotReported()
 
 
 @dataclass(frozen=True)

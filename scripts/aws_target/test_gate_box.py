@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -990,6 +991,17 @@ else:
                     _ = gate_box.decode_run(row)
         with self.assertRaises(KeyError):
             _ = gate_box.decode_run({})
+
+    def test_log_push_line_gives_the_memory_use_and_the_guest_notes_the_gate_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / 'meminfo'
+            _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
+            used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+        self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
+        loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
+        self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
 
 class GateResourcesTests(unittest.TestCase):
