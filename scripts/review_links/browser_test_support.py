@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -195,6 +196,123 @@ def shared_firefox() -> MarionetteFirefox:
     _ = atexit.register(_close_shared_firefox, browser, root)
     _SharedFirefox.browser = browser
     return browser
+
+
+class PageChrome(Browser):
+    """Keep one headless Chrome and open each page in a new browser context.
+
+    A new Chrome for each page cost about 1 s of CPU to start.
+    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
+    """
+
+    def __init__(self, chrome: str, arguments: tuple[str, ...]) -> None:
+        self.root: Path = Path(tempfile.mkdtemp(prefix="page-chrome-"))
+        self.log: Path = self.root / "chrome.log"
+        with self.log.open("wb") as log:
+            # Chrome reads commands on fd 3 and writes replies on fd 4.
+            process = subprocess.Popen(
+                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
+                 "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, start_new_session=True)
+        super().__init__(process)
+        self.pending: bytearray = bytearray()
+        self.sequence: int = 0
+        self.loaded: set[tuple[str, str]] = set()
+
+    @override
+    def close(self) -> None:
+        super().close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def read(self, deadline: float) -> dict[str, object]:
+        reader = self.process.stdout
+        assert reader is not None
+        while (end := self.pending.find(b"\0")) < 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
+                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
+            chunk = os.read(reader.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
+            self.pending.extend(chunk)
+        message = cast(dict[str, object], json.loads(self.pending[:end]))
+        del self.pending[:end + 1]
+        if message.get("method") == "Page.lifecycleEvent":
+            event = cast(dict[str, str], message["params"])
+            if event["name"] == "load":
+                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
+        return message
+
+    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
+        self.sequence += 1
+        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
+        if session:
+            request["sessionId"] = session
+        writer = self.process.stdin
+        assert writer is not None
+        data = memoryview(json.dumps(request).encode() + b"\0")
+        while data:
+            data = data[os.write(writer.fileno(), data):]
+        while (reply := self.read(deadline)).get("id") != self.sequence:
+            pass
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error']}")
+        return cast(dict[str, object], reply["result"])
+
+    def dom(self, destination: str, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
+        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
+        try:
+            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
+            session = cast(str, self.command("Target.attachToTarget",
+                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
+            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
+                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+                _ = self.command(method, parameters, deadline, session)
+            if window_size is not None:
+                width, height = window_size
+                _ = self.command("Emulation.setDeviceMetricsOverride",
+                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+                                 deadline, session)
+            navigation = self.command("Page.navigate", {"url": destination}, deadline, session)
+            if "errorText" in navigation:
+                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
+            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
+                _ = self.read(deadline)
+            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                       "returnByValue": True}, deadline, session)
+        finally:
+            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
+        return subprocess.CompletedProcess(destination, 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
+
+
+class _SharedPageChrome:
+    """Hold the Chromes that the page checks of this test module share, one for each command line."""
+
+    browsers: dict[tuple[str, ...], PageChrome] = {}
+
+
+def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] | None = None, *,
+                    arguments: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
+    key = (chrome, *arguments)
+    browser = _SharedPageChrome.browsers.get(key)
+    if browser is not None and (browser.closed or browser.process.poll() is not None):
+        browser.close()
+        browser = None
+    if browser is None:
+        browser = PageChrome(chrome, arguments)
+        unittest.addModuleCleanup(_close_page_chrome, key, browser)
+        _SharedPageChrome.browsers[key] = browser
+    return browser.dom(destination, window_size)
+
+
+def _close_page_chrome(key: tuple[str, ...], browser: PageChrome) -> None:
+    browser.close()
+    if _SharedPageChrome.browsers.get(key) is browser:
+        del _SharedPageChrome.browsers[key]
 
 
 def firefox_until_complete(destination: str, complete: threading.Event, *,
