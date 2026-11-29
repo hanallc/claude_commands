@@ -13,6 +13,7 @@ import errno
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import shlex
 import os
@@ -104,7 +105,9 @@ def review_artifact_refusal(run: Path, paths: EnrolledPaths, *artifacts: Path) -
         path = artifact.absolute()
         if ".." in path.parts or not path.is_relative_to(root):
             return AdmissionRefused("showrunner review orders and replies must stay in the run directory")
-        if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        # The root check above proved that the root and each folder above it are not links.
+        below_root = itertools.takewhile(lambda parent: parent != root, path.parents)
+        if path.is_symlink() or any(parent.is_symlink() for parent in below_root):
             return AdmissionRefused(f"{path}: showrunner review paths cannot contain symbolic links")
     return None
 
