@@ -388,8 +388,9 @@ class PageCaptures:
                     match values.get("kind"):
                         case "pending":
                             request = new_item_dialog.read_page_capture(values.get("request"))
-                            document = stream.read(new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1)
-                            if len(document) > new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES or not document.strip():
+                            limit = new_item_dialog.read_stored_capture_document_limit()
+                            document = stream.read(limit + 1)
+                            if len(document) > limit or not document.strip():
                                 raise ValueError("Invalid saved live page.")
                             capture = new_item_dialog.LivePageCapture(request, document.decode("utf-8"))
                             state = PageCaptureToResume(capture)
@@ -2487,7 +2488,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(lengths) != 1 or self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
                 raise record_store.SubmissionError("Invalid New item request size.")
             size = int(lengths[0])
-            if not 0 < size <= limits.body_read_bytes + new_item_dialog.MAX_LIVE_CAPTURE_BASE64_LENGTH:
+            if not 0 < size <= limits.body_read_bytes + limits.capture_read_chars:
                 raise record_store.SubmissionError("Invalid New item request size.")
             body = self.rfile.read(size)
             if len(body) != size:
@@ -2541,7 +2542,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             def check_live_body_size() -> None:
                 capture = fields.get("page_capture", fields.get("defer_capture"))
                 encoded = cast(dict[str, object], capture).get("document_gzip") if isinstance(capture, dict) else None
-                capture_chars = min(len(encoded), new_item_dialog.MAX_LIVE_CAPTURE_BASE64_LENGTH) if isinstance(encoded, str) else 0
+                capture_chars = min(len(encoded), limits.capture.base64_chars) if isinstance(encoded, str) else 0
                 if size > limits.body_bytes + capture_chars:
                     raise record_store.SubmissionError("Invalid New item request size.")
 
@@ -2549,7 +2550,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 check_live_body_size()
             if "page_capture" in fields:
                 key = new_item_dialog.read_capture_key(fields["capture_key"]) if "capture_key" in fields else ""
-                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"]), key,
+                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture), key,
                                       limit=limits.active_captures)
                 return
             if "discard_capture" in fields:
@@ -2601,8 +2602,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
                     if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
                         deferred = new_item_dialog.DeferredCaptureIntent(
-                            key, draft, server.stage_page_capture(key, page, fields["defer_capture"],
-                                                                  limit=limits.active_captures))
+                            key, draft, server.stage_page_capture(key, page, fields["defer_capture"], limits=limits))
             except record_store.SubmissionError as error:
                 if not list_draft_id:
                     raise
@@ -4216,7 +4216,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.close_connection = True
             self.json_response(503, {"reason": "Send limits are unavailable. Send again."})
             return
-        capture_budget = new_item_dialog.MAX_LIVE_CAPTURE_BASE64_LENGTH if route.path == review_page.NEW_ITEM_PATH else 0
+        capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
         if not 0 < size <= limits.body_read_bytes + capture_budget:
             self.hold_admission_refusal(route.path, 400, "The send is empty or too large.")
             return
@@ -4570,7 +4570,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return False
         return True
 
-    def stage_page_capture(self, key: str, page: str, value: object, *, limit: int
+    def stage_page_capture(self, key: str, page: str, value: object, *, limits: new_item_dialog.NewItemLimits
                            ) -> new_item_dialog.PageCaptureRequest | new_item_dialog.UnavailableCapture:
         """Keep a pending document outside the native item before Send files it."""
         try:
@@ -4579,9 +4579,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 if capture_matches_page(self.root, legacy.place, page):
                     return legacy
             else:
-                capture = new_item_dialog.read_live_page_capture(cast(object, value))
+                capture = new_item_dialog.read_live_page_capture(cast(object, value), limits=limits.capture)
                 if capture_matches_page(self.root, capture.request.place, page):
-                    _ = self.page_captures.reserve(key, PageCaptureToResume(capture), limit=limit)
+                    _ = self.page_captures.reserve(key, PageCaptureToResume(capture), limit=limits.active_captures)
                     return capture.request
         except ValueError:
             pass

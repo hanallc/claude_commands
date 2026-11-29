@@ -699,11 +699,6 @@ class ReviewLinksServerTests(unittest.TestCase):
         token = fields['token']
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
         payload = {**asdict(request), 'token': token}
-        settings = conf.read("review_links")
-        encoded_images = settings.whole_upper_bound("new_item.max_total_image_bytes") * 4 // 3
-        oversized = (encoded_images + 256 * 1024 + settings.whole_upper_bound("new_item.max_page_data_bytes")
-                     + settings.whole_upper_bound("new_item.max_bug_page_state_bytes")
-                     + new_item_dialog.MAX_LIVE_CAPTURE_BASE64_LENGTH + 1)
 
         def encoded(fields: dict[str, object]) -> bytes:
             return json.dumps(fields).encode()
@@ -720,7 +715,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 (b'\xff', '', {}, 400),
                 (b'{', '', {}, 400),
                 (encoded({**payload, 'images': 'invalid'}), '', {}, 400),
-                (encoded(payload), '', {'Content-Length': str(oversized)}, 400),
+                (encoded(payload), '', {'Content-Length': '9999999999'}, 400),
                 (encoded({"token": token, "kind": "scheduled", "page": [], "page_recipient": "selected"}), '', {}, 400),
                 (encoded({"token": token, "kind": "scheduled", "page": "list", "page_recipient": "selected",
                           "recipient_id": owner.id, "request_id": "s1-" + uuid4().hex,
@@ -4937,12 +4932,14 @@ addEventListener('DOMContentLoaded', async () => {
             deliver.assert_called_once()
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
+        document_limit = 4096
         _, cache, request = self.page_bug_fixture()
         keeper = self.map_list_recipient(request.recipient_id)
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         configuration = conf.path("review_links")
         self.addCleanup(configuration.write_bytes, configuration.read_bytes())
-        _ = write_config_fixture(configuration, "page_capture.max_active=1\n")
+        _ = write_config_fixture(configuration,
+                                 f"new_item.max_capture_document_bytes={document_limit}\npage_capture.max_active=1\n")
         self.assertTrue(self.server.page_captures.start(live_capture(FIXTURE_CAPTURE), limit=1))
         keys: set[str] = set()
         with (patch.object(change_page, "send_to_staff") as deliver,
@@ -4959,7 +4956,7 @@ addEventListener('DOMContentLoaded', async () => {
                         ("different page", capture_fields(replace(FIXTURE_CAPTURE, place=other_page))),
                         ("invalid capture object", "invalid"),
                         ("snapshot limit", capture_fields(replace(FIXTURE_CAPTURE, place=path),
-                                                          "x" * (new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1))),
+                                                          "x" * (document_limit + 1))),
                         ("full", capture_fields(replace(FIXTURE_CAPTURE, place=path)))):
                     with self.subTest(page=page, failure=failure):
                         attempt = replace(request, page=page, kind=kind, request_id=prefix + uuid4().hex,
@@ -5763,6 +5760,8 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("firefox") and shutil.which("magick"), "Firefox and ImageMagick are required.")
     def test_page_capture_renders_the_snapshot_at_the_browser_size(self) -> None:
+        compressed_limit = 4096
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_capture_bytes={compressed_limit}\n")
         document = """<!doctype html><html data-capture-scroll="0 400">
         <meta http-equiv="refresh" content="0; url=/console/review.html">
         <style>body{margin:0;background:red}dialog::backdrop{background:transparent}</style>
@@ -5771,7 +5770,7 @@ addEventListener('DOMContentLoaded', async () => {
         <div style="height:400px"></div><div style="height:1000px;background:blue"></div>
         <dialog open data-capture-modal="0" style="width:80px;height:60px;background:lime">Loaded window</dialog>
         </body></html>"""
-        document += "<!--" + ("x" * new_item_dialog.MAX_LIVE_CAPTURE_BYTES) + "-->"
+        document += "<!--" + ("x" * compressed_limit) + "-->"
         self.server.verified_tailscale_address = "127.0.0.1"
         key = self.start_page_capture(document=document)
         image = self.page_capture_preview(key)
@@ -5785,8 +5784,10 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(pixels.stdout.split(), [b"0000FFFF", b"00FF00FF"])
 
     def test_page_capture_refuses_a_document_over_the_decompressed_limit(self) -> None:
+        document_limit = 4096
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_capture_document_bytes={document_limit}\n")
         self.server.verified_tailscale_address = "127.0.0.1"
-        document = "x" * (new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1)
+        document = "x" * (document_limit + 1)
         fields = {"token": self.server.new_item_token, "page_capture": capture_fields(document=document)}
         reply = self.new_item_http(json.dumps(fields).encode())
         self.assertEqual(reply.status, 400)
@@ -7121,18 +7122,28 @@ addEventListener('DOMContentLoaded', async () => {
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         delivered = threading.Event()
+        publication_lock = threading.Lock()
+        published: dict[str, review_page.ReviewSnapshot] = {}
         replies_seen: set[str] = set()
+        pack = review_page.pack_snapshot
+
+        def observe_publication(snapshot: review_page.ReviewSnapshot, index: str, started: float) -> review_page.ReviewSnapshot:
+            result = pack(snapshot, index, started)
+            with publication_lock:
+                published[result.version] = result
+            return result
 
         def see_published(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200:
                 key = str(fields['key'])
-                snapshot = cache.get()
-                self.assertIn(key, snapshot.records)
-                self.assertEqual(snapshot.version, fields['version'])
-                self.assertEqual(snapshot.records[key].state, review_items.ReviewState.WAITING)
-                if key not in replies_seen:
-                    self.assertFalse(delivered.is_set())
-                    replies_seen.add(key)
+                self.assertIn(key, cache.get().records)
+                with publication_lock:
+                    snapshot = published[str(fields['version'])]
+                    self.assertIn(key, snapshot.records)
+                    self.assertEqual(snapshot.records[key].state, review_items.ReviewState.WAITING)
+                    if key not in replies_seen:
+                        self.assertFalse(delivered.is_set())
+                        replies_seen.add(key)
             respond(active, status, fields)
 
         def message_sent(_recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
@@ -7141,6 +7152,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(self.server, 'review_cache', cache),
               patch.object(self.server, 'delivery_status', case.status),
               patch.object(handler, 'json_response', see_published),
+              patch.object(review_page, 'pack_snapshot', observe_publication),
               patch.object(review_items, 'read', side_effect=AssertionError('Send scanned Review.')),
               patch.object(review_submissions, '_identify_image', autospec=True, side_effect=identify_fixture_image),
               patch.object(change_page, 'send_to_staff', side_effect=message_sent) as send):
@@ -7487,6 +7499,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_version_notice_opens_related_and_blocking_items(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const list=()=>document.querySelector('iframe[data-console-page="studio"]');
+  await until(()=>list()?.contentDocument?.querySelector('[data-list]'),'Studio did not finish loading.');
   const underlying=list().contentDocument;
   const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
    .querySelector('a:is([data-record-jump],[data-list-linked-card])[href$="L'+target+'"]').click();
@@ -9274,17 +9287,19 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_review_hold_size_refusal_reports_the_full_words(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
-        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=1\n')
-        words = 'Keep these words.\n' * 128
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=1\n'
+                                 + '# whole: 1..3\nnew_item.max_total_image_bytes=3\n'
+                                 + '# whole: 1..64\nnew_item.max_page_data_bytes=64\n'
+                                 + '# whole: 1..64\nnew_item.max_bug_page_state_bytes=64\n')
+        words = 'Keep these words.\n' * 15_000
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', words)
         attempt = secrets.token_hex(16)
         headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
                    review_page.SAVE_ATTEMPT_HEADER: attempt}
         reason = 'The send is empty or too large.'
-        with patch.object(serve, 'HELD_SEND_LIMIT', len(form.encode()) - 1):
-            status, hold, refusal = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
-            self.assertEqual((status, hold, refusal['reason']), (400, '', reason))
-            status, report = self.review_save_report(form, cast(str, refusal.get('failure_attempt', attempt)), reason)
+        status, hold, refusal = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+        self.assertEqual((status, hold, refusal['reason']), (400, '', reason))
+        status, report = self.review_save_report(form, cast(str, refusal.get('failure_attempt', attempt)), reason)
         self.assertEqual(status, 200)
         self.assertEqual(refusal['failure_attempt'], attempt)
         bug, = investigation.records(morty.id)

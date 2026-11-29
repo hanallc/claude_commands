@@ -997,6 +997,8 @@ A Bug also includes the page title, address, filters, and render time.
 The dialog shows Error lines and Script errors when the page has errors.
 
 The `new_item.*` keys and `page_capture.max_active` in `config/review_links.conf` set the New item limits.
+`new_item.max_capture_bytes` limits each gzip snapshot to 5 MiB by default.
+`new_item.max_capture_document_bytes` limits each decoded snapshot to 32 MiB by default.
 A new Send uses the live values.
 Request reads, saved items, restart recovery and attachment use the upper bound of the selected key's limit line.
 A machine key uses its value for these checks if it has an open whole-number limit or no whole-number limit line.

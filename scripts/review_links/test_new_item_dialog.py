@@ -2528,7 +2528,8 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 if "defer_capture" in fields:
                     key = new_item_dialog.read_capture_key(fields["capture_key"])
                     value = fields["defer_capture"]
-                    capture = (new_item_dialog.read_live_page_capture(cast(object, value)).request
+                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000)
+                    capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
                                else new_item_dialog.read_page_capture(cast(object, value)))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
@@ -3296,7 +3297,8 @@ async function checkOtherPage() {
    send.click();
    const undo = () => window.top.document.querySelector('[data-send-undo] button');
    await until(undo, 'The Undo action did not appear.');
-   check(!sends[0].signal && !upload.signal?.aborted, 'The held Send uses a separate request lifetime.');
+   check(sends[0].signal && sends[0].signal !== upload.signal && !upload.signal?.aborted,
+         'The held Send uses a separate request lifetime.');
    undo().click();
    await until(() => dialog.open && notice.textContent.startsWith('Undone.') && !send.disabled,
                'Undo did not restore the draft.');
@@ -3319,7 +3321,8 @@ async function checkOtherPage() {
   await sendWords();
   const first = sends[0].payload;
   if (outcome !== 'list-row') {
-   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip && !sends[0].signal,
+   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
+         sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
   if (['lost','retained','error-close'].includes(outcome)) {
