@@ -52,6 +52,7 @@ from scripts.accounts import accounts
 from scripts.whoami.note_file import NumberedAccountLabel, note_name, parse_account_label
 from scripts.herdr import herdr
 from scripts.herdr.fake_herdr import CommandResponse
+from scripts.production.add_unit_fake_foreground import FAKE_CLAUDE_PID as FAKE_CLAUDE_PID, fixture_foreground as fixture_foreground
 from scripts.production.fake_unit_host import confirm_tab_close, process as write_process, private_process_registry
 from scripts.whoami.account_test_support import stored_room
 from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
@@ -61,7 +62,6 @@ from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
 SCRIPT = Path(__file__).with_name("add_unit.py")
 REAL_HERDR_RUN_PROGRAM = herdr.run_program
 REAL_KILL = os.kill
-FAKE_CLAUDE_PID = 991003
 ATTACH_SOURCE_PID = 991004
 MARKED_HERDR_PLACE = HerdrPlace("marked-herdr", "w7:p1")
 SHARED = herdr.SHARED_SESSION
@@ -101,20 +101,6 @@ def fixture_process_probe(pid: int, number: int, *, allow_host: bool = True) -> 
         raise AssertionError(f"unexpected signal to private process: {number}")
     if fixture_process_start(pid) is None:
         raise ProcessLookupError(pid)
-
-
-def fixture_foreground(shell: int) -> CommandResponse:
-    """Report the shell until the private agent starts."""
-    pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
-    if pane_shell.exists():
-        shell = int(pane_shell.read_text())
-    agent_stat = Path(os.environ["HERDR_PROC"]) / str(FAKE_CLAUDE_PID) / "stat"
-    running = agent_stat.exists() and int(agent_stat.read_text().rsplit(")", 1)[1].split()[1]) == shell
-    pid = FAKE_CLAUDE_PID if running else shell
-    command = "claude" if running else "zsh"
-    return CommandResponse(code=0, stdout=json.dumps({"result": {"process_info": {
-        "shell_pid": shell, "foreground_process_group_id": pid,
-        "foreground_processes": [{"pid": pid, "name": command, "argv": [command]}]}}}))
 
 
 def fixture_agent_started(arguments: list[str]) -> None:
@@ -415,7 +401,7 @@ def submit_command(argv):
         responses["--session " + argv[1] + " pane list"] = {"code": 0, "stdout": json.dumps(inventory)}
         write_text_atomic(path, json.dumps(responses))
     if argv[2:4] == ["pane", "process-info"] and "FAKE_SHELL_PID" in os.environ:
-        from scripts.production.add_unit_test_support import fixture_foreground
+        from scripts.production.add_unit_fake_foreground import fixture_foreground
         from scripts.lib.atomic_file import write_text_atomic
         path = Path(os.environ["FAKE_HERDR_RESPONSES"])
         responses = json.loads(path.read_text())
@@ -450,7 +436,7 @@ def submit_command(argv):
         path.write_text(json.dumps({"type": "user", "timestamp": datetime.now(timezone.utc).isoformat(),
                                    "message": {"role": "user", "content": argv[-1]}}) + "\n")
         if argv[4] == "w1:p2":
-            from scripts.production.add_unit_test_support import fixture_foreground
+            from scripts.production.add_unit_fake_foreground import fixture_foreground
             from scripts.lib.atomic_file import write_text_atomic
             responses_path = Path(os.environ["FAKE_HERDR_RESPONSES"])
             responses = json.loads(responses_path.read_text())
