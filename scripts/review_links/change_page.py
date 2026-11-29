@@ -159,6 +159,12 @@ def read_handed_at(path: Path) -> str | None:
     return saved_delivery_times(path).get("handed_at")
 
 
+def require_request_words(outcome: str, words: str) -> None:
+    """Refuse a question or feedback with no words."""
+    if outcome in ("feedback", "question") and not words.strip():
+        raise question_record.AnswerRefused("enter a question" if outcome == "question" else "enter feedback")
+
+
 def require_user_turn(slots: DeliverySlots) -> None:
     if not slots.waits_for_user(False):
         raise ChangeHandoffRefused(WITH_SHOWRUNNER)
@@ -2418,8 +2424,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                     raise ChangeHandoffRefused("This change is no longer with the validator.")
             else:
                 require_user_turn(slots)
-            if outcome in ("feedback", "question") and not feedback.strip():
-                raise question_record.AnswerRefused("enter a question" if outcome == "question" else "enter feedback")
+            require_request_words(outcome, feedback)
             if isinstance(slots.verdict, DeliveryIntent):
                 raise question_record.AnswerRefused("A verdict for this change is being saved.")
             if not during_validation and isinstance(owner, change_routing.UnroutedChange):

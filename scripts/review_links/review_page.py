@@ -934,7 +934,8 @@ def answer_section(text: str) -> str:
 
 
 def waiting_change(item: ReviewItem) -> bool:
-    return item.type == ReviewType.CHANGE and item.state == ReviewState.WAITING
+    """A change with the showrunner takes no action; a change that waits for an answer keeps its actions."""
+    return item.type == ReviewType.CHANGE and item.state == ReviewState.WAITING and not item.actions
 
 
 def assign_menu(item: ReviewItem, names: staff_names.StaffNames) -> str:
@@ -1175,11 +1176,22 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs) -> str:
     body += inputs.assets.get('question-delivery:'+item.key, '')
     body += inputs.assets.get('submission:'+item.key, '')
     log_id = html.escape('review-log-'+item.key.replace('/', '-'), quote=True)
-    return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
+    return ('<div class="list-panel review-panel '+item.type+'"'+saved_words_attribute(item)+'><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
             +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
             +form(item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets),
                   owner=owner, validator=validator, routes=review_toast_routes(item, inputs.members), names=names,
                   assignment=assign_menu(item, names) if 'approve' in item.actions else '')+footer+'</div>')
+
+
+def saved_words_attribute(item: ReviewItem) -> str:
+    """Name the words of the saved request, so the page never shows them as unsaved."""
+    source = item.source
+    if not isinstance(source, review_items.ChangeSource):
+        return ''
+    question = source.slots.question
+    if not isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)):
+        return ''
+    return ' data-saved-words="'+html.escape(question.text, quote=True)+'"'
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
@@ -1678,6 +1690,7 @@ function installReviewBody(row,body){
  else detail.replaceChildren(body);
  const panel=detail.querySelector('.review-panel');
  if(panel) updateTitleFallback(panel);
+ if(panel?.dataset.savedWords!==undefined) forgetSavedReviewWords(row.dataset.key,panel.dataset.savedWords);
  updateHandoffAges(detail);
 }
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
@@ -1749,9 +1762,15 @@ function clearReviewDraft(key){
  hideReviewDraftNotice(key);
  reviewDrafts.delete(key);
 }
+// The server saved these words, so they never show as unsaved words.
+function forgetSavedReviewWords(key,words){
+ const draft=reviewDraftWords(key);
+ if(draft && draft.trim()===words.trim()) clearReviewDraft(key);
+}
 function confirmReviewDraft(key,submitted,words,form){
  const stored=reviewDrafts.get(key);
- if(stored && (stored.edit!==submitted || stored.edit.draft.feedback!==words)){
+ const savedWords=Boolean(words) && stored?.edit.draft.feedback===words;
+ if(stored && !savedWords && (stored.edit!==submitted || stored.edit.draft.feedback!==words)){
   if(stored.edit.draft.feedback) setReviewDraftMessage(key,stored.edit===submitted
    ? 'Saved. Your words are still unsent.' : 'Saved. Your newer words are unsent.');
   return;

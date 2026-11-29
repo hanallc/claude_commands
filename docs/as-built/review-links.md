@@ -1046,12 +1046,16 @@ The server stores the preset time in the user zone.
 List and Review refuse a new save if the deadline has passed.
 A List retry can still return the result of an earlier save.
 Waiting cards for questions, investigations, proposals and efficiencies retain their Open actions.
+A change that waits for the answer to a question also retains its Open actions and its words box.
 Unowned questions retain only Later.
 Waiting cards for these types keep their state and counts until the user acts.
 An action on those cards supersedes the open request.
 The record and the owner's production log retain the superseded wait.
 Questions archive the old followup before the new action saves.
 The Review and change pages use one server check to refuse another change action during an open hand-off.
+On Review, a change that waits for an answer is the exception: an action supersedes the question.
+A question or feedback with no words is refused before the open question changes.
+A change with the showrunner, after Send feedback or Ask showrunner to check, still refuses every action.
 The refusal preserves the request and its delivery state.
 The selected Changes route shows the reason from the shared check when the change is Done or with the showrunner.
 Investigations close or replace their open request.
@@ -2855,6 +2859,8 @@ A failed send restores the item and its draft with the failure message.
 Review keeps the draft when the server saves the record and reports a delivery failure.
 Response sends report delivery failures when Undo is off.
 When Review hides or removes a card, the notice shows its unsaved words.
+Words that the server saved never show as unsaved words, and the words box is empty after a saved send.
+A change card names the words of its saved question in `data-saved-words`; the page drops a draft with the same words.
 The notice uses the current draft. A confirmed retry clears the refusal for that draft.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.

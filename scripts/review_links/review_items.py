@@ -459,6 +459,13 @@ def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: 
                       ReviewTimes(filed, updated), (), actions, ForYouSource(row))
 
 
+def waits_for_answer(state: ReviewState, question: delivery_state.NoQuestion | delivery_state.OpenQuestion
+                     | delivery_state.AnsweredQuestion) -> bool:
+    """A change that waits for the answer to the user's question keeps its Open actions."""
+    return (state == ReviewState.WAITING and isinstance(question, delivery_state.OpenQuestion)
+            and not isinstance(question, OpenFeedback))
+
+
 def change_state(row: dict[str, str], slots: delivery_state.DeliverySlots) -> ReviewState:
     if row.get('Verdict'):
         return ReviewState.DONE
@@ -598,6 +605,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     return ReviewItem(prefix+'/'+row['#'], shown, ReviewType.CHANGE, identity, source,
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
         ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
+        or waits_for_answer(state, request)
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
         ChangeSource(path, row, assignment, slots, handed_at, validators), entry.urgency, after, queue,
         row['#'] if local else prefix+'/'+row['#'], change_review.prerequisite_key(entry.after, path, current),
