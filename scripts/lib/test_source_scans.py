@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 from typing import ClassVar, override
@@ -13,6 +14,7 @@ from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_group import group_signal_findings, scans_group_signals
 from scripts.lib.test_transcript_reader_guard import (ALLOW_LIST, DirectTranscriptEnumeration, direct_enumerations,
                                                       guard_failures)
+from scripts.lint.test_origin_deletion_guard import origin_faults, python_tree_mutations, scans_origin_mutations
 
 
 def reads_transcripts(path: Path, relative: str) -> bool:
@@ -21,14 +23,14 @@ def reads_transcripts(path: Path, relative: str) -> bool:
             and relative != "scripts/lib/transcripts.py")
 
 
-def hang_guard_findings(relative: str, source: str, tree: ast.Module | None) -> list[str]:
+def scan_tree(relative: str, source: str, tree: ast.Module | None, scan: Callable[[ast.Module], list[str]]) -> list[str]:
     """Scan the floor tree; a file above the floor is parsed again at the interpreter's own version."""
     if tree is None:
         try:
             tree = ast.parse(source, filename=relative)
         except SyntaxError as error:
             return [f"{relative}: {error}"]
-    return file_violations(Path(relative), tree)
+    return scan(tree)
 
 
 class SourceScanTests(unittest.TestCase):
@@ -38,6 +40,7 @@ class SourceScanTests(unittest.TestCase):
     group_signals: ClassVar[list[str]] = []
     launches: ClassVar[list[UnguardedLaunch]] = []
     hang_guard_copies: ClassVar[list[str]] = []
+    origin_mutations: ClassVar[list[str]] = []
     transcript_readers: ClassVar[list[DirectTranscriptEnumeration]] = []
     transcript_files: ClassVar[int] = 0
     transcript_seconds: ClassVar[float] = 0.0
@@ -48,7 +51,7 @@ class SourceScanTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         version = floor()
         cls.floor_failures, cls.group_signals, cls.launches, cls.transcript_readers = [], [], [], []
-        cls.hang_guard_copies = []
+        cls.hang_guard_copies, cls.origin_mutations = [], []
         cls.transcript_files, cls.transcript_seconds = 0, 0.0
         for path in sorted(scripts.rglob("*")):
             if not path.is_file():
@@ -65,7 +68,11 @@ class SourceScanTests(unittest.TestCase):
                 except SyntaxError as error:
                     cls.floor_failures.append(f"{relative}: {error}")
                 if names_a_hang_guard(source):
-                    cls.hang_guard_copies.extend(hang_guard_findings(relative, source, tree))
+                    cls.hang_guard_copies.extend(scan_tree(relative, source, tree,
+                                                           lambda parsed: file_violations(Path(relative), parsed)))
+                if scans_origin_mutations(path, Path(relative)):
+                    cls.origin_mutations.extend(scan_tree(relative, source, tree, lambda parsed: origin_faults(
+                        Path(relative), python_tree_mutations(parsed))))
             if group:
                 cls.group_signals.extend(group_signal_findings(path, path.relative_to(scripts), source, tree))
             if launch:
@@ -85,6 +92,9 @@ class SourceScanTests(unittest.TestCase):
 
     def test_repository_uses_one_hang_guard(self) -> None:
         self.assertEqual(self.hang_guard_copies, [])
+
+    def test_scripts_change_origin_branches_only_through_the_operation(self) -> None:
+        self.assertEqual(self.origin_mutations, [])
 
     def test_repository_launches_go_through_nix_env(self) -> None:
         self.assertEqual(self.launches, [])
