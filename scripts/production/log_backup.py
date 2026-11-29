@@ -13,18 +13,22 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import FrameType
 from enum import Enum
+from functools import cache
 
 from scripts.agents import remote
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.process_group import run_process_group
 from scripts.production import showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
@@ -35,10 +39,13 @@ from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, BACKU
 
 SNAPSHOT_FOLDERS = (BACKUP_DOCUMENT_DIRECTORY, "log", "notes")
 BACKUP_BRANCH = "refs/heads/main"
-SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes")
+# A peer that stops answering ends ssh in about a minute, so the backup lock never stays held.
+SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=4")
 BACKUP_MARKER = ".production-backup"
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
+FAILURE_ALERT_TEXT = "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log."
 
 
 class NoStagedNotes(Enum):
@@ -56,10 +63,27 @@ class BackupSources:
 class BackupMirror:
     destination: str
     maintenance: Callable[[bool], str]
+    prepare: Callable[[], None]
+
+
+@cache
+def step_timeout() -> int:
+    """Seconds each git, ssh or du step may take, from production_backup.conf."""
+    return conf.read("production_backup").whole("command_timeout_seconds")
+
+
+def limited(arguments: tuple[str, ...], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run one step with the step limit; past it, end the step's process group and raise OSError."""
+    timeout = step_timeout()
+    # Its own process group, so a step past its limit ends with every child, such as the ssh of a push.
+    try:
+        return run_process_group(arguments, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"{arguments[0]} passed its {timeout} s limit") from error
 
 
 def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
-    result = subprocess.run(arguments, capture_output=True, text=True, check=False, env=env)
+    result = limited(arguments, env)
     if result.returncode:
         raise OSError(result.stderr.strip() or f"{arguments[0]} exited with code {result.returncode}")
     return result.stdout.strip()
@@ -235,6 +259,27 @@ def backup(sources: BackupSources, repository: Path) -> None:
                 "commit", "-m", "Save production files")
 
 
+def mirror_setup(home: str, root: PurePosixPath, identity: staff.StaffId) -> str:
+    """Make the bare mirror if absent: owner-only folders, no symbolic link on the path, no rewrites, deletes or auto gc."""
+    def under_home(path: PurePosixPath) -> str:
+        return f"{home}/{shlex.quote(path.as_posix())}"
+
+    parents = " ".join(under_home(parent) for parent in reversed(root.parents) if parent.parts)
+    private = " ".join(under_home(path) for path in (root, root / identity, root / identity / MAC_BACKUP_REPOSITORY))
+    repository = under_home(root / identity / MAC_BACKUP_REPOSITORY)
+    return "\n".join((
+        "set -eu", "umask 077",
+        f"for entry in {parents} {private}; do",
+        '  if [ -L "$entry" ]; then echo "log_backup: $entry is a symbolic link" >&2; exit 1; fi',
+        '  [ -d "$entry" ] || mkdir -- "$entry"', "done",
+        f"for entry in {private}; do", '  chmod 0700 -- "$entry"', "done",
+        f"[ -f {repository}/HEAD ] || git init --quiet --bare --initial-branch=main {repository}",
+        *(f"git --git-dir={repository} config {name} {value}" for name, value in (
+            ("receive.denyNonFastForwards", "true"), ("receive.denyDeletes", "true"),
+            ("receive.autogc", "false"), ("gc.auto", "0"))),
+    ))
+
+
 def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
     relative = (BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()
     remote_path = '"$HOME"/' + shlex.quote(relative)
@@ -245,7 +290,10 @@ def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
         collect = f"git --git-dir={remote_path} gc --no-prune"
         return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]))
 
-    return BackupMirror(f"{peer}:{relative}", maintenance)
+    def prepare() -> None:
+        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
+
+    return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
 
 
 def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
@@ -265,6 +313,7 @@ def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -
                 _ = git(repository, "gc", "--no-prune")
             size = command("du", "-sk", "--", str(repository))
         else:
+            mirror.prepare()
             _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
                     "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
             size = mirror.maintenance(repack)
@@ -307,7 +356,52 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
     return int(failures != 0)
 
 
+def failure_alert() -> tuple[str, ...]:
+    """The send.py arguments of the failure alert, from production_backup.conf."""
+    settings = conf.read("production_backup")
+    return ("--to", settings.text("failure_alert_recipient"), "--from", "production-backup",
+            "--key", "production-backup-failed",
+            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
+
+
+def alert_failure() -> None:
+    """Tell the configured session while the hourly backup fails; a failed send prints one line."""
+    scripts = Path(__file__).resolve().parents[1]
+    try:
+        result = limited((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()))
+    except (OSError, ValueError) as error:
+        print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(f"log_backup: the failure alert did not send: exit {result.returncode}", file=sys.stderr)
+
+
 def main(arguments: list[str]) -> int:
+    if arguments != ["--hourly"]:
+        return run(arguments)
+    late = False
+
+    def time_limit(_signal: int, _frame: FrameType | None) -> None:
+        # The notifier sends TERM at its time limit and waits. Let the run finish: a killed git or ssh
+        # step can leave a lock or a half-made checkout. Each step has its own limit (step_timeout).
+        nonlocal late
+        late = True
+
+    previous = signal.signal(signal.SIGTERM, time_limit)
+    try:
+        failed = run(arguments)
+        # The run is over: a later TERM changes nothing and cannot end the process before the alert.
+        _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if late:
+            print("log_backup: the run passed the notifier time limit", file=sys.stderr)
+        if failed or late:
+            alert_failure()
+    finally:
+        _ = signal.signal(signal.SIGTERM, previous)
+    return int(failed != 0 or late)
+
+
+def run(arguments: list[str]) -> int:
     if len(arguments) > 1 or (arguments and arguments[0].startswith("-") and arguments != ["--hourly"]):
         print("usage: log_backup.py [--hourly | <production>]", file=sys.stderr)
         return 2

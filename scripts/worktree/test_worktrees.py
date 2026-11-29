@@ -63,6 +63,7 @@ ALL_WORKTREES = worktrees.MigrationScope.ALL
 BIND_MOVES = """
 from contextlib import redirect_stderr
 from io import StringIO
+import os
 from pathlib import Path
 import sys
 from unittest import TestCase
@@ -98,7 +99,8 @@ for name in ("fresh", "resume"):
     journal = worktrees.read_move(worktrees.move_file(old))
     check.assertTrue(journal.copy_tag)
     check.assertEqual(journal.stage, worktrees.MoveStage.FINISHED)
-    check.assertEqual(old.readlink(), new)
+    # Nate: "i don't want links at the old path".
+    check.assertFalse(os.path.lexists(old))
     check.assertEqual(git_files.at(new).git_dir, entry)
     check.assertEqual(worktree_records.git(new, "branch", "--show-current").stdout.strip(), name)
     check.assertEqual((new / "code.txt").read_text(), "base\\n")
@@ -535,6 +537,166 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(made.returncode, 0, made.stderr)
         return Path(made.stdout.strip())
 
+    def next_flat_fixture(self) -> None:
+        self.layout_fixture()
+        registry = self.root / "sessions"
+        registry.mkdir()
+        self.environment.update(HERDR_PROC=str(self.proc), NOTIFIER_SESSIONS_DIR=str(registry))
+
+    def test_next_flat_reports_no_items(self) -> None:
+        self.next_flat_fixture()
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "No old flat paths.\n", ""))
+        self.assertEqual(self.next_flat_json(), {"left": 0})
+
+    def next_flat_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        with patch.object(worktree_links, "_darwin_agents", return_value={}):
+            return self.command(self.root, [sys.executable, str(WORKTREES), "next-flat", *arguments])
+
+    def next_flat_json(self) -> dict[str, object]:
+        result = self.next_flat_command("--json")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return cast(dict[str, object], json.loads(result.stdout))
+
+    def test_next_flat_reports_one_link_then_the_other_kinds_in_order(self) -> None:
+        self.next_flat_fixture()
+        main = self.migration_main()
+        checkout = self.add_linked_tree(main, self.trees / "a checkout", "old")
+        spare = self.trees / "b unused"
+        spare.mkdir()
+        repo_link = self.trees / "origin/c link"
+        repo_link.parent.mkdir()
+        repo_link.symlink_to(self.root / "missing")
+        (repo_link.parent / "fixture-unit/worktree").mkdir(parents=True)
+        top_link = self.trees / "z link"
+        top_link.symlink_to(checkout)
+        for link, left in ((repo_link, 3), (top_link, 2)):
+            fields = {"path": str(link), "kind": "old link", "owner": "none",
+                      "fix": shlex.join(["rm", str(link)]), "left": left}
+            self.assertEqual(self.next_flat_json(), fields)
+            self.assertEqual(self.next_flat_json(), fields)
+            link.unlink()
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(checkout), "kind": "old flat checkout", "owner": "none",
+            "fix": None, "reason": "missing unit word", "left": 1,
+        })
+        _ = checkout.rename(self.root / "outside")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(spare), "kind": "unused folder", "owner": "none",
+            "fix": shlex.join(["rm", "-r", "--", str(spare)]), "left": 0,
+        })
+
+    def test_next_flat_reports_the_move_for_a_staffed_unit(self) -> None:
+        self.next_flat_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "old unit", "legacy-unit")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        unit = next(row for row in snapshot.rows if row.kind == "unit")
+        updated = replace(unit, worktree=staff.PresentWorktree(host_name(), folder))
+        _ = staff_file.write_text(replace(snapshot, rows=(updated, *(row for row in snapshot.rows if row != unit))).encode())
+        destination = self.trees / "origin/fixture-unit/worktree"
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/production/unit_move.py"),
+                          "move-folder", "--unit", str(unit.id), "--to", str(destination)])
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, f"Path: {folder}\nKind: old flat checkout\nOwner: {unit.id}\n"
+                                        + f"Fix: {fix}\nItems left: 0\n")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": str(unit.id), "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_reports_a_repo_link_without_a_model_checkout(self) -> None:
+        self.next_flat_fixture()
+        link = self.trees / "retired-repo/old-worktree"
+        link.parent.mkdir()
+        link.symlink_to(self.root / "missing")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(link), "kind": "old link", "owner": "none", "fix": shlex.join(["rm", str(link)]), "left": 0,
+        })
+
+    def test_next_flat_reports_the_move_for_a_showrunner_document(self) -> None:
+        self.next_flat_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "old production", "legacy-production")
+        doc = folder / "docs/production.md"
+        _ = doc.write_text(f"# Fixture production\n- **Showrunner checkout:** `{folder}`\n")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
+        updated = replace(showrunner, doc=staff.LiveDoc(host_name(), doc))
+        _ = staff_file.write_text(replace(snapshot, rows=tuple(
+            updated if row == showrunner else row for row in snapshot.rows)).encode())
+        destination = self.trees / "origin/fixture-production/worktree"
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/production/unit_move.py"),
+                          "move-folder", "--unit", str(showrunner.id), "--to", str(destination)])
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": str(showrunner.id), "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_reads_the_unit_and_short_name_from_an_unstaffed_checkout(self) -> None:
+        self.next_flat_fixture()
+        main = self.migration_main()
+        folder = self.add_linked_tree(main, self.trees / "origin-fixture-unit-review path", "review")
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/worktree/worktrees.py"),
+                          "move", str(folder), "fixture-unit", "review path"])
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": "none", "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_excludes_a_model_checkout_and_its_parents(self) -> None:
+        self.next_flat_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "origin/fixture-unit/worktree", "model")
+        _ = self.add_linked_tree(self.repository, folder / "child", "nested")
+        link = self.trees / "other/fixture-unit/worktree"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.root / "missing")
+        self.assertEqual(self.next_flat_json(), {"left": 0})
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a fixture process folder")
+    def test_next_flat_keeps_folders_with_staff_or_live_sessions(self) -> None:
+        self.next_flat_fixture()
+        staffed = self.trees / "a staffed"
+        staffed.mkdir()
+        self.migration_unit("staffed", staff.PresentWorktree(host_name(), staffed))
+        live = self.trees / "b live"
+        (live / "child").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(live, target_is_directory=True)
+        process = self.proc / "123"
+        process.mkdir()
+        _ = (process / "cmdline").write_bytes(b"claude\0")
+        _ = (process / "environ").write_bytes(f"PWD={alias / 'child'}\0".encode())
+        unused = self.trees / "c unused"
+        (unused / "child").mkdir(parents=True)
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(unused), "kind": "unused folder", "owner": "none",
+            "fix": shlex.join(["rm", "-r", "--", str(unused)]), "left": 0,
+        })
+
+    def test_next_flat_changes_no_fixture_file(self) -> None:
+        self.next_flat_fixture()
+        main = self.migration_main()
+        folder = self.add_linked_tree(main, self.trees / "origin-fixture-unit-review", "review")
+        (self.trees / "spare").mkdir()
+        self.environment["CONF_READ_LOG"] = str(self.root / "config-reads")
+
+        def tree_state() -> dict[Path, tuple[int, int, bytes | Path]]:
+            result: dict[Path, tuple[int, int, bytes | Path]] = {}
+            for path in self.root.rglob("*"):
+                status = path.lstat()
+                contents = path.readlink() if path.is_symlink() else path.read_bytes() if path.is_file() else b""
+                result[path] = (status.st_mode, status.st_mtime_ns, contents)
+            return result
+
+        before = tree_state()
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(str(folder), result.stdout)
+        self.assertEqual(self.next_flat_json()["path"], str(folder))
+        self.assertEqual(tree_state(), before)
+
     def test_move_command_reads_origin_and_resumes_with_the_warm_target(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"
@@ -556,17 +718,95 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual((new / "target").stat().st_ino, inode)
         with patch.dict(os.environ, self.environment, clear=True):
-            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.LINKED)
+            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.RELOCATED)
         for _attempt in range(2):
             moved = self.command(self.root, command)
             self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
             self.assertEqual(moved.stdout, f"{new}\n")
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
         self.assertEqual(git_files.at(new).git_dir, checkout.git_dir)
         self.assertEqual((new / "target").readlink(), output)
         self.assertEqual(output.stat().st_ino, inode)
         self.assertEqual((output / "artifact").read_text(), "warm")
         self.assertEqual(list(new.parent.glob(".saved-target-*")), [])
+
+    def test_move_translates_the_old_folder_and_its_child_without_a_link(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "legacy"
+        self.make(old, "legacy")
+        (old / "child").mkdir()
+        new = self.trees / "origin/fixture-unit/demo"
+        with patch.dict(os.environ, self.environment, clear=True):
+            self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", "demo"), new)
+            self.assertFalse(os.path.lexists(old))
+            self.assertEqual(worktrees.moved_launch_folder(old), new)
+            self.assertEqual(worktrees.moved_launch_folder(old / "child"), new / "child")
+            self.assertTrue((new / "child").is_dir())
+
+    def test_saved_path_follows_two_completed_moves(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "legacy"
+        self.make(old, "legacy")
+        (old / "child").mkdir()
+        with patch.dict(os.environ, self.environment, clear=True):
+            middle = worktrees.move_worktree(old, "origin", "fixture-unit", "first")
+            new = worktrees.move_worktree(middle, "origin", "fixture-unit", "second")
+            self.assertFalse(os.path.lexists(old))
+            self.assertFalse(os.path.lexists(middle))
+            self.assertEqual(worktree_records.resolve_saved_path(old / "child"), new / "child")
+            self.assertEqual(worktree_records.resolve_saved_path(middle), new)
+            self.assertEqual(worktree_records.resolve_saved_path(new), new)
+
+    def test_unit_folder_rename_records_both_absent_checkout_paths(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.trees / "origin/fixture-unit/edit"
+        sibling = old.with_name("test")
+        _ = self.add_linked_tree(main, old, "edit")
+        _ = self.add_linked_tree(main, sibling, "test")
+        new = old.parent.with_name("renamed-unit") / old.name
+        with patch.dict(os.environ, self.environment, clear=True):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+            with rename.hold_copy_allocations(), rename.hold_outputs():
+                rename.finish()
+            for former in (old, sibling):
+                current = new.with_name(former.name)
+                self.assertFalse(os.path.lexists(former))
+                self.assertEqual(worktree_records.resolve_saved_path(former), current)
+                self.assertEqual(self.git(current, "branch", "--show-current"), former.name)
+
+    def test_move_retry_refuses_a_real_folder_at_the_old_path(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "legacy"
+        self.make(old, "legacy")
+        new = self.trees / "origin/fixture-unit/demo"
+        with patch.dict(os.environ, self.environment, clear=True):
+            with (patch.object(worktree_links, "link_transcripts", side_effect=InterruptedError("stop after move")),
+                  self.assertRaisesRegex(InterruptedError, "stop after move")):
+                _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            self.assertFalse(os.path.lexists(old))
+            old.mkdir()
+            _ = (old / "keep").write_text("keep this folder\n")
+            with self.assertRaisesRegex(FileExistsError, "the former worktree path is occupied"):
+                _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            self.assertEqual((old / "keep").read_text(), "keep this folder\n")
+            self.assertEqual(self.git(new, "branch", "--show-current"), "legacy")
+
+    def test_read_move_accepts_the_legacy_linked_stage(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "legacy"
+        self.make(old, "legacy")
+        with patch.dict(os.environ, self.environment, clear=True):
+            _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            path = worktrees.move_file(old)
+            journal = replace(worktrees.read_move(path), stage=worktrees.MoveStage.RELOCATED)
+            worktrees.write_move(journal)
+            contents = path.read_text()
+            self.assertIn('"stage": "relocated"', contents)
+            _ = path.write_text(contents.replace('"stage": "relocated"', '"stage": "linked"', 1))
+            self.assertEqual(worktrees.read_move(path), journal)
 
     def test_move_across_a_bind_mount_starts_or_resumes_a_copy(self) -> None:
         unshare, mount, shell = shutil.which("unshare"), shutil.which("mount"), shutil.which("sh")
@@ -615,12 +855,13 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with patch.dict(os.environ, self.environment, clear=True), redirect_stdout(StringIO()):
             prior = worktree_records.read_record(worktree_records.record_file(old))
             self.assertEqual(worktrees.move_worktree(old, "claude", "fixture-unit", "demo"), new)
-            old.unlink()
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(old))
             self.assertFalse(worktree_records.record_file(old).exists())
             record = worktree_records.read_record(worktree_records.record_file(new))
             self.assertEqual(record, replace(prior, path=str(new), layout=worktree_records.UnassignedOutput()))
             self.assertFalse(os.path.lexists(new / "target"))
-            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.LINKED)
+            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.RELOCATED)
             legacy.rmdir()
             self.assertEqual(worktrees.move_worktree(old, "claude", "fixture-unit", "demo"), new)
             layout = worktrees.output_record("claude", "fixture-unit", "demo")
@@ -681,7 +922,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertIn("checkout does not belong to the recorded repository", result.stderr)
             self.assertEqual(worktree_records.checkout_record(tree), mismatch)
 
-    def test_move_publishes_the_checkout_record_before_the_linked_stage(self) -> None:
+    def test_move_publishes_the_checkout_record_before_the_relocated_stage(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"
         self.make(old, "legacy")
@@ -690,20 +931,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
         new = self.trees / "origin/fixture-unit/demo"
         write_move = worktrees.write_move
 
-        def stop_after_linked(journal: worktrees.MoveJournal) -> None:
+        def stop_after_relocated(journal: worktrees.MoveJournal) -> None:
             write_move(journal)
-            if journal.stage is worktrees.MoveStage.LINKED:
-                raise InterruptedError("stop after LINKED")
+            if journal.stage is worktrees.MoveStage.RELOCATED:
+                raise InterruptedError("stop after RELOCATED")
 
         with patch.dict(os.environ, self.environment, clear=True):
             prior = worktree_records.read_record(worktree_records.record_file(old))
             prior = replace(prior, merge_branch="main")
             worktrees.write_record(prior)
-            with (patch.object(worktrees, "write_move", stop_after_linked),
-                  self.assertRaisesRegex(InterruptedError, "stop after LINKED")):
+            with (patch.object(worktrees, "write_move", stop_after_relocated),
+                  self.assertRaisesRegex(InterruptedError, "stop after RELOCATED")):
                 _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
-            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.LINKED)
-            old.unlink()
+            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.RELOCATED)
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(old))
             self.assertFalse(worktree_records.record_file(old).exists())
             self.assertEqual(worktree_records.checkout_record(new), replace(prior, path=str(new)))
             result, = worktrees.end_landed(self.repository, "main")
@@ -739,7 +981,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             planned = worktrees.read_move(journal_path)
             self.assertEqual(planned.stage, worktrees.MoveStage.PLANNED)
             self.assertIsNone(worktree_records.checkout_record(new))
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
 
         _ = self.git(new, "switch", "--detach")
         refused = self.command(self.root, command)
@@ -781,7 +1025,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"{new}: the checkout has no branch (detached HEAD)", result.stderr)
         self.assertEqual(journal.read_bytes(), before)
-        self.assertEqual(independent.readlink(), independent_destination)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(independent))
+        self.assertTrue(independent_destination.is_dir())
         with patch.dict(os.environ, self.environment, clear=True):
             self.assertIsNone(worktree_records.checkout_record(new))
             self.assertEqual(worktree_records.read_record(worktree_records.record_file(independent_destination)).branch, "independent")
@@ -979,7 +1225,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             new.rmdir()
             self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", "demo"), new)
             self.assertTrue(journal.destination.matches(new))
-            self.assertEqual(old.readlink(), new)
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(old))
+            self.assertTrue(new.is_dir())
 
     def test_move_reuses_an_empty_output_and_reports_a_target_at_an_occupied_output(self) -> None:
         self.layout_fixture()
@@ -1090,7 +1338,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "existing transcript folder"):
                 _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
             self.assertTrue(worktrees.move_file(old).is_file())
-            self.assertEqual(old.readlink(), new)
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(old))
+            self.assertTrue(new.is_dir())
             self.assertEqual(lock.read_text().strip(), reason)
             self.assertEqual(staff.by_id(row.id), replace(row, worktree=staff.PresentWorktree(host_name(), old)))
             (projects / new_project).rmdir()
@@ -1111,10 +1361,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertEqual((new / "untracked.txt").read_text(), "preserved\n")
             self.assertEqual(self.git(new, "branch", "--show-current"), "fixture-branch")
             expected = staff.PresentWorktree(host_name(), new)
-            member = staff.snapshot().unit_by_worktree(host_name(), old)
+            member = staff.snapshot().unit_by_worktree(host_name(), new)
             assert member is not None
             self.assertEqual(member.worktree, expected)
-            self.assertEqual(staff.snapshot().by_worktree(host_name(), old / "subfolder"), member)
+            self.assertEqual(staff.snapshot().by_worktree(host_name(), new / "subfolder"), member)
             self.assertFalse(self.record_path(old).exists())
             layout = worktrees.output_record("origin", "fixture-unit", "demo")
             self.assertEqual(worktrees.worktree_output(new), layout)
@@ -1122,6 +1372,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
             for root in (projects, other_projects):
                 self.assertEqual((root / new_project / "conversation.jsonl").read_text(), "history\n")
 
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(old))
+            # Simulate a link from a move made before L696.
+            old.symlink_to(new, target_is_directory=True)
             start = worktree_links.SessionStart("old-session", 102, (old / "subfolder",))
             current = worktree_links.SessionStart("new-session", 103, (new,))
             for evidence in (worktree_links.SessionStarts((start, current), ()),
@@ -1135,7 +1389,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
                               return_value=worktree_links.SessionStarts((current,), ())):
                 final, = worktrees.old_worktree_links(remove_unused=True)
             self.assertTrue(final.removed)
-            self.assertFalse(old.is_symlink())
+            self.assertFalse(os.path.lexists(old))
 
     def test_claude_moves_defer_output_until_a_retry_or_migration(self) -> None:
         self.layout_fixture()
@@ -1162,10 +1416,11 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(worktrees.move_worktree(old, "claude", "fixture-unit", name), new)
                 self.assertEqual(output.getvalue().strip(), f"defer output {new}: archive the old build root first")
-                self.assertEqual(old.readlink(), new)
+                # Nate: "i don't want links at the old path".
+                self.assertFalse(os.path.lexists(old))
                 self.assertEqual(self.git(new, "branch", "--show-current"), f"fixture-unit-{name}")
                 self.assertFalse(os.path.lexists(new / "target"))
-                self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.LINKED)
+                self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.RELOCATED)
 
             old = self.trees / "retry"
             new = destinations / "retry"
@@ -1249,7 +1504,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 self.assertFalse(unlisted.is_symlink())
                 self.assertFalse(os.path.lexists(main / "target"))
                 self.assertFalse((self.trees / "origin/fixture-unit/unlisted").exists())
-        self.assertEqual(listed.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(listed))
+        self.assertTrue(new.is_dir())
         self.assertIn(f"worktree {unlisted}", self.git(main, "worktree", "list", "--porcelain"))
 
     def other_main(self) -> Path:
@@ -1316,7 +1573,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 self.assertNotIn(str(other), result.stdout)
                 self.assertNotIn(str(other_tree), result.stdout)
         self.assertEqual((main / "target").readlink(), self.root / "build/origin/main")
-        self.assertEqual(tree.readlink(), self.trees / "origin/fixture-unit/repair")
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(tree))
+        self.assertTrue((self.trees / "origin/fixture-unit/repair").is_dir())
         self.assertFalse(os.path.lexists(other / "target"))
         self.assertFalse(other_tree.is_symlink())
 
@@ -1897,9 +2156,14 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertIn(str(missing), self.git(main, "worktree", "list", "--porcelain"))
         self.assertEqual((main / "target").readlink(), self.root / "build/origin/main")
-        self.assertEqual((named / "target").readlink(), self.root / "build/origin/fixture-unit/chosen")
-        self.assertEqual(self.git(inferred, "branch", "--show-current"), "branch-name")
-        self.assertFalse((retired / "target").is_symlink())
+        for former in (named, inferred, retired):
+            self.assertFalse(os.path.lexists(former))
+        live_unit = self.trees / "origin/fixture-unit"
+        self.assertEqual((live_unit / "chosen/target").readlink(), self.root / "build/origin/fixture-unit/chosen")
+        self.assertEqual(self.git(live_unit / "repair", "branch", "--show-current"), "branch-name")
+        retired_checkout = self.trees / "origin/former-unit/legacy-readme"
+        self.assertTrue(retired_checkout.is_dir())
+        self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
 
     def test_migration_keeps_build_folders_and_moves_legacy_scratch(self) -> None:
@@ -1937,6 +2201,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = list_file.write_text(f"{busy} fixture-unit busy\n{idle} fixture-unit idle\n")
         command = self.migration_command("--all", "--list", list_file)
 
+        idle_destination = self.trees / "origin/fixture-unit/idle"
         with self.process_in(nested) as pid:
             reason = f"keep {busy}: in use (pids {pid})"
             dry = self.command(self.root, [*command, "--dry-run"])
@@ -1948,7 +2213,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertIn(reason, first.stdout)
             self.assertEqual(first.stdout.splitlines()[-1], "moved 1, kept in use 1, kept 1")
             self.assertFalse(busy.is_symlink())
-            self.assertTrue(idle.is_symlink())
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(idle))
+            self.assertTrue(idle_destination.is_dir())
             with patch.dict(os.environ, self.environment, clear=True):
                 self.assertFalse(worktrees.move_file(busy).exists())
                 self.assertEqual(worktrees.read_move(worktrees.move_file(idle)).stage, worktrees.MoveStage.FINISHED)
@@ -1956,8 +2223,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         second = self.command(self.root, command)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(second.stdout.splitlines()[-1], "moved 1, kept in use 0, kept 2")
-        self.assertEqual(busy.readlink(), self.trees / "origin/fixture-unit/busy")
-        self.assertIn(f"keep {idle.readlink()}: already moved", second.stdout)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(busy))
+        self.assertTrue((self.trees / "origin/fixture-unit/busy").is_dir())
+        self.assertIn(f"keep {idle_destination}: already moved", second.stdout)
 
     @unittest.skipUnless(sys.platform == "linux", "requires /proc")
     def test_migration_keeps_a_held_busy_claim(self) -> None:
@@ -2075,7 +2344,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 self.assertFalse(old.is_symlink())
             with redirect_stdout(StringIO()):
                 self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 0)
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
         self.assertIn("set-worktree", commands)
 
     def test_migration_keeps_a_planned_numbered_copy(self) -> None:
@@ -2156,7 +2427,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertIn(f"move {old} -> {new} |", rows[0])
         self.assertIn(f"kept for a manual removal list: {journal.staging}", applied.stderr)
         self.assertTrue(journal.staging.is_dir())
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
         self.assertFalse(stale.exists())
 
     def test_migration_keeps_unverified_moves_and_previously_published_copies(self) -> None:
@@ -2222,7 +2495,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.FINISHED)
         self.assertIn(f"move {old} -> {new}", resumed.getvalue())
         self.assertEqual(resumed.getvalue().splitlines()[-1], "moved 1, kept in use 0, kept 1")
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
 
     @unittest.skipUnless(sys.platform == "linux", "requires /proc")
     def test_migration_ignores_only_the_idle_shell_of_a_stopped_pane(self) -> None:
@@ -2384,7 +2659,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 with self.subTest(name=name, flags=flags):
                     self.assertIn(f"keep {trees[name]}: in use (pids {pid})", result.stdout)
                     self.assertFalse(trees[name].is_symlink())
-        self.assertEqual(trees["stopped"].readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(trees["stopped"]))
         self.assertEqual(self.git(new, "branch", "--show-current"), "stopped")
 
     @unittest.skipUnless(sys.platform == "linux", "requires /proc")
@@ -2694,7 +2970,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertIn(f"review {member}: missing registration path", applied.stdout)
         self.assertIn(f"move {clone} -> {clone_new} |", applied.stdout)
         self.assertNotIn("the finished move destination has changed", applied.stdout)
-        self.assertEqual(clone.readlink(), clone_new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(clone))
+        self.assertTrue(clone_new.is_dir())
         self.assertFalse(member.exists())
         self.assertIn(f"worktree {member}", self.git(clone_new, "worktree", "list", "--porcelain"))
         relocated_registration = clone_new / ".git" / registration.relative_to(checkout.common_dir)
@@ -2797,7 +3075,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     self.assertIn(f"keep {member}: the repository has no usable origin name", applied.getvalue())
                 elif failure == "subject":
                     self.assertIn(f"keep {member}: {read_reasons['subject']}", applied.getvalue())
-                self.assertEqual(healthy.readlink(), destination / "healthy")
+                # Nate: "i don't want links at the old path".
+                self.assertFalse(os.path.lexists(healthy))
+                self.assertTrue((destination / "healthy").is_dir())
                 self.assertTrue(damaged.is_dir() and not damaged.is_symlink())
                 self.assertTrue(member.is_dir() and not member.is_symlink())
                 self.assertFalse((destination / "damaged").exists())
@@ -2866,7 +3146,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     self.assertEqual(registration.read_bytes(), registration_before)
                 else:
                     self.assertIn(f"move {clone} -> {clone_new} |", applied.getvalue())
-                    self.assertEqual(clone.readlink(), clone_new)
+                    # Nate: "i don't want links at the old path".
+                    self.assertFalse(os.path.lexists(clone))
+                    self.assertTrue(clone_new.is_dir())
                     relocated_registration = clone_new / ".git" / registration.relative_to(checkout.common_dir)
                     self.assertEqual(relocated_registration.read_bytes(), registration_before)
                     if state == "missing":
@@ -2909,8 +3191,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
         applied = self.command(self.root, command)
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-        self.assertEqual(member.readlink(), new)
-        self.assertEqual(clone.readlink(), clone_new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(member))
+        self.assertFalse(os.path.lexists(clone))
+        self.assertTrue(clone_new.is_dir())
         self.assertEqual(git_files.at(new).common_dir, clone_new / ".git")
 
     def test_migration_publishes_a_staged_copy_after_the_source_reaches_backup(self) -> None:
@@ -2932,7 +3216,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
         result = self.command(self.root, self.migration_command("--all"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
         self.assertTrue(journal.backup.is_dir())
         with patch.dict(os.environ, self.environment, clear=True):
             self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.FINISHED)
@@ -2962,7 +3248,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         new.rmdir()
         applied = self.command(self.root, command)
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
         self.assertTrue(journal.source.matches(journal.backup))
 
     def test_migration_models_a_linked_registration_repair_in_both_modes(self) -> None:
@@ -2995,8 +3283,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(dry.stdout.splitlines()[:-1], applied.stdout.splitlines()[:-1])
         self.assertIn(f"move {clone} -> {clone_new} |", dry.stdout)
         self.assertIn(f"keep {new}: already moved", dry.stdout)
-        self.assertEqual(old.readlink(), new)
-        self.assertEqual(clone.readlink(), clone_new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertFalse(os.path.lexists(clone))
+        self.assertTrue(clone_new.is_dir())
         self.assertEqual(git_files.at(new).common_dir, clone_new / ".git")
 
     def stage_linked_migration_member(self) -> tuple[Path, Path, worktrees.MoveJournal]:
@@ -3070,7 +3360,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertNotIn(f"move {clone} ->", result.stdout)
         self.assertEqual(dry.stdout.splitlines()[:-1], applied.stdout.splitlines()[:-1])
         self.assertFalse(clone.is_symlink())
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
 
     def check_staged_member_lock(self, *, use_removal_lease: bool) -> None:
         clone, list_file, journal = self.stage_linked_migration_member()
@@ -3109,7 +3401,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(move_and_keep_rows(dry), move_and_keep_rows(applied))
         clone_new = new.with_name("clone")
         self.assertIn(f"move {clone} -> {clone_new} |", applied.stdout)
-        self.assertEqual(clone.readlink(), clone_new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(clone))
+        self.assertTrue(clone_new.is_dir())
         self.assertEqual(git_files.at(new).common_dir, clone_new / ".git")
 
     @unittest.skipUnless(sys.platform == "linux", "requires the synthetic /proc scan")
@@ -3153,7 +3447,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
         result = self.command(self.root, self.migration_command("--all"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(old.readlink(), new)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue(new.is_dir())
         relocated = new / "member"
         self.assertEqual(git_files.at(relocated).common_dir, new / ".git")
         self.assertIn(f"worktree {relocated}", self.git(new, "worktree", "list", "--porcelain"))
@@ -3182,8 +3478,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
             worktrees.write_record(prior)
         result = self.command(self.root, self.migration_command("--all", "--list", list_file))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(clone.readlink(), new)
-        self.assertEqual(member.readlink(), relocated)
+        # Nate: "i don't want links at the old path".
+        self.assertFalse(os.path.lexists(clone))
+        self.assertFalse(os.path.lexists(member))
         self.assertEqual(git_files.at(relocated).common_dir, new / ".git")
         for tree in (new, relocated):
             self.assertEqual(git_files.current_branch(tree), "")
@@ -3226,11 +3523,13 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=True), 0)
             self.assertIn(f"keep {archived}: no origin; moves with the build root to old-claude", dry_run.getvalue())
             self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 0)
-            self.assertEqual(clone.readlink(), new / "reach")
+            # Nate: "i don't want links at the old path".
+            self.assertFalse(os.path.lexists(clone))
+            self.assertTrue((new / "reach").is_dir())
             self.assertFalse((new / "reach/target").is_symlink())
             self.assertTrue(any(scratch_root.glob(".worktree-move-*")))
             for old, short in ((first, "float"), (second, "open")):
-                self.assertEqual(old.readlink(), new / short)
+                self.assertFalse(os.path.lexists(old))
                 repaired = git_files.at(new / short)
                 self.assertEqual(repaired.common_dir, new / "reach/.git")
                 self.assertEqual((repaired.git_dir / "cargo-berth-worktree-id").read_text(), old.name)
