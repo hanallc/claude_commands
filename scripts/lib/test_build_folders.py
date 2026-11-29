@@ -10,6 +10,7 @@ import errno
 import fcntl
 import io
 import json
+import re
 import select
 import signal
 import shutil
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from typing import Never, cast, final, override
 from unittest import mock
@@ -3442,6 +3444,13 @@ class MacMirrorHoldScanTests(unittest.TestCase):
         "_mac_floor_shared_lease", "_mac_floor_removal_lease", "_upgrade_mac_floor_lease",
         "_inherited_mac_floor_lease", "_mac_floor_lease_file", "_mac_floor_lease_path",
     })
+    FLOOR_MARKERS = (".floor-group", ".floor-waiters")
+    # Each lease name and floor marker contains "loor". Source without that text can name one only
+    # through an identifier that NFKC folds, an escape of l, o or r, or string pieces split inside it.
+    LEASE_TEXT_ESCAPE = re.compile(r"\\(?:x(?:6[cCfF]|72)|1(?:54|57|62)|u00(?:6[cCfF]|72)|U000000(?:6[cCfF]|72)|N\{)")
+    LEASE_TEXT_GAP = r"(?:\s|\\\n|#[^\n]*)*"
+    LEASE_TEXT_SPLIT = re.compile(r"(?:l|lo|loo)(?:\\\n|['\"]{1,3}" + LEASE_TEXT_GAP + r"(?:[rRbBuUfF]{0,2}['\"]{2,6}"
+                                  + LEASE_TEXT_GAP + r")*[rRbBuUfF]{0,2}['\"]{1,3})[or]")
     # These functions read the mirror root but use no mirror folder themselves.
     ROOT_READERS = {
         ("scripts/lib/build_folders.py", "mac_mirror_folder"): "the lease key itself",
@@ -3450,45 +3459,86 @@ class MacMirrorHoldScanTests(unittest.TestCase):
         ("scripts/lint/sweep.py", "assess"): "passes the root to the floor policy; each group holds it exclusive",
     }
 
-    def modules(self) -> list[tuple[str, ast.Module]]:
+    lease_uses: list[str] = []
+    unheld_readers: list[str] = []
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Parse each scripts module once and keep only the two findings lists."""
         root = Path(__file__).resolve().parents[2]
-        found: list[tuple[str, ast.Module]] = []
+        lease_uses: list[str] = []
+        unheld_readers: list[str] = []
         for path in sorted((root / "scripts").rglob("*.py")):
             if path.name.startswith("test_") or path.name.endswith("_test_support.py"):
                 continue
-            found.append((path.relative_to(root).as_posix(), ast.parse(path.read_text(), str(path))))
-        return found
+            name = path.relative_to(root).as_posix()
+            source = path.read_text()
+            lease_scan = name != "scripts/lib/build_folders.py" and cls.may_name_a_lease(source)
+            # A call of local_path names the identifier in the source text.
+            reader_scan = "local_path" in source
+            if not (lease_scan or reader_scan):
+                continue
+            module = ast.parse(source, str(path))
+            if lease_scan:
+                lease_uses.extend(cls.module_lease_uses(name, module))
+            if reader_scan:
+                unheld_readers.extend(cls.module_unheld_readers(name, module))
+        cls.lease_uses = lease_uses
+        cls.unheld_readers = unheld_readers
+
+    @classmethod
+    def may_name_a_lease(cls, source: str) -> bool:
+        return ("loor" in source
+                or (not source.isascii() and "loor" in unicodedata.normalize("NFKC", source))
+                or cls.LEASE_TEXT_ESCAPE.search(source) is not None
+                or cls.LEASE_TEXT_SPLIT.search(source) is not None)
+
+    @classmethod
+    def module_lease_uses(cls, name: str, module: ast.Module) -> list[str]:
+        outside: list[str] = []
+        for node in ast.walk(module):
+            if isinstance(node, ast.Attribute):
+                used, line = node.attr, node.lineno
+            elif isinstance(node, ast.Name):
+                used, line = node.id, node.lineno
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                used, line = node.value, node.lineno
+            else:
+                continue
+            if used in cls.LEASE_NAMES or used in cls.FLOOR_MARKERS:
+                outside.append(f"{name}:{line}: {used}")
+        return outside
+
+    @classmethod
+    def module_unheld_readers(cls, name: str, module: ast.Module) -> list[str]:
+        outside: list[str] = []
+        for function in ast.walk(module):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name == "local_path":
+                continue
+            calls = {node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                     for node in ast.walk(function) if isinstance(node, ast.Call)}
+            if ("local_path" in calls and "mac_mirror_hold" not in calls
+                    and (name, function.name) not in cls.ROOT_READERS):
+                outside.append(f"{name}:{function.lineno}: {function.name}")
+        return outside
 
     def test_no_mirror_lease_is_taken_outside_the_one_function(self) -> None:
-        outside: list[str] = []
-        for name, module in self.modules():
-            if name == "scripts/lib/build_folders.py":
-                continue
-            for node in ast.walk(module):
-                if isinstance(node, ast.Attribute):
-                    used, line = node.attr, node.lineno
-                elif isinstance(node, ast.Name):
-                    used, line = node.id, node.lineno
-                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    used, line = node.value, node.lineno
-                else:
-                    continue
-                if used in self.LEASE_NAMES or used in (".floor-group", ".floor-waiters"):
-                    outside.append(f"{name}:{line}: {used}")
-        self.assertEqual(outside, [])
+        self.assertEqual(self.lease_uses, [])
+
+    def test_the_lease_text_filter_keeps_each_spelling_of_a_lease_name(self) -> None:
+        self.assertTrue(all("loor" in used for used in self.LEASE_NAMES | set(self.FLOOR_MARKERS)))
+        spellings = ['x = mac_floor_lease_path', 'x = "fl" "oor"', 'x = ("fl"  # note\n    "oor")', "x = 'lo' r'or'",
+                     'x = "fl\\\noor"', 'x = """loo""" """r"""', 'x = "fl" "" "oor"', 'x = f"fl" "oor"',
+                     'x = "fl" \\\n "oor"', 'x = ".f\\x6coor-group"', 'x = ".f\\154oor-group"',
+                     'x = "\\N{LATIN SMALL LETTER L}"', 'x = mac_fl\uff4f\uff4fr_lease_path', 'x = mac_f\uff4coor_lease_path']
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                self.assertTrue(self.may_name_a_lease(spelling))
+        self.assertFalse(self.may_name_a_lease('x = "label"\ny = "other"'))
 
     def test_each_mirror_root_reader_holds_the_mirror(self) -> None:
-        outside: list[str] = []
-        for name, module in self.modules():
-            for function in ast.walk(module):
-                if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name == "local_path":
-                    continue
-                calls = {node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-                         for node in ast.walk(function) if isinstance(node, ast.Call)}
-                if ("local_path" in calls and "mac_mirror_hold" not in calls
-                        and (name, function.name) not in self.ROOT_READERS):
-                    outside.append(f"{name}:{function.lineno}: {function.name}")
-        self.assertEqual(outside, [])
+        self.assertEqual(self.unheld_readers, [])
 
     def test_a_path_outside_every_mirror_takes_no_lease(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
