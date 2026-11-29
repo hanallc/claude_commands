@@ -248,7 +248,7 @@ def _run(launch: ClaudeLaunch) -> int:
         launch = replace(launch, cwd=phase_reservation.claimed_launch_directory(directory, launch.cwd))
     env["UNIT_RUN_DIR"] = str(launch.run)
     env["UNIT_PASS_OWNER"] = "launcher"
-    build_folders = str(SCRIPTS / "../lib/build_folders.py")
+    build_folders = str(SCRIPTS / "../lib/started/build_folders.py")
     env["TMPDIR"] = child([PYTHON, build_folders, "run-temp-path", str(launch.run)], capture=True).stdout.strip()
     if not Path(env["TMPDIR"]).is_dir():
         _ = child([PYTHON, build_folders, "stable", "--run-temp", str(launch.run)], capture=True)

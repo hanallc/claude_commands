@@ -155,6 +155,8 @@ def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
     for name in ("process_group.py", "atomic_file.py", "user_zone.py", "unit_runs.py", "models_registry.py", "process_failure.py",
                  "codex_models_cache.py", "build_folders.py"):
         _ = shutil.copy2(source / "lib" / name, lib / name)
+    (lib / "started").mkdir()
+    _ = shutil.copy2(source / "lib/started/build_folders.py", lib / "started/build_folders.py")
     home_lib = root / ".claude/scripts/lib"
     home_lib.mkdir(parents=True, exist_ok=True)
     _ = shutil.copy2(source / "lib/process_group.py", home_lib / "process_group.py")
