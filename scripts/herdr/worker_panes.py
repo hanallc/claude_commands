@@ -557,6 +557,15 @@ def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
             _ = client.retitle(observed.pane, name, tab=False)
 
 
+def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
+    """Keep the old owner name until every worker pane has its new name."""
+    client = herdr.Herdr(herdr.shared_session())
+    if row.name != name:
+        client.mark_tab_rename(row.id)
+    rename_workers(replace(row, name=name), client)
+    return staff.rename(row.id, name) if row.name != name else row
+
+
 def agent_inventory(client: herdr.Herdr) -> list[herdr.AgentOccupant]:
     """Read agent status for worker and freestanding displays."""
     return client.agents()

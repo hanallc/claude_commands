@@ -2481,15 +2481,6 @@ def rename_qualified_workers(owner: staff.StaffRow) -> bool:
     return changed
 
 
-def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
-    """Keep the old owner name until every worker pane has its new name."""
-    client = herdr.Herdr(herdr.shared_session())
-    if row.name != name:
-        client.mark_tab_rename(row.id)
-    worker_panes.rename_workers(replace(row, name=name), client)
-    return staff.rename(row.id, name) if row.name != name else row
-
-
 def rename_repair_displays(row: staff.StaffRow) -> bool:
     """Repair the current session name and its pane, tab, and workspace labels."""
     changed = False
@@ -2559,7 +2550,7 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
         changed = row.name != request.name
         if not changed:
             changed = rename_qualified_workers(row)
-        row = rename_owner(row, request.name)
+        row = worker_panes.rename_owner(row, request.name)
         try:
             if isinstance(move, DocBranchMove):
                 changed = rename_move_doc(request, move) or changed
@@ -2630,7 +2621,7 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                     pending = unit_move.prepare_rename(row, destination, target_branch, request.name)
         worker_names_changed = rename_qualified_workers(row) if not changed else False
         rename_prepare_notice(row, request.name)
-        row = rename_owner(row, request.name)
+        row = worker_panes.rename_owner(row, request.name)
         try:
             changed = rename_repair_displays(row) or changed
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:
