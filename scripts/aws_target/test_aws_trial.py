@@ -416,7 +416,10 @@ class PairedTrialTests(CostFixture):
         (self.repo / 'scripts/production').mkdir(exist_ok=True)
         _ = (self.repo / 'scripts/production/gate.py').write_text(
             "def test_module_environment(root, environment):\n"
-            + "    return {**environment, 'TMPDIR': str(root), 'TEST_TIMES_OUT': str(root / 'test-times.json')}\n"
+            # The real gate.test_module_environment names the module folder, so module_run takes the gate lease
+            # and not the direct-run folder path, which imports testing_folders and runs git.
+            + "    return {**environment, 'TMPDIR': str(root), 'TEST_TIMES_OUT': str(root / 'test-times.json'),\n"
+            + "            'MERGE_GATE_MODULE_DIR': str(root)}\n"
             + "def process_memory_mib(roots):\n"
             + "    return {pid: 0.0 for pid in roots}\n")
         (self.repo / 'config').mkdir(exist_ok=True)
