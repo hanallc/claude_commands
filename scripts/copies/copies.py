@@ -74,6 +74,15 @@ RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
+# A gate reads its placement from these. The gate takes them from its own first step.
+CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
+# copies.py run and a first step export these to their command. A gate that sees them routes
+# to the caller's placement, so a test module, which can run gate code, never gets them.
+CALLER_ROUTE_VARIABLES = (
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY",
+    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
+    *CALLER_PLACEMENT_VARIABLES,
+)
 
 
 @dataclass(frozen=True)
