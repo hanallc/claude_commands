@@ -914,5 +914,125 @@ class NightlyPushTests(unittest.TestCase):
             self.assertIn("word word", values["reason"])
 
 
+MAIN_RED_TRACEBACK = """FAIL: test_send (scripts.message.test_send.SendTests.test_send)
+Traceback (most recent call last):
+  File "/var/lib/gate-trial/repo/scripts/message/test_send.py", line 2, in test_send
+AssertionError: red"""
+
+
+@final
+class MainRedTests(unittest.TestCase):
+    root: Path = Path()
+    repo: Path = Path()
+    fixer: staff.StaffRow | None = None
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = self.root / "config"
+        _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", config)
+        _ = write_config_fixture(config / "gate.conf", "nightly_assign_minutes=30\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(self.root), "CONF_DIR": str(config),
+            "GATE_STATE_DIR": str(self.root / "state"), "USER_ZONE": "America/New_York"})))
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        owner = fixture_member("showrunner", name="sdlc")
+        team = fixture_member("showrunner", name="builds")
+        self.fixer = fixture_member("unit", name="fixes", parent=team.id)
+        _ = self.enterContext(mock.patch.object(gate, "nightly_owner", return_value=str(owner.id)))
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _ = self.git("init", "-q", "-b", "main")
+
+    def git(self, *arguments: str) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
+                               "-c", "commit.gpgsign=false", *arguments],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, subject: str, *, main: bool) -> str:
+        path = self.repo / "scripts/message/test_send.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(f"import unittest\nassert {subject!r}\n")
+        _ = self.git("add", "-A")
+        _ = self.git("commit", "-q", "-m", subject)
+        commit = self.git("rev-parse", "HEAD")
+        if main:
+            _ = self.git("update-ref", gate.MAIN_REF, commit)
+        return commit
+
+    def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
+        job = gate.GateJobResult("message", "test_send.py", returncode, 0, output)
+        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report))
+
+    def saved(self) -> Path:
+        path, = (self.root / "state/main-red").glob("*.json")
+        return path
+
+    def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
+        first = self.commit("fast-track(fixes): add the send test", main=True)
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(io.StringIO()):
+            self.run_end(1, time_limit_report="time limit: limit 900 s")
+            self.assertFalse((self.root / "state/main-red").exists())
+            self.run_end(1)
+            notice.assert_called_once()
+            team, key, text = cast(tuple[str, str, str], notice.call_args.args)
+            tree = self.git("rev-parse", "HEAD^{tree}")
+            self.assertEqual((team, key), ("builds", f"main-red:{tree[:12]}:message/test_send.py"))
+            self.assertIn(f"change {first[:10]} of fixes.", text)
+            self.assertIn("AssertionError: red", text)
+            path = self.saved()
+            self.assertIn(f"--result {path.stem} --unit UNIT", text)
+            self.assertEqual(notice.call_args.kwargs, {"sender": "gate"})
+
+            tip = self.commit("tip change", main=False)
+            self.run_end(1)
+            self.run_end(0)
+            self.assertEqual(gate.read_main_red(path).latest, first)
+            _ = self.git("update-ref", gate.MAIN_REF, tip)
+            self.run_end(1)
+            notice.assert_called_once()
+            self.assertEqual(gate.read_main_red(path).latest, tip)
+
+            _ = self.commit("later main", main=True)
+            self.run_end(0)
+            closed = gate.read_main_red(path).closed
+            assert isinstance(closed, gate.MainRedClosed)
+            self.assertEqual(closed.tree, self.git("rev-parse", "HEAD^{tree}"))
+            self.run_end(1)
+            self.assertEqual(notice.call_count, 2)
+
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        del saved["closed"]
+        _ = path.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(GateRefused, "expected a main red result table"):
+            _ = gate.read_main_red(path)
+
+    def test_a_red_without_an_author_alerts_the_production_owner_until_assigned_and_never_pushes(self) -> None:
+        first = self.commit("plain change", main=True)
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        NightlyClock.current = finished
+        assert self.fixer is not None
+        with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(gate, "send_nightly_red") as push,
+              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice, redirect_stdout(io.StringIO())):
+            self.run_end(1, "killed: still running after 600 s, the module time limit")
+            team, _key, text = cast(tuple[str, str, str], notice.call_args.args)
+            self.assertEqual(team, "sdlc")
+            self.assertIn(f"No author unit was found for change {first[:10]}.", text)
+            self.assertIn("the module time limit", text)
+            identity = self.saved().stem
+            for minutes, expected in ((29, 1), (30, 2), (59, 2), (60, 3)):
+                NightlyClock.current = finished + timedelta(minutes=minutes)
+                self.assertEqual(gate.main(["nightly-check"]), 0)
+                self.assertEqual(notice.call_count, expected, f"minute {minutes}")
+            self.assertEqual(notice.call_args.args[0:2], ("sdlc", f"main-red-unassigned:{identity}"))
+            self.assertEqual(gate.main(["nightly-assigned", "--result", identity, "--unit", str(self.fixer.id)]), 0)
+            assignment = gate.read_main_red(self.saved()).assignment
+            self.assertEqual(assignment, gate.NightlyFixAssigned(str(self.fixer.id), NightlyClock.current.isoformat()))
+            NightlyClock.current += timedelta(hours=2)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            self.assertEqual(notice.call_count, 3)
+            push.assert_not_called()
+
+
 if __name__ == "__main__":
     _ = unittest.main()
