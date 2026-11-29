@@ -51,6 +51,7 @@ ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.co
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
+from scripts.build_queue import remote_use
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import targets
@@ -356,6 +357,22 @@ def publish_page(configuration: FeedConfiguration) -> None:
 
 def gib(value: object) -> float:
     return float(value) / GIB if isinstance(value, (int, float)) else 0.0
+
+
+def remote_pid(step: admission_records.RunningStep) -> int | admission_records.PidNotRecorded:
+    """Return the queue pid, else the pid that the remote run reported."""
+    use = step.remote_use
+    if isinstance(step.pid, int) or not isinstance(use, remote_use.RemoteUse) or not isinstance(use.pid, int):
+        return step.pid
+    return use.pid
+
+
+def remote_used(step: admission_records.RunningStep, unavailable: str) -> float | admission_records.RunUseUnavailable:
+    """Return the memory use in GiB that the remote run reported, else the reason it is unavailable."""
+    use = step.remote_use
+    if isinstance(use, remote_use.RemoteUse) and isinstance(use.used, int):
+        return gib(use.used)
+    return admission_records.RunUseUnavailable(unavailable)
 
 
 class GroupPart(TypedDict):
@@ -3771,13 +3788,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
                           or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
-                "pid": step.pid, "detail": owner.labels.unit, "used": admission_records.RunUseUnavailable(memory.reason),
+                "pid": remote_pid(step), "detail": owner.labels.unit, "used": remote_used(step, memory.reason),
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
                 "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
-                "vcpus": queue_view.UnknownCpuCount(),
+                "vcpus": step.remote_use.vcpus if isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.vcpus, int) else queue_view.UnknownCpuCount(),
                 **call_notes(step.verify, step.step),
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
