@@ -81,7 +81,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import staff, staff_sources
-from scripts.lib import conf, process_start
+from scripts.lib import conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -532,6 +532,11 @@ class ConfirmedGuestRun(TypedDict):
     attempt: str
 
 
+class ScalerRun(TypedDict):
+    """The queue assigned the run to this scaler target."""
+    target: str
+
+
 class LastMove(TypedDict):
     kind: Literal["bump"]
     who: str
@@ -569,6 +574,7 @@ class RowQueueNotes(CallNotes, MoveFields):
     guest_run: NotRequired[ConfirmedGuestRun]
     # The gate consumed its permission and the queue has no matching start report.
     guest_unconfirmed: NotRequired[Literal["starting", "not confirmed"]]
+    scaler_run: NotRequired[ScalerRun]
     mac_state: NotRequired[str]
     runner: NotRequired[unit_labels.Runner]
     worker: NotRequired[str]
@@ -716,6 +722,17 @@ def confirmed_guest_run(step: admission_records.RunningStep) -> ConfirmedGuestRu
     attempt = fields.get("attempt")
     if fields.get("target") == MAC_LINUX_TARGET and isinstance(attempt, str) and attempt:
         return {"target": MAC_LINUX_TARGET, "attempt": attempt}
+    return None
+
+
+def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
+    """Name the scaler target that holds the started step."""
+    if step.started_at <= 0 or not step.assignment_host:
+        return None
+    for candidate in step.placement_candidates:
+        destination = candidate.destination
+        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
+            return {"target": destination.target}
     return None
 
 
@@ -1899,15 +1916,17 @@ class TokenPoolUnavailable(TypedDict):
 
 # stevie prints one line for each option, in argument order: the memory floor in MiB, free tokens, total tokens.
 STEVIE_POOL_OPTIONS = ("-a", "-t", "-j")
-STEVIE_TIMEOUT_SECONDS = 0.5
 
 
 def stevie_output(program: Path) -> str:
     """Read the natedev jobserver pool; an error returns its reason."""
+    limit = waits.read(waits.OwnWait.STEVIE_POOL)
     try:
         result = subprocess.run((str(program), *STEVIE_POOL_OPTIONS), capture_output=True, text=True,
-                                timeout=STEVIE_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
+                                timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(limit.limit_message("the Stevie token pool")) from error
+    except OSError as error:
         raise ValueError(f"stevie did not answer: {error}") from error
     if result.returncode != 0:
         raise ValueError(f"stevie exited {result.returncode}: {result.stderr.strip()}")
@@ -1943,7 +1962,6 @@ NO_TOKEN_DUMP_YET = TokenHoldersUnknown("waiting for a steve token dump")
 STEVE_UNIT = "steve.service"
 # systemctl must never ask for a password: the polkit rule allows this reload alone.
 STEVE_DUMP_COMMAND = ("systemctl", "--no-ask-password", "reload", STEVE_UNIT)
-STEVE_DUMP_TIMEOUT_SECONDS = 5
 STEVE_DUMP_DENIED = "Access denied"
 STEVE_DUMP_DENIED_REASON = "no permission to request a steve token dump"
 STEVE_DUMP_HEADER = re.compile(r"steve: currently (\d+) tokens available out of (\d+)")
@@ -1953,9 +1971,10 @@ STEVE_DUMP_DETAIL = re.compile(r"\s+(job 0x[0-9a-f]+ running for .*|\d+ processe
 
 def request_token_dump() -> str:
     """Ask steve to write its state to the journal; return the reason when it cannot."""
+    limit = waits.read(waits.WaitSize.FAST)
     try:
         result = subprocess.run(STEVE_DUMP_COMMAND, capture_output=True, text=True,
-                                timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                                timeout=limit.seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"systemctl reload steve did not finish: {error}"
     if result.returncode == 0:
@@ -1968,9 +1987,10 @@ def request_token_dump() -> str:
 
 def steve_journal(since_seconds: int) -> str:
     """Read steve's journal lines of the last since_seconds, each with its time."""
+    limit = waits.read(waits.WaitSize.FAST)
     result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
                              "--since", f"-{since_seconds}s"), capture_output=True, text=True,
-                            timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                            timeout=limit.seconds, check=False)
     if result.returncode != 0:
         raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
     return result.stdout
@@ -3727,6 +3747,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             guest = confirmed_guest_run(step)
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
+            scaler = None if guest_gate else assigned_scaler_run(step)
             key = f"{MAC_LINUX_TARGET}:{guest['attempt']}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -3748,10 +3769,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
-                "state": "running" if guest_gate or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain",
+                "state": ("running" if guest_gate or scaler is not None
+                          or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
                 "pid": step.pid, "detail": owner.labels.unit, "used": admission_records.RunUseUnavailable(memory.reason),
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
@@ -3771,6 +3793,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["guest_run"] = guest
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
+            elif scaler is not None:
+                remote_row["scaler_run"] = scaler
+                if placed is None:
+                    scaler_only = RunsOn((scaler["target"],))
+                    remote_row["runs_on"] = scaler_only.text()
+                    remote_row["targets"] = list(scaler_only.targets)
             elif unconfirmed:
                 if guest_start_limit_seconds is None:
                     report_timeout = conf.read("build_admission").number("query_timeout_seconds")

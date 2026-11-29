@@ -71,6 +71,7 @@ from scripts.mac_test.claim_state import RepositoryScope
 
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
+STEVE_JOURNAL = memory_feed.steve_journal
 FIXTURE_GUEST_REPORT_SECONDS = 2
 FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
@@ -955,6 +956,34 @@ class MemoryFeedTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stevie did not answer"):
                 _ = STEVIE_OUTPUT(self.root / "missing" / "stevie")
 
+    def test_token_commands_use_configured_waits(self) -> None:
+        _ = (self.root / "waits.conf").write_text(
+            "# range: 5e-324..\nstevie_pool.seconds=0.75\n# whole: 1..\nsize.fast.seconds=7\n")
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run:
+            _ = STEVIE_OUTPUT(STEVIE)
+            _ = REQUEST_TOKEN_DUMP()
+            _ = STEVE_JOURNAL(20)
+        self.assertEqual([cast(float, call.kwargs["timeout"]) for call in run.call_args_list], [0.75, 7, 7])
+
+    def test_token_command_timeouts_keep_the_feed_reasons(self) -> None:
+        reload_timeout = subprocess.TimeoutExpired(memory_feed.STEVE_DUMP_COMMAND, 8)
+        with mock.patch.object(subprocess, "run", side_effect=reload_timeout):
+            self.assertEqual(REQUEST_TOKEN_DUMP(), f"systemctl reload steve did not finish: {reload_timeout}")
+
+        journal_timeout = subprocess.TimeoutExpired("journalctl", 8)
+        with (mock.patch.object(subprocess, "run", side_effect=journal_timeout),
+              mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
+            self.assertEqual(memory_feed.newest_token_holders(10),
+                             memory_feed.TokenHoldersUnknown(f"unreadable steve journal · {journal_timeout}"))
+
+        pool_timeout = subprocess.TimeoutExpired(str(STEVIE), 0.5)
+        with (mock.patch.object(subprocess, "run", side_effect=pool_timeout),
+              mock.patch.object(memory_feed, "stevie_output", STEVIE_OUTPUT)):
+            self.assertEqual(memory_feed.token_pool(0, STEVIE), {
+                "kind": "TokenPoolUnavailable",
+                "reason": "Waited 0.5 seconds for the Stevie token pool (waits.conf stevie_pool.seconds).",
+            })
+
     def test_the_newest_steve_dump_gives_the_tokens_of_each_process(self) -> None:
         journal = textwrap.dedent("""\
             1763270000.000000 natedev steve[1304]: steve: currently 20 tokens available out of 31
@@ -1528,6 +1557,38 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(queue_view, "read_mac_builds", return_value=mac),
               mock.patch.object(memory_feed, "mac_build_units", return_value={})):
             return memory_feed.reading()
+
+    def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
+        base = captured_reading()
+        now = base.explanation.now
+        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost()),)
+        step = GatePlacementStep("gate-session", "fixture gate", "test-affected", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+            placement_candidates=candidates)
+        explained = (admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner="scaler-run"),)
+        reading = replace(base, view=replace(base.view, running=(step,)),
+                          explanation=replace(base.explanation, running=explained))
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+              mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+            page = memory_feed.reading()
+        (row,) = (row for row in page["walk"] if row.get("scaler_run"))
+        self.assertEqual(row.get("scaler_run"), {"target": "claude-aws"})
+        self.assertEqual((row.get("machine"), row.get("state")), ("claude-aws", "running"))
+        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws only"))
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        # The run shows once in the running list, with the AWS icon in the Machine cell.
+        self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
+        self.assertIn('class="machine machine-icon run" data-machine="claude-aws"', table)
+        text = "\n".join(tips["walk"][page["walk"].index(row)])
+        self.assertIn("Runs on  claude-aws", text)
+        self.assertIn("Named targets  claude-aws only", text)
+        self.assertNotIn("unavailable", text.splitlines()[0])
 
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)
@@ -3524,6 +3585,7 @@ const refresh = createPageRefresh(tick);
                 (installed / "config").mkdir()
                 _ = shutil.copyfile(conf.path("memory_feed"), installed / "config/memory_feed.conf")
                 _ = write_config_fixture(installed / 'config/console.conf')
+                _ = write_config_fixture(installed / "config/waits.conf")
                 probe = textwrap.dedent("""
                     import builtins
                     import json
@@ -3570,6 +3632,8 @@ const refresh = createPageRefresh(tick);
                         getattr(memory_feed, sys.argv[2]).InstalledSchemaRevision)
                     with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
                           mock.patch.object(memory_feed.queue_view, 'refresh_mac_builds'),
+                          mock.patch.object(memory_feed, 'STEVE_DUMP_COMMAND', (str(memory_feed.PROC / 'missing-steve'),)),
+                          mock.patch.object(memory_feed, 'steve_journal', return_value=''),
                           mock.patch.object(memory_feed, 'report_reading',
                             return_value=memory_feed.charts.IndexUnavailable('private report fixture')),
                           mock.patch.object(memory_feed, 'reading', return_value={
@@ -6391,6 +6455,18 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(list(directory.glob("*.png")), [])
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
+
+    def test_builds_updates_keep_the_new_item_draft(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
+        self.assertEqual(verdict.get("proof"), "New item focus")
+
+    def test_builds_updates_restore_focus_to_a_replaced_swap_button(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--swap-focus")
+        self.assertEqual(verdict.get("proof"), "Swap focus")
+
+    def test_builds_ignores_parent_space_after_focus_moves_to_a_control(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--parent-space")
+        self.assertEqual(verdict.get("proof"), "Parent Space")
 
     def test_both_builds_tables_use_the_same_kill_control(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
