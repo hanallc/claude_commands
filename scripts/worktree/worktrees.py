@@ -1233,11 +1233,13 @@ class UnitFolderRename:
             raise ValueError(f"{self.source}: expected real unit folders")
         with move_lock():
             self._move_build_folder()
+            legacy_links: list[MoveJournal] = []
             if self.source.is_dir():
                 self.destination.mkdir(parents=True, exist_ok=True)
                 for item in sorted(self.source.iterdir()):
                     prior = _existing_move(item) if item.is_symlink() else None
-                    if prior is not None and item.readlink() == prior.move.new:
+                    if prior is not None and prior.move.old == item and item.readlink() == prior.move.new:
+                        legacy_links.append(prior)
                         continue
                     target = self.destination / item.name
                     if os.path.lexists(target):
@@ -1249,11 +1251,26 @@ class UnitFolderRename:
                                 str(item), str(target))
                     else:
                         _ = item.rename(target)
-                report_retained_folder(self.source, "the unit name changed")
             if self.destination.is_dir():
                 for item in sorted(self.destination.iterdir()):
                     if not item.is_symlink() and (item / ".git").is_file():
                         self._publish_checkout(self.source / item.name, item)
+            for journal in legacy_links:
+                old, target = journal.move.old, journal.move.new
+                relocated = replace(journal, stage=MoveStage.RELOCATED) if journal.stage is MoveStage.PLANNED else journal
+                current = _moved_destination(old, relocated)
+                if current is None:
+                    raise ValueError(f"{old}: cannot verify the legacy worktree destination")
+                if current != target:
+                    relocated = replace(relocated, stage=MoveStage.FINISHED)
+                if relocated != journal:
+                    write_move(relocated)
+                if old.is_symlink() and old.readlink() == target:
+                    old.unlink()
+                elif os.path.lexists(old):
+                    raise ValueError(f"{old}: the legacy worktree link changed")
+            if self.source.is_dir():
+                report_retained_folder(self.source, "the unit name changed")
 
     def _move_build_folder(self) -> None:
         from scripts.lib.session_move import rename_exclusive

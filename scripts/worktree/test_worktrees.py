@@ -1996,9 +1996,14 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertIn(str(missing), self.git(main, "worktree", "list", "--porcelain"))
         self.assertEqual((main / "target").readlink(), self.root / "build/origin/main")
-        self.assertEqual((named / "target").readlink(), self.root / "build/origin/fixture-unit/chosen")
-        self.assertEqual(self.git(inferred, "branch", "--show-current"), "branch-name")
-        self.assertFalse((retired / "target").is_symlink())
+        for former in (named, inferred, retired):
+            self.assertFalse(os.path.lexists(former))
+        live_unit = self.trees / "origin/fixture-unit"
+        self.assertEqual((live_unit / "chosen/target").readlink(), self.root / "build/origin/fixture-unit/chosen")
+        self.assertEqual(self.git(live_unit / "repair", "branch", "--show-current"), "branch-name")
+        retired_checkout = self.trees / "origin/former-unit/legacy-readme"
+        self.assertTrue(retired_checkout.is_dir())
+        self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
 
     def test_migration_keeps_build_folders_and_moves_legacy_scratch(self) -> None:
