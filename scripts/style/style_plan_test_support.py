@@ -290,8 +290,6 @@ class StylePlanFixture(unittest.TestCase):
         showrunner_plan = self.style / "docs/style-production/units/names-unit.md"
         showrunner_plan.parent.mkdir(parents=True)
         _ = showrunner_plan.write_text(self.plan_header() + "Showrunner copy differs.\n")
-        # Each test copies the snapshot, so the class builds the ledger schema one time.
-        style_ledger.open_ledger(self.repo).close()
 
     def production(self, branch: str, checkout: Path, _parent: str) -> str:
         return "\n".join([
