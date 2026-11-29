@@ -351,7 +351,10 @@ class RosterTests(unittest.TestCase):
         self._publish_workers(run / unit_runs.STATE_FILE, entries)
 
     def _complete_roster(self) -> None:
-        """Build the complete roster in the first test; copy the built files and pane world in each later test."""
+        """Build the complete roster in the first test; copy the built files and pane world in each later test.
+
+        The live session sockets are not part of the copy: each test writes the session files again.
+        """
         built = self.class_root / "built"
         private = ("process_directory", "process_cleanup")
         if self.built_world is None:
@@ -366,13 +369,31 @@ class RosterTests(unittest.TestCase):
         self.production_doc = self.root / "alpha-production.md"
         self.director_run = self.runs / "director-run"
         vars(self.pane_world).update(copy.deepcopy(self.built_world))
+        # A session socket lives only while its test runs, so each test binds its own.
+        self._write_roster_sessions()
+
+    def _write_roster_sessions(self) -> None:
+        """Write the session files of the complete roster, each with the live socket of this test."""
+        projects = self.home / "projects"
+        self._write_session(str(os.getpid()), "runner", "acd50bad-5afa-5d3d-b155-3766b7d113e0", projects / "runner",
+                            status="ready")
+        self._write_session(
+            "director", "director", "17e44ec4-3e24-5ae1-b10d-5cf30de9455b", projects / "unit-one",
+            status="working", tmux="old-label:@1.%1",
+        )
+        self._write_session(
+            "worker", "claude-worker", WORKER_SESSION_ID, projects / "worker", status="idle"
+        )
+        self._write_session("solo", "solo-director", "22135b22-7da2-5f04-8840-738da7f248ba", projects / "solo",
+                            status="waiting")
+        self._write_session("free-old", "old-free-name", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", projects / "free",
+                            updated=1)
+        self._write_session("free-new", "free-claude", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", projects / "free",
+                            status="ready", updated=2)
 
     def _build_complete_roster(self) -> None:
         runner_cwd = self.home / "projects" / "runner"
         director_cwd = self.home / "projects" / "unit-one"
-        worker_cwd = self.home / "projects" / "worker"
-        solo_cwd = self.home / "projects" / "solo"
-        free_cwd = self.home / "projects" / "free"
         self.production_doc = self.root / "alpha-production.md"
         _ = self.production_doc.write_text("\n".join((
             "- **User zone:** America/New_York",
@@ -388,19 +409,9 @@ class RosterTests(unittest.TestCase):
         unit = unit_membership("alpha", "unit-one")
         _ = staff.update_current_session(unit.current_session,
             staff.native_id("17e44ec4-3e24-5ae1-b10d-5cf30de9455b"))
-        self._write_session(str(os.getpid()), "runner", "acd50bad-5afa-5d3d-b155-3766b7d113e0", runner_cwd, status="ready")
-        self._write_session(
-            "director", "director", "17e44ec4-3e24-5ae1-b10d-5cf30de9455b", director_cwd,
-            status="working", tmux="old-label:@1.%1",
-        )
-        self._write_session(
-            "worker", "claude-worker", WORKER_SESSION_ID, worker_cwd, status="idle"
-        )
+        self._write_roster_sessions()
         worker = fixture_worker("alpha-test", unit.id, runtime_id=WORKER_SESSION_ID)
         self.pane_world.add(worker, "w1:p1")
-        self._write_session("solo", "solo-director", "22135b22-7da2-5f04-8840-738da7f248ba", solo_cwd, status="waiting")
-        self._write_session("free-old", "old-free-name", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", free_cwd, updated=1)
-        self._write_session("free-new", "free-claude", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", free_cwd, status="ready", updated=2)
 
         self.director_run = self.runs / "director-run"
         self.director_run.mkdir()
