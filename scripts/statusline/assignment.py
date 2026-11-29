@@ -194,14 +194,14 @@ def state_directory() -> Path:
 
 
 def cached_review_row(cache: Path, source: str, sources: RenderSources, *, allow_stale: bool = False) -> str | None:
-    """Read a Review row in the current format. A fallback can use a stale row."""
+    """Read a blank row or a Review row with the current format tag."""
     try:
         with cache.open(encoding="utf-8") as stored:
             observed = os.fstat(stored.fileno())
             lines = stored.read().splitlines()
     except (OSError, UnicodeError):
         return None
-    if REVIEW_CACHE_FORMAT not in lines[2:]:
+    if len(lines) < 2 or (lines[0] and REVIEW_CACHE_FORMAT not in lines[2:]):
         return None
     if allow_stale:
         return lines[0]

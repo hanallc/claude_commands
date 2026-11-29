@@ -7,7 +7,8 @@ assignment.py updates review counts when a source changes or a deadline passes.
 The review cache is `<showrunner state>/counts/<staff id>`.
 Its first line contains the review counts.
 Its second line contains the next deadline, or an empty value.
-The remaining lines contain watched paths, a format tag, and optional unit details.
+The remaining lines contain watched paths and optional details.
+Successful reads include a format tag. Failed reads save a blank row for retry.
 The final unit detail uses `source=unit:<staff id>`.
 The cache time records when the read began.
 """
@@ -123,9 +124,10 @@ def write(instance: Path) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=REVIEW_CACHE_FORMAT)
+        line, due, format_tag = "", retry_due(sources), ""
+    else:
+        format_tag = REVIEW_CACHE_FORMAT
+    write_cache(cache, line, due, sources, began, details=format_tag)
     return cache
 
 
@@ -153,9 +155,10 @@ def write_unit(identity: str) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, staff.StaffRefused, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=f"{REVIEW_CACHE_FORMAT}\nsource=unit:{identity}")
+        line, due, details = "", retry_due(sources), f"source=unit:{identity}"
+    else:
+        details = f"{REVIEW_CACHE_FORMAT}\nsource=unit:{identity}"
+    write_cache(cache, line, due, sources, began, details=details)
     return cache
 
 

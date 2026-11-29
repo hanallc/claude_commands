@@ -879,6 +879,7 @@ An open Review exchange requires the shared answer command and its current quest
 Invalid UTF-8 receives the same refusal as invalid record fields.
 
 The console's Review page shows investigations with Owner and Show filters.
+The terminal footer shows no investigations count.
 The user selects Mark read on an answer-ready card to remove it from the default view.
 New answers mark the navigation entry until the user visits the page.
 
@@ -1047,13 +1048,14 @@ Pane labels do not identify a consultation.
   Unit counts omit unrouted changes.
   Showrunner sessions retain the full production counts.
   `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
-  Each cache retains the counts line, deadline, watched paths, and the `review-cache=1` format tag.
-  The status line refreshes a cache without the current format tag.
+  Each cache retains the counts line, deadline, and watched paths.
+  Successful reads add the `review-cache=1` format tag.
+  The status line refreshes a nonempty counts line without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads use the existing retry deadline.
+  Failed reads save a blank counts line and use the existing retry deadline.
 
 - **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.
