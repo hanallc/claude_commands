@@ -38,7 +38,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.worktree import worktrees
+from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
@@ -151,6 +151,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assertFalse(os.path.lexists(self.source))
             self.assertEqual(worktrees.moved_launch_folder(self.source / "docs"), destination / "docs")
 
+    def test_managed_unit_move_reports_another_live_session(self) -> None:
+        destination = self.managed_destination()
+        backend = FolderSessionFixture(self.owner, live=False)
+        session = worktree_links.SessionStart("fixture-session", 102, (self.source,))
+        with (mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}),
+              mock.patch.object(worktree_links, "live_session_starts",
+                                return_value=worktree_links.SessionStarts((session,), ())),
+              backend.installed()):
+            result = self.move_folder(destination)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("live session fixture-session (pid 102) starts in this folder", result.stderr)
+            self.assertFalse(worktrees.move_file(self.source).exists())
+        self.assertTrue((self.source / ".git").is_file())
+        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual(staff.by_id(self.owner.id), self.owner)
+
     def test_move_folder_records_the_destination_branch(self) -> None:
         destination = self.managed_destination()
         backend = FolderSessionFixture(self.owner, live=False)
@@ -248,8 +264,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
         destination.parent.mkdir(parents=True)
         saved_entry = unit_move.checkout_folders(self.source).git_dir
         _ = self.git("worktree", "move", str(self.source), str(destination))
-        self.source.symlink_to(destination, target_is_directory=True)
-        layout = unit_move.worktree_destination(self.source.resolve(), destination)
+        self.assertFalse(os.path.lexists(self.source))
+        layout = unit_move.worktree_destination(destination, destination)
         api = mock.Mock(return_value=destination)
         with mock.patch.object(unit_move, "managed_move_api", return_value=api):
             retry = unit_move.prepare_checkout_move(self.source, destination, destination, layout)

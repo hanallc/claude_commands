@@ -1,4 +1,4 @@
-"""Keep start paths available to sessions that still use them."""
+"""Find live session start paths and link Claude transcript folders."""
 from __future__ import annotations
 
 import os
@@ -39,6 +39,14 @@ class SessionStart:
 class SessionStarts:
     sessions: tuple[SessionStart, ...]
     unreadable: tuple[str, ...]
+
+    def keep_reason(self, folder: Path) -> str:
+        for session in self.sessions:
+            if any(path.is_relative_to(folder) for path in session.paths):
+                return f"live session {session.identity} (pid {session.pid}) starts in this folder"
+        if self.unreadable:
+            return f"cannot verify live session start paths: {self.unreadable[0]}"
+        return ""
 
 
 def _linux_agents(root: Path) -> dict[int, dict[str, str] | OSError]:
@@ -82,23 +90,28 @@ def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
 
 
 def live_session_starts() -> SessionStarts:
-    """Read lexical start paths. Unreadable evidence protects every old link."""
+    """Read the start paths without resolving symbolic links."""
     from scripts.herdr import herdr
     from scripts.message import session_records
 
     directories = {session_records.sessions_dir().resolve()}
-    directories.update((account / "sessions").resolve() for account in config_dirs()
-                       if (account / "sessions").exists())
+    directories.update((account / "sessions").resolve() for account in config_dirs())
     records: dict[int, list[session_records.SessionRecord]] = {}
     unreadable: list[str] = []
     for directory in sorted(directories):
+        if not directory.exists():
+            continue
         registry = session_records.read_registry(directory=directory)
         unreadable.extend(str(path) for path in registry.unreadable)
         for observation in registry.entries:
             record = observation.record
             if session_records.running_session(record):
                 records.setdefault(record["pid"], []).append(record)
-    agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(herdr.proc_root())
+    try:
+        agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(herdr.proc_root())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        agents = {}
+        unreadable.append(str(error))
     sessions: list[SessionStart] = []
     for pid in sorted(agents.keys() | records.keys()):
         environment = agents.get(pid, {})

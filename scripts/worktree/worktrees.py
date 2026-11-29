@@ -1233,7 +1233,7 @@ class UnitFolderRename:
                     else:
                         _ = item.rename(target)
                 report_retained_folder(self.source, "the unit name changed")
-            self._move_aliases()
+            self._update_move_journals()
             if self.destination.is_dir():
                 for item in sorted(self.destination.iterdir()):
                     if not item.is_symlink() and (item / ".git").is_file():
@@ -1279,54 +1279,20 @@ class UnitFolderRename:
             return self.destination / path.relative_to(self.source)
         return path
 
-    def _move_aliases(self) -> None:
-        """Update both ends of each moved link and its journal key."""
-        updates: dict[Path, MoveJournal] = {}
-        links: dict[Path, tuple[Path, MoveJournal]] = {}
+    def _update_move_journals(self) -> None:
+        """Update relocated paths and keep the original move source."""
         for path in sorted(move_folder().glob("*.json")):
             journal = read_move(path)
             move = journal.move
-            alias = self._renamed_path(move.old)
-            destination = self._renamed_path(move.new)
-            if journal.stage is MoveStage.PLANNED and not alias.is_symlink():
-                continue
+            relocated = self._renamed_path(move.new)
+            new = relocated if relocated != move.new and journal.destination.matches(relocated) else move.new
             members = tuple(self._renamed_path(member) for member in journal.clone_members)
-            updated = replace(move, old=alias, new=destination,
-                              unit=self.new_unit if destination != move.new else move.unit)
-            if move == updated and members == journal.clone_members and journal.source_key == alias:
+            if new == move.new and members == journal.clone_members:
                 continue
-            update = replace(journal, move=updated, clone_members=members, record_source=MoveRecordKey.FROM_LINK_PATH)
-            new_path = move_file(alias)
-            if new_path != path and os.path.lexists(new_path) and read_move(new_path) != update:
-                raise FileExistsError(f"{new_path}: the migration journal destination is occupied")
-            updates[path] = update
-            if alias.is_symlink() and (target := alias.readlink()) in (move.new, destination):
-                links[alias] = target, update
-            elif journal.stage is MoveStage.PLANNED:
-                raise ValueError(f"{alias}: the migration link changed")
-        for alias, (_, journal) in links.items():
-            target = journal.move.new
-            seen = {alias}
-            while target in links:
-                if target in seen:
-                    raise ValueError(f"{alias}: the migration links form a cycle")
-                seen.add(target)
-                target = links[target][1].move.new
-            if not journal.destination.matches(target.resolve()):
-                raise ValueError(f"{target}: the migration destination changed")
-        for path, journal in updates.items():
-            alias = journal.move.old
-            destination = journal.move.new
-            if alias in links and (previous := links[alias][0]) != destination:
-                with tempfile.TemporaryDirectory(prefix=".worktree-link-", dir=alias.parent) as directory:
-                    link = Path(directory) / "worktree"
-                    link.symlink_to(destination, target_is_directory=True)
-                    if not alias.is_symlink() or alias.readlink() != previous:
-                        raise ValueError(f"{alias}: the migration link changed")
-                    _ = link.replace(alias)
-            write_move(journal)
-            if path != move_file(alias):
-                path.unlink()
+            if journal.stage is MoveStage.PLANNED and not journal.destination.matches(new):
+                continue
+            updated = replace(move, new=new, unit=self.new_unit if new != move.new else move.unit)
+            write_move(replace(journal, move=updated, clone_members=members))
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
         record = checkout_record(old) or checkout_record(new)
@@ -1423,7 +1389,7 @@ def unit_rename_destination(folder: Path, old_unit: str, new_unit: str) -> Path 
 
 class MoveStage(Enum):
     PLANNED = "planned"
-    LINKED = "linked"
+    PUBLISHED = "linked"  # Keep the value in existing journals.
     FINISHED = "finished"
 
 
@@ -1470,9 +1436,9 @@ class WorktreeMove:
 
 
 class MoveRecordKey(Enum):
-    """The initial link path identifies the journal."""
+    """The move source identifies the journal."""
 
-    FROM_LINK_PATH = "from-link-path"
+    FROM_SOURCE = "from-source"
 
 
 @dataclass(frozen=True)
@@ -1484,7 +1450,7 @@ class MoveJournal:
     git_entry: Path
     clone_members: tuple[Path, ...]
     stage: MoveStage = MoveStage.PLANNED
-    record_source: Path | MoveRecordKey = MoveRecordKey.FROM_LINK_PATH
+    record_source: Path | MoveRecordKey = MoveRecordKey.FROM_SOURCE
     require_branch: bool = False
 
     @property
@@ -1551,7 +1517,7 @@ def read_move(path: Path) -> MoveJournal:
         FolderIdentity(*cast(tuple[int, int], fields["destination"])), cast(str, fields["copy_tag"]),
         Path(cast(str, fields["git_entry"])), tuple(Path(item) for item in cast(list[str], fields["clone_members"])),
         MoveStage(fields["stage"]),
-        Path(record_source) if isinstance(record_source, str) else MoveRecordKey.FROM_LINK_PATH,
+        Path(record_source) if isinstance(record_source, str) else MoveRecordKey.FROM_SOURCE,
         require_branch=require_branch)
     if path != move_file(journal.source_key) or not re.fullmatch(r"[0-9a-f]{32}|", journal.copy_tag):
         raise ValueError(f"{path}: invalid move record")
@@ -1594,11 +1560,22 @@ def moved_launch_folder(folder: Path) -> Path:
             journal = _existing_move(former)
             if journal is None:
                 continue
-            current = journal.move.new
-            if (journal.stage in {MoveStage.LINKED, MoveStage.FINISHED}
-                    and current.is_absolute() and journal.destination.matches(current)
-                    and (not os.path.lexists(former) or (former.is_symlink() and former.resolve() == current.resolve()))):
-                return current / folder.relative_to(former)
+            if os.path.lexists(former):
+                break
+            seen = {former}
+            while journal.stage is not MoveStage.PLANNED:
+                current = journal.move.new
+                if not current.is_absolute() or ".." in current.parts or current in seen:
+                    break
+                if journal.destination.matches(current):
+                    return current / folder.relative_to(former)
+                if os.path.lexists(current):
+                    break
+                following = _existing_move(current)
+                if following is None or following.source != journal.destination:
+                    break
+                seen.add(current)
+                journal = following
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return folder
         break
@@ -1682,9 +1659,9 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
 type RenameGuard = Callable[[Path, MoveJournal], AbstractContextManager[Callable[[], None]]]
 
 
-@contextmanager
-def _unguarded_rename(_path: Path, _journal: MoveJournal) -> Generator[Callable[[], None]]:
-    yield lambda: None
+def _require_idle_session_starts(path: Path) -> None:
+    if reason := worktree_links.live_session_starts().keep_reason(path):
+        raise MigrationInUse(reason)
 
 
 def _source_signature(source: Path) -> dict[Path, tuple[int, int, int]]:
@@ -1881,17 +1858,10 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard) -> tuple[Mo
         for member in members:
             if git_files.at(member).common_dir != checkout.common_dir:
                 raise ValueError(f"{member}: Git still points to the old clone store")
-        if old.exists() and not old.is_symlink():
-            raise FileExistsError(f"{old}: the former worktree path is occupied")
-        try:
-            old.symlink_to(new, target_is_directory=True)
-        except FileExistsError:
-            if not old.is_symlink() or old.resolve() != new:
-                raise ValueError(f"{old}: the former path does not point to {new}") from None
     worktree_links.link_transcripts(old, new)
     _ = _update_worktree_staff(old, new)
     record = _relocate_worktree_records(journal)
-    journal = replace(journal, stage=MoveStage.LINKED)
+    journal = replace(journal, stage=MoveStage.PUBLISHED)
     write_move(journal)
     return journal, record
 
@@ -1951,7 +1921,7 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard) -> Move
     if journal.stage is MoveStage.PLANNED:
         journal, record = _publish_move_source(journal, protect)
     elif journal.destination.matches(move.new):
-        # An older journal can record LINKED before it moves the checkout record.
+        # An older journal can record "linked" before it moves the checkout record.
         record = _relocate_worktree_records(journal)
     else:
         raise ValueError(f"{move.new}: destination identity changed during the move")
@@ -2001,6 +1971,11 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
     old = _move_source(old)
     if _is_numbered_build_copy(old, build_folders.build_root().resolve()):
         raise ValueError(f"{old}: cannot move numbered build copy")
+    if old.is_dir() and not old.is_symlink():
+        try:
+            _require_idle_session_starts(old)
+        except MigrationInUse as error:
+            raise Refused(1, f"{old}: {error}") from error
     with move_lock():
         journal = _existing_move(old)
         if journal is None:
@@ -2029,70 +2004,6 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
         except (MigrationInUse, MigrationPlanChanged) as error:
             raise Refused(1, f"{old}: {error}") from error
     return new
-
-
-@dataclass(frozen=True)
-class OldWorktreeLink:
-    old: Path
-    new: Path
-    sessions: tuple[worktree_links.SessionStart, ...]
-    unreadable: tuple[str, ...]
-    removed: bool
-
-
-@dataclass(frozen=True)
-class AllOldLinks:
-    """Inspect every recorded old path."""
-
-
-@dataclass(frozen=True)
-class RestartedWorktrees:
-    """Inspect old paths only for worktrees with a confirmed restart."""
-
-    destinations: frozenset[Path]
-
-
-ALL_OLD_LINKS = AllOldLinks()
-
-
-def old_worktree_links(*, remove_unused: bool = False,
-                       scope: AllOldLinks | RestartedWorktrees = ALL_OLD_LINKS) -> tuple[OldWorktreeLink, ...]:
-    """List old links and remove only links with no possible live session user."""
-    if remove_unused and move_folder().is_dir():
-        with move_lock():
-            return _old_worktree_links(scope, remove_unused=True)
-    return _old_worktree_links(scope, remove_unused=False)
-
-
-def _old_worktree_links(scope: AllOldLinks | RestartedWorktrees, *,
-                        remove_unused: bool) -> tuple[OldWorktreeLink, ...]:
-    journals = [read_move(path) for path in sorted(move_folder().glob("*.json"))]
-    links = {journal.move.old: journal for journal in journals if journal.stage is not MoveStage.PLANNED
-             and journal.move.old.is_symlink() and journal.move.old.readlink() == journal.move.new}
-    selected = tuple(journal for journal in links.values()
-                     if isinstance(scope, AllOldLinks) or journal.move.new.resolve() in scope.destinations)
-    if not selected:
-        return ()
-    evidence = worktree_links.live_session_starts()
-    result: list[OldWorktreeLink] = []
-    for journal in selected:
-        move = journal.move
-        dependent_paths = {move.old}
-        while True:
-            incoming = {old for old, entry in links.items() if entry.move.new in dependent_paths}
-            if incoming <= dependent_paths:
-                break
-            dependent_paths.update(incoming)
-        using = tuple(session for session in evidence.sessions if any(
-            path.is_relative_to(old) for path in session.paths for old in dependent_paths))
-        removed = False
-        if (remove_unused and journal.stage is MoveStage.FINISHED and not using and not evidence.unreadable
-                and journal.destination.matches(move.new.resolve()) and dependent_paths == {move.old}):
-            if move.old.is_symlink() and move.old.readlink() == move.new:
-                move.old.unlink()
-                removed = True
-        result.append(OldWorktreeLink(move.old, move.new, using, evidence.unreadable, removed))
-    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -2238,10 +2149,8 @@ def listed_worktrees(path: Path, folders: MigrationFolders, snapshot: staff.Staf
             raise ValueError(f"{path}:{line_number}: duplicate path {old}")
         if _is_numbered_build_copy(old, folders.build_root):
             raise ValueError(f"{path}:{line_number}: cannot migrate numbered build copy {old}")
-        saved = checkout_record(old)
-        if saved is None and old.is_symlink():
-            saved = checkout_record(old.resolve())
-        owner = _staff_unit_owner(snapshot, machine, old, saved)
+        current = moved_launch_folder(old)
+        owner = _staff_unit_owner(snapshot, machine, current, checkout_record(current))
         unit = _resolve_migration_unit(fields[1], staff_names, prefixes=frozenset())
         if isinstance(unit, UnrecognizedUnitName):
             suggested = owner.name if isinstance(owner, StaffUnitName) else max(
@@ -3202,14 +3111,18 @@ def _hold_worktree_relocation(
                     if member != path and not reason.startswith("unreadable process "):
                         reason = f"linked worktree {member}: {reason}"
                     raise MigrationInUse(reason)
+            _require_idle_session_starts(path)
 
         yield final_check
 
 
-def _direct_move_guard(path: Path, journal: MoveJournal) -> AbstractContextManager[Callable[[], None]]:
+@contextmanager
+def _direct_move_guard(path: Path, journal: MoveJournal) -> Generator[Callable[[], None]]:
     if journal.copy_tag:
-        return _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured())
-    return _unguarded_rename(path, journal)
+        with _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured()) as check:
+            yield check
+    else:
+        yield lambda: _require_idle_session_starts(path)
 
 
 @dataclass
@@ -3255,7 +3168,7 @@ class MigrationJournalState(Enum):
 def _migration_journal_state(journal: MoveJournal) -> MigrationJournalState:
     if journal.stage is MoveStage.FINISHED:
         return MigrationJournalState.RELOCATED
-    if journal.stage is MoveStage.LINKED:
+    if journal.stage is MoveStage.PUBLISHED:
         if journal.destination.matches(journal.move.new):
             return MigrationJournalState.RELOCATED
         return MigrationJournalState.UNVERIFIED
@@ -3274,7 +3187,8 @@ def _migration_journal_state(journal: MoveJournal) -> MigrationJournalState:
     return MigrationJournalState.UNVERIFIED
 
 
-def _migration_journals(selection: MigrationSelection, folders: MigrationFolders, *, dry_run: bool) -> MigrationJournalView:
+def _migration_journals(selection: MigrationSelection, folders: MigrationFolders,
+                        sessions: worktree_links.SessionStarts, *, dry_run: bool) -> MigrationJournalView:
     relocated: list[MoveJournal] = []
     kept: dict[Path, str] = {}
     for path in sorted(move_folder().glob("*.json")):
@@ -3294,7 +3208,7 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
             case MigrationJournalState.UNMOVED:
                 if journal.require_branch:
                     kept[move.old] = kept[move.new] = "resume the pending managed move with worktrees.py move"
-                elif not dry_run and selection.includes(move.old):
+                elif not dry_run and selection.includes(move.old) and not sessions.keep_reason(move.old):
                     if journal.copy_tag and os.path.lexists(journal.staging):
                         report_retained_folder(journal.staging, "a discarded move left a staged copy")
                     path.unlink()
@@ -3349,7 +3263,7 @@ def _scratch_backups_needing_recovery(scratch: Path, selection: MigrationSelecti
         backup = journal.backup
         if not backup.is_relative_to(scratch) or not journal.source.matches(backup):
             continue
-        if journal.stage is MoveStage.LINKED and journal.destination.matches(journal.move.new):
+        if journal.stage is MoveStage.PUBLISHED and journal.destination.matches(journal.move.new):
             continue
         yield backup
 
@@ -3515,7 +3429,8 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
     from scripts.lint import tmp_sweep
 
     publication = MigrationPublication.read(snapshot, folders)
-    journals = _migration_journals(selection, folders, dry_run=dry_run)
+    sessions = worktree_links.live_session_starts()
+    journals = _migration_journals(selection, folders, sessions, dry_run=dry_run)
     active_journals: dict[Path, MoveJournal] = {}
     for journal in journals.relocated:
         if journal.stage is MoveStage.FINISHED:
@@ -3560,8 +3475,7 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
     for source, path in paths.items():
         reason = ""
         for lock_path in lock_paths[source]:
-            reason = _probe_migration_locks(lock_path, folders) or _migration_lease_use(lock_path, leases)
-            if reason:
+            if reason := _probe_migration_locks(lock_path, folders) or _migration_lease_use(lock_path, leases):
                 break
         if not reason:
             rename = False
@@ -3569,6 +3483,10 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
                 with suppress(OSError, ValueError, StopIteration):
                     rename = not _worktree_copy_required(path, destinations[source])
             reason = _migration_process_use(path, uses, ignore_stopped_pane_shells=rename)
+        if not reason:
+            for lock_path in lock_paths[source]:
+                if reason := sessions.keep_reason(lock_path):
+                    break
         if reason:
             busy_paths[source] = reason
     for planned in plan.moves:
@@ -3984,8 +3902,6 @@ def main() -> int:
                                help="hold the Mac claim on natedev and run migrate --repo on the Mac")
     _ = migration.add_argument("--list", type=Path, help="select worktrees or supply names for --all or --repo")
     _ = migration.add_argument("--dry-run", action="store_true")
-    links = commands.add_parser("old-links")
-    _ = links.add_argument("--remove-unused", action="store_true")
     check_cleanup = commands.add_parser("cleanup")
     _ = check_cleanup.add_argument("path")
     _ = check_cleanup.add_argument("--checked-tips", action="store_true")
@@ -4115,12 +4031,6 @@ def main() -> int:
                 elif scope is MigrationScope.LISTED and list_file is None:
                     migration.error("specify --list FILE, --all or --repo WORD")
                 return migrate_worktrees(list_file, scope=scope, repo=repo or "", dry_run=cast(bool, arguments.dry_run))
-            case "old-links":
-                for link in old_worktree_links(remove_unused=cast(bool, arguments.remove_unused)):
-                    users = ", ".join(session.identity for session in link.sessions) or "no known sessions"
-                    status = "removed" if link.removed else "kept"
-                    uncertainty = f"; unreadable: {', '.join(link.unreadable)}" if link.unreadable else ""
-                    print(f"{status} {link.old} -> {link.new} | {users}{uncertainty}")
             case "remove":
                 path = cast(Path, arguments.path).expanduser().resolve()
                 repo = cast(str | None, arguments.repo)

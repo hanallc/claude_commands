@@ -97,7 +97,8 @@ Use `unit_move.py move-folder --unit <staff id> --to <path>` to move only the fo
 The command stops the live unit, moves the worktree, updates staff, and resumes the same session.
 The command refuses an existing destination, a pending rename, or a concurrent row operation.
 An open phase can continue after the move if its run records are outside the checkout.
-The command removes the compatibility link at the old checkout path.
+A managed move refuses while a live session has a start path inside the source.
+The move leaves the old checkout path absent.
 Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.

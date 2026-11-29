@@ -47,6 +47,7 @@ from scripts.production import production_admission, production_doc, session_sta
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote  # noqa: E402
 from scripts.whoami import agent_accounts
+from scripts.worktree import worktree_records
 
 BERTH_KEY = "cargoBerthTarget"
 
@@ -733,7 +734,10 @@ def move_managed_checkout(move_worktree: WorktreeMove, source: Path, checkout: P
                           destination: ManagedWorktreeDestination) -> Path:
     """Move the checkout and confirm that Git keeps the same worktree entry."""
     git_dir = checkout_folders(checkout).git_dir
-    moved = move_worktree(source, destination.repo, destination.unit, destination.short_name).resolve()
+    try:
+        moved = move_worktree(source, destination.repo, destination.unit, destination.short_name).resolve()
+    except worktree_records.Refused as error:
+        raise RenameRefused(str(error)) from error
     if moved != destination.path or checkout_folders(moved).git_dir != git_dir:
         raise RenameRefused(f"{moved}: the moved checkout has a different Git entry or path")
     return moved
@@ -1416,12 +1420,6 @@ class ShowrunnerMoveChanges:
             edit.apply()
 
 
-def remove_old_checkout_link(source: Path, destination: Path) -> None:
-    """Remove only the link to the checkout that this move published."""
-    if source != destination and source.is_symlink() and source.resolve() == destination:
-        source.unlink()
-
-
 class UseRestartAccount(Enum):
     CURRENT = "use the shared restart account selection"
 
@@ -1717,9 +1715,6 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                     moved_source = True
                 current = record
                 try:
-                    if source != destination and source.is_symlink() and source.resolve() == destination:
-                        if move_locked(unit, destination):
-                            remove_old_checkout_link(source, destination)
                     if folder == old and move_lock_created and folder.exists() and folder.resolve() == folder:
                         _ = _unlock_move(folder, unit)
                     _check_move_deadline()
