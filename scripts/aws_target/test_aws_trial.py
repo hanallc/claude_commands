@@ -57,6 +57,12 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
         + '# whole: 1..\ntop_runs=5\n')
 
 
+def boot_session(script: str) -> str:
+    """Return the root session that the boot script runs in the tool shell."""
+    words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
+    return words[words.index('-ec') + 1]
+
+
 @final
 class GuestTests(unittest.TestCase):
     @override
@@ -91,7 +97,7 @@ class GuestTests(unittest.TestCase):
         links: dict[str, str] = dict.fromkeys(('source', 'guest', 'log', 'result', 'ready-cold', 'ready-warm'), 'https://fixture.invalid/object')
         links['step'] = 'size'
         data = trial.user_data(links, 'f' * 40, 30, 30, 600)
-        return shlex.split(data[data.index('nix --extra-experimental-features'):])[-1]
+        return boot_session(data)
 
     def test_tests_use_an_unprivileged_user_after_root_setup(self) -> None:
         session = self.tool_session()

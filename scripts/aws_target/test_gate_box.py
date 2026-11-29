@@ -7,7 +7,6 @@ import inspect
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -258,7 +257,7 @@ subprocess.run = fail_log_put
         for name in ('guest.py', 'request.json'):
             with self.subTest(download=name):
                 self.assertIn(f'-o "$box_dir/{name}"', script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertLess(session.index("gate_curl 'GET guest'"), session.index('exec python3'))
         check = session.index('if ! bwrap --ro-bind / / true; then')
         self.assertLess(session.index('stage=tools ready'), check)
@@ -273,6 +272,13 @@ subprocess.run = fail_log_put
                         session.index('mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin'))
         self.assertLess(check, session.index('stage=bwrap ready'))
         self.assertLess(session.index('stage=bwrap ready'), session.index('exec python3'))
+        # The box has no fonts: fontconfig reads the font folders of the pinned packages.
+        self.assertIn('shell "$@" --command bash -ec', script)
+        self.assertTrue(script.rstrip().endswith('gate-tools "$@"'), script[-200:])
+        self.assertLess(session.index('path-info "$@"'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'),
+                        session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
+        self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
 
     def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -290,7 +296,7 @@ subprocess.run = fail_log_put
                                          'guest': 'https://fixture.invalid/guest.py',
                                          'result': 'https://fixture.invalid/result.json',
                                          'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
-            session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+            session = trial_tests.boot_session(script)
             start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
             loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
             profile = root / 'tool-profile'
@@ -323,7 +329,7 @@ subprocess.run = fail_log_put
         self.assertNotIn('test_module_', script)
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         downloads = session[:session.index('ln -sf')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -439,7 +445,7 @@ subprocess.run = fail_log_put
         links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), signed), 'step': 'size'}
         script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertTrue(script.startswith('#!/bin/sh\nset +x +v\n'))
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertTrue(session.startswith('set +x +v\n'))
         self.assertFalse(TRANSFER_MARKER in session)
         curls = [line for line in script.splitlines() if 'gate_curl ' in line]
@@ -577,6 +583,12 @@ def fail(stage, url=''):
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
+if name == 'nix' and 'path-info' in args:
+    assert args[args.index('path-info') + 1:], args
+    (root / 'font-package' / 'share' / 'fonts').mkdir(parents=True, exist_ok=True)
+    print(root / 'font-package')
+    print(root / 'tool-package')
+    sys.exit(0)
 event(name)
 if name == 'nix':
     command = args[args.index('--command') + 1:]
@@ -724,6 +736,11 @@ else:
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                if failure == '' and not candidate_change:
+                    fonts = (box / 'fonts.conf').read_text()
+                    self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
+                    self.assertNotIn('tool-package', fonts)
+                    self.assertIn('<include ignore_missing="yes">/etc/fonts/fonts.conf</include>', fonts)
                 if failure == 'boot error write':
                     self.assertIn('boot-error.json:', log)
                     self.assertIn('shutdown -h now', trace)
