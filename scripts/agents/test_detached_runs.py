@@ -15,6 +15,7 @@ import math
 import multiprocessing
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -1692,6 +1693,40 @@ sys.exit(1)
                     send_term.assert_called_once_with(ANY, signal.SIGTERM)
                 killed = outcome in ("KILL", "scan error", "resume", "still populated")
                 self.assertEqual(kill.read_text(), "1\n" if killed else "0\n")
+
+    # On 2026-11-29 natedev held 4862 empty run slices: no end path stopped the slice unit.
+    @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+    def test_each_end_path_releases_the_empty_run_slice(self) -> None:
+        for end in ("pass", "failure", "stop", "lost client"):
+            with self.subTest(end=end):
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                path, cgroups, events = self.record_populated_slice()
+                saved_slice = worker_lifecycle.read_json_object(path)["command_slice"]
+                released: list[tuple[object, object, str]] = []
+
+                def release(run_slice: process_stop.RunSliceIdentity) -> None:
+                    released.append((run_slice, worker_lifecycle.read_json_object(path)["status"], events.read_text()))
+
+                def end_slice(_slice: process_stop.RunSliceIdentity, _grace: float, _kill_grace: float) -> None:
+                    _ = events.write_text("populated 0\n")
+
+                with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(detached_run_process, "supervises", return_value=False),
+                      patch.object(process_stop, "stop_slice", side_effect=end_slice),
+                      patch.object(process_stop, "release_slice", side_effect=release)):
+                    if end == "stop":
+                        self.assertTrue(detached_runs.stop_command(path, "fixture stop"))
+                        self.assertEqual(released, [])
+                        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+                    else:
+                        _ = events.write_text("populated 0\n")
+                        if end == "lost client":
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                        else:
+                            with patch.object(detached_runs, "_run", return_value=0 if end == "pass" else 1):
+                                self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
+                self.sent.clear()
 
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])

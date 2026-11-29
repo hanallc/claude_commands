@@ -209,6 +209,39 @@ def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
 
 
+def _copy_fixture_file(source: str, destination: str) -> str:
+    """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
+    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
+        os.link(source, destination)
+        return destination
+    return shutil.copy2(source, destination)
+
+
+def seeded_ledger_init(seed: Path) -> Callable[..., None]:
+    """Copy a migrated empty ledger to where a writable ledger would create a new one.
+
+    The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
+    """
+    create = cast(Callable[..., None], style_ledger.Ledger.__init__)
+    migrations = dict(style_ledger.MIGRATIONS)
+
+    def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
+        writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
+        if writable and style_ledger.MIGRATIONS == migrations and not database.exists():
+            database.parent.mkdir(parents=True, exist_ok=True)
+            staged = database.with_name(f".{database.name}.seed")
+            _ = shutil.copyfile(seed, staged)
+            try:
+                os.link(staged, database)
+            except FileExistsError:
+                pass
+            finally:
+                staged.unlink()
+        create(ledger, repo, database, **options)
+
+    return init
+
+
 class LedgerTestCase(unittest.TestCase):
     root: Path = Path()
 
@@ -226,16 +259,21 @@ class LedgerTestCase(unittest.TestCase):
     template_repo: Path = Path()
     template_tip: str = ""
     staff_seed: ClassVar[str] = ""
+    ledger_seed: ClassVar[Path] = Path()
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        # One oracle serves the class: no test changes its binary or the selected reader.
+        _ = cls.enterClassContext(oracle_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         _ = fixture.git("init", "-q", "--initial-branch=main")
+        for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
+            sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
         _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Ledger tests")
         _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
@@ -254,14 +292,15 @@ class LedgerTestCase(unittest.TestCase):
         cls.template_tip = fixture.commit("Create workspace")
         with style_staff_fixture(cls.template_repo.parent, cls.template_repo):
             cls.staff_seed = (cls.template_repo.parent / "staff.json").read_text(encoding="utf-8")
+        cls.ledger_seed = cls.template_repo.parent / "ledger-seed.sqlite"
+        style_ledger.Ledger(cls.template_repo, cls.ledger_seed).close()
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(oracle_reader())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
-        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
+        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
         self.rule_dir.mkdir(parents=True)
         self.initial_tip = self.template_tip
         record = cast(dict[str, object], json.loads(self.staff_seed))
@@ -279,6 +318,7 @@ class LedgerTestCase(unittest.TestCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(
@@ -295,8 +335,12 @@ class LedgerTestCase(unittest.TestCase):
 
     def commit(self, message: str) -> str:
         _ = self.git("add", "--all")
-        _ = self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        summary = self.git("-c", "core.abbrev=no", "commit", "-m", message)
+        # The summary line names the new commit in full, so no rev-parse process is needed.
+        named = re.match(r"\[.*? ([0-9a-f]{40,64})\] ", summary)
+        if named is None:
+            raise AssertionError(f"git commit printed no commit id: {summary}")
+        return named.group(1)
 
     def rule(self, name: str, metadata: str = "tier: C\nfamily: names\ninput_scope: file\n") -> str:
         _ = (self.rule_dir / f"{name}.md").write_text(f"---\n{metadata}---\n# {name}\n")

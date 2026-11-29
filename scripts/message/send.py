@@ -153,7 +153,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import conf, models_registry, process_start
+from scripts.lib import conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -181,10 +181,9 @@ if TYPE_CHECKING:
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
 from scripts.notify import push_reference
-from scripts.whoami import mac_fallback_token, token_expiry
+from scripts.whoami import mac_fallback_token
 from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
-from scripts.notify import review  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -4456,6 +4455,7 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
 
 
 def relay(message: Message, timeout: float) -> Result:
+    from scripts.lib import models_registry
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
         return Result("failed", "no Claude delivery attempt was selected")
@@ -4759,6 +4759,7 @@ def user(message: Message, need: Need, action: UserAction, timeout: float, *, an
          reference: push_reference.PushReference = push_reference.NO_REFERENCE, remote_forward: bool = False,
          silence_policy: silence.SilencePolicy = silence.SilencePolicy.KEEP_DURING_SILENCE, user_asked: bool = False) -> Result:
     """Reach the user. The channel is this function's business alone."""
+    from scripts.whoami import token_expiry
     if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
         return Result("refused", "the token alert template needs current approval")
     key = ["--key", message.key] if message.key else []
@@ -4820,6 +4821,7 @@ class TemplateFixErrorRecord(TypedDict):
 
 def template_fix_notice(record: dict[str, object]) -> None:
     """Launch one session notice per template per day without waiting for another claim."""
+    from scripts.notify import review
     text_id = as_str(record.get("text_id"))
     if not text_id or push_texts.user_specified(text_id):
         return
@@ -4856,6 +4858,7 @@ def template_fix_notice(record: dict[str, object]) -> None:
 
 
 def log_template_fix_error(text_id: str, error: str) -> None:
+    from scripts.notify import review
     try:
         review.state_path().mkdir(parents=True, exist_ok=True)
         with (review.state_path() / "template-fix-errors.jsonl").open("a", encoding="utf-8") as output:
@@ -5099,6 +5102,7 @@ def mac_locked_check(asking: AskingSession | NoAskingSession, clears_when: str) 
 
 def reviewed_waits(options: Options) -> Options:
     """Review the waits clause within the budget."""
+    from scripts.notify import review
     values = template_values(options)
     waits = values.get("waits", "")
     if not waits or review.switched_off():
@@ -5931,6 +5935,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     if options.to == USER and not options.text_id:
         return Result("refused", push_texts.TEMPLATE_REQUIRED)
     if options.to == USER:
+        from scripts.notify import review
         options = options._replace(timeout=max(options.timeout, review.user_send_seconds()))
     if options.text_id == AUTO_MODE_TEXT:
         options = reviewed_waits(options)
