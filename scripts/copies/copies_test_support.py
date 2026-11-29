@@ -14,11 +14,7 @@ from scripts.lint import memory_test_support
 
 
 # copies.py run and a first step export these to their command. The fixture has its own runs.
-CALLER_RUN_VARIABLES = (
-    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN",
-    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
-    "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR",
-)
+CALLER_RUN_VARIABLES = (*copies.CALLER_ROUTE_VARIABLES, "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN")
 
 
 class AdmissionWaitReached(RuntimeError):
