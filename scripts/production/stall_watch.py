@@ -656,16 +656,12 @@ def prompt_alert_seconds() -> float:
 
 def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> Mapping[str, str]:
     """Read the current watch settings and recover missing status patterns when requested."""
-    override = os.environ.get("STALL_WATCH_CONFIG")
-    source = WATCH_DEFAULTS if packaged_only else Path(override) if override else "stall_watch"
-    settings = tunables.read(source)
-    fields = settings.values()
+    if packaged_only or os.environ.get("STALL_WATCH_CONFIG"):
+        return stall_watch_config.watch_config(status_defaults=status_defaults, packaged_only=packaged_only,
+                                               defaults=WATCH_DEFAULTS)
+    fields = tunables.read("stall_watch").values()
     if status_defaults:
-        defaults = tunables.read(WATCH_DEFAULTS)
-        for key in ("paused_status_pattern", "external_wait_pattern", "external_owner_pattern",
-                    "holding_party_pattern", "login_limit_pattern"):
-            if key not in fields:
-                fields[key] = defaults.text(key)
+        return {**stall_watch_config.watch_config(packaged_only=True, defaults=WATCH_DEFAULTS), **fields}
     return fields
 
 

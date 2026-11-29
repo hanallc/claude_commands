@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
@@ -56,42 +57,13 @@ from scripts.build_queue.placement_test_support import (
     adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, confirm_scaler_absent,
     consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE,
     FIXTURE_MAC_SCOPE, guest_gate, hana_policy_request, HANA_REPOSITORY, local_candidate, local_cargo_request,
-    mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_outage_report,
+    mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report,
     ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence,
-    register_scaler, report_hana_refusal, scaler_launch, scoped_cargo_request,
+    register_scaler, report_hana_refusal, scaler_gate_request, scaler_launch, scoped_cargo_request,
     SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof,
 )
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
-
-
-def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registered: bool = True) -> Path:
-    names = "mac-linux,natedev" if registered else "natedev"
-    _ = (fixture.root / "build_targets.conf").write_text(
-        f"targets={names}\nkind.natedev=local\nplatform.natedev=linux\n"
-        + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n"
-        + f"enabled.mac-linux={enabled}\nunreachable_wait_seconds=600\n")
-    _ = (fixture.root / "mac_linux.conf").write_text(
-        "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\ntest.jobs=8\n"
-        + "run.time_limit_seconds=7200\n\n# whole: 1..\nssh.connect_attempts=3\n")
-    backoff = fixture.root / ".local/state/build-targets/mac-linux/unreachable_until"
-    backoff.parent.mkdir(parents=True, exist_ok=True)
-    return backoff
-
-
-def scaler_gate_request(fixture: PlacementFixture) -> wire.PlacementRequest:
-    request = mac_linux_and_natedev_request(fixture)
-    install_aws_fixture_settings(fixture.root)
-    install_cost_settings(account_fixture_path(fixture.root))
-    cloud = register_scaler(fixture)
-    book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
-    book.record_inventory(aws_ledger.ResourceInventory(int(fixture.clock.now()), (), "fixture", builder_removed=True))
-    local = request.local
-    assert isinstance(local, wire.LocalAdmissionContext)
-    sidecar = fixture.root / f"progress-{request.episode}"
-    return replace(request, local=replace(local, sidecar=str(sidecar)),
-        constraints=replace(request.constraints, command=("gate.py", "--tests-only"), command_kind="final",
-                            candidates=(cloud, *request.constraints.candidates)))
 
 
 class CargoFolderTests(unittest.TestCase):

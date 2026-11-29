@@ -2238,6 +2238,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 3600).returncode, 0)
         self.assertEqual(self.sent(), [])
 
+    def test_missing_watch_override_uses_the_packaged_status_patterns(self) -> None:
+        self.environment["STALL_WATCH_CONFIG"] = str(self.root / "missing-watch.conf")
+        status = "holding: paused until the showrunner says resume"
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertTrue(stall_watch.status_defers_bump(status, (), ()))
+            self.assertFalse(stall_watch.status_defers_bump("holding: waiting on tests", (), ()))
+        self.panes["unit-one"]["pane"] = status + "\n"
+        for at in (START, START + 3600):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("invalid status rule", result.stderr)
+        self.assertEqual(self.sent(), [])
+
     def test_an_invalid_status_rule_reports_the_problem_without_bumping(self) -> None:
         self.panes["unit-one"]["pane"] = "holding: paused until the showrunner says resume\n"
         _ = self.watch_settings(prompt_grace_seconds="0", paused_status_pattern="[")
