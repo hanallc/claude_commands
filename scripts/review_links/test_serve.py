@@ -58,7 +58,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send as message_send, send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox
 from scripts.review_links.server_test_support import started_review_server
@@ -13399,6 +13399,44 @@ addEventListener('DOMContentLoaded', async () => {
                               if isinstance(change.what, the_list.GoNotDelivered)]
                     self.assertEqual(logged, [unit.id] if reported else [])
         self.assertEqual(alert.call_count, 4)
+
+    def test_go_alert_checks_the_review_release_result(self) -> None:
+        morty, unit, item, _ask, body = self.go_fixture()
+        runner = fixture_member("showrunner", name="go-alert-team")
+        go_id, _ = list_page.save_go(self.root, self.root, body, "127.0.0.1")
+        source = the_list.folder(morty.id) / f"{item.id}.md"
+        failure = change_page.DeliveryFailure(unit.id, "The session is offline.")
+        message_key = change_page.review_delivery_key(source, item.id, go_id, purpose=f"alert:{unit.id}")
+        session = str(runner.current_session)
+        _ = write_config_fixture(conf.path("send"), "review_hold=on")
+        at = message_send.now()
+        text = "List Go needs attention."
+        released: list[str] = []
+        with (patch.object(message_send, "STATE", self.root / "message-state"),
+              patch.dict(os.environ, {"HOME": str(self.root)})):
+            review_hold.set_count(session, 1, at.timestamp(), self.fail,
+                                  record_keys=message_send.record_released_acceptances)
+            held = review_hold.ReviewMessage(change_page.SENDER, at.timestamp(), text,
+                                           key=message_key, key_recipient=runner.id)
+            with review_hold.route(session, held, urgent=False, record_keys=message_send.record_released_acceptances) as route:
+                assert isinstance(route, review_hold.OpenReview)
+                route.keep(held)
+            review_hold.set_count(session, 0, at.timestamp(), released.append,
+                                  record_keys=message_send.record_released_acceptances)
+            self.assertEqual(len(released), 1)
+            self.assertIn(text, review_hold.held_file(session).read_text())
+            message = message_send.Message(runner.id, change_page.SENDER, "Go alert", text, message_key)
+            repeat = message_send.recorded_delivery(message, timedelta(minutes=1), at)
+        assert isinstance(repeat, message_send.RepeatAccepted)
+        header = send_result.OutcomeHeader("skipped", repeat.reason, "")
+        with (patch.object(list_page, "alert_showrunners", return_value=(runner,)),
+              patch.object(change_page, "send_with_retries", return_value=[failure]),
+              patch.object(unrouted_alert, "message_outcome",
+                           return_value=(send_result.ConfirmedSendOutcome(header), "")) as alert):
+            _ = list_page.deliver_go(self.root, go_id)
+        alert.assert_called_once()
+        self.assertIn(message_key, alert.call_args.args)
+        self.assertFalse(go_ledger.read(self.root, go_id)["reported"][unit.id])
 
     def test_go_alert_reports_failed_legacy_words_for_an_already_sent_recipient(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()

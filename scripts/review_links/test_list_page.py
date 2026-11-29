@@ -37,7 +37,7 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import send_result, sessions
+from scripts.message import send as message_send, send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
@@ -1768,6 +1768,65 @@ if(example.filterOn){
  check(row(1).dataset.tellDelivered==='true','The row refreshes while the linked card is open.');
 """)
         send.assert_called_once()
+
+    def open_linked_tell_fixture(self, origin: str) -> None:
+        self.open_studio_review_fixture(origin)
+        self.studio_review_check(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const form=dialog.querySelector('[data-feedback-form]');
+ form.elements.words.value='Check the linked result.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_tell_waits_past_the_page_request_limit(self) -> None:
+        _ = self.add("Check the linked result", number=1)
+        source = self.add("Read the first result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1")
+        _ = write_config_fixture(conf.path("send"), "delivery_timeout=4")
+        checking = threading.Event()
+        await_delivery = serve.ReviewLinksServer.await_item_delivery
+
+        def check_delivery(server: serve.ReviewLinksServer, key: str, **options: float) -> None:
+            checking.set()
+            await_delivery(server, key, **options)
+
+        def send(*_args: object, **_kwargs: object) -> None:
+            self.assertTrue(checking.wait(4))
+            _ = threading.Event().wait(1.25)
+
+        with (patch.object(serve.ReviewLinksServer, "await_item_delivery", check_delivery),
+              patch.object(change_page, "send_to_staff", side_effect=send), self.studio_review_server() as origin):
+            self.open_linked_tell_fixture(origin)
+            self.studio_review_check(r"""
+ const status=()=>dialog.querySelector('[data-send-status]')?.textContent;
+ await Promise.race([until(()=>status()?.includes('sent to morty')),
+  new Promise(resolve=>setTimeout(resolve,3000))]);
+ check(status()?.includes('sent to morty'),'Tell reports delivery after the page request limit.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_tell_reports_delivery_after_the_producer_updates(self) -> None:
+        target = self.add("Check the linked result", number=1)
+        source = self.add("Read the first result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
+
+        def send(*_args: object, **_kwargs: object) -> None:
+            _ = the_list.update(MORTY.id, target.id, {"latest_status": "The producer checked the result."}, source="morty")
+
+        with patch.object(change_page, "send_to_staff", side_effect=send), self.studio_review_server() as origin:
+            self.open_linked_tell_fixture(origin)
+            self.studio_review_check(r"""
+ const item=dialog.querySelector('[data-list-item]');
+ const status=()=>dialog.querySelector('[data-send-status]')?.textContent;
+ await Promise.race([until(()=>status()?.includes('sent to morty')),
+  new Promise(resolve=>setTimeout(resolve,2000))]);
+ check(status()?.includes('sent to morty'),'The exact Tell reports delivery after a producer update.');
+ check(item.dataset.tellDelivered!=='true','The row has no current Tell after the update.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_receives_deferred_review_content(self) -> None:
@@ -15623,7 +15682,7 @@ async function until(condition,message){
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         queued = send_result.OutcomeHeader("queued", "The transport queued the words.", "")
-        confirmed = send_result.OutcomeHeader("skipped", "postmaster confirmed delivery of entry fixture", "")
+        confirmed = send_result.OutcomeHeader("sent", "The relay confirmed delivery.", "")
         for restart in (True, False):
             with self.subTest(restart=restart):
                 item = self.add("Check this task", the_list.ItemState.PAUSED)
@@ -15659,6 +15718,58 @@ async function until(condition,message){
                 self.assertEqual(the_list.feedback_requests(saved)[request].state, "sent")
                 self.assertTrue(proof.is_file())
                 self.assertTrue(list_page.saved_action_state(MORTY.id, item.id)["tell_delivered"])
+
+    def test_tell_recovery_uses_the_proof_after_the_delivery_write_fails(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check this task")
+        fields = self.fields(item, "tell", words="Check the result.")
+        request = fields["request"]
+        delivery = list_page.submit(root, urlencode(fields))
+        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
+              patch.object(the_list, "_save", side_effect=OSError("The delivery result could not save.")),
+              self.assertRaisesRegex(OSError, "delivery result could not save")):
+            list_page.deliver(delivery)
+        send.assert_called_once()
+        self.assertTrue(list_page.tell_proof_path(MORTY.id, item.id, request).is_file())
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.feedback_requests(saved)[request].state, "pending")
+
+        with patch.object(change_page, "send_to_staff", return_value="pending") as send:
+            list_page.recover_pending(root)
+        send.assert_not_called()
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.feedback_requests(saved)[request].state, "sent")
+        self.assertTrue(list_page.saved_action_state(MORTY.id, item.id)["tell_delivered"])
+
+    def test_alerted_tell_checks_the_ordinary_queue_read_result(self) -> None:
+        root = self.root / "reviews"
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        item = self.add("Check this task")
+        fields = self.fields(item, "tell", words="Check the result.")
+        body = urlencode(fields)
+        source = the_list.folder(MORTY.id) / f"{item.id}.md"
+        key = change_page.review_delivery_key(source, item.id, fields["request"])
+        address = f"session:{MORTY.current_session}"
+        message = message_send.Message(address, change_page.SENDER, "Tell", fields["words"], key)
+        queued = send_result.OutcomeHeader("queued", "The transport queued the words.", "")
+
+        with (patch.object(message_send, "STATE", self.root / "message-state"),
+              patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(unrouted_alert, "message_outcome", return_value=(send_result.ConfirmedSendOutcome(queued), "")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            message_send.enqueue(message, "The session is offline.", NOW)
+            message_send.record_acceptance(message, NOW)
+            list_page.deliver(list_page.submit(root, body))
+            with redirect_stdout(io.StringIO()) as output:
+                _ = message_send.pending(address, emit=True)
+            self.assertIn(fields["words"], output.getvalue())
+            self.assertEqual(message_send.pending(address), "")
+            repeat = message_send.recorded_delivery(message, timedelta(minutes=1), NOW)
+        assert isinstance(repeat, message_send.RepeatAccepted)
+        header = send_result.OutcomeHeader("skipped", repeat.reason, "")
+        with patch.object(unrouted_alert, "message_outcome", return_value=(send_result.ConfirmedSendOutcome(header), "")):
+            list_page.recover_pending(root)
+        self.assertFalse(list_page.saved_action_state(MORTY.id, item.id)["tell_delivered"])
 
     def test_tell_marks_an_unread_update_read_once_and_saves_feedback(self) -> None:
         item = self.add("Read the update before sending feedback")

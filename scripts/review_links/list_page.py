@@ -1020,13 +1020,16 @@ def tell_proof_path(keeper: staff.StaffId, identity: str, request: str) -> Path:
     return the_list.folder(keeper) / f".tell-delivered-{identity}-{digest}"
 
 
-def tell_confirmed(keeper: staff.StaffId, identity: str, feedback: the_list.PageFeedback) -> bool:
-    if feedback.state != "sent" or feedback.action_words_unconfirmed:
-        return False
+def tell_proof_exists(keeper: staff.StaffId, identity: str, request: str) -> bool:
     try:
-        return tell_proof_path(keeper, identity, feedback.request).is_file()
+        return tell_proof_path(keeper, identity, request).is_file()
     except OSError:
         return False
+
+
+def tell_confirmed(keeper: staff.StaffId, identity: str, feedback: the_list.PageFeedback) -> bool:
+    return (feedback.state == "sent" and not feedback.action_words_unconfirmed
+            and tell_proof_exists(keeper, identity, feedback.request))
 
 
 def current_tell(keeper: staff.StaffId, item: the_list.ListItem) -> TellDelivery | NoCurrentTell:
@@ -2438,6 +2441,11 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
 
     def send(item: the_list.ListItem, feedback: the_list.PageFeedback) -> the_list.PageFeedback:
         nonlocal outcome, attempted
+        attempted = True
+        sent = replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
+        if feedback.action == "tell" and tell_proof_exists(delivery.keeper, item.id, feedback.request):
+            outcome = change_page.DeliveryConfirmed()
+            return sent
         settings = conf.read("review_links")
         tries = settings.whole("delivery_tries")
         heading = {the_list.ReportVerdict.NOT_FIXED: "Not fixed",
@@ -2449,7 +2457,6 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, the_list.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
         recipients = feedback.recipient_ids(delivery.keeper)
-        attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
                                                  tries, settings.number("delivery_pause_seconds"), key=key)
@@ -2477,7 +2484,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             if feedback.action == "tell":
                 atomic_file.write_text_atomic(tell_proof_path(delivery.keeper, item.id, feedback.request), "sent\n")
             outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
+            return sent
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
         if feedback.state == "sent" or (feedback.state == "alerted" and feedback.action == "tell"):
             return feedback
@@ -5251,7 +5258,7 @@ function bindFeedbackForm(form,view=tableView){
      return;
     }
     if(action==='tell' && view.checkTellDelivery && result.delivery_pending && result.delivery){
-     const delivery=await view.checkTellDelivery(request,data,result.delivery);
+     const delivery=await view.checkTellDelivery(request,data,result.delivery,result.tell_delivery_timeout_seconds);
      if(!currentRequest()) return;
      result={...result,...delivery};
     }
@@ -5286,11 +5293,12 @@ function bindFeedbackForm(form,view=tableView){
      }else if(action==='tell' || rejectsRepair){
       const recipient=repair?.payload.receiver ?? receiver;
       const deliveryFailed=rejectsRepair ? !repairDelivered : Boolean(result.send_failure);
+      const tellDelivered=result.words_delivery ? result.words_delivery==='delivered' : result.tell_delivered;
       const notice='sent to '+recipient+(result.unread==='true' ? '; update remains unread' : '');
       let message=notice;
       if(deliveryFailed) message=result.send_failure || 'The sender has not confirmed delivery.';
       else if(result.delivery_pending) message='Delivery pending.';
-      else if(action==='tell' && !result.tell_delivered) message='Words saved.';
+      else if(action==='tell' && !tellDelivered) message='Words saved.';
       const kind=deliveryFailed ? 'failure' : 'success';
       view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind,message});
      }else view.applyAction();
@@ -6073,11 +6081,12 @@ function listOverlayView(item){
   openCard:()=>{},
   startDeliveryWindow:()=>{},
   deliveryRequest:()=>null,
-  checkTellDelivery:async(saved,data,delivery)=>{
+  checkTellDelivery:async(saved,data,delivery,seconds)=>{
    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
     'tell-request':data.get('request'),delivery});
    try{
-    const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+    const signal=AbortSignal.timeout(Math.ceil(seconds*1000));
+    const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
     if(response.ok) return {...await response.json(),delivery_pending:false};
    }catch(_){}
    finally{

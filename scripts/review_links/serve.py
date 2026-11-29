@@ -1572,6 +1572,13 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+def tell_delivery_timeout() -> float:
+    try:
+        return conf.read("send").number("delivery_timeout")
+    except conf.Unusable:
+        return conf.read("review_links").whole("page_request_timeout_seconds")
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -3637,7 +3644,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             (tell_request,) = fields.get("tell-request", [""])
             (check,) = fields.get("delivery", [""])
             if tell_request and check:
-                server.await_item_delivery(check)
+                server.await_item_delivery(check, timeout=tell_delivery_timeout())
             tag_removal: list_page.TagRemoval | list_page.NoTagRemoval = list_page.NoTagRemoval.CHECK_CURRENT_TAGS
             if "tag-removal-request" in fields:
                 (request,) = fields["tag-removal-request"]
@@ -3811,6 +3818,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 if check:
                     reply["delivery"] = check
+                    if action == "tell":
+                        reply["tell_delivery_timeout_seconds"] = tell_delivery_timeout()
                 self.json_response(200, reply)
             finally:
                 try:
@@ -4456,12 +4465,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 print(f"review-links Studio notice {delivery.identity}: {error}", file=sys.stderr)
                 with self._item_delivery_lock:
                     self._studio_notice_retries.add(delivery)
-    def await_item_delivery(self, check: str) -> None:
+    def await_item_delivery(self, check: str, *, timeout: float | None = None) -> None:
         """Allow a words receipt to report the result of the first send."""
         with self._item_delivery_lock:
             done = self._item_deliveries.get(check)
         if done is not None:
-            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
+            limit = conf.read("review_links").whole("page_request_timeout_seconds") if timeout is None else timeout
+            _ = done.wait(limit)
 
     def list_review_records(self) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
