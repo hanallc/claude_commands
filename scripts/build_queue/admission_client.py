@@ -24,6 +24,7 @@ import socket
 import shlex
 import subprocess
 import sys
+from threading import Lock
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, Protocol, cast
 import uuid
@@ -148,7 +149,67 @@ class AdmissionStream:
     received_wait: bool = False
     history_lookup: int | None = None
     outgoing: bytes = b""
+    request_started: bool = False
     error: OSError | None = None
+
+
+@dataclass(frozen=True)
+class OpenOwnerPipe:
+    reader: int
+    writer: int
+
+
+@dataclass(frozen=True)
+class OwnerPipeNotOpened:
+    pass
+
+
+class ProcessOwnerPipe:
+    """Keep one writer alive for this process across admission connections."""
+
+    def __init__(self) -> None:
+        self.lock: Lock = Lock()
+        self.ends: OpenOwnerPipe | OwnerPipeNotOpened = OwnerPipeNotOpened()
+
+    def read_end(self) -> int:
+        with self.lock:
+            if isinstance(self.ends, OwnerPipeNotOpened):
+                reader, writer = os.pipe()
+                self.ends = OpenOwnerPipe(reader, writer)
+            return self.ends.reader
+
+    def after_fork(self) -> None:
+        if isinstance(self.ends, OpenOwnerPipe):
+            os.close(self.ends.reader)
+            os.close(self.ends.writer)
+            self.ends = OwnerPipeNotOpened()
+        self.lock = Lock()
+
+
+def running_on_mac() -> bool:
+    return sys.platform == "darwin"
+
+
+PROCESS_OWNER_PIPE = ProcessOwnerPipe()
+os.register_at_fork(after_in_child=PROCESS_OWNER_PIPE.after_fork)
+
+
+def send_owner_request(connection: socket.socket, outgoing: bytes, request: wire.Request) -> int:
+    """Send the owner's pipe with the first bytes of its request on macOS."""
+    if (running_on_mac()
+            and isinstance(request, (wire.AdmitRequest, wire.LaunchRequest, wire.ServiceEstimateRequest,
+                                     wire.RepositorySlotRequest, wire.PlacementRequest))
+            and request.owner.pid == os.getpid()):
+        return socket.send_fds(connection, [outgoing], [PROCESS_OWNER_PIPE.read_end()])
+    return connection.send(outgoing)
+
+
+def send_complete_request(connection: socket.socket, outgoing: bytes, request: wire.Request) -> None:
+    if running_on_mac():
+        sent = send_owner_request(connection, outgoing, request)
+        connection.sendall(outgoing[sent:])
+    else:
+        connection.sendall(outgoing)
 
 
 def _acquisition_socket() -> socket.socket:
@@ -287,7 +348,10 @@ class AcquisitionSockets:
                 stream.connecting = False
             if (expired := deadline()) is not None:
                 return expired
-            stream.outgoing = stream.outgoing[connection.send(stream.outgoing):]
+            sent = (connection.send(stream.outgoing) if stream.request_started
+                    else send_owner_request(connection, stream.outgoing, request))
+            stream.request_started |= sent > 0
+            stream.outgoing = stream.outgoing[sent:]
             if not stream.outgoing:
                 _ = self.selector.modify(connection, EVENT_READ)
         except BlockingIOError:
@@ -405,7 +469,7 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
         with _connect(_remaining_seconds(deadline)) as connection:
             outgoing = wire.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
-            connection.sendall(outgoing)
+            send_complete_request(connection, outgoing, request)
             line = _line(connection, bytearray(), deadline)
             reply = wire.parse_reply(line, request)
             if isinstance(reply, wire.Refused):
@@ -787,10 +851,27 @@ class AdmissionRefusalHandler(Protocol):
     def __call__(self, reason: str, *, checker: bool = False) -> wire.Refused: ...
 
 
+@dataclass(frozen=True)
+class ReleaseStatusAtSend:
+    """Collect cancellation before the first release send attempt."""
+
+    initial_status: int
+    collect: Callable[[int], int]
+
+
+@dataclass(frozen=True)
+class FixedReleaseStatus:
+    """Use the status that the request already carries."""
+
+
+FIXED_RELEASE_STATUS = FixedReleaseStatus()
+
+
 def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
           refresh: Callable[[], wire.AdmitRequest | wire.LaunchRequest] | None = None,
           *, attempt: Callable[[], None] = _no_attempt_hook, report_refusal: bool = True,
-          configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE
+          configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE,
+          release_status: ReleaseStatusAtSend | FixedReleaseStatus = FIXED_RELEASE_STATUS,
           ) -> wire.Admitted | wire.LaunchAdmitted | wire.Refused | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | wire.RepositorySlotReady | wire.RepositorySlotExpired | status_wire.PlacementStatusReply:
     def refuse(reason: str, *, checker: bool = False) -> wire.Refused:
         return _refused(reason, checker=checker) if report_refusal else wire.Refused(reason)
@@ -827,7 +908,7 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             assert not isinstance(resolved, wire.CleanupTiming)
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
-            reply = _control_reply(request, retry, resolved, refuse)
+            reply = _control_reply(request, retry, resolved, refuse, release_status)
         if not report_refusal and not isinstance(reply, wire.Refused) and isinstance(resolved, records.MemoryConfig):
             records.warn_configuration_diagnostics(resolved.diagnostics)
         return reply
@@ -876,7 +957,8 @@ def _transport_failure(error: OSError, retry: AcquisitionRetry,
 
 def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                    configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming,
-                   refuse: AdmissionRefusalHandler) -> CallReply:
+                   refuse: AdmissionRefusalHandler,
+                   release_status: ReleaseStatusAtSend | FixedReleaseStatus) -> CallReply:
     from scripts.build_queue import admission_records as records
 
     placement_control = _waits_for_live_service(request)
@@ -905,6 +987,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     last_valid = last_notice = CLOCK.monotonic()
     restarted = False
     showed_slot = False
+    outgoing = b""
     while True:
         if retry.left_queue():
             return LeftQueue()
@@ -914,13 +997,19 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
             interval = min(configuration.silence_seconds, configuration.reconnect_seconds) if generation_query else configuration.silence_seconds
             timeout = retry.bound(interval)
             with _connect(timeout) as connection:
-                outgoing = wire.encode_request(request).encode()
+                if isinstance(release_status, FixedReleaseStatus):
+                    outgoing = wire.encode_request(request).encode()
                 send_timeout = retry.bound(timeout)
                 if (expired := retry.expired()) is not None:
                     return deadline_reply(expired)
                 if send_timeout < timeout:
                     connection.settimeout(send_timeout)
-                connection.sendall(outgoing)
+                if isinstance(release_status, ReleaseStatusAtSend) and not outgoing:
+                    assert isinstance(request, wire.ReleaseRequest)
+                    # Freeze the status and keep the bytes for every later attempt.
+                    request = replace(request, status=release_status.collect(request.status))
+                    outgoing = wire.encode_request(request).encode()
+                send_complete_request(connection, outgoing, request)
                 pending = bytearray()
                 while True:
                     deadline = max(last_valid, last_notice) + configuration.silence_seconds
@@ -1438,8 +1527,10 @@ def _silence_notice(last_valid: float) -> None:
 
 
 def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.PrioritySetRequest | wire.PriorityClearRequest | wire.TokenWaitRequest,
-              configuration: records.MemoryConfig | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE) -> wire.Ok | wire.Refused:
-    return cast(wire.Ok | wire.Refused, _call(request, lambda waiting: None, configuration=configuration))
+              configuration: records.MemoryConfig | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE,
+              *, release_status: ReleaseStatusAtSend | FixedReleaseStatus = FIXED_RELEASE_STATUS) -> wire.Ok | wire.Refused:
+    return cast(wire.Ok | wire.Refused, _call(request, lambda waiting: None,
+        configuration=configuration, release_status=release_status))
 
 
 def request_id() -> str:
@@ -1464,7 +1555,11 @@ def service_admit(request: wire.ServiceEstimateRequest, on_wait: Callable[[wire.
     return wire.Refused("invalid service estimate answer")
 
 
-def release(reservation: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming) -> wire.Ok | wire.Refused:
+def release(reservation: str, status: int | ReleaseStatusAtSend,
+            configuration: records.MemoryConfig | wire.CleanupTiming) -> wire.Ok | wire.Refused:
+    if isinstance(status, ReleaseStatusAtSend):
+        return _mutation(wire.ReleaseRequest(request_id(), reservation, status.initial_status), configuration,
+                         release_status=status)
     return _mutation(wire.ReleaseRequest(request_id(), reservation, status), configuration)
 
 
@@ -1721,7 +1816,7 @@ class WaitOutput:
 
 def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
     """Parse the run identity at the client boundary."""
-    if sys.platform == "darwin":
+    if running_on_mac():
         return wire.NO_RUN
     pid, separator, start = value.partition(":")
     if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():

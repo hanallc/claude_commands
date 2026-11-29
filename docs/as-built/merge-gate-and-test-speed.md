@@ -557,8 +557,18 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The per-gate job limit still applies. Admission and token waits retain the checkout's shared busy lock.
   Memory waits print when the need or hold reason changes, with a reminder at most once a minute otherwise.
 - **CPU scope.** Once per run, the gate probes `systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- true` with a 10 s timeout. On success it puts the same prefix before each test module's argv, including reruns. The `types` job has no prefix. The scope replaces itself with the command, so the module keeps the `Popen` PID, process group and memory sampling. `builds.slice` has CPUWeight=20; the gate adds no nice value. It skips the prefix when `BUILDLOG_SCOPE=0`, `/proc/self/cgroup` contains `/builds.slice/`, or the probe fails. One line reports the scope or the skip reason.
-- Each job has its own `TMPDIR` under `/dev/shm/merge-gate-*` or `/dev/shm/targeted-test-*`.
+- Each job has its own `TMPDIR` under the configured gate root.
+  Gate fixtures use `/dev/shm` when it is writable, or the resolved temporary root.
   The runner reads the output and removes the temporary folder when the job ends.
+  The macOS job starts after the gate records its group and writes to the start pipe.
+  The job and its descendants inherit a job identifier in the environment.
+  At EOF on the owner pipe, the Mac watcher checks the job identifier, process group, session, and original parent.
+  The watcher reports a failure if it cannot identify a live candidate.
+  The Linux gate adopts detached descendants and reaps those with the job identifier.
+  The gate waits for the watcher before it returns capacity.
+  Gate recovery waits for recorded process exits through pidfds on Linux and kqueue on macOS.
+  On macOS, recovery checks the recorded group and stops descendants with the recorded job identifier.
+  The production Mac gate uses `WholeMachine` without shared admission.
   Outside gate jobs, the shared Python bootstrap gives direct unittest and timed runs a maker folder.
   The bootstrap decides once, at interpreter startup, while `MERGE_GATE_PARENT_PID` marks a gate job.
   A later `package_root.py` run inside an import selects the checkout only and starts no folder.
@@ -605,7 +615,10 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Suite wall times and total time include reruns.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
-  The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
+  The governor samples memory at intervals of at least 0.25 seconds.
+  On Linux, it reads resident and swapped memory from `/proc`.
+  On macOS, it uses the larger of each process's resident memory and its kernel footprint.
+  The kernel footprint includes compressed memory.
   It measures the full job tree and each job's tree separately.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
   `module_peak_mib.json` stores module peaks; `types_peak_mib.json` stores type-job peaks under the type directories.
@@ -617,7 +630,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Completed jobs update their peak records; jobs stopped at the time or memory limit do not.
   Samples do not change reservation sizes during the run.
   A test module above this limit stops, whether it runs alone or beside other jobs.
-  The sample includes resident and swapped memory for the module and its descendants.
+  The sample includes the module and its descendants.
   The type-check job has no memory stop.
   `memory_stop_reruns` in `config/merge_gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.

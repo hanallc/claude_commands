@@ -1,8 +1,8 @@
 """The client's three failure outcomes keep episode identity and time bounds."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 import fcntl
@@ -84,6 +84,37 @@ def await_private_socket(fixture: AdmissionFixture, reader: socket.socket, timeo
     with PrivateSocketSelector(fixture) as selector:
         _ = selector.register(reader, EVENT_READ)
         _ = selector.select(timeout)
+
+
+class SelectorContractSocket(socket.socket):
+    @override
+    def settimeout(self, value: float | None, /) -> None:
+        if value is not None and value > 0:
+            raise AssertionError("an admission socket used a positive timeout")
+        super().settimeout(value)
+
+    @override
+    def recv(self, bufsize: int, flags: int = 0, /) -> bytes:
+        if self.gettimeout() != 0.0:
+            raise AssertionError("an admission socket read used blocking I/O")
+        return super().recv(bufsize, flags)
+
+
+@contextmanager
+def reject_direct_admission_select(connections: list[socket.socket]) -> Generator[None]:
+    native_select = select.select
+
+    def checked_select(readers: Sequence[int | socket.socket], writers: Sequence[int | socket.socket],
+                       errors: Sequence[int | socket.socket], timeout: float | None = None,
+                       ) -> tuple[list[int | socket.socket], list[int | socket.socket], list[int | socket.socket]]:
+        descriptors = {connection.fileno() for connection in connections}
+        if any(isinstance(item, SelectorContractSocket) or isinstance(item, int) and item in descriptors
+               for item in (*readers, *writers, *errors)):
+            raise AssertionError("an admission socket used select.select")
+        return native_select(readers, writers, errors, timeout)
+
+    with mock.patch.object(select, "select", new=checked_select):
+        yield
 
 
 def setUpModule() -> None:
@@ -2339,36 +2370,39 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(result, grant)
             self.assertEqual(transport.requests, [request, request])
 
+    def high_socket(self, peer: socket.socket) -> socket.socket:
+        """Duplicate the socket at the select descriptor limit or above it."""
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 1024
+        if 0 <= hard <= target:
+            self.skipTest(f"the hard descriptor limit is {hard}; descriptor {target} requires a higher limit")
+        raise_limit = 0 <= soft <= target
+        if raise_limit:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target + 1, hard))
+        try:
+            descriptor = fcntl.fcntl(peer, fcntl.F_DUPFD_CLOEXEC, target)
+            return SelectorContractSocket(fileno=descriptor)
+        finally:
+            if raise_limit:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
     def test_a_silent_resend_reads_a_grant_on_a_high_descriptor(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.configure(silence_seconds=2, unreachable_limit_seconds=10)
-            request = fixture.request()
-            grant, _replay = self.saved_grant_replay(fixture, request)
-            original, original_peer = socket.socketpair()
-            resend, resend_peer = socket.socketpair()
-            with original, original_peer, resend, resend_peer:
-                # Reserve an unused descriptor before dup2 replaces it.
-                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-                if 0 <= hard <= 1024:
-                    self.skipTest("the process cannot open descriptor 1024")
-                resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1025), hard))
-                try:
-                    descriptor = fcntl.fcntl(resend, fcntl.F_DUPFD_CLOEXEC, 1024)
-                    _ = os.dup2(resend.fileno(), descriptor, inheritable=False)
-                finally:
-                    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-                with socket.socket(fileno=descriptor) as high_socket:
+        for high in (False, True):
+            with self.subTest(high=high), AdmissionFixture() as fixture:
+                fixture.configure(silence_seconds=2, unreachable_limit_seconds=10)
+                request = fixture.request()
+                grant, _replay = self.saved_grant_replay(fixture, request)
+                original, original_peer = socket.socketpair()
+                resend, resend_peer = socket.socketpair()
+                with (original, original_peer, resend, resend_peer,
+                      SelectorContractSocket(fileno=original.detach()) as initial,
+                      (self.high_socket(resend) if high else SelectorContractSocket(fileno=resend.detach())) as replacement):
                     resend_peer.sendall(reply_bytes(grant))
-
-                    def time_out(_connection: socket.socket, _pending: bytearray, deadline: float) -> bytes:
-                        fixture.clock.advance(deadline - fixture.clock.monotonic())
-                        raise TimeoutError("original socket is silent")
-
                     with (mock.patch.object(client, "CLOCK", fixture.clock),
-                          mock.patch.object(client, "_acquisition_socket", side_effect=[original, high_socket]),
-                          mock.patch.object(client, "_line", side_effect=time_out),
+                          mock.patch.object(client, "_acquisition_socket", side_effect=[initial, replacement]),
+                          mock.patch.object(client, "_line", side_effect=AssertionError("resend bypassed the selector")),
                           mock.patch.object(client, "DefaultSelector", side_effect=partial(PrivateSocketSelector, fixture)),
-                          redirect_stderr(io.StringIO())):
+                          reject_direct_admission_select([initial, replacement]), redirect_stderr(io.StringIO())):
                         result = client.admit(request, lambda _wait: None, lambda: request)
                     self.assertEqual(result, grant)
 
@@ -2610,39 +2644,34 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(set(server.reservations), {older.episode})
 
     def test_the_first_admission_read_uses_the_selector_on_a_high_descriptor(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.free(50 * GIB)
-            fixture.hold_starts()
-            older = fixture.request(age=20, need=40 * GIB)
-            younger = fixture.request(need=40 * GIB)
-            self.assertIsInstance(fixture.connect(younger).replies()[0], wire.Wait)
-            connect = client._acquisition_socket  # pyright: ignore[reportPrivateUsage]
+        for high in (False, True):
+            with self.subTest(high=high), AdmissionFixture() as fixture:
+                fixture.free(50 * GIB)
+                fixture.hold_starts()
+                older = fixture.request(age=20, need=40 * GIB)
+                younger = fixture.request(need=40 * GIB)
+                self.assertIsInstance(fixture.connect(younger).replies()[0], wire.Wait)
+                connections: list[socket.socket] = []
 
-            def dial() -> socket.socket:
-                with connect() as peer:
-                    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-                    if 0 <= hard <= 1024:
-                        self.skipTest("the process cannot open descriptor 1024")
-                    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1025), hard))
-                    try:
-                        descriptor = fcntl.fcntl(peer, fcntl.F_DUPFD_CLOEXEC, 1024)
-                        _ = os.dup2(peer.fileno(), descriptor, inheritable=False)
-                    finally:
-                        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-                    return socket.socket(fileno=descriptor)
+                def dial() -> socket.socket:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                        connection = self.high_socket(peer) if high else SelectorContractSocket(fileno=peer.detach())
+                    connections.append(connection)
+                    return connection
 
-            def allow_head(_reply: wire.Wait) -> None:
-                self.assertEqual(fixture.queue_pids(), [older.owner.pid, younger.owner.pid])
-                write_pressure_reading(fixture.root / "pressure")
-                _ = fixture.run_pass()
+                def allow_head(_reply: wire.Wait) -> None:
+                    self.assertEqual(fixture.queue_pids(), [older.owner.pid, younger.owner.pid])
+                    write_pressure_reading(fixture.root / "pressure")
+                    _ = fixture.run_pass()
 
-            with (mock.patch.object(client, "CLOCK", fixture.clock),
-                  mock.patch.object(client, "_acquisition_socket", side_effect=dial),
-                  mock.patch.object(client, "_line", side_effect=AssertionError("the first admission read bypassed the selector")),
-                  mock.patch.object(client, "DefaultSelector", side_effect=partial(PrivateSocketSelector, fixture))):
-                result = client.admit(older, allow_head, lambda: older)
-            self.assertIsInstance(result, wire.Admitted)
-            self.assertEqual(fixture.clock.monotonic(), 0)
+                with (mock.patch.object(client, "CLOCK", fixture.clock),
+                      mock.patch.object(client, "_acquisition_socket", side_effect=dial),
+                      mock.patch.object(client, "_line", side_effect=AssertionError("the first admission read bypassed the selector")),
+                      mock.patch.object(client, "DefaultSelector", side_effect=partial(PrivateSocketSelector, fixture)),
+                      reject_direct_admission_select(connections)):
+                    result = client.admit(older, allow_head, lambda: older)
+                self.assertIsInstance(result, wire.Admitted)
+                self.assertEqual(fixture.clock.monotonic(), 0)
 
     def test_a_silent_episode_sends_only_one_resend(self) -> None:
         with AdmissionFixture() as fixture:
@@ -4411,6 +4440,29 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(len(transport.requests), 2)
                 self.assertEqual(transport.requests[0], transport.requests[1])
                 self.doCleanups()
+
+        with self.subTest(mutation="release with cancellation"), AdmissionFixture() as fixture:
+            def lose_connection_during_send(request: wire.Request) -> wire.Reply:
+                raise BrokenPipeError(f"connection closed while sending {type(request).__name__}")
+
+            transport = self.use_transport(fixture, Exchange(connect_error=ConnectionRefusedError()),
+                Exchange(answer=lose_connection_during_send), Exchange(reply_bytes(wire.Ok())))
+            captures: list[tuple[int, int]] = []
+
+            def collect_status(status: int) -> int:
+                captures.append((status, len(transport.attempts)))
+                return 143 if not transport.requests else 129
+
+            with redirect_stderr(io.StringIO()):
+                result = client.release("stem", client.ReleaseStatusAtSend(0, collect_status),
+                                        wire.PROTOCOL_CLEANUP_TIMING)
+            self.assertEqual(result, wire.Ok())
+            self.assertEqual(captures, [(0, 2)])
+            first, second = transport.requests
+            assert isinstance(first, wire.ReleaseRequest)
+            self.assertEqual(first.status, 143)
+            self.assertEqual(first, second)
+            self.doCleanups()
 
     def test_cli_sends_one_run_identity_through_estimate_refresh(self) -> None:
         with AdmissionFixture() as fixture:

@@ -7,16 +7,16 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 import errno
-import os
 import select
 import subprocess
 import sys
 import time
 
 from scripts.direct.local_release_wait import RELEASE_CHANGES, IntervalReleasePolling, local_release_waiter
-from scripts.lib import inotify
+from scripts.lib import inotify, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -26,17 +26,17 @@ def wait_until(ready: Callable[[], bool], directory: Path, timeout: float = TEST
     deadline = time.monotonic() + timeout
     descriptors: list[int] = []
     poll_processes = False
-    try:
+    with ExitStack() as watches:
         for process in processes:
             try:
-                descriptors.append(os.pidfd_open(process.pid))
+                descriptors.append(watches.enter_context(process_start.process_exit_descriptor(process.pid)))
             except ProcessLookupError:
                 # The predicate observes the already-exited child below.
                 pass
             except AttributeError:
                 poll_processes = True
             except OSError as error:
-                if error.errno not in (errno.ENOSYS, errno.ENOTSUP):
+                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM):
                     raise
                 poll_processes = True
         mask = RELEASE_CHANGES | inotify.IN_MODIFY if watch_writes else RELEASE_CHANGES
@@ -63,10 +63,6 @@ def wait_until(ready: Callable[[], bool], directory: Path, timeout: float = TEST
                             # An exited process stays readable; observe it once,
                             # then let a predicate awaiting other state keep blocking.
                             descriptors.remove(descriptor)
-                            os.close(descriptor)
-    finally:
-        for descriptor in descriptors:
-            os.close(descriptor)
 
 
 def wait_for_file(path: Path) -> None:

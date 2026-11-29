@@ -30,6 +30,10 @@ from typing import Literal, NotRequired, Protocol, TextIO, TypedDict, cast, get_
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.process_start import (
+    NoProcessStartCutoff, ProcessStartCutoff, Started, capture_process_start_cutoff, darwin_process_rows,
+    fixture_stat_start, process_start,
+)
 from scripts.lib.user_zone import user_zone
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold import override_guard
@@ -374,9 +378,13 @@ class Busy:
 def process_start_time(pid: int, proc_root: Path = PROC_ROOT) -> str:
     if pid <= 0:
         return ""
+    platform = sys.platform
+    if platform == "darwin" and proc_root == Path("/proc"):
+        reading = process_start(pid)
+        return reading.start if isinstance(reading, Started) else ""
     try:
         fields = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
-        return fields[19] if fields[0] != "Z" else ""
+        return fixture_stat_start(fields[19]) if fields[0] != "Z" else ""
     except (OSError, IndexError):
         return ""
 
@@ -883,18 +891,29 @@ def caller_processes(proc_root: Path, pid: int) -> frozenset[ProcessIdentity]:
     lineage: set[ProcessIdentity] = set()
     seen: set[int] = set()
     child_start = float("inf")
+    native_mac = sys.platform == "darwin" and proc_root == Path("/proc")
+    try:
+        processes = {row.pid: row for row in darwin_process_rows()} if native_mac else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return frozenset()
     while pid > 0 and pid not in seen:
         seen.add(pid)
         try:
-            fields = (proc_root / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-            start = fields[19]
-            if fields[0] == "Z" or int(start) > child_start:
+            if native_mac:
+                if (row := processes.get(pid)) is None:
+                    break
+                parent, state, start = row.parent, row.state, row.start
+            else:
+                fields = (proc_root / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+                state, parent, start = fields[0], int(fields[1]), fixture_stat_start(fields[19])
+            started_at = (int(start) if start.isdecimal() else
+                          datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc).timestamp())
+            if state.startswith("Z") or started_at > child_start:
                 break
-            identity = ProcessIdentity(pid, start)
             if process_start_time(pid, proc_root) != start:
                 break
-            lineage.add(identity)
-            pid, child_start = int(fields[1]), int(start)
+            lineage.add(ProcessIdentity(pid, start))
+            pid, child_start = parent, started_at
         except (OSError, ValueError, IndexError):
             break
     return frozenset(lineage)
@@ -1994,16 +2013,17 @@ def main(arguments: list[str]) -> int:
             kept.extend(hold_enforcer().drain_identities(proc_root, identity))
             purpose = cast(str, options.purpose)
             now = datetime.now(timezone.utc)
-            publication_bound = 0
+            publication_cutoff: ProcessStartCutoff | NoProcessStartCutoff = NoProcessStartCutoff()
 
             def record_publication_bound() -> None:
-                nonlocal publication_bound
-                publication_bound = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
+                nonlocal publication_cutoff
+                publication_cutoff = capture_process_start_cutoff()
 
             _ = start_hold(holder_directory(), identity, purpose, request, now, kept,
                            before_publish=record_publication_bound)
+            assert isinstance(publication_cutoff, ProcessStartCutoff)
             kept = [run for run in hold_enforcer().drain_identities(proc_root, identity)
-                    if int(run.start_time) < publication_bound]
+                    if publication_cutoff.includes(run.start_time)]
             with release_lock():
                 if not holder_path(holder_directory(), identity.key).is_file():
                     print("the hold was released; drain ends", flush=True)

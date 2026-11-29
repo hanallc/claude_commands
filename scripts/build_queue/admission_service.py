@@ -6,11 +6,13 @@ except FileNotFoundError:
     pass
 
 from collections import deque
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
 from contextvars import ContextVar
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 import errno
+import fcntl
+import ctypes
 import heapq
 import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -23,19 +25,20 @@ import select
 import shlex
 import socket
 import struct
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import Callable, Protocol, cast, override
+from typing import Callable, Never, Protocol, cast, final, override, runtime_checkable
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.lib import conf, inotify
+from scripts.lib import conf, inotify, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.build_queue import admission_code
@@ -66,6 +69,9 @@ from scripts.build_queue.scope_activity import (
 from scripts.lint.build_shape import build_shape, recorded_build_shape
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 from scripts.accounts import outage_alerts
+
+
+MACOS: bool = sys.platform == "darwin"
 
 
 
@@ -223,20 +229,54 @@ class Readings(Protocol):
                     processes: dict[int, gate.ProcessIdentity], proc: Path, policy: records.AdmissionPolicy) -> records.StepMemory: ...
 
 
+def mac_host_memory() -> records.HostMemory:
+    """Read the free and speculative pages that the Mac can use at once."""
+    values: dict[str, int] = {}
+    result = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, check=True, timeout=5)
+    for line in result.stdout.splitlines():
+        name, _, value = line.partition(":")
+        if name in ("Pages free", "Pages speculative"):
+            values[name] = int(value.strip().removesuffix("."))
+    pages = values["Pages free"] + values["Pages speculative"]
+    return records.HostMemory(pages * os.sysconf("SC_PAGE_SIZE"), process_start.darwin_sysctl_integer("hw.memsize"))
+
+
+def mac_tree_memory(row: records.Reservation, processes: dict[int, gate.ProcessIdentity]) -> records.StepMemory:
+    """Sum resident bytes for the live owner and its current descendants."""
+    members = gate.process_tree({row["pid"]: row["start_time"]}, processes)
+    if not members:
+        return records.GoneMemory()
+    readings = process_start.darwin_process_rows()
+    resident = sum(process.rss_kib for process in readings
+                   if process.pid in members
+                   and process.start == processes[process.pid].start) * 1024
+    return records.MeasuredMemory(resident)
+
+
 class SystemReadings:
     def __init__(self) -> None:
         self.swap_in: gate.SwapInHistory = gate.SwapInHistory()
 
     def host(self) -> records.HostMemory | records.ReadingUnavailable:
         try:
+            if MACOS and "BUILDLOG_MEMINFO" not in os.environ:
+                return mac_host_memory()
             host = gate.read_meminfo(Path(os.environ.get("BUILDLOG_MEMINFO", "/proc/meminfo")))
             window = conf.read("build_admission").whole("agent_swap_window_seconds")
             returning = self.swap_in.read(Path(os.environ.get("BUILDLOG_VMSTAT", "/proc/vmstat")), time.monotonic(), window)
             return replace(host, swap_in_window_bytes=returning) if isinstance(returning, int) else returning
-        except (OSError, ValueError, conf.Unusable) as error:
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError, conf.Unusable) as error:
             return records.ReadingUnavailable(str(error) or "memory reading unavailable")
 
     def pressure(self, host: records.HostMemory, policy: records.AdmissionPolicy) -> records.Pressure:
+        if MACOS and "BUILDLOG_MEMORY_PRESSURE" not in os.environ:
+            try:
+                level = process_start.darwin_sysctl_integer("kern.memorystatus_vm_pressure_level")
+            except (OSError, ValueError) as error:
+                return records.PressureUnavailable(str(error))
+            if level == 1:
+                return records.NO_PRESSURE_HOLD
+            return records.PressureUnavailable(f"macOS memory pressure level is {level}")
         return gate.read_pressure(host, policy=policy)
 
     def compilers(self) -> list[records.StepMemory]:
@@ -244,6 +284,8 @@ class SystemReadings:
 
     def reservation(self, path: Path, row: records.Reservation, now: datetime,
                     processes: dict[int, gate.ProcessIdentity], proc: Path, policy: records.AdmissionPolicy) -> records.StepMemory:
+        if MACOS and proc == Path("/proc"):
+            return mac_tree_memory(row, processes)
         return gate.reservation_memory(path, row, now, processes, proc, policy)
 
 
@@ -270,12 +312,41 @@ def owner_may_be_live(reading: OwnerStartReading, start_time: str) -> bool:
     return isinstance(reading, OwnerProcessUnreadable) or reading == LiveOwnerIdentity(start_time)
 
 
+@dataclass(frozen=True)
+class OwnerPipe:
+    descriptor: int
+
+
+@dataclass(frozen=True)
+class KernelOwnerWatch:
+    descriptor: int
+
+
+@contextmanager
+def owner_pipe(descriptor: int) -> Generator[OwnerPipe]:
+    """Own the service's read end of the owner's pipe."""
+    try:
+        os.set_inheritable(descriptor, False)
+        os.set_blocking(descriptor, False)
+        yield OwnerPipe(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def kernel_owner_watch(pid: int) -> Generator[KernelOwnerWatch]:
+    """Watch an owner that has no registered pipe."""
+    with process_start.process_exit_descriptor(pid) as descriptor:
+        yield KernelOwnerWatch(descriptor)
+
+
 class Proc(Protocol):
     @property
     def path(self) -> Path: ...
     def processes(self) -> dict[int, gate.ProcessIdentity]: ...
     def owner_start(self, pid: int) -> OwnerStartReading: ...
     def pidfd(self, pid: int) -> int: ...
+    def watch_owner_on_mac(self, pid: int) -> AbstractContextManager[OwnerPipe | KernelOwnerWatch]: ...
     def lifetime(self, row: records.Reservation, owner_live: bool
                  ) -> gate.StepLifetime: ...
 
@@ -286,12 +357,13 @@ class SystemProc:
         return Path(os.environ.get("BUILDLOG_PROC", "/proc"))
 
     def processes(self) -> dict[int, gate.ProcessIdentity]:
+        if MACOS and "BUILDLOG_PROC" not in os.environ:
+            return {row.pid: gate.ProcessIdentity(row.parent, row.start)
+                    for row in process_start.darwin_process_rows() if not row.state.startswith("Z")}
         return gate.process_table(self.path)
 
     def owner_start(self, pid: int) -> OwnerStartReading:
-        if sys.platform == "darwin":
-            from scripts.lib import process_start
-
+        if MACOS and "BUILDLOG_PROC" not in os.environ and "VERIFY_PROC_ROOT" not in os.environ:
             reading = process_start.process_start(pid)
             if isinstance(reading, process_start.Started):
                 return LiveOwnerIdentity(reading.start)
@@ -311,16 +383,22 @@ class SystemProc:
             return OwnerProcessUnreadable(str(error))
         _, separator, rest = stat.rpartition(")")
         fields = rest.split()
-        if (not separator or len(fields) <= 19 or not fields[19].isascii() or not fields[19].isdigit()
+        if (not separator or len(fields) <= 19 or not fields[19].isascii()
+                or not (fields[19].isdigit() or MACOS and fields[19].startswith("darwin:"))
                 or fields[0] not in ("R", "S", "D", "Z", "T", "t", "X", "x", "K", "W", "P", "I")):
             return OwnerProcessUnreadable("invalid process stat fields")
-        return OwnerProcessGone() if fields[0] in ("Z", "X") else LiveOwnerIdentity(fields[19])
+        return OwnerProcessGone() if fields[0] in ("Z", "X") else LiveOwnerIdentity(process_start.fixture_stat_start(fields[19]))
 
     def pidfd(self, pid: int) -> int:
-        return os.pidfd_open(pid)
+        return os.pidfd_open(pid) if sys.platform == "linux" else unsupported_kernel_call(f"watch process {pid}")
+
+    def watch_owner_on_mac(self, pid: int) -> AbstractContextManager[OwnerPipe | KernelOwnerWatch]:
+        return kernel_owner_watch(pid)
 
     def lifetime(self, row: records.Reservation, owner_live: bool
                  ) -> gate.StepLifetime:
+        if MACOS:
+            return gate.LiveOwnerProcess() if owner_live else gate.EndedStep()
         return gate.reservation_lifetime(row, owner_live)
 
 
@@ -634,6 +712,8 @@ def raw_reservation_memory(record: ReservationRecord, row: records.Reservation,
             identity = processes.get(row["pid"])
             if identity is None or identity.start != row["start_time"]:
                 return records.GoneMemory()
+    if MACOS and proc == Path("/proc"):
+        return mac_tree_memory(row, processes)
     return gate.tree_memory(row["pid"], row["start_time"], processes, proc)
 
 
@@ -875,7 +955,7 @@ class OperatingSystemReader:
             else:
                 with self.lock:
                     self.reading = reading
-            os.eventfd_write(self.wake, 1)
+            signal_wake(self.wake)
 
     def close(self) -> None:
         self.stopped.set()
@@ -1035,7 +1115,7 @@ class HostEvidenceWorker:
             if self.stopped.is_set():
                 return False
             try:
-                os.eventfd_write(self.wake, 1)
+                signal_wake(self.wake)
             except OSError:
                 return False
         return True
@@ -1153,6 +1233,221 @@ class SourceMissing:
     pass
 
 
+def unsupported_kernel_call(operation: str) -> Never:
+    raise OSError(errno.ENOTSUP, f"this host cannot {operation}")
+
+
+class KqueueEvent(Protocol):
+    @property
+    def ident(self) -> int: ...
+    @property
+    def filter(self) -> int: ...
+    @property
+    def flags(self) -> int: ...
+
+
+class KqueueHandle(Protocol):
+    def control(self, changes: Sequence[KqueueEvent] | None, maximum: int,
+                timeout: float | None, /) -> list[KqueueEvent]: ...
+    def fileno(self) -> int: ...
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class KqueueAPI(Protocol):
+    KQ_FILTER_READ: int
+    KQ_FILTER_WRITE: int
+    KQ_FILTER_VNODE: int
+    KQ_EV_ADD: int
+    KQ_EV_CLEAR: int
+    KQ_EV_DELETE: int
+    KQ_EV_EOF: int
+    KQ_EV_ERROR: int
+    KQ_NOTE_WRITE: int
+    KQ_NOTE_ATTRIB: int
+    KQ_NOTE_DELETE: int
+    KQ_NOTE_RENAME: int
+    KQ_NOTE_REVOKE: int
+
+    def kqueue(self) -> KqueueHandle: ...
+    def kevent(self, ident: int, *, filter: int, flags: int, fflags: int = 0) -> KqueueEvent: ...
+
+
+def kqueue_api() -> KqueueAPI:
+    if MACOS and isinstance(select, KqueueAPI):
+        return select
+    return unsupported_kernel_call("open kqueue")
+
+
+def signal_linux_wake(sender: int) -> None:
+    return os.eventfd_write(sender, 1) if sys.platform == "linux" else unsupported_kernel_call(f"signal eventfd {sender}")
+
+
+def open_linux_wake() -> int:
+    return (os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+            if sys.platform == "linux" else unsupported_kernel_call("open eventfd"))
+
+
+def drain_linux_wake(descriptor: int) -> int:
+    return os.eventfd_read(descriptor) if sys.platform == "linux" else unsupported_kernel_call(f"read eventfd {descriptor}")
+
+
+class AdmissionPoll(Protocol):
+    def register(self, descriptor: int, events: int, /) -> None: ...
+    def modify(self, descriptor: int, events: int, /) -> None: ...
+    def unregister(self, descriptor: int, /) -> None: ...
+    def poll(self, seconds: float, /) -> list[tuple[int, int]]: ...
+    def close(self) -> None: ...
+
+
+@final
+class MacAdmissionPoll:
+    """Translate kqueue descriptor events into admission readiness."""
+
+    def __init__(self) -> None:
+        self.api = kqueue_api()
+        self.queue = self.api.kqueue()
+        self.filters: dict[int, set[int]] = {}
+
+    def register(self, descriptor: int, events: int) -> None:
+        filters: set[int] = set()
+        if events & select.POLLIN:
+            filters.add(self.api.KQ_FILTER_READ)
+        if events & select.POLLOUT:
+            filters.add(self.api.KQ_FILTER_WRITE)
+        if events & select.POLLPRI:
+            filters.add(self.api.KQ_FILTER_VNODE)
+        changes = [self.api.kevent(descriptor, filter=kind,
+            flags=self.api.KQ_EV_ADD | (self.api.KQ_EV_CLEAR if kind == self.api.KQ_FILTER_VNODE else 0),
+            fflags=(self.api.KQ_NOTE_WRITE | self.api.KQ_NOTE_DELETE | self.api.KQ_NOTE_RENAME
+                    if kind == self.api.KQ_FILTER_VNODE else 0)) for kind in filters]
+        _ = self.queue.control(changes, 0, 0)
+        self.filters[descriptor] = filters
+
+    def unregister(self, descriptor: int) -> None:
+        filters = self.filters.pop(descriptor)
+        changes = [self.api.kevent(descriptor, filter=kind, flags=self.api.KQ_EV_DELETE) for kind in filters]
+        _ = self.queue.control(changes, 0, 0)
+
+    def modify(self, descriptor: int, events: int) -> None:
+        self.unregister(descriptor)
+        self.register(descriptor, events)
+
+    def poll(self, seconds: float) -> list[tuple[int, int]]:
+        ready: dict[int, int] = {}
+        for event in self.queue.control(None, max(1, 2 * len(self.filters)), None if seconds < 0 else seconds):
+            flag = {self.api.KQ_FILTER_READ: select.POLLIN, self.api.KQ_FILTER_WRITE: select.POLLOUT,
+                    self.api.KQ_FILTER_VNODE: select.POLLPRI}[event.filter]
+            if event.flags & self.api.KQ_EV_EOF:
+                flag |= select.POLLHUP
+            if event.flags & self.api.KQ_EV_ERROR:
+                flag |= select.POLLERR
+            ready[event.ident] = ready.get(event.ident, 0) | flag
+        return list(ready.items())
+
+    def close(self) -> None:
+        self.queue.close()
+
+
+def signal_wake(sender: int) -> None:
+    """Set a wake event until the loop drains it."""
+    if not MACOS:
+        signal_linux_wake(sender)
+        return
+    try:
+        _ = os.write(sender, b"w")
+    except (BlockingIOError, BrokenPipeError):
+        pass
+
+
+@final
+class WakeEvent:
+    """Own a wake event for the admission loop and its readers."""
+
+    def __init__(self) -> None:
+        if MACOS:
+            self.descriptor, self.sender = os.pipe()
+            os.set_blocking(self.descriptor, False)
+            os.set_blocking(self.sender, False)
+        else:
+            self.descriptor = self.sender = open_linux_wake()
+
+    def drain(self) -> None:
+        if not MACOS:
+            _ = drain_linux_wake(self.descriptor)
+            return
+        try:
+            while os.read(self.descriptor, 4096):
+                pass
+        except BlockingIOError:
+            pass
+
+    def close(self) -> None:
+        if self.sender != self.descriptor:
+            os.close(self.sender)
+        os.close(self.descriptor)
+
+
+@final
+class ConfigFileWatch:
+    """Watch a Mac configuration path and the directory that can replace it."""
+
+    def __init__(self) -> None:
+        self.api = kqueue_api()
+        self.queue = self.api.kqueue()
+        self.descriptors: tuple[int, ...] = ()
+
+    def arm(self, parent: Path, config: Path) -> int:
+        current: list[int] = []
+        try:
+            event_only = cast(int, getattr(os, "O_EVTONLY", os.O_RDONLY))
+            current.append(os.open(parent, event_only))
+            try:
+                current.append(os.open(config, event_only | os.O_NONBLOCK))
+            except (FileNotFoundError, PermissionError):
+                pass
+            changes = [self.api.kevent(fd, filter=self.api.KQ_FILTER_VNODE,
+                flags=self.api.KQ_EV_ADD | self.api.KQ_EV_CLEAR, fflags=(
+                    self.api.KQ_NOTE_WRITE | self.api.KQ_NOTE_ATTRIB | self.api.KQ_NOTE_DELETE
+                    | self.api.KQ_NOTE_RENAME | self.api.KQ_NOTE_REVOKE)) for fd in current]
+            _ = self.queue.control(changes, 0, 0)
+        except BaseException:
+            for fd in current:
+                os.close(fd)
+            raise
+        previous, self.descriptors = self.descriptors, tuple(current)
+        for fd in previous:
+            os.close(fd)
+        return current[0]
+
+    def fileno(self) -> int:
+        return self.queue.fileno()
+
+    def changed(self) -> bool:
+        return bool(self.queue.control(None, max(1, len(self.descriptors)), 0))
+
+    def close(self) -> None:
+        for fd in self.descriptors:
+            os.close(fd)
+        self.descriptors = ()
+        self.queue.close()
+
+
+@dataclass(frozen=True)
+class InotifyConfigWatch:
+    descriptor: int
+
+    def fileno(self) -> int:
+        return self.descriptor
+
+
+class VnodeConfigWatch(Protocol):
+    def fileno(self) -> int: ...
+    def arm(self, parent: Path, config: Path) -> int: ...
+    def changed(self) -> bool: ...
+    def close(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class OwnerWatch:
     owner: wire.Owner
@@ -1164,6 +1459,17 @@ class ScopeWatch:
     episode: str
 
 
+@dataclass(frozen=True)
+class NoOwnerPipe:
+    """The peer has supplied no owner pipe."""
+
+
+@dataclass
+class MacOwnerRegistration:
+    events: OwnerPipe | KernelOwnerWatch
+    cleanup: ExitStack
+
+
 @dataclass
 class Connection:
     socket: socket.socket
@@ -1172,6 +1478,7 @@ class Connection:
     request: wire.Request | NoRequest = NoRequest()
     finished: bool = False
     version: int = 1
+    pending_owner_pipe: OwnerPipe | NoOwnerPipe = NoOwnerPipe()
 
 
 @dataclass(frozen=True)
@@ -1234,7 +1541,7 @@ def read_priority_roster(result: Future[Mapping[str, gate.UnitMembership]], wake
             result.set_result(gate.priority_labels(gate.RosterUnits()))
         except Exception as error:
             result.set_exception(error)
-        os.eventfd_write(wake, 1)
+        signal_wake(wake)
     finally:
         os.close(wake)
 
@@ -1265,7 +1572,7 @@ class WaitingRepositorySlot:
     """The loop owns this connection until capacity or the deadline ends its wait."""
     request: wire.RepositorySlotRequest
     connection: Connection | NoConnection
-    reply: wire.RepositorySlotWaiting | wire.RepositorySlotReady | wire.RepositorySlotExpired | NoWaitReply = NoWaitReply()
+    reply: wire.RepositorySlotWaiting | wire.RepositorySlotReady | wire.RepositorySlotExpired | wire.Refused | NoWaitReply = NoWaitReply()
     last_sent: float = float("-inf")
 
 
@@ -1416,15 +1723,59 @@ def loaded_git_revision(source_root: Path) -> str:
         return "unavailable"
 
 
+def mac_locked_slots(root: Path, repository: str, maximum: int) -> tuple[int, ...]:
+    """Check which existing slot files have an exclusive lock."""
+    held: list[int] = []
+    for number in range(1, maximum + 1):
+        try:
+            with (root / f"{repository}-slot{number}.lock").open("rb") as slot:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held.append(number)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Keep the slot occupied until its lock state is readable.
+            held.append(number)
+    return tuple(held)
+
+
+def linux_peer_credentials(connection: Connection) -> bytes:
+    return (connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if sys.platform == "linux" else unsupported_kernel_call("read Linux peer credentials"))
+
+
+def peer_pid(connection: Connection) -> int:
+    if MACOS:
+        # Darwin sys/un.h defines LOCAL_PEERPID as 2 at level SOL_LOCAL (0).
+        return struct.unpack("i", connection.socket.getsockopt(0, 2, 4))[0]
+    return struct.unpack("3i", linux_peer_credentials(connection))[0]
+
+
 def peer_uid(connection: Connection | NoConnection) -> int:
     """Read the account before any replay or state lookup."""
     if isinstance(connection, NoConnection):
         return os.getuid()
-    credentials = connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    if MACOS:
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.getpeereid(connection.socket.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            raise OSError(ctypes.get_errno(), "cannot read the admission peer account")
+        return uid.value
+    credentials = linux_peer_credentials(connection)
     return struct.unpack("3i", credentials)[1]
 
 
 def process_uid(pid: int, proc: Path) -> int | OwnerProcessGone | OwnerProcessUnreadable:
+    if MACOS and proc == Path("/proc"):
+        try:
+            for row in process_start.darwin_process_rows():
+                if row.pid == pid:
+                    return OwnerProcessGone() if row.state.startswith("Z") else row.uid
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return OwnerProcessUnreadable(str(error))
+        return OwnerProcessGone()
     try:
         for line in read_proc_text(proc / str(pid) / "status").splitlines():
             if line.startswith("Uid:"):
@@ -1505,8 +1856,10 @@ class AdmissionServer:
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
-            self.boot_id: str = boot_identity(proc.path)
-        except (OSError, ValueError):
+            self.boot_id: str = (
+                subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=2).strip()
+                if MACOS and proc.path == Path("/proc") else boot_identity(proc.path))
+        except (OSError, ValueError, subprocess.SubprocessError):
             self.boot_id = ""
         self.host: str = store.host_name()
         self.pass_stale: bool = False
@@ -1530,11 +1883,14 @@ class AdmissionServer:
         self.receiving_requests: bool = False
         self.connections: dict[int, Connection] = {}
         self.watchers: dict[int, OwnerWatch | ScopeWatch] = {}
-        self.epoll: select.epoll = select.epoll()
-        self.priority_events: int = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
-        self.epoll.register(self.priority_events, select.EPOLLIN)
-        self.reading_events: int = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
-        self.epoll.register(self.reading_events, select.EPOLLIN)
+        self.mac_owner_watches: dict[int, MacOwnerRegistration] = {}
+        self.epoll: AdmissionPoll = (MacAdmissionPoll() if sys.platform == "darwin" else select.epoll())
+        self.priority_wake: WakeEvent = WakeEvent()
+        self.priority_events: int = self.priority_wake.descriptor
+        self.epoll.register(self.priority_events, select.POLLIN)
+        self.reading_wake: WakeEvent = WakeEvent()
+        self.reading_events: int = self.reading_wake.descriptor
+        self.epoll.register(self.reading_events, select.POLLIN)
         self.listener: socket.socket | NoConnection = NoConnection()
         self.inherited_listener: bool = False
         # A source change under systemd runs the new code in this process and keeps the socket.
@@ -1554,14 +1910,16 @@ class AdmissionServer:
         state_dir.mkdir(parents=True, exist_ok=True)
 
         self.config_path: Path = conf.path("build_admission")
-        self.config_events: int = inotify.open_watch()
+        self.config_backend: VnodeConfigWatch | InotifyConfigWatch = (
+            ConfigFileWatch() if MACOS else InotifyConfigWatch(inotify.open_watch()))
+        self.config_events: int = self.config_backend.fileno()
         self.config_watch: int = -1
         self.config_parent: Path = self.config_path.parent
         self.config_parent_identity: tuple[int, int] = (-1, -1)
         self.config_event_name: str = ""
         self.next_config_watch_retry: float = float("inf")
         self._arm_config_watch()
-        self.epoll.register(self.config_events, select.EPOLLIN)
+        self.epoll.register(self.config_events, select.POLLIN)
 
         self._restore()
         _ = self.run_pass()
@@ -1734,7 +2092,26 @@ class AdmissionServer:
             self.epoll.unregister(descriptor)
         except (OSError, FileNotFoundError):
             pass
-        os.close(descriptor)
+        self._close_watch(descriptor)
+
+    def _close_watch(self, descriptor: int) -> None:
+        registered = self.mac_owner_watches.pop(descriptor, None)
+        if registered is None:
+            os.close(descriptor)
+        else:
+            registered.cleanup.close()
+
+    def _attach_mac_owner_watch(self, owner: wire.Owner,
+                                watch: AbstractContextManager[OwnerPipe | KernelOwnerWatch]) -> None:
+        existing = [descriptor for descriptor, registered in self.watchers.items()
+                    if isinstance(registered, OwnerWatch) and registered.owner == owner]
+        with ExitStack() as cleanup:
+            opened = cleanup.enter_context(watch)
+            self.epoll.register(opened.descriptor, select.POLLIN)
+            self.watchers[opened.descriptor] = OwnerWatch(owner)
+            self.mac_owner_watches[opened.descriptor] = MacOwnerRegistration(opened, cleanup.pop_all())
+        for descriptor in existing:
+            self._unwatch(descriptor)
 
     def _watch_owner(self, owner: wire.Owner | placement.SubmittingOwner) -> None:
         if isinstance(owner, placement.SubmittingOwner):
@@ -1743,12 +2120,18 @@ class AdmissionServer:
             owner = wire.Owner(owner.pid, owner.start_time)
         if any(isinstance(watch, OwnerWatch) and watch.owner == owner for watch in self.watchers.values()):
             return
-        try:
-            descriptor = self.proc.pidfd(owner.pid)
-        except (OSError, ProcessLookupError):
+        if MACOS:
+            try:
+                self._attach_mac_owner_watch(owner, self.proc.watch_owner_on_mac(owner.pid))
+            except OSError:
+                pass
             return
         try:
-            self.epoll.register(descriptor, select.EPOLLIN)
+            descriptor = self.proc.pidfd(owner.pid)
+        except OSError:
+            return
+        try:
+            self.epoll.register(descriptor, select.POLLIN)
         except OSError:
             os.close(descriptor)
             return
@@ -1769,7 +2152,7 @@ class AdmissionServer:
         except OSError:
             return
         try:
-            self.epoll.register(descriptor, select.EPOLLPRI | select.EPOLLERR)
+            self.epoll.register(descriptor, select.POLLPRI | select.POLLERR)
             self.watchers[descriptor] = ScopeWatch(path, episode)
             _ = os.read(descriptor, 4096)
         except OSError:
@@ -1778,6 +2161,7 @@ class AdmissionServer:
     def _prune_watches(self) -> None:
         owners = {record.owner for record in self.reservations.values()}
         owners.update(waiting.request.owner for waiting in self.waiters.values())
+        owners.update(waiting.request.owner for waiting in self.repository_slot_waiters.values())
         owners.update(place.owner for place in self.places.values())
         owners.update(wire.Owner(place.run.pid, place.run.start_time) for place in self.run_places.values())
         owners.update(wire.Owner(request.owner.pid, request.owner.start_time)
@@ -2671,10 +3055,19 @@ class AdmissionServer:
             pools.setdefault((request.repository, request.machine, request.root), []).append(waiting)
         if not pools:
             return
-        locks = read_proc_text(Path("/proc/locks"))
+        locks = "" if MACOS else read_proc_text(Path("/proc/locks"))
         now = self.clock.now()
         for (repository, machine, root), waiting_pool in pools.items():
-            pool = slot_wait.read_pool(repository, machine, Path(root), locks)
+            try:
+                pool = slot_wait.read_pool(repository, machine, Path(root), locks)
+            except OSError as error:
+                refusal = wire.Refused(f"cannot read slots for {repository}: {error}")
+                for waiting in waiting_pool:
+                    waiting.reply = refusal
+                    self._remove_waiter(waiting, refusal)
+                continue
+            if MACOS:
+                pool = replace(pool, held=mac_locked_slots(Path(root), repository, pool.maximum))
             available = len(pool.held) < pool.maximum
             for waiting in sorted(waiting_pool, key=lambda item: (item.request.since, item.request.owner.pid)):
                 request = waiting.request
@@ -3020,7 +3413,7 @@ class AdmissionServer:
         if reader is not None:
             reader.publish(evidence)
         try:
-            os.eventfd_write(self.reading_events, 1)
+            signal_wake(self.reading_wake.sender)
         except OSError:
             pass
 
@@ -3127,7 +3520,7 @@ class AdmissionServer:
             reader = self.host_targets.get(target)
             if reader is None:
                 reader = HostEvidenceWorker(key, lambda current: self.host_probe(current), self.clock,
-                    self.reading_events, interval)
+                    self.reading_wake.sender, interval)
                 self.host_targets[target] = reader
             else:
                 reader.request(key)
@@ -4532,6 +4925,8 @@ done
         refusal = self._authorize(request, peer_uid(connection))
         if refusal:
             return [wire.Refused(refusal)]
+        if isinstance(connection, Connection) and isinstance(connection.pending_owner_pipe, OwnerPipe):
+            self._take_owner_pipe(request, connection)
         if isinstance(request, status_wire.PlacementStatusRequest):
             saved = self._saved_assignment(request.episode, request.attempt)
             status = (saved if isinstance(saved, status_wire.UnknownPlacementStatus) else
@@ -4689,7 +5084,7 @@ done
         if isinstance(request, wire.PrioritySetRequest) and request.unit.strip():
             result: Future[Mapping[str, gate.UnitMembership]] = Future()
             self.pending_priority = PendingPriorityRoster(OrderedQueueChange(request, connections), result)
-            threading.Thread(target=read_priority_roster, args=(result, os.dup(self.priority_events)),
+            threading.Thread(target=read_priority_roster, args=(result, os.dup(self.priority_wake.sender)),
                              daemon=True, name="priority-roster").start()
             return []
         return self._apply_queue_change(request, {})
@@ -4823,8 +5218,8 @@ done
         connection.finished = not isinstance(reply, (wire.Wait, wire.BuildHistoryReply, wire.RepositorySlotWaiting))
         if connection.finished:
             self._drop_deferred_requests(connection)
-        self.epoll.modify(connection.socket.fileno(), select.EPOLLOUT if connection.finished
-                          else select.EPOLLIN | select.EPOLLOUT)
+        self.epoll.modify(connection.socket.fileno(), select.POLLOUT if connection.finished
+                          else select.POLLIN | select.POLLOUT)
 
     def start(self) -> None:
         self.writes.require(self.socket_path)
@@ -4861,7 +5256,7 @@ done
             listener.listen()
         listener.setblocking(False)
         self.listener = listener
-        self.epoll.register(listener.fileno(), select.EPOLLIN)
+        self.epoll.register(listener.fileno(), select.POLLIN)
         self.listener_started_at = self.clock.monotonic()
         if self.next_source_check == float("inf"):
             first_check = "after the first usable configuration"
@@ -4899,6 +5294,9 @@ done
             return
         self.epoll.unregister(descriptor)
         del self.connections[descriptor]
+        if isinstance(connection.pending_owner_pipe, OwnerPipe):
+            os.close(connection.pending_owner_pipe.descriptor)
+            connection.pending_owner_pipe = NoOwnerPipe()
         connection.socket.close()
 
     def _detach_admission(self, connection: Connection, reply: wire.Refused | NoWaitReply = NO_WAIT_REPLY) -> bool:
@@ -4926,8 +5324,7 @@ done
                                *, persist_change: bool = True) -> None:
         if not request.code_version:
             return
-        pid, uid, gid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        del uid, gid
+        pid = peer_pid(connection)
         if isinstance(self.system_reader, NoSystemReader):
             identity = self.proc.owner_start(pid)
         else:
@@ -4937,6 +5334,41 @@ done
             self.caller_versions[records.run_owner(pid, identity.start_time)] = request.code_version
             if persist_change:
                 self.persist()
+
+    def _take_owner_pipe(self, request: wire.Request, connection: Connection) -> None:
+        received, connection.pending_owner_pipe = connection.pending_owner_pipe, NoOwnerPipe()
+        assert isinstance(received, OwnerPipe)
+        descriptor = received.descriptor
+        with ExitStack() as received_pipe:
+            _ = received_pipe.callback(os.close, descriptor)
+            if not isinstance(request, (wire.AdmitRequest, wire.LaunchRequest, wire.ServiceEstimateRequest,
+                                        wire.RepositorySlotRequest, wire.PlacementRequest)):
+                return
+            owner = wire.Owner(request.owner.pid, request.owner.start_time)
+            if ((isinstance(request.owner, placement.SubmittingOwner) and request.owner.host != self.host)
+                    or owner.pid != peer_pid(connection)
+                    or self.proc.owner_start(owner.pid) != LiveOwnerIdentity(owner.start_time)
+                    or not stat.S_ISFIFO(os.fstat(descriptor).st_mode)
+                    or fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY):
+                return
+            self._attach_mac_owner_watch(owner, owner_pipe(os.dup(descriptor)))
+
+    def _receive_request_bytes(self, connection: Connection, limit: int) -> bytes:
+        if not MACOS:
+            return connection.socket.recv(limit)
+        chunk, descriptors, flags = socket.recv_fds(connection.socket, limit, 1)[:3]
+        with ExitStack() as received:
+            for descriptor in descriptors:
+                _ = received.callback(os.close, descriptor)
+            if flags & socket.MSG_CTRUNC or len(descriptors) > 1 or (
+                    descriptors and (connection.received or isinstance(connection.pending_owner_pipe, OwnerPipe))):
+                raise ValueError("invalid admission owner pipe")
+            if descriptors:
+                descriptor, = descriptors
+                os.set_inheritable(descriptor, False)
+                connection.pending_owner_pipe = OwnerPipe(descriptor)
+                _ = received.pop_all()
+        return chunk
 
     def _read_request(self, connection: Connection) -> None:
         config = (self.configuration if isinstance(self.pending_configuration, NoPass)
@@ -4949,7 +5381,7 @@ done
         if len(connection.received) > limit:
             raise ValueError(reason)
         while not connection.finished:
-            chunk = connection.socket.recv(min(65536, limit + 1 - len(connection.received)))
+            chunk = self._receive_request_bytes(connection, min(65536, limit + 1 - len(connection.received)))
             if not chunk:
                 self._disconnect(connection)
                 return
@@ -4987,20 +5419,20 @@ done
 
     def _connection_event(self, connection: Connection, events: int) -> None:
         try:
-            if events & select.EPOLLIN and not connection.finished:
+            if events & select.POLLIN and not connection.finished:
                 self._read_request(connection)
                 if connection.socket.fileno() < 0:
                     return
             # Send the reply before a later admission pass can delay it.
-            if connection.sending and events & (select.EPOLLIN | select.EPOLLOUT):
+            if connection.sending and events & (select.POLLIN | select.POLLOUT):
                 sent = connection.socket.send(connection.sending)
                 connection.sending = connection.sending[sent:]
                 if not connection.sending:
                     if connection.finished:
                         self._disconnect(connection)
                     else:
-                        self.epoll.modify(connection.socket.fileno(), select.EPOLLIN)
-            if events & (select.EPOLLHUP | select.EPOLLERR) and connection.socket.fileno() >= 0:
+                        self.epoll.modify(connection.socket.fileno(), select.POLLIN)
+            if events & (select.POLLHUP | select.POLLERR) and connection.socket.fileno() >= 0:
                 self._disconnect(connection)
         except BlockingIOError:
             pass
@@ -5064,7 +5496,8 @@ done
                 if not parent.is_dir():
                     continue
                 identity = parent.stat()
-                watch = inotify.add_watch(self.config_events, parent)
+                watch = (inotify.add_watch(self.config_events, parent) if isinstance(self.config_backend, InotifyConfigWatch)
+                         else self.config_backend.arm(parent, self.config_path))
             except OSError:
                 continue
             self.config_watch = watch
@@ -5072,7 +5505,7 @@ done
             self.config_parent_identity = identity.st_dev, identity.st_ino
             self.config_event_name = self.config_path.relative_to(parent).parts[0]
             self.next_config_watch_retry = float("inf")
-            if old >= 0 and old != watch:
+            if isinstance(self.config_backend, InotifyConfigWatch) and old >= 0 and old != watch:
                 inotify.remove_watch(self.config_events, old)
             return
         if old >= 0:
@@ -5083,7 +5516,8 @@ done
             except OSError:
                 pass
             if not covers_path:
-                inotify.remove_watch(self.config_events, old)
+                if isinstance(self.config_backend, InotifyConfigWatch):
+                    inotify.remove_watch(self.config_events, old)
                 self.config_watch = -1
         interval = (self.last_usable_configuration.source_check_seconds
                     if isinstance(self.last_usable_configuration, records.MemoryConfig)
@@ -5092,6 +5526,11 @@ done
         self.next_pass = min(self.next_pass, self.next_config_watch_retry)
 
     def _configuration_changed(self) -> bool:
+        if not isinstance(self.config_backend, InotifyConfigWatch):
+            if not self.config_backend.changed():
+                return False
+            self._arm_config_watch()
+            return True
         changed = False
         for event in inotify.events(self.config_events):
             if event.mask & inotify.IN_Q_OVERFLOW:
@@ -5128,9 +5567,9 @@ done
         watches = {descriptor: watch for descriptor, _events in ready
                    if (watch := self.watchers.get(descriptor)) is not None}
         if any(descriptor == self.priority_events for descriptor, _events in ready):
-            _ = os.eventfd_read(self.priority_events)
+            self.priority_wake.drain()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
-            _ = os.eventfd_read(self.reading_events)
+            self.reading_wake.drain()
             self._refresh_host_observations()
             if not isinstance(self.system_reader, NoSystemReader):
                 self.system_reader.raise_failure()
@@ -5167,7 +5606,7 @@ done
             connection_ready = connections.get(descriptor)
             watch = watches.get(descriptor)
             if connection_ready is not None and self.connections.get(descriptor) is connection_ready.connection:
-                self._connection_event(connection_ready.connection, events & ~select.EPOLLIN)
+                self._connection_event(connection_ready.connection, events & ~select.POLLIN)
             elif watch is not None and self.watchers.get(descriptor) is watch:
                 if isinstance(watch, ScopeWatch):
                     try:
@@ -5178,7 +5617,21 @@ done
                             raise
                         self._unwatch(descriptor)
                 else:
+                    registered = self.mac_owner_watches.get(descriptor)
+                    if registered is not None and isinstance(registered.events, OwnerPipe):
+                        # A writer may close during exec. Check the identity before ending its place.
+                        try:
+                            data = os.read(descriptor, 1)
+                        except BlockingIOError:
+                            continue
+                        reading = self.proc.owner_start(watch.owner.pid)
+                        if data or owner_may_be_live(reading, watch.owner.start_time):
+                            self._unwatch(descriptor)
+                            self._watch_owner(watch.owner)
+                            continue
                     self._unwatch(descriptor)
+                    if MACOS and not isinstance(self.system_reader, NoSystemReader):
+                        self.system_reader.request_read()
                 owner_exit = watch if isinstance(watch, OwnerWatch) else None
                 self._prune_places(owner_exit)
                 for waiting in tuple(self.waiters.values()):
@@ -5198,7 +5651,7 @@ done
     def _receive_requests(self, ready: dict[int, ConnectionReadiness], listener_ready: bool) -> None:
         readable = [(descriptor, connection) for descriptor, connection in self.connections.items()
                     if (event := ready.get(descriptor)) is not None and event.connection is connection
-                    and event.events & select.EPOLLIN]
+                    and event.events & select.POLLIN]
         if listener_ready and not isinstance(self.listener, NoConnection):
             while True:
                 try:
@@ -5209,11 +5662,11 @@ done
                 descriptor = client.fileno()
                 connection = Connection(client)
                 self.connections[descriptor] = connection
-                self.epoll.register(descriptor, select.EPOLLIN)
+                self.epoll.register(descriptor, select.POLLIN)
                 readable.append((descriptor, connection))
         for descriptor, connection in readable:
             if self.connections.get(descriptor) is connection and not connection.finished:
-                self._connection_event(connection, select.EPOLLIN)
+                self._connection_event(connection, select.POLLIN)
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -5223,7 +5676,7 @@ done
             initial = self.system_evidence
             if not isinstance(initial, SystemEvidence):
                 initial = read_system(plan, self.readings, self.proc, self.clock)
-            self.system_reader = OperatingSystemReader(plan, initial, self.readings, self.proc, self.clock, self.reading_events)
+            self.system_reader = OperatingSystemReader(plan, initial, self.readings, self.proc, self.clock, self.reading_wake.sender)
             for descriptor, watch in list(self.watchers.items()):
                 if isinstance(watch, ScopeWatch):
                     self._unwatch(descriptor)
@@ -5244,15 +5697,18 @@ done
             worker.close()
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
-        os.close(self.reading_events)
-        os.close(self.config_events)
-        os.close(self.priority_events)
+        self.reading_wake.close()
+        if isinstance(self.config_backend, InotifyConfigWatch):
+            os.close(self.config_events)
+        else:
+            self.config_backend.close()
+        self.priority_wake.close()
         self.deferred_requests.clear()
         self.parked_placements.clear()
         for connection in tuple(self.connections.values()):
             self._close_connection(connection)
         for descriptor in self.watchers:
-            os.close(descriptor)
+            self._close_watch(descriptor)
         self.watchers.clear()
         if not isinstance(self.listener, NoConnection):
             if self.replace_in_place:

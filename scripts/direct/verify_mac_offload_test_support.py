@@ -31,17 +31,19 @@ import threading
 import time
 import unittest
 import contextlib
-from contextlib import contextmanager
-from collections.abc import Callable, Generator, Sequence
+from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, NotRequired, TypedDict, cast, override
+from typing import ClassVar, NotRequired, TypedDict, cast, final, override
 from unittest import mock
 
 from scripts.build_hold import build_hold
-from scripts.direct.local_release_wait import RELEASE_CHANGES, LocalReleaseEvents, local_release_waiter
-from scripts.lib import inotify
+from scripts.direct.local_release_wait import (
+    RELEASE_CHANGES, IntervalReleasePolling, LocalReleaseEvents, local_release_waiter,
+)
+from scripts.lib import inotify, process_start
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -117,84 +119,277 @@ def restore_sigint() -> None:
     _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
-def processes_carrying(marker: str) -> set[int]:
-    """Live processes, other than this one, whose environment holds `marker`; a zombie's reads empty."""
-    needle = marker.encode()
-    found: set[int] = set()
-    for entry in Path("/proc").iterdir() if Path("/proc").is_dir() else ():
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+@contextmanager
+def observe_native_release_wait(entered: Callable[[float], None]) -> Generator[None]:
+    """Observe the wait before it blocks on a release event or a poll interval."""
+    poll = IntervalReleasePolling.wait
+    wait = LocalReleaseEvents.wait
+
+    def observe_poll(waiter: IntervalReleasePolling, seconds: float) -> None:
+        entered(seconds)
+        poll(waiter, seconds)
+
+    def observe_event(waiter: LocalReleaseEvents, seconds: float) -> None:
+        entered(seconds)
+        wait(waiter, seconds)
+
+    with (mock.patch.object(IntervalReleasePolling, "wait", autospec=True, side_effect=observe_poll),
+          mock.patch.object(LocalReleaseEvents, "wait", autospec=True, side_effect=observe_event)):
+        yield
+
+
+@dataclass(frozen=True)
+class VerifyProcessFamily:
+    parent: int
+    group: int
+    session: int
+    start: process_start.Started | process_start.Unreadable
+
+
+def starts_before(process: process_start.Started | process_start.Unreadable,
+                  runner: process_start.Started | process_start.Unreadable) -> bool:
+    if not isinstance(process, process_start.Started) or not isinstance(runner, process_start.Started):
+        return False
+    if os.uname().sysname == "Darwin":
+        date_format = "%a %b %d %H:%M:%S %Y"
+        return datetime.strptime(process.start, date_format) < datetime.strptime(runner.start, date_format)
+    return int(process.start) < int(runner.start)
+
+
+def verify_process_families() -> dict[int, VerifyProcessFamily]:
+    uid = os.getuid()
+    own_pid = os.getpid()
+    if os.uname().sysname == "Darwin":
+        rows = process_start.darwin_process_rows()
+        runner = next((process_start.Started(row.start) for row in rows if row.pid == own_pid),
+                      process_start.Unreadable("the runner is missing from ps"))
+        families: dict[int, VerifyProcessFamily] = {}
+        for row in rows:
+            if row.uid != uid or row.pid == own_pid or row.state.startswith("Z"):
+                continue
+            start = process_start.Started(row.start)
+            if not starts_before(start, runner):
+                families[row.pid] = VerifyProcessFamily(row.parent, row.group,
+                                                       process_start.darwin_session(row.pid), start)
+        return families
+
+    runner = process_start.host_process_start(own_pid)
+    listed = subprocess.run(["ps", "-u", str(uid), "-o", "pid=,ppid=,pgid=,sid=,stat="],
+                            capture_output=True, text=True, check=True, timeout=5)
+    families = {}
+    for line in listed.stdout.splitlines():
+        pid_text, parent, group, session, state = line.split()
+        pid = int(pid_text)
+        if pid == own_pid or state.startswith("Z"):
             continue
+        start = process_start.host_process_start(pid)
+        if isinstance(start, (process_start.Gone, process_start.Zombie)):
+            continue
+        if isinstance(runner, (process_start.Started, process_start.Unreadable)) and starts_before(start, runner):
+            continue
+        families[pid] = VerifyProcessFamily(int(parent), int(group), int(session), start)
+    return families
+
+
+def darwin_verify_directories(pids: Iterable[int]) -> dict[int, Path]:
+    selection = ",".join(map(str, pids))
+    if not selection:
+        return {}
+    listed = subprocess.run(["/usr/sbin/lsof", "-a", "-p", selection, "-d", "cwd", "-F0pn"],
+                            capture_output=True, check=False, timeout=5)
+    if listed.returncode not in (0, 1):
+        listed.check_returncode()
+    directories: dict[int, Path] = {}
+    pid = 0
+    for field in listed.stdout.split(b"\0"):
+        field = field.removeprefix(b"\n")
+        if field.startswith(b"p"):
+            pid = int(field[1:])
+        elif pid and field.startswith(b"n/"):
+            directories[pid] = Path(os.fsdecode(field[1:]))
+    return directories
+
+
+def verify_working_directories(pids: Iterable[int]) -> dict[int, Path]:
+    if os.uname().sysname == "Darwin":
+        return darwin_verify_directories(pids)
+    directories: dict[int, Path] = {}
+    for pid in pids:
         try:
-            if needle in (entry / "environ").read_bytes().split(b"\0"):
-                found.add(int(entry.name))
+            directories[pid] = (Path("/proc") / str(pid) / "cwd").readlink()
         except OSError:
-            continue
-    return found
+            # Check liveness before treating an absent directory as gone.
+            pass
+    return directories
+
+
+def darwin_verify_environment(pid: int) -> list[bytes]:
+    _, environment = process_start.darwin_process_arguments(pid)
+    if not environment:
+        raise OSError("the kernel did not provide an environment")
+    return environment
+
+
+def linux_verify_environment(pid: int) -> list[bytes]:
+    return (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+
+
+class UnreadableVerifyProcesses(OSError):
+    """The scan cannot determine if these live processes belong to the fixture."""
+
+    def __init__(self, owned: set[int], unreadable: dict[int, str]) -> None:
+        self.owned: set[int] = owned
+        super().__init__("cannot prove process ownership: " + ", ".join(
+            f"{pid}: {reason}" for pid, reason in sorted(unreadable.items())))
+
+
+NO_VERIFY_GROUPS: frozenset[int] = frozenset()
+
+
+@final
+class VerifyProcessScan:
+    """Find fixture processes and retain verified identities between scans."""
+
+    def __init__(self, marker: str, *, groups: frozenset[int] = NO_VERIFY_GROUPS) -> None:
+        name, _, location = marker.partition("=")
+        if name == "TEST_ADMISSION_SIGNAL_CASE":
+            location = location.rsplit(":", 1)[0]
+        root = Path(location)
+        if name == "TEST_RUNNER_STATE":
+            root = root.parent
+        if not root.is_absolute() or root == Path(root.anchor):
+            raise ValueError(f"invalid fixture process marker: {marker!r}")
+        self.root = root.resolve()
+        self.marker = os.fsencode(marker)
+        self.groups = groups
+        self.known: dict[int, process_start.Started] = {}
+
+    def __call__(self) -> set[int]:
+        families = verify_process_families()
+        known = {pid for pid, start in self.known.items() if pid in families and families[pid].start == start}
+        directories = verify_working_directories(families.keys() - known)
+        owned = known | {pid for pid in families if pid in directories and directories[pid].is_relative_to(self.root)}
+        unreadable: dict[int, str] = {}
+        read_environment = darwin_verify_environment if sys.platform == "darwin" else linux_verify_environment
+        for pid in families.keys() - owned:
+            try:
+                if self.marker in read_environment(pid):
+                    owned.add(pid)
+                elif pid not in directories:
+                    unreadable[pid] = "working directory unavailable"
+            except (OSError, ValueError) as error:
+                unreadable[pid] = f"environment unavailable: {error}"
+        unreadable_known = {pid: self.known[pid] for pid in self.known.keys() & families.keys()
+                            if pid not in owned and isinstance(families[pid].start, process_start.Unreadable)}
+        unreadable.update(dict.fromkeys(unreadable_known, "process start unavailable"))
+
+        # The runner's group and session can include unrelated jobs.
+        own_group, own_session = os.getpgrp(), os.getsid(0)
+        related = owned.copy()
+        while True:
+            groups = (self.groups | {families[pid].group for pid in owned}) - {own_group}
+            sessions = {families[pid].session for pid in owned} - {0, own_session}
+            linked = {pid for pid, family in families.items()
+                      if family.group in groups or family.session in sessions or family.parent in related}
+            if linked <= related:
+                break
+            related.update(linked)
+            owned.update(linked - unreadable.keys())
+        self.known = {**unreadable_known, **{pid: start for pid in owned
+                      if isinstance(start := families[pid].start, process_start.Started)}}
+        unresolved = {pid: unreadable[pid] for pid in (related | unreadable_known.keys()) & unreadable.keys()
+                      if not isinstance(process_start.host_process_start(pid), (process_start.Gone, process_start.Zombie))}
+        if unresolved:
+            raise UnreadableVerifyProcesses(owned, unresolved)
+        return owned
+
+
+def processes_carrying(marker: str) -> set[int]:
+    """Find live processes that belong to the fixture."""
+    return VerifyProcessScan(marker)()
 
 
 def wait_for_marker_exit(marker: str, timeout: float) -> set[int]:
-    """Wait for marked processes to exit. Return survivors without a signal."""
+    """Wait for fixture processes to exit. Return any survivors."""
+    return wait_for_verify_exit(VerifyProcessScan(marker), timeout)
+
+
+def live_verify_pids(pids: Iterable[int]) -> set[int]:
+    return {pid for pid in pids if isinstance(process_start.host_process_start(pid),
+                                              (process_start.Started, process_start.Unreadable))}
+
+
+def wait_for_verify_exit(scan: Callable[[], set[int]], timeout: float) -> set[int]:
     deadline = time.monotonic() + timeout
-    while children := processes_carrying(marker):
+    seen: set[int] = set()
+    while True:
+        children = scan()
+        children.update(live_verify_pids(seen - children))
+        if not children:
+            return set()
+        seen = children
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
-        descriptors: list[int] = []
-        poll_exits = False
+            return children
         try:
-            for pid in children:
-                try:
-                    descriptors.append(os.pidfd_open(pid))
-                except ProcessLookupError:
-                    pass
-                except AttributeError:
-                    poll_exits = True
-                except OSError as error:
-                    if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM):
-                        raise
-                    poll_exits = True
-            if descriptors:
-                _ = select.select(descriptors, [], [], min(0.01, remaining) if poll_exits else remaining)
-            elif poll_exits:
-                time.sleep(min(0.01, remaining))
-        finally:
-            for descriptor in descriptors:
-                os.close(descriptor)
-    return processes_carrying(marker)
+            _ = process_start.wait_for_process_exit(children, remaining)
+        except OSError as error:
+            if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM):
+                raise
+            time.sleep(min(0.01, remaining))
 
 
 def reap(marker: str) -> dict[int, str]:
-    """Kill every process carrying `marker` and wait until none is left.
+    return reap_verify_processes(VerifyProcessScan(marker))
 
-    verify.sh runs each step in its own process group and its step owner in
-    its own session, so a kill of verify's group leaves the step's tree
-    running under init. A stopped process cannot fork or exit, so stopping
-    each one found until a scan finds no new one catches the whole tree.
-    """
+
+def reap_verify_processes(scan: Callable[[], set[int]]) -> dict[int, str]:
+    """Stop each fixture process before it can start another child."""
     stopped: dict[int, str] = {}
-    while fresh := processes_carrying(marker) - stopped.keys():
-        for pid in fresh:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGSTOP)
+    seen: set[int] = set()
+    with ExitStack() as cleanup:
+        while True:
             try:
-                arguments = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
-                stopped[pid] = shlex.join(os.fsdecode(word) for word in arguments if word)
-            except OSError as error:
-                stopped[pid] = f"command unavailable: {error}"
-    for pid in stopped:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+                fresh = scan() - seen
+            except UnreadableVerifyProcesses as error:
+                fresh = error.owned - seen
+                if not fresh:
+                    raise
+            if not fresh:
+                break
+            seen.update(fresh)
+            for pid in fresh:
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                except ProcessLookupError:
+                    continue
+                _ = cleanup.callback(end_stopped_process, pid)
+                try:
+                    if os.uname().sysname == "Darwin":
+                        arguments, _ = process_start.darwin_process_arguments(pid)
+                    else:
+                        arguments = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+                    stopped[pid] = shlex.join(os.fsdecode(word) for word in arguments if word)
+                except (OSError, ValueError) as error:
+                    stopped[pid] = f"command unavailable: {error}"
     deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-    for pid in stopped:
-        try:
-            descriptor = os.pidfd_open(pid)
-        except ProcessLookupError:
-            continue
-        try:
-            _ = select.select([descriptor], [], [], max(0, deadline - time.monotonic()))
-        finally:
-            os.close(descriptor)
+    while alive := live_verify_pids(stopped):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"verify processes did not stop: {sorted(alive)}")
+        _ = process_start.wait_for_process_exit(alive, remaining)
     return stopped
+
+
+def end_stopped_process(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGCONT)
+        raise
 
 
 @dataclass(frozen=True)
@@ -1601,7 +1796,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         return cast(RoutingRecord, json.loads(records[-1]))
 
     def child_marker(self) -> str:
-        """The environment entry every process this test starts inherits."""
+        """Identify this fixture's private process directory."""
         return f"TEST_RUNNER_STATE={self.runner_state}"
 
     def stop_verify(self, process: subprocess.Popen[str]) -> None:
@@ -1615,9 +1810,14 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         # as a cargo run for as long as it lives.
         # Lint recorders intentionally detach from their caller. Wait for their
         # exit events; a two-second grace period races their work under load.
-        remaining = wait_for_marker_exit(self.child_marker(), TEST_HANG_GUARD_SECS)
+        scan = VerifyProcessScan(self.child_marker())
+        try:
+            remaining = wait_for_verify_exit(scan, TEST_HANG_GUARD_SECS)
+        except UnreadableVerifyProcesses:
+            _ = reap_verify_processes(scan)
+            raise
         if remaining:
-            survivors = reap(self.child_marker())
+            survivors = reap_verify_processes(scan)
             for pid in remaining:
                 _ = survivors.setdefault(pid, "exited before reap")
             commands = "\n".join(f"{pid}: {command}" for pid, command in sorted(survivors.items()))
@@ -1656,10 +1856,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                    processes: Sequence[subprocess.Popen[str]] = (), *, directory: Path | None = None) -> None:
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         descriptors: list[int] = []
-        try:
+        with ExitStack() as watches:
             for process in processes:
                 try:
-                    descriptors.append(os.pidfd_open(process.pid))
+                    descriptors.append(watches.enter_context(process_start.process_exit_descriptor(process.pid)))
                 except ProcessLookupError:
                     pass
             with local_release_waiter(directory or self.root, self.root / "tmp",
@@ -1686,9 +1886,6 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                             _ = os.read(events.descriptor, 65536)
                     else:
                         events.wait(min(0.01, remaining))
-        finally:
-            for descriptor in descriptors:
-                os.close(descriptor)
 
     def wait_for_memory_wait(self, process: subprocess.Popen[str]) -> None:
         """Wait for a held reply from this fixture's service."""
@@ -1930,7 +2127,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         # when it does: a gone pid means the watcher has taken the result.
         # After collecting a yielded copy, the watcher publishes its next
         # candidate. Watch that directory so PID collection wakes the predicate.
-        self.wait_until(lambda: not Path(f"/proc/{pid}").exists(), f"the copy {pid} to be collected", processes,
+        self.wait_until(lambda: process_start.process_gone(pid), f"the copy {pid} to be collected", processes,
                         directory=Path(self.environment["MAC_TEST_STATE_DIR"]) / "copy_candidates")
 
     def assert_copy_record(self, outcome: str, target: str) -> None:

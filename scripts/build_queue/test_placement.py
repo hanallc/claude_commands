@@ -2505,7 +2505,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
         with PlacementFixture() as fixture:
             request = placement_request(fixture)
             _ = publish_candidate(fixture, request)
-            with mock.patch.object(fixture.proc, "pidfd", wraps=fixture.proc.pidfd) as watched:
+            watch = "watch_owner_on_mac" if sys.platform == "darwin" else "pidfd"
+            with mock.patch.object(fixture.proc, watch, wraps=getattr(fixture.proc, watch)) as watched:
                 assignment = assignment_for(fixture, request)
                 claim = adopt_assignment(fixture, request, assignment)
                 reply, = fixture.server.handle_request(consume_permission("consume", assignment, claim))

@@ -1,12 +1,14 @@
 """Test process identity reads for admission clients."""
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts.build_queue import admission_records as records
+from scripts.lib import process_start
 
 
 class ProcessStartTimeTests(unittest.TestCase):
@@ -17,7 +19,8 @@ class ProcessStartTimeTests(unittest.TestCase):
             directory.mkdir()
             _ = (directory / "stat").write_bytes(b"123 (verify\xff) S " + b"0 " * 18 + b"4200\n")
 
-            with patch.object(records, "Path", return_value=proc):
+            private_reader = partial(process_start.proc_table_start, proc_root=proc)
+            with patch.object(records, "host_process_start", new=private_reader):
                 self.assertEqual(records.process_start_time(123), "4200")
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.build_queue import admission_records
 
 from dataclasses import dataclass
+import ctypes
 from datetime import UTC, datetime
 from collections.abc import Callable
 import unittest
@@ -12,7 +13,9 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import replace
@@ -20,7 +23,8 @@ from typing import cast, final, override
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
 from scripts.production import merge_gate
-from scripts.lib import build_folders
+from scripts.lib import build_folders, process_start
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.gate_modules import GateRefused
 from scripts.build_queue import queue_place as queue, admission_client as client, admission_protocol as wire, admission_service as service
 from scripts.build_queue import progress_profile as progress, step_estimator
@@ -30,6 +34,16 @@ from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture, fake_memory_readings, write_config_fixture
 from scripts.production.merge_gate_test_support import gate_suites, wait_for_file
 from scripts.production.merge_gate_suites_test_support import GateSuitesFixture
+
+
+@final
+class RusageInfoV0(ctypes.Structure):
+    _fields_ = [("uuid", ctypes.c_ubyte * 16), ("user_time", ctypes.c_uint64),
+                ("system_time", ctypes.c_uint64), ("package_idle_wkups", ctypes.c_uint64),
+                ("interrupt_wkups", ctypes.c_uint64), ("pageins", ctypes.c_uint64),
+                ("wired_size", ctypes.c_uint64), ("resident_size", ctypes.c_uint64),
+                ("phys_footprint", ctypes.c_uint64), ("proc_start_abstime", ctypes.c_uint64),
+                ("proc_exit_abstime", ctypes.c_uint64)]
 
 
 class GateProgressHistoryTests(unittest.TestCase):
@@ -576,9 +590,52 @@ class MergeGateAdmissionTests(unittest.TestCase):
                 read.assert_called_once_with(Path("/proc/self/cgroup"))
 
     def test_a_sample_counts_swapped_memory(self) -> None:
-        with mock.patch.object(merge_gate, "swapped_kib", return_value=1024 * 1024):
-            sample = merge_gate.process_memory_mib({os.getpid()})
-        self.assertGreater(sample[os.getpid()], 1024.0)
+        """Check that a sample includes memory held outside RSS."""
+        pid = os.getpid()
+        platform = str(sys.platform)
+        if platform == "linux":
+            with mock.patch.object(merge_gate, "swapped_kib", return_value=1024 * 1024):
+                sample = merge_gate.process_memory_mib({pid})
+            self.assertGreater(sample[pid], 1024.0)
+
+        root, child, unrelated = 41, 42, 43
+        footprints = {root: 192, child: 64, unrelated: 1024}
+        for rss in ({root: 160, child: 32, unrelated: 768}, {root: 24, child: 8, unrelated: 512}):
+            def write_usage(pid: int, flavor: int, buffer: ctypes.c_void_p) -> int:
+                self.assertEqual(flavor, 0)
+                mib = 1024 * 1024
+                usage = RusageInfoV0((ctypes.c_ubyte * 16)(7), 11, 12, 13, 14, 15, 16,
+                                    rss[pid] * mib, footprints[pid] * mib, 19, 20)
+                _ = ctypes.memmove(buffer, ctypes.byref(usage), ctypes.sizeof(usage))
+                return 0
+
+            rows = [process_start.DarwinProcessRow(pid, parent, root, 1, "S", rss[pid] * 1024, "fixture")
+                    for pid, parent in ((root, 1), (child, root), (unrelated, 1))]
+            library = mock.Mock(proc_pid_rusage=write_usage)
+            with self.subTest(rss=rss), mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.object(merge_gate, "darwin_process_rows", return_value=rows), \
+                    mock.patch.object(process_start, "darwin_libproc", return_value=library):
+                self.assertEqual(merge_gate.process_memory_mib({root}), {root: 256.0})
+
+        if platform == "darwin":
+            self.check_native_footprint_layout()
+
+    def check_native_footprint_layout(self) -> None:
+        source = "import sys; print('ready', flush=True); sys.stdin.buffer.read(1)"
+        with subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            output = child.stdout
+            assert output is not None
+            try:
+                self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertEqual(output.readline(), b"ready\n")
+                usage = RusageInfoV0()
+                self.assertEqual(process_start.darwin_libproc().proc_pid_rusage(child.pid, 0, ctypes.byref(usage)), 0)
+                expected = cast(int, usage.phys_footprint) // 1024
+                self.assertGreater(expected, 0)
+                self.assertEqual(process_start.darwin_memory_footprint_kib(child.pid), expected)
+            finally:
+                _ = child.communicate(input=b"x", timeout=TEST_HANG_GUARD_SECS)
 
     def test_sampled_admission_counts_each_reservation_between_scans(self) -> None:
         admission = merge_gate.SampledRSSAdmission(512)

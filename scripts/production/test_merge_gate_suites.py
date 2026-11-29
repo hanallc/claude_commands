@@ -22,6 +22,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.production import affected_modules, checkpoint_gate, merge_gate, targeted_test
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import process_group
+from scripts.lib.process_start import ChildStillRunning, observe_child_exit
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import discover_test_modules, test_module_name
 from scripts.production.merge_gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, wait_for_file
@@ -137,12 +138,17 @@ class MergeGateSuitesTests(GateSuitesFixture):
         signals: list[tuple[int, int]] = []
         def send(pid: int, signum: int) -> None:
             signals.append((pid, signum))
+        def observe(pid: int, *, block: bool = True) -> int | ChildStillRunning:
+            self.assertEqual(pid, process.pid)
+            self.assertFalse(block)
+            return -signal.SIGTERM if signals else ChildStillRunning()
         with mock.patch.object(time, "monotonic", return_value=11), \
                 mock.patch.object(process_group, "send_process_group", side_effect=send):
             self.assertEqual(merge_gate.stop_at_time_limit([job], [failed], 10, 12), "")
         self.assertEqual(signals, [])
         with mock.patch.object(time, "monotonic", return_value=13), \
                 mock.patch.object(process_group, "send_process_group", side_effect=send), \
+                mock.patch.object(merge_gate, "observe_child_exit", side_effect=observe), \
                 mock.patch.object(os, "wait4", return_value=(process.pid, signal.SIGTERM, resource.getrusage(resource.RUSAGE_SELF))), \
                 contextlib.redirect_stdout(io.StringIO()):
             report = merge_gate.stop_at_time_limit([job], [failed], 10, 12)
@@ -387,7 +393,13 @@ class MergeGateSuitesTests(GateSuitesFixture):
         def fail_publication(recovery: merge_gate.GateRecovery) -> None:
             if recovery.groups:
                 launched.extend(recovery.groups)
-                wait_for_file(self.state / "module-held")
+                held = self.state / "module-held"
+                platform = sys.platform
+                if platform == "darwin":
+                    self.assertIsInstance(observe_child_exit(launched[0], block=False), ChildStillRunning)
+                    self.assertFalse(held.exists())
+                else:
+                    wait_for_file(held)
                 raise OSError("fixture journal write failed")
             save(recovery)
 

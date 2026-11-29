@@ -16,6 +16,8 @@ from types import SimpleNamespace
 from typing import final, override
 from contextlib import redirect_stdout
 from unittest import mock
+from scripts.build_queue.queue_fixture import write_process
+from scripts.lib.process_start import Started, host_process_start
 from scripts.production import merge_gate
 from scripts.production.gate_modules import GateRefused
 from scripts.direct.local_release_wait import IntervalReleasePolling
@@ -53,7 +55,13 @@ class MergeGateHoldTests(TemporaryHoldTest):
         # The fake process root also identifies the real process that owns this gate.
         process = Path(os.environ["VERIFY_PROC_ROOT"]) / str(os.getpid())
         process.mkdir(parents=True, exist_ok=True)
-        _ = (process / "stat").write_bytes(Path(f"/proc/{os.getpid()}/stat").read_bytes())
+        platform = sys.platform
+        if platform == "darwin":
+            start = host_process_start(os.getpid())
+            assert isinstance(start, Started)
+            write_process(process.parent, os.getpid(), parent=os.getppid(), start=start.start)
+        else:
+            _ = (process / "stat").write_bytes(Path(f"/proc/{os.getpid()}/stat").read_bytes())
         self.environment = {**self.gate.environment, **hold_environment}
         self.enterContext(mock.patch.dict(os.environ, self.environment))
 

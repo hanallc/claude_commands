@@ -518,8 +518,20 @@ Width and call absence use named variants. `RequestedTestWidth`, `UnspecifiedTes
 
 `reservation_stem` gives each grant its `.max` and `.wave` paths. `invoke.sh` uses the grant's paths and sampling context.
 The sampler reads no reservation file. It marks the nextest test phase through `record.py test-phase-context`.
-The service watches owner pidfds and scope events. A populated scope retains its accepted need after its owner ends.
-An empty scope and ended owner permit finalization. A reused scope path gets a new watch.
+On Linux, the service watches owner pidfds and cgroup events.
+A populated cgroup retains its accepted need after its owner ends.
+An empty cgroup and an ended owner permit finalization.
+A reused cgroup path gets a new watch.
+
+On macOS, a client that owns its request passes the read end of a pipe over its Unix socket.
+The owner keeps the write end until it exits or executes another program.
+The service checks the peer PID and the owner's start time before it accepts the pipe.
+At EOF, it checks the process identity before it ends the reservation.
+The service uses a kqueue process watch for delegated owners, restored state, and owners that still run after EOF.
+The reservation lifetime follows the owner alone. There is no cgroup lifetime on macOS.
+The service uses kqueue for socket and configuration events, and nonblocking pipes for reader wakeups.
+The admission tests supply private memory readings on both platforms.
+The Linux cgroup policy cases use private cgroup data on macOS.
 
 `finalize_reservation` is the one finalizer. `StateIntents.save` persists its evidence before the history append.
 The finalizer matches `reservation_id` to prevent a duplicate history row after a crash.
@@ -995,6 +1007,8 @@ A later interruption leaves the complete record in the build log's `program-star
 The next start stops recorded scopes or program groups with dead holders before it requests admission.
 It removes their records after their scopes or process trees become empty.
 Normal cleanup removes the record after the program and its descendants stop.
+On macOS, recovery keeps records with unreadable ownership and processes later records before it reports the refusals.
+If normal cleanup cannot read ownership, it keeps the record, stops the sampler, and collects the child status before it reports the refusal.
 Temporary queue-place folder names contain the holder's PID and start time.
 The next start removes this account's folders after those exact holders end.
 Folder allocation and removal use a signal mask and install no handler.
@@ -2207,6 +2221,37 @@ Its PATH entry precedes the cargo-tile shim, which precedes the real cargo.
 The front excludes that wrapper and removes its directory from the child's PATH.
 An explicit `--cargo <shim> -- <arguments>` entry also selects the next shim.
 Building calls hold one reservation through `queue_place.held_reservation` until the child and its descendants end.
+For an unscoped Mac program, the startup record saves the leader's native identity and boot session.
+The program passes its startup record mark to its descendants.
+Cleanup uses the mark and native ancestry to find detached descendants.
+On macOS, only the native scan authorizes signals to descendants.
+Cleanup refuses an active program record without a native identity.
+Recovery checks the boot session before it uses the saved identity.
+Linux uses `PR_SET_PDEATHSIG` for Cargo and adopts its orphaned descendants.
+On macOS, the front marks Cargo and its descendants with `CI_CARGO_RUNNER_OWNERS`.
+A separate process watches a pipe whose only writer belongs to the front.
+On EOF, it stops processes that carry the mark and their descendants.
+The front reads Cargo's exit status with `waitid` and `WNOWAIT`.
+`Popen.returncode` stays unset until the front reaps Cargo.
+On macOS, queue placement and the watcher finish cleanup before the front reaps Cargo.
+Until the front reaps the leader, the kernel reserves its PID, process group, and session numbers.
+If the front dies, recovery requires current evidence of ownership and refuses cleanup when that evidence is unavailable.
+On Linux, descendant cleanup checks ownership before it sends a process signal through a pidfd.
+If exit observation fails, cleanup still checks the scope or the verified descendants.
+Linux tree cleanup then uses recorded ancestry and excludes the process group number as evidence.
+Queue placement keeps the startup record and reports the observation failure.
+If cleanup fails, the front stops the direct child and uses a bounded reap wait.
+Finalization errors change a successful release status to 1 and preserve any nonzero status.
+The front waits for TERM or HUP with `sigwait` and uses Python's default INT behavior to enter cleanup.
+The front checks child ownership without reaping under the cancellation lock.
+It signals the owned child directly and uses no pidfd for this signal.
+Each cancellation signal can retry a failed attempt, and the first signal sets the cancellation status.
+The front detaches the child from cancellation before finalization can reap it.
+The release client collects pending SIGINT, SIGTERM, and SIGHUP after it opens a connection.
+It honors an inherited instruction to ignore SIGINT.
+This check freezes the release status immediately before the first send attempt.
+Each retry sends the same request ID and bytes, including after a partial send.
+Cancellation after the freeze changes only the front's exit status.
 A grant without runner timing is released at once, and the call exits 1.
 Non-building calls execute the next cargo without admission.
 A direct call to a cargo executable outside this front bypasses admission.

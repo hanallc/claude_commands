@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import final
 from scripts.build_queue import execution_identity
-from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
+from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, observe_native_release_wait
 from scripts.build_queue.admission_test_support import caller_admission
 import ctypes
 import time
@@ -25,11 +25,14 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
 
         cycle = self.routing_fixture()
         call_id = "already-released"
+
+        def unexpected_wait(seconds: float) -> None:
+            raise AssertionError(f"Ready state must be visible before a wait of {seconds} seconds.")
+
         with mock.patch.dict(os.environ, self.environment), self.hold_environment():
             self.release_local_hold()
-            with mock.patch.object(local_release_wait.LocalReleaseEvents, "wait",
-                                   side_effect=AssertionError("an admitted call must not wait for another event")):
-                local_release_wait.wait_for_local_release(3600, call_id)
+            with observe_native_release_wait(unexpected_wait):
+                local_release_wait.wait_for_local_release(TEST_HANG_GUARD_SECS, call_id)
         self.assert_no_pending_calls(cycle)
         admission = caller_admission(self, self.root, self.environment)
         for timing in ("before-arm", "after-wait"):
@@ -57,14 +60,12 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 with mock.patch.dict(os.environ, self.environment):
                     if timing == "before-arm":
                         assign()
-                        with mock.patch.object(local_release_wait.LocalReleaseEvents, "wait",
-                                side_effect=AssertionError("an existing assignment must wake before waiting")):
-                            local_release_wait.wait_for_local_release(3600, call_id, request.episode,
+                        with observe_native_release_wait(unexpected_wait):
+                            local_release_wait.wait_for_local_release(TEST_HANG_GUARD_SECS, call_id, request.episode,
                                                                      wait_for_assignment=True)
                     else:
                         waiting = threading.Event()
                         failures: list[BaseException] = []
-                        real_wait = local_release_wait.LocalReleaseEvents.wait
 
                         def publish_assignment() -> None:
                             try:
@@ -74,17 +75,18 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                             except BaseException as error:
                                 failures.append(error)
 
-                        def observe_wait(waiter: local_release_wait.LocalReleaseEvents, seconds: float) -> None:
+                        def observe_wait(seconds: float) -> None:
+                            self.assertGreater(seconds, 0)
                             waiting.set()
-                            real_wait(waiter, seconds)
 
                         publisher = threading.Thread(target=publish_assignment)
                         publisher.start()
                         try:
-                            with mock.patch.object(local_release_wait.LocalReleaseEvents, "wait", autospec=True,
-                                                   side_effect=observe_wait):
-                                local_release_wait.wait_for_local_release(3600, call_id, request.episode,
+                            started = time.monotonic()
+                            with observe_native_release_wait(observe_wait):
+                                local_release_wait.wait_for_local_release(TEST_HANG_GUARD_SECS, call_id, request.episode,
                                                                          wait_for_assignment=True)
+                            self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
                         finally:
                             waiting.set()
                             publisher.join(TEST_HANG_GUARD_SECS)
@@ -121,7 +123,6 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
             wait_calls: list[float] = []
             replay_failures: list[BaseException] = []
             new_attempts: list[str] = []
-            replay_real_wait = local_release_wait.LocalReleaseEvents.wait
 
             def replace_consumed() -> None:
                 try:
@@ -143,18 +144,19 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 except BaseException as error:
                     replay_failures.append(error)
 
-            def observe_consumed_wait(waiter: local_release_wait.LocalReleaseEvents, seconds: float) -> None:
+            def observe_consumed_wait(seconds: float) -> None:
                 wait_calls.append(seconds)
                 replay_waiting.set()
-                replay_real_wait(waiter, seconds)
 
             publisher = threading.Thread(target=replace_consumed)
             publisher.start()
             try:
                 with mock.patch.dict(os.environ, self.environment), \
-                     mock.patch.object(local_release_wait.LocalReleaseEvents, "wait", autospec=True,
-                                       side_effect=observe_consumed_wait):
-                    local_release_wait.wait_for_local_release(3600, call_id, request.episode, wait_for_assignment=True)
+                     observe_native_release_wait(observe_consumed_wait):
+                    started = time.monotonic()
+                    local_release_wait.wait_for_local_release(TEST_HANG_GUARD_SECS, call_id, request.episode,
+                                                             wait_for_assignment=True)
+                    self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
             finally:
                 replay_waiting.set()
                 publisher.join(TEST_HANG_GUARD_SECS)
@@ -182,7 +184,7 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                  mock.patch.object(time, "monotonic", return_value=100), \
                  mock.patch.object(time, "sleep", side_effect=release_on_poll) as polling:
                 local_release_wait.wait_for_local_release(15, call_id)
-            polling.assert_called_once_with(15)
+            polling.assert_called_once_with(local_release_wait.RELEASE_STATE_POLL_SECONDS)
             self.assertFalse((Path(self.environment["BUILD_HOLD_DIR"]) / "hana").exists())
         self.assert_no_pending_calls(cycle)
 

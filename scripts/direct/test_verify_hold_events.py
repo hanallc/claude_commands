@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 import errno
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,6 +26,7 @@ from scripts.direct.verify_hold_wait_test_support import (
     release_registered_call,
 )
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.direct.verify_mac_offload_test_support import observe_native_release_wait
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -54,17 +57,20 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
 
     def test_local_admission_waits_for_release_notifications_instead_of_sleeping(self) -> None:
         from scripts.build_targets import build_targets
-        from scripts.direct.local_release_wait import LocalReleaseEvents
 
         self.hold()
-        def grant_on_notification(_seconds: float) -> None:
+        waits: list[float] = []
+
+        def grant_during_wait(seconds: float) -> None:
+            waits.append(seconds)
             grant_call(self.cycle_file)
 
-        with local_hold_environment(self.fixture.environment), \
-             mock.patch.object(time, "sleep", side_effect=AssertionError("local admission must wake on release")), \
-             mock.patch.object(LocalReleaseEvents, "wait", side_effect=grant_on_notification) as waiting:
+        require_notifications = (nullcontext() if sys.platform == "darwin" else mock.patch.object(
+            time, "sleep", side_effect=AssertionError("local admission must wake on release")))
+        with (local_hold_environment(self.fixture.environment), require_notifications,
+              observe_native_release_wait(grant_during_wait)):
             self.assertEqual(build_targets.command_wait_local("notification-call"), 0)
-        waiting.assert_called_once_with(0.01)
+        self.assertEqual(waits, [0.01])
 
     def test_local_admission_without_inotify_polls_until_release(self) -> None:
         from scripts.build_targets import build_targets
@@ -95,12 +101,18 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         release = self.fixture.root / "event-release"
         holders.mkdir()
         release.mkdir()
-        with mock.patch.object(time, "sleep", side_effect=AssertionError("Linux must use notifications")), \
-             local_release_wait.local_release_waiter(holders, release) as waiter:
-            self.assertIsInstance(waiter, local_release_wait.LocalReleaseEvents)
+        with local_release_wait.local_release_waiter(holders, release) as waiter:
             waiter.arm()
             _ = (holders / "owner").write_text("released")
-            waiter.wait(TEST_HANG_GUARD_SECS)
+            if isinstance(waiter, local_release_wait.IntervalReleasePolling):
+                self.assertEqual(sys.platform, "darwin")
+                deadline = time.monotonic() + 0.01
+                waiter.wait(0.01)
+                self.assertGreaterEqual(time.monotonic(), deadline)
+            else:
+                self.assertIsInstance(waiter, local_release_wait.LocalReleaseEvents)
+                with mock.patch.object(time, "sleep", side_effect=AssertionError("Linux must use notifications")):
+                    waiter.wait(TEST_HANG_GUARD_SECS)
 
     def test_local_release_waiter_polls_when_kernel_lacks_inotify(self) -> None:
         from scripts.direct import local_release_wait
@@ -127,7 +139,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         from scripts.lib import inotify
 
         self.hold()
-        vanished = self.fixture.root / "watch-race" / "nested" / "vanished"
+        vanished = self.fixture.root / "watch-race" / "nested" / "verify-99"
         vanished.mkdir(parents=True)
         removed = threading.Event()
         add_watch = inotify.add_watch
@@ -138,10 +150,20 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
                 removed.set()
             return add_watch(descriptor, path, mask)
 
-        with mock.patch.object(inotify, "add_watch", side_effect=remove_before_watch), \
-             release_registered_call(self.cycle_file):
+        is_dir = Path.is_dir
+
+        def remove_during_scan(directory: Path) -> bool:
+            if directory == vanished and not removed.is_set():
+                vanished.rmdir()
+                removed.set()
+            return is_dir(directory)
+
+        removal = (mock.patch.object(Path, "is_dir", autospec=True, side_effect=remove_during_scan)
+                   if os.uname().sysname == "Darwin"
+                   else mock.patch.object(inotify, "add_watch", side_effect=remove_before_watch))
+        with removal, release_registered_call(self.cycle_file):
             result = self.fixture.verify("test", "sample", "--local", "directory removal", "--filter", "smoke")
-        self.assertTrue(removed.is_set(), "The directory must disappear before the watch.")
+        self.assertTrue(removed.is_set(), "The directory must disappear before the wait checks state.")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.fixture.local_runs()), 1)
 
@@ -172,15 +194,41 @@ class PlacementWaitModeTests(unittest.TestCase):
 
 class ReleaseDeadlineTests(unittest.TestCase):
     def test_wait_returns_by_its_deadline_when_irrelevant_events_never_stop(self) -> None:
-        from scripts.direct.local_release_wait import LocalReleaseEvents
+        from scripts.direct.local_release_wait import IntervalReleasePolling, local_release_waiter
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "watched"
             directory.mkdir()
-            with LocalReleaseEvents(directory, directory) as waiter:
+            with local_release_waiter(directory, directory) as waiter:
                 waiter.arm()
                 noise = directory / ".noise"
                 noise.touch()
+                if isinstance(waiter, IntervalReleasePolling):
+                    self.assertEqual(sys.platform, "darwin")
+                    stop = threading.Event()
+                    writing = threading.Event()
+
+                    def write_noise() -> None:
+                        while True:
+                            _ = noise.write_text("noise")
+                            writing.set()
+                            if stop.wait(0.001):
+                                return
+
+                    worker = threading.Thread(target=write_noise)
+                    worker.start()
+                    try:
+                        self.assertTrue(writing.wait(TEST_HANG_GUARD_SECS))
+                        deadline = time.monotonic() + 0.05
+                        waiter.wait(0.05)
+                        finished = time.monotonic()
+                        self.assertGreaterEqual(finished, deadline)
+                        self.assertLess(finished, deadline + 5)
+                    finally:
+                        stop.set()
+                        worker.join(TEST_HANG_GUARD_SECS)
+                    self.assertEqual(noise.read_text(), "noise")
+                    return
                 batch = os.read(waiter.descriptor, 65536)
                 _ = noise.write_text("noise")
                 duration = 0.05

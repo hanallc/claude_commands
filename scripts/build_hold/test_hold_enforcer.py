@@ -8,6 +8,7 @@ import os
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -30,6 +31,7 @@ from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.process_start import NoProcessStartCutoff, ProcessStartCutoff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production import staff
 
@@ -670,7 +672,7 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
-        clock.assert_called_once_with(time.CLOCK_BOOTTIME)
+        clock.assert_called_once_with(time.CLOCK_BOOTTIME if sys.platform == "linux" else time.CLOCK_MONOTONIC_RAW)
 
     def test_release_during_second_drain_scan_does_not_restore_the_hold(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -1761,29 +1763,42 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(hold_enforcer.run(self.proc, self.holders, self.root / "enforcer",
                 uid=self.uid, enforcer_pid=999, stopper=stopper, sleep=recover, cgroup_root=self.root / "cgroup"), 0)
         self.assertEqual(passes, 3)
-        boot_clock.assert_called_once_with(time.CLOCK_BOOTTIME)
-        wall_clock.assert_not_called()
+        boot_clock.assert_called_once_with(
+            time.CLOCK_BOOTTIME if sys.platform == "linux" else time.CLOCK_MONOTONIC_RAW)
+        def check_mac_cutoff() -> None:
+            wall_clock.assert_called_once_with()
+            cutoff = hold_enforcer.read_clear_cutoff(holder)
+            assert isinstance(cutoff, ProcessStartCutoff)
+            for start, stopped in (("Thu Jan  1 00:01:59 1970", True),
+                                   ("Thu Jan  1 00:02:00 1970", False),
+                                   ("Thu Jan  1 00:02:01 1970", False)):
+                with self.subTest(start=start):
+                    self.assertEqual(cutoff.includes(start), stopped)
+        check_wall_clock = {"darwin": check_mac_cutoff}.get(sys.platform, wall_clock.assert_not_called)
+        check_wall_clock()
         self.assertIn("claims readable; enforcement resumes", errors.getvalue())
         self.assertEqual([row["pid"] for row in self.rows()], [10])
 
     def test_clear_cutoff_requires_the_same_hold_and_boot(self) -> None:
         holder = build_hold.read_holder(self.holders / "holder")
-        self.assertEqual(hold_enforcer.read_clear_cutoff(holder), 0)
+        self.assertIsInstance(hold_enforcer.read_clear_cutoff(holder), NoProcessStartCutoff)
         with mock.patch.object(time, "clock_gettime_ns", return_value=100_000_000_000), \
              mock.patch.object(os, "sysconf", return_value=100), \
-             mock.patch.object(hold_enforcer, "boot_identity", return_value="boot-one"):
+             mock.patch.object(hold_enforcer, "clear_cutoff_boot_identity", return_value="boot-one"):
             hold_enforcer.record_clear_cutoff(build_hold.HolderIdentity(holder.key, holder.name), holder.since)
-            self.assertEqual(hold_enforcer.read_clear_cutoff(holder), 10_000)
+            cutoff = hold_enforcer.read_clear_cutoff(holder)
+            assert isinstance(cutoff, ProcessStartCutoff)
+            self.assertEqual(cutoff.boot_ticks, 10_000)
             other = replace(holder, since=datetime.fromtimestamp(101, timezone.utc))
-            self.assertEqual(hold_enforcer.read_clear_cutoff(other), 0)
-        with mock.patch.object(hold_enforcer, "boot_identity", return_value="boot-two"):
-            self.assertEqual(hold_enforcer.read_clear_cutoff(holder), 0)
+            self.assertIsInstance(hold_enforcer.read_clear_cutoff(other), NoProcessStartCutoff)
+        with mock.patch.object(hold_enforcer, "clear_cutoff_boot_identity", return_value="boot-two"):
+            self.assertIsInstance(hold_enforcer.read_clear_cutoff(holder), NoProcessStartCutoff)
         path = hold_enforcer.clear_cutoff_path(holder.key, holder.since)
         for contents in ("{broken", '[]', '{"boot_id":"boot-one","before":true}'):
             with self.subTest(contents=contents), \
-                 mock.patch.object(hold_enforcer, "boot_identity", return_value="boot-one"):
+                 mock.patch.object(hold_enforcer, "clear_cutoff_boot_identity", return_value="boot-one"):
                 _ = path.write_text(contents)
-                self.assertEqual(hold_enforcer.read_clear_cutoff(holder), 0)
+                self.assertIsInstance(hold_enforcer.read_clear_cutoff(holder), NoProcessStartCutoff)
 
     def test_rehold_keep_added_after_table_read_is_checked_before_any_signal(self) -> None:
         _ = self.process(10, "cargo", argv=("cargo", "check"))

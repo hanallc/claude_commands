@@ -35,7 +35,7 @@ from scripts.mac_test import eligibility, offload
 from scripts.disks import slots
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
-from scripts.lib import build_folders, build_slots, conf, copy_record, nix_env
+from scripts.lib import build_folders, build_slots, conf, copy_record, nix_env, process_start
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -44,6 +44,8 @@ from scripts.production.cli_fixture import ImmutableGitSeed, locked_environment
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from scripts.production import bump_gate, checkpoint_gate, staff, waiting
 from scripts.production.production_doc import Production
+
+MACOS: bool = sys.platform == "darwin"
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -1087,21 +1089,23 @@ placement_once
                     first_request = len(self.requests)
                     with mock.patch.dict(os.environ, {"TEST_COPY_STOP": stop}):
                         process = self.start(verify_command)
-                    with listener.accept()[0] as connection:
+                    with ExitStack() as exit_watches, listener.accept()[0] as connection:
                         connection.settimeout(TEST_HANG_GUARD_SECS)
                         with connection.makefile("r") as data:
                             launcher, cargo_pid, folder = data.readline().rstrip("\n").split("\t", 2)
                         pid, cargo = int(launcher), int(cargo_pid)
-                        cargo_exit = os.pidfd_open(cargo)
-                        self.addCleanup(os.close, cargo_exit)
-                        launcher_exit = os.pidfd_open(pid)
-                        self.addCleanup(os.close, launcher_exit)
+                        cargo_exit = exit_watches.enter_context(process_start.process_exit_descriptor(cargo))
+                        launcher_exit = exit_watches.enter_context(process_start.process_exit_descriptor(pid))
                         checkout = Path(folder)
                         self.assertEqual(build_folders.build_folder_state(checkout), "held")
                         if stop == "launcher SIGKILL":
                             request = next(request for request in self.requests[first_request:]
                                            if isinstance(request, wire.PlacementRequest))
-                            arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\0")
+                            if MACOS:
+                                words, _ = process_start.darwin_process_arguments(pid)
+                                arguments = [os.fsdecode(word) for word in words]
+                            else:
+                                arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\0")
                             hold = arguments.index("hold")
                             self.assertEqual(Path(arguments[hold - 1]).name, "copies.py")
                             self.assertEqual(arguments[hold:hold + 8], [
@@ -1121,11 +1125,11 @@ placement_once
                             self.assertFalse(select.select([cargo_exit], [], [], 0)[0])
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
-                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                    expected = 137 if stop == "launcher SIGKILL" else -signal.SIGTERM
-                    self.assertEqual(process.returncode, expected, output + errors)
-                    self.assertTrue(select.select([cargo_exit], [], [], TEST_HANG_GUARD_SECS)[0])
-                    self.assertEqual(build_folders.build_folder_state(checkout), "free")
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        expected = 137 if stop == "launcher SIGKILL" else -signal.SIGTERM
+                        self.assertEqual(process.returncode, expected, output + errors)
+                        self.assertTrue(select.select([cargo_exit], [], [], TEST_HANG_GUARD_SECS)[0])
+                        self.assertEqual(build_folders.build_folder_state(checkout), "free")
 
     def pause_cargo_check(self, tools: VerifyMacOffloadFixture) -> tuple[Path, Path]:
         started, release = self.root / "check-pid", self.root / "check-release"
@@ -1136,12 +1140,20 @@ placement_once
             if arguments[:1] == ["check"]:
                 sys.path.insert(0, {str(CHECKOUT)!r})
                 from scripts.direct.wait_for_test_state import wait_for_file
+                Path({str(started.with_suffix(".cwd"))!r}).write_text(str(Path.cwd()))
                 Path({str(started)!r}).write_text(str(os.getpid()))
                 wait_for_file(Path({str(release)!r}))
             ''')
         heading = 'if arguments[:1] == ["metadata"]:'
         _ = cargo.write_text(cargo.read_text().replace(heading, pause + heading))
         return started, release
+
+    def cargo_working_directory(self, started: Path, caller: subprocess.Popen[str]) -> Path:
+        cargo = wait_for_pid(started, processes=(caller,))
+        if MACOS:
+            self.assertIsInstance(process_start.host_process_start(cargo), process_start.Started)
+            return Path(started.with_suffix(".cwd").read_text()).resolve(strict=True)
+        return (Path("/proc") / str(cargo) / "cwd").resolve(strict=True)
 
     def test_older_commit_admits_a_package_absent_from_the_current_checkout(self) -> None:
         tools = self.verify_source()
@@ -1155,8 +1167,7 @@ placement_once
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"),
                 "--commit", "with-package")
-        cargo = wait_for_pid(started, processes=(process,))
-        checkout = (Path("/proc") / str(cargo) / "cwd").resolve(strict=True)
+        checkout = self.cargo_working_directory(started, process)
         self.assertIn('name = "sample"', (checkout / "Cargo.toml").read_text())
         requests = [request for request in self.requests if isinstance(request, wire.PlacementRequest)]
         self.assertTrue(requests)
@@ -1418,8 +1429,7 @@ placement_once
                         _ = (snapshot / "src/lib.rs").write_text("pub fn retried() {}\n")
                     ready.touch()
                     if scenario == "retry":
-                        cargo = wait_for_pid(started, processes=(process,))
-                        executed = (Path("/proc") / str(cargo) / "cwd").resolve(strict=True)
+                        executed = self.cargo_working_directory(started, process)
                         local_key = treekey.tree_key(str(executed))
                         content = (executed / "src/lib.rs").read_text()
                         release.touch()

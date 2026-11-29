@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import errno
 import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+import select
 import signal
 import socket
 import shutil
@@ -17,11 +20,12 @@ import tempfile
 from typing import cast, final
 from unittest import mock
 from scripts.build_queue import admission_records
-from scripts.lib import build_folders
+from scripts.lib import build_folders, process_start
 from scripts.lib.process_start import Zombie
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
-from scripts.production import merge_gate, merge_gate_suites_test_support
+from scripts.production import merge_gate
+from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.production.merge_gate_test_support import gate_suites
 from scripts.production.merge_gate_suites_test_support import GateSuitesFixture
@@ -61,21 +65,22 @@ class GateProcessStateTests(unittest.TestCase):
 
     def test_process_exit_counts_as_stopped_at_stat_read_or_pidfd_event(self) -> None:
         fixture = GateSuitesFixture()
-        for initial_state in (FileNotFoundError(), ProcessLookupError(), "1 (fixture) S"):
-            status_read = mock.Mock(side_effect=[initial_state, "1 (fixture) S"])
-            status = mock.Mock(read_text=status_read)
+        live_stat = b"1 (fixture) S " + b"0 " * 18 + b"123"
+        for initial_state in (FileNotFoundError(), ProcessLookupError(), live_stat):
+            status_read = mock.Mock(side_effect=[initial_state, live_stat])
             opened = mock.Mock(return_value=47)
             closed = mock.Mock()
             kernel = mock.Mock(pidfd_open=opened, close=closed)
-            readiness = mock.Mock(select=mock.Mock(return_value=([47], [], [])))
+            readiness = mock.Mock(poll=mock.Mock(return_value=[(47, select.POLLIN)]))
             with self.subTest(initial_state=initial_state), \
-                    mock.patch.object(merge_gate_suites_test_support, "Path", return_value=status), \
-                    mock.patch.object(merge_gate_suites_test_support, "os", kernel), \
-                    mock.patch.object(merge_gate_suites_test_support, "select", readiness):
+                    mock.patch.object(Path, "read_bytes", side_effect=status_read), \
+                    mock.patch.object(process_start, "os", kernel), \
+                    mock.patch.object(process_start, "sys", SimpleNamespace(platform="linux")), \
+                    mock.patch.object(select, "poll", return_value=readiness):
                 fixture.assert_process_stopped(1234)
                 status_read.assert_called_once_with()
-                self.assertEqual(opened.call_count, int(isinstance(initial_state, str)))
-                if isinstance(initial_state, str):
+                self.assertEqual(opened.call_count, int(isinstance(initial_state, bytes)))
+                if isinstance(initial_state, bytes):
                     closed.assert_called_once_with(47)
                 else:
                     closed.assert_not_called()
@@ -240,7 +245,25 @@ merge_gate.run_suites(Path.cwd(), full=True)
         self.write(helper, program)
         shim = self.bin.parent / "scripts/lib/py"
         self.write(module, "import os\n" + f"os.execv({str(shim)!r}, [{str(shim)!r}, {str(helper)!r}])\n")
-        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True)
+        preamble = f'''import time
+from scripts.production.merge_gate_test_support import wait_for_file
+start = merge_gate.start_gate_job
+def start_nested_module(*arguments, **options):
+    job = start(*arguments, **options)
+    try:
+        wait_for_file(Path({str(record)!r}))
+    except BaseException as error:
+        error.add_note(job.log.read_text(errors="replace"))
+        try:
+            merge_gate.kill_job_group(job)
+        finally:
+            job.output.close()
+        raise
+    job.started = time.monotonic()
+    return job
+merge_gate.start_gate_job = start_nested_module
+'''
+        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True, preamble=preamble)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("killed: still running after 10 s, the module time limit", result.stdout)
         paths = cast(list[str], json.loads(record.read_text()))
@@ -252,32 +275,163 @@ merge_gate.run_suites(Path.cwd(), full=True)
         self.assertEqual(list(parent.iterdir()), [])
 
     def test_cancellation_sends_term_to_all_jobs_before_reaping(self) -> None:
+        for failure in ("none", "watcher", "TERM", "KILL", "waitid", "observation-live", "ECHILD", "zombie-only",
+                        "zombie-descendant", "TERM-exit", "config"):
+            with self.subTest(failure=failure):
+                with merge_gate.private_gate_recovery(self.checkout, self.state) as recovery:
+                    self.check_cancellation_of_two_jobs(failure, recovery)
+                if failure == "ECHILD":
+                    self.assertTrue(recovery.path.is_file())
+
+    def cancellation_jobs(self, failure: str, member_file: Path) -> list[merge_gate.RunningGateJob]:
         jobs: list[merge_gate.RunningGateJob] = []
         for name in ("first", "second"):
+            ready = self.state / f"{failure}-{name}.ready"
+            exits_before_cleanup = name == "first" and failure in ("waitid", "ECHILD", "zombie-only", "zombie-descendant")
+            ending = "raise SystemExit(7)" if exits_before_cleanup else "signal.pause()"
+            source = "import signal; from pathlib import Path\n"
+            if name == "first" and failure in ("KILL", "ECHILD", "zombie-descendant"):
+                member = ("import os, signal; from pathlib import Path; "
+                          "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}); "
+                          f"Path({str(member_file)!r}).write_text(str(os.getpid())); signal.pause()")
+                source += ("import subprocess, sys, time\n"
+                           f"subprocess.Popen([sys.executable, '-c', {member!r}], start_new_session={failure == 'ECHILD'})\n"
+                           f"while not Path({str(member_file)!r}).exists(): time.sleep(0.01)\n")
+            source += f"Path({str(ready)!r}).touch(); {ending}\n"
             job = merge_gate.start_gate_job(
-                "hooks", Path(f"test_{name}.py"),
-                [sys.executable, "-c", "import signal; signal.pause()"],
-                self.checkout, self.environment, self.state / f"{name}.log")
+                "hooks", Path(f"test_{name}.py"), [sys.executable, "-c", source],
+                self.checkout, self.environment, self.state / f"{failure}-{name}.log")
             self.addCleanup(job.output.close)
             self.addCleanup(merge_gate.kill_job_group, job)
             jobs.append(job)
+            wait_until(ready.exists, self.state)
+            if exits_before_cleanup:
+                self.assertTrue(process_start.wait_for_process_exit({job.process.pid}, TEST_HANG_GUARD_SECS))
+        return jobs
+
+    def check_cancellation_of_two_jobs(self, failure: str, recovery: merge_gate.GateRecovery) -> None:
+        member_file = self.state / f"{failure}-member.pid"
+        jobs = self.cancellation_jobs(failure, member_file)
+        first, second = jobs
+        if failure == "ECHILD":
+            pid, status, usage = os.wait4(first.process.pid, 0)
+            self.assertEqual(pid, first.process.pid)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 7)
+            self.assertGreater(usage.ru_utime + usage.ru_stime, 0.0)
+            self.addCleanup(setattr, first.process, "returncode", 7)
+        all_pids = [first.process.pid, second.process.pid]
+        signaled_pids = [second.process.pid] if failure in ("waitid", "observation-live", "ECHILD") else all_pids
         sent: list[int] = []
+        killed: list[int] = []
+        closed: list[int] = []
+        observation_failures: list[int] = []
         reap = merge_gate.reap_gate_job
+        kill = merge_gate.kill_job_group
+        waitid = os.waitid
+
+        def record_close(job: merge_gate.RunningGateJob) -> None:
+            if isinstance(job.mac_watcher, merge_gate.MacGateWatcher):
+                self.assertIsNone(job.process.returncode)
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                if failure == "ECHILD" and job is first:
+                    with self.assertRaises(ChildProcessError):
+                        _ = waitid(os.P_PID, job.process.pid, flags)
+                elif failure != "observation-live" or job is not first:
+                    observed = waitid(os.P_PID, job.process.pid, flags)
+                    assert observed is not None
+                    self.assertEqual(observed.si_pid, job.process.pid)
+                else:
+                    observed = waitid(os.P_PID, job.process.pid, flags)
+                    self.assertTrue(observed is None or observed.si_pid == 0)
+            closed.append(job.process.pid)
+
+        for job in jobs:
+            _ = job.owner_pipe.callback(record_close, job)
 
         def send_record(pid: int, number: int) -> None:
             if number == signal.SIGTERM:
                 sent.append(pid)
+            if number == signal.SIGKILL:
+                killed.append(pid)
+            if pid == first.process.pid and ((failure == "TERM" and number == signal.SIGTERM) or
+                                            (failure == "KILL" and number == signal.SIGKILL)):
+                if failure == "KILL":
+                    member = int(member_file.read_text())
+                    self.assertEqual(os.getpgid(member), pid)
+                    self.assertIsInstance(process_start.host_process_start(member), process_start.Started)
+                raise PermissionError(errno.EPERM, "group signal refused")
+            if failure == "TERM-exit" and pid == first.process.pid and number == signal.SIGTERM:
+                os.kill(pid, signal.SIGTERM)
+                self.assertTrue(process_start.wait_for_process_exit({pid}, TEST_HANG_GUARD_SECS))
             send_process_group(pid, number)
+            if failure == "TERM" and pid == first.process.pid and number == signal.SIGKILL:
+                exited = waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                assert exited is not None
+                self.assertEqual(exited.si_pid, pid)
+
+        def fail_observation(id_type: int, pid: int, options: int) -> os.waitid_result | None:
+            if failure in ("waitid", "observation-live") and pid == first.process.pid:
+                observation_failures.append(pid)
+                if failure == "observation-live":
+                    raise PermissionError(errno.EPERM, "exit observation was denied")
+                raise ChildProcessError(errno.ECHILD, "exit observation failed")
+            return waitid(id_type, pid, options)
 
         def reap_after_all_terms(job: merge_gate.RunningGateJob, *, block: bool = False) -> None:
-            self.assertEqual(sent, [item.process.pid for item in jobs])
+            self.assertEqual(sent, signaled_pids)
+            if isinstance(job.mac_watcher, merge_gate.MacGateWatcher):
+                self.assertEqual(job.mac_watcher.process.returncode, 0)
             reap(job, block=block)
 
-        with mock.patch("scripts.production.merge_gate.process_group.send_process_group", side_effect=send_record), \
-                mock.patch.object(merge_gate, "reap_gate_job", side_effect=reap_after_all_terms):
-            merge_gate.stop_gate_jobs(jobs)
+        def check_watcher(job: merge_gate.RunningGateJob) -> None:
+            kill(job)
+            if failure == "watcher" and job is first:
+                raise GateRefused("the first watcher refused cleanup")
+
+        with (ExitStack() as cleanup,
+              mock.patch("scripts.production.merge_gate.process_group.send_process_group", side_effect=send_record),
+              mock.patch.object(os, "waitid", new=fail_observation),
+              mock.patch.object(merge_gate, "reap_gate_job", side_effect=reap_after_all_terms),
+              mock.patch.object(merge_gate, "kill_job_group", side_effect=check_watcher)):
+            if failure == "config":
+                config = SimpleNamespace(read_memory_config=mock.Mock(side_effect=OSError("cleanup cannot read configuration")))
+                _ = cleanup.enter_context(mock.patch.object(merge_gate, "admission_records", new=config))
+            if failure == "watcher":
+                with self.assertRaisesRegex(GateRefused, "the first watcher refused cleanup"):
+                    merge_gate.stop_gate_jobs(jobs)
+            elif failure in ("TERM", "KILL"):
+                with self.assertRaisesRegex(PermissionError, "group signal refused"):
+                    merge_gate.stop_gate_jobs(jobs)
+            elif failure == "observation-live":
+                with self.assertRaisesRegex(PermissionError, "exit observation was denied"):
+                    merge_gate.stop_gate_jobs(jobs)
+            elif failure in ("waitid", "ECHILD"):
+                with self.assertRaises(ChildProcessError) as observed_error:
+                    merge_gate.stop_gate_jobs(jobs)
+                self.assertEqual(observed_error.exception.errno, errno.ECHILD)
+                if failure == "waitid":
+                    self.assertIn("exit observation failed", str(observed_error.exception))
+            else:
+                merge_gate.stop_gate_jobs(jobs)
+
+        self.assertEqual(sent, signaled_pids)
+        self.assertEqual(killed, sent)
+        self.assertEqual(closed, all_pids)
+        self.assertEqual(observation_failures, [first.process.pid] if failure in ("waitid", "observation-live") else [])
+        expected_first = {"waitid": 7, "ECHILD": None, "zombie-only": 7, "zombie-descendant": 7,
+                          "TERM": -signal.SIGKILL, "observation-live": -signal.SIGKILL}.get(failure, -signal.SIGTERM)
+        self.assertEqual(first.process.returncode, expected_first)
+        self.assertEqual(second.process.returncode, -signal.SIGTERM)
         for job in jobs:
-            self.assertIsNotNone(job.process.returncode)
+            if failure != "ECHILD" or job is not first:
+                self.assertGreater(job.cpu_seconds, 0.0)
+            with self.assertRaises(ChildProcessError):
+                _ = os.waitpid(job.process.pid, os.WNOHANG)
+        if member_file.exists():
+            self.assertTrue(process_start.wait_for_process_exit({int(member_file.read_text())}, 5))
+        if failure == "ECHILD":
+            self.assertIn(first.process.pid, recovery.groups)
+            self.assertNotIn(second.process.pid, recovery.groups)
 
     def test_gate_removes_its_folder_on_normal_exit(self) -> None:
         parent = self.root / "gate-temporary"
@@ -425,17 +579,28 @@ merge_gate.start_gate_job = stop_after_start
                     pass
 
     def test_finished_module_leaves_no_running_child(self) -> None:
-        self.write(self.state / "leak-child", "leak")
-        result = self.run_gate("--tests-only")
-        child = int((self.state / "child-pid").read_text())
-        try:
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assert_process_stopped(child)
-        finally:
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        cases = ["grouped", "detached"]
+        cases.extend(("new-group",) if sys.platform == "darwin" else ())
+        for placement in cases:
+            with self.subTest(placement=placement):
+                self.write(self.state / "leak-child", "leak")
+                (self.state / "detached-child").unlink(missing_ok=True)
+                (self.state / "child-in-new-group").unlink(missing_ok=True)
+                if placement == "detached":
+                    self.write(self.state / "detached-child", "detached")
+                if placement == "new-group":
+                    self.write(self.state / "child-in-new-group", "new-group")
+                (self.state / "child-pid").unlink(missing_ok=True)
+                result = self.run_gate("--tests-only", "--full")
+                child = int((self.state / "child-pid").read_text())
+                try:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_process_stopped(child)
+                finally:
+                    try:
+                        os.kill(child, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_termination_signals_roll_back_and_clean_module_groups(self) -> None:
         active_runs = self.state / "runner/active-runs"
@@ -477,13 +642,13 @@ merge_gate.run_gate_suites = whole_gate
                         self.fail("fixture module never became ready")
                     child = int((self.state / "module-held").read_text())
                     leftover = int((self.state / "child-pid").read_text())
-                    fields = Path(f"/proc/{leftover}/stat").read_text().rsplit(")", 1)[1].split()
-                    self.assertEqual(fields[2:4], [str(leftover), str(leftover)])
+                    self.assertEqual((os.getpgid(leftover), os.getsid(leftover)), (leftover, leftover))
                     self.assertEqual(self.jobserver_tokens(), b"")
                     process.send_signal(sig)
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, -sig, output + errors)
                     self.assert_process_stopped(child)
+                    self.assert_process_stopped(leftover)
                     records = set(active_runs.glob("*/*.json"))
                     self.assertLessEqual(previous_records, records)
                     records = records - previous_records

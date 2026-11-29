@@ -43,6 +43,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -64,10 +65,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Literal, TextIO, cast
+from typing import Literal, NamedTuple, TextIO, cast
 
 from scripts.lib import process_group
-from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
+from scripts.lib.descendants import adopt_descendants
+from scripts.lib.process_start import (
+    ChildStillRunning, DarwinProcessIdentity, NoDarwinJobLeader, Started, Unreadable, Zombie, darwin_boot_identity,
+    darwin_memory_footprint_kib, darwin_process_identity, darwin_process_rows, observe_child_exit, process_start,
+    stop_darwin_marked_processes, stop_linux_adopted_processes, wait_for_process_exit,
+)
 from scripts.copies import copies
 from scripts.lib import build_folders, cancellation, conf, land_main, main_push_lock, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
@@ -142,6 +148,14 @@ for disposition in signal.valid_signals():
 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
 os.execvp(sys.argv[1], sys.argv[1:])
 """
+GATE_JOB_OWNERS = "MERGE_GATE_JOB_OWNERS"
+MAC_GATE_START = 'read -r start || exit 125; exec 0</dev/null; exec "$@"'
+MAC_GATE_OWNER_WATCH = """import sys
+from scripts.lib.process_start import DarwinProcessIdentity, stop_darwin_marked_processes
+sys.stdin.buffer.read()
+leader = DarwinProcessIdentity(*map(int, sys.argv[4:]))
+stop_darwin_marked_processes(sys.argv[1], sys.argv[2], float(sys.argv[3]), leader=leader)
+"""
 
 
 @dataclass
@@ -198,6 +212,44 @@ class GateJobRequest:
     kind: GateJobKind = GateJobKind.TEST_MODULE
 
 
+@dataclass(frozen=True)
+class NoMacGateWatcher:
+    """The job uses Linux cleanup."""
+
+    marker: str = ""
+
+
+@dataclass(frozen=True)
+class PendingMacGateWatcher:
+    """The Mac job cannot start until its watcher is ready."""
+
+
+@dataclass(frozen=True)
+class MacGateWatcher:
+    process: subprocess.Popen[str]
+
+
+class GateCleanupTiming(NamedTuple):
+    stop_seconds: float
+    sample_seconds: float
+
+
+GATE_CLEANUP_TIMING: ContextVar[GateCleanupTiming] = ContextVar("gate_cleanup_timing")
+
+
+def read_gate_cleanup_timing() -> GateCleanupTiming:
+    config = admission_records.read_memory_config()
+    timing = GateCleanupTiming(config.program_stop_seconds, config.program_sample_seconds)
+    if any(not math.isfinite(seconds) or seconds <= 0 for seconds in timing):
+        raise GateRefused("gate cleanup timing must be finite and positive")
+    return timing
+
+
+def current_gate_cleanup_timing() -> GateCleanupTiming:
+    timing = GATE_CLEANUP_TIMING.get(None)
+    return read_gate_cleanup_timing() if timing is None else timing
+
+
 @dataclass
 class RunningGateJob:
     suite: str
@@ -215,7 +267,12 @@ class RunningGateJob:
     kind: GateJobKind = GateJobKind.TEST_MODULE
     cpu_seconds: float = 0.0
     memory_stopped: bool = False
+    group_pin_unproved: bool = False
+    group_stop_started: bool = False
     folder_cleanup: ExitStack = field(default_factory=ExitStack)
+    owner_pipe: ExitStack = field(default_factory=ExitStack)
+    mac_watcher: NoMacGateWatcher | PendingMacGateWatcher | MacGateWatcher = field(default_factory=NoMacGateWatcher)
+    cleanup_timing: GateCleanupTiming = field(default_factory=current_gate_cleanup_timing)
 
 
 @dataclass(frozen=True)
@@ -314,9 +371,11 @@ class SharedCPUPool:
         try:
             with ExitStack() as cleanup:
                 with cancellation.defer_cleanup_signals():
-                    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                    reader, writer = os.pipe()
                     _ = cleanup.callback(os.close, reader)
                     _ = cleanup.callback(os.close, writer)
+                    os.set_blocking(reader, False)
+                    os.set_blocking(writer, False)
                     previous = signal.set_wakeup_fd(writer)
                     _ = cleanup.callback(signal.set_wakeup_fd, previous)
                 while True:
@@ -556,12 +615,7 @@ def swapped_kib(pid: int) -> int:
     return 0
 
 
-def process_memory_mib(roots: set[int]) -> dict[int, float]:
-    """Sum resident and swapped memory of our child roots and descendants, never other jobs.
-
-    Swap counts: a job that leaks under memory pressure keeps its old pages swapped out, so its
-    RSS alone stays low while it grows (2026-10-18: 10 GiB resident of 28 GiB held).
-    """
+def linux_process_memory() -> tuple[dict[int, int], dict[int, int]]:
     parents: dict[int, int] = {}
     resident: dict[int, int] = {}
     for entry in Path("/proc").iterdir():
@@ -574,6 +628,37 @@ def process_memory_mib(roots: set[int]) -> dict[int, float]:
             resident[pid] = int(fields[21])
         except (OSError, ValueError, IndexError):
             continue
+    return parents, resident
+
+
+def mac_process_memory() -> tuple[dict[int, int], dict[int, int]]:
+    rows = darwin_process_rows()
+    return ({row.pid: row.parent for row in rows}, {row.pid: row.rss_kib for row in rows})
+
+
+def mac_charged_kib(pids: set[int], resident: dict[int, int]) -> int:
+    total = 0
+    for pid in pids:
+        rss = resident.get(pid, 0)
+        try:
+            total += max(rss, darwin_memory_footprint_kib(pid))
+        except ProcessLookupError:
+            total += rss
+    return total
+
+
+def linux_charged_kib(pids: set[int], resident: dict[int, int]) -> float:
+    pages = sum(resident.get(pid, 0) for pid in pids)
+    return pages * os.sysconf("SC_PAGE_SIZE") / 1024 + sum(swapped_kib(pid) for pid in pids)
+
+
+def process_memory_mib(roots: set[int]) -> dict[int, float]:
+    """Sum memory charges for each root and its descendants.
+
+    Linux adds RSS and swap. macOS uses the greater of RSS and the kernel footprint.
+    """
+    parents, resident = mac_process_memory() if sys.platform == "darwin" else linux_process_memory()
+    charged_kib = mac_charged_kib if sys.platform == "darwin" else linux_charged_kib
     totals: dict[int, float] = {}
     for root in roots:
         owned = {root}
@@ -581,8 +666,7 @@ def process_memory_mib(roots: set[int]) -> dict[int, float]:
         while frontier:
             frontier = {pid for pid, parent in parents.items() if parent in frontier and pid not in owned}
             owned.update(frontier)
-        pages = sum(resident.get(pid, 0) for pid in owned)
-        totals[root] = (pages * os.sysconf("SC_PAGE_SIZE") / 1024 + sum(swapped_kib(pid) for pid in owned)) / 1024
+        totals[root] = charged_kib(owned, resident) / 1024
     return totals
 
 
@@ -602,6 +686,12 @@ class HeldGateToken:
     value: str
 
 
+class MacGateJobOwner(NamedTuple):
+    marker: str
+    leader: DarwinProcessIdentity
+    boot: str
+
+
 @dataclass
 class GateRecovery:
     """Own the resources and merge baseline of one gate process."""
@@ -616,11 +706,13 @@ class GateRecovery:
     rollback_head: str = ""
     rollback_source: str = ""
     finished: bool = False
+    mac_job_owners: dict[int, MacGateJobOwner | str] = field(default_factory=dict)
 
     def save(self) -> None:
         write_text_atomic(self.path, json.dumps({
             "repo": self.repo, "pid": self.pid, "start": self.start,
             "groups": self.groups, "folders": self.folders,
+            **({"mac_job_owners": self.mac_job_owners} if self.mac_job_owners else {}),
             "tokens": [asdict(token) for token in self.tokens], "rollback": self.rollback,
             "rollback_head": self.rollback_head, "rollback_source": self.rollback_source,
             "finished": self.finished}) + "\n")
@@ -632,8 +724,9 @@ class GateRecovery:
             self.save()
 
     def remove_group(self, pid: int) -> None:
-        if pid in self.groups:
-            del self.groups[pid]
+        if pid in self.groups or pid in self.mac_job_owners:
+            _ = self.groups.pop(pid, None)
+            _ = self.mac_job_owners.pop(pid, None)
             self.save()
 
     def token(self, descriptor: int, value: bytes) -> HeldGateToken:
@@ -647,6 +740,8 @@ class GateRecovery:
             return
         stopping: set[int] = set()
         for pid, start in self.groups.items():
+            if isinstance(self.mac_job_owners.get(pid), MacGateJobOwner):
+                continue
             identity = process_start(pid)
             if isinstance(identity, Unreadable):
                 raise GateRefused(f"cannot recover gate group {pid}: {identity.reason}")
@@ -659,36 +754,45 @@ class GateRecovery:
                 pass
         deadline = time.monotonic() + admission_records.read_memory_config().program_stop_seconds
         for pid in stopping:
-            try:
-                descriptor = os.pidfd_open(pid)
-            except ProcessLookupError:
-                pass
-            else:
-                try:
-                    _ = select.select([descriptor], [], [], max(0, deadline - time.monotonic()))
-                finally:
-                    os.close(descriptor)
+            _ = wait_for_process_exit({pid}, max(0, deadline - time.monotonic()))
             try:
                 process_group.send_process_group(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         # A dead leader can leave writers in its group.
-        for entry in Path("/proc").iterdir() if stopping else ():
-            if not entry.name.isdecimal():
-                continue
-            try:
-                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
-                if int(fields[2]) not in stopping or fields[0] == b"Z":
+        platform = sys.platform
+        if stopping and platform == "darwin":
+            deadline = time.monotonic() + admission_records.read_memory_config().program_stop_seconds
+            while members := {row.pid for row in darwin_process_rows()
+                              if row.group in stopping and not row.state.startswith("Z")}:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not wait_for_process_exit(members, remaining):
+                    raise GateRefused(f"gate group members did not stop: {sorted(members)}")
+        else:
+            for entry in Path("/proc").iterdir() if stopping else ():
+                if not entry.name.isdecimal():
                     continue
-                descriptor = os.pidfd_open(int(entry.name))
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            try:
-                if not select.select([descriptor], [], [], admission_records.read_memory_config().program_stop_seconds)[0]:
+                try:
+                    fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+                    if int(fields[2]) not in stopping or fields[0] == b"Z":
+                        continue
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if not wait_for_process_exit({int(entry.name)}, admission_records.read_memory_config().program_stop_seconds):
                     raise GateRefused(f"gate group member {entry.name} did not stop")
-            finally:
-                os.close(descriptor)
+        if self.mac_job_owners:
+            timeout = admission_records.read_memory_config().program_stop_seconds
+            for pid, owner in self.mac_job_owners.items():
+                if isinstance(owner, MacGateJobOwner) and owner.boot != darwin_boot_identity():
+                    continue
+                marker = owner.marker if isinstance(owner, MacGateJobOwner) else owner
+                leader = owner.leader if isinstance(owner, MacGateJobOwner) else NoDarwinJobLeader()
+                try:
+                    stop_darwin_marked_processes(GATE_JOB_OWNERS, marker, timeout, leader=leader)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    raise GateRefused(f"cannot recover gate job {pid}: {error}") from error
         self.groups.clear()
+        self.mac_job_owners.clear()
         self.save()
         while self.tokens:
             token = self.tokens[-1]
@@ -786,6 +890,8 @@ def recover_gate_directory(directory: Path) -> None:
             if isinstance(owner, Started) and owner.start == start:
                 continue
             groups = cast(dict[str, str], data["groups"])
+            mac_job_owners = cast(dict[str, str | tuple[str, tuple[int, int, int, int], str]],
+                                  data.get("mac_job_owners", {}))
             tokens = [HeldGateToken(cast(str, token["path"]), cast(int, token["device"]),
                                     cast(int, token["inode"]), cast(str, token["value"]))
                       for token in cast(list[dict[str, object]], data["tokens"])]
@@ -794,7 +900,11 @@ def recover_gate_directory(directory: Path) -> None:
             recovery = GateRecovery(path, cast(str, data["repo"]), pid, start,
                                     {int(group): identity for group, identity in groups.items()},
                                     folders, tokens, cast(str, data["rollback"]),
-                                    cast(str, data["rollback_head"]), cast(str, data["rollback_source"]))
+                                    cast(str, data["rollback_head"]), cast(str, data["rollback_source"]),
+                                    mac_job_owners={
+                                        int(group): owner if isinstance(owner, str) else
+                                        MacGateJobOwner(owner[0], DarwinProcessIdentity(*owner[1]), owner[2])
+                                        for group, owner in mac_job_owners.items()})
             active = ACTIVE_GATE_RECOVERY.set(recovery)
             try:
                 recovery.recover()
@@ -837,7 +947,7 @@ def gate_recovery(repo: Path) -> Generator[GateRecovery]:
             yield recovery
         finally:
             ACTIVE_GATE_RECOVERY.reset(token)
-            if not (recovery.groups or recovery.tokens or recovery.rollback):
+            if not (recovery.groups or recovery.mac_job_owners or recovery.tokens or recovery.rollback):
                 recovery.finish()
 
 
@@ -863,11 +973,11 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
             finally:
                 ACTIVE_GATE_RECOVERY.reset(token)
     finally:
-        if recovery.folders:
-            if not (recovery.groups or recovery.tokens or recovery.rollback):
+        if not (recovery.groups or recovery.mac_job_owners or recovery.tokens or recovery.rollback):
+            if recovery.folders:
                 recovery.finish()
-        else:
-            shutil.rmtree(directory)
+            else:
+                shutil.rmtree(directory)
 
 
 @contextmanager
@@ -967,48 +1077,201 @@ def save_measures(path: Path, measures: dict[str, float] | dict[str, list[float]
             temporary.unlink(missing_ok=True)
 
 
+def observe_gate_child(job: RunningGateJob, *, block: bool = False) -> int | ChildStillRunning:
+    try:
+        return observe_child_exit(job.process.pid, block=block)
+    except BaseException:
+        job.group_pin_unproved = True
+        raise
+
+
 def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
     """Collect the leader's status and CPU once, including children it waited for."""
     if job.process.returncode is not None:
         return
     with cancellation.defer_cleanup_signals():
-        pid, status, usage = os.wait4(job.process.pid, 0 if block else os.WNOHANG)
+        if (isinstance(job.mac_watcher, NoMacGateWatcher) and job.mac_watcher.marker
+                and not job.group_stop_started and not job.group_pin_unproved):
+            # On Linux, stop the group before an ordinary reap releases the pin.
+            if isinstance(observe_gate_child(job, block=block), ChildStillRunning):
+                return
+            try:
+                process_group.send_process_group(job.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            pid, status, usage = os.wait4(job.process.pid, 0 if block else os.WNOHANG)
+        except BaseException:
+            job.group_pin_unproved = True
+            raise
         if pid:
             job.process.returncode = os.waitstatus_to_exitcode(status)
             job.cpu_seconds = usage.ru_utime + usage.ru_stime
 
 
-def kill_job_group(job: RunningGateJob) -> None:
-    # Also run this after the leader exits: a successful module may have leaked
-    # children. SIGKILL prevents a child that ignores TERM from surviving cleanup.
+def observe_gate_job(job: RunningGateJob) -> int | ChildStillRunning:
+    if job.process.returncode is not None:
+        return job.process.returncode
+    if isinstance(job.mac_watcher, MacGateWatcher):
+        return observe_gate_child(job)
+    reap_gate_job(job)
+    return ChildStillRunning() if job.process.returncode is None else job.process.returncode
+
+
+def collect_gate_watcher(job: RunningGateJob, watcher: MacGateWatcher, timeout: float) -> None:
+    # Allow two process table reads in addition to the watcher's scan deadline.
     try:
-        process_group.send_process_group(job.process.pid, signal.SIGKILL)
+        status = watcher.process.wait(timeout=timeout + 10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        # Kill the direct watcher and give it a second deadline to exit.
+        try:
+            watcher.process.kill()
+        except OSError as kill_error:
+            error.add_note(str(kill_error))
+        try:
+            _ = watcher.process.wait(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as reap_error:
+            error.add_note(str(reap_error))
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise GateRefused(f"the watcher timed out for gate job {job.process.pid}") from error
+        raise
+    if status:
+        raise GateRefused(f"could not stop the descendants of gate job {job.process.pid}")
+
+
+def send_pinned_gate_group(pid: int, signum: int) -> None:
+    """Signal a group whose child leader still has its wait status."""
+    try:
+        process_group.send_process_group(pid, signum)
     except ProcessLookupError:
         pass
-    reap_gate_job(job, block=True)
-    recovery = ACTIVE_GATE_RECOVERY.get()
-    if isinstance(recovery, GateRecovery):
-        recovery.remove_group(job.process.pid)
+    except PermissionError as error:
+        platform = sys.platform
+        if platform != "darwin" or error.errno != errno.EPERM:
+            raise
+        # macOS can return EPERM for a group that contains only zombies.
+        members = [row for row in darwin_process_rows() if row.group == pid]
+        if not any(row.pid == pid for row in members) or any(not row.state.startswith("Z") for row in members):
+            raise
+
+
+def kill_job_group(job: RunningGateJob) -> None:
+    errors: list[BaseException] = []
+    stop_seconds = job.cleanup_timing.stop_seconds
+    timeout = max(1.0, stop_seconds)
+    pid = job.process.pid
+    platform = sys.platform
+    with cancellation.defer_cleanup_signals():
+        job.group_stop_started = True
+        try:
+            if job.process.returncode is None and not job.group_pin_unproved:
+                observed = observe_gate_child(job)
+                wait_for_leader = True
+                try:
+                    send_pinned_gate_group(pid, signal.SIGKILL)
+                except OSError as error:
+                    errors.append(error)
+                    wait_for_leader = platform == "linux"
+                    if platform == "linux":
+                        # The unreaped child still owns this PID.
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                if (wait_for_leader and isinstance(observed, ChildStillRunning)
+                        and not wait_for_process_exit({pid}, timeout)):
+                    raise GateRefused(f"gate job {pid} did not exit before cleanup")
+        except BaseException as error:
+            errors.append(error)
+        try:
+            job.owner_pipe.close()
+        except BaseException as error:
+            errors.append(error)
+        if isinstance(job.mac_watcher, MacGateWatcher):
+            # The watcher can verify ownership when the Gate cannot prove the pin.
+            try:
+                collect_gate_watcher(job, job.mac_watcher, timeout)
+            except BaseException as error:
+                errors.append(error)
+        if isinstance(job.mac_watcher, NoMacGateWatcher) and job.mac_watcher.marker:
+            try:
+                stop_linux_adopted_processes(GATE_JOB_OWNERS, job.mac_watcher.marker, stop_seconds, leader=pid,
+                                             preserve_leader=job.process.returncode is None)
+            except OSError as error:
+                refusal = GateRefused(f"cannot stop adopted descendants of gate job {pid}: {error}")
+                refusal.__cause__ = error
+                errors.append(refusal)
+            except BaseException as error:
+                errors.append(error)
+        try:
+            reap_gate_job(job)
+            if job.process.returncode is None:
+                # The watcher may have stopped the leader after a signal or observation error.
+                if wait_for_process_exit({pid}, timeout):
+                    reap_gate_job(job)
+                if job.process.returncode is None:
+                    raise GateRefused(f"cannot reap gate job {pid} before the cleanup deadline")
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            for error in errors[1:]:
+                errors[0].add_note(str(error))
+            raise errors[0]
+        recovery = ACTIVE_GATE_RECOVERY.get()
+        if isinstance(recovery, GateRecovery) and not job.group_pin_unproved:
+            recovery.remove_group(pid)
 
 
 def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
-    """Stop all groups with one deadline, then reap their leaders."""
-    config = admission_records.read_memory_config()
-    deadline = time.monotonic() + config.program_stop_seconds
-    for job in jobs:
+    """Send TERM to all eligible groups before finalizing each job."""
+    if not jobs:
+        return
+    timing = jobs[0].cleanup_timing
+    deadline = time.monotonic() + timing.stop_seconds
+    errors: list[BaseException] = []
+    waiting: list[RunningGateJob] = []
+    with cancellation.defer_cleanup_signals():
         try:
-            process_group.send_process_group(job.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    while True:
-        for job in jobs:
-            reap_gate_job(job)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or all(job.process.returncode is not None for job in jobs):
-            break
-        time.sleep(min(config.program_sample_seconds, remaining))
-    for job in jobs:
-        kill_job_group(job)
+            for job in jobs:
+                if job.process.returncode is not None or job.group_pin_unproved:
+                    continue
+                try:
+                    observed = observe_gate_child(job)
+                except BaseException as error:
+                    errors.append(error)
+                    continue
+                try:
+                    send_pinned_gate_group(job.process.pid, signal.SIGTERM)
+                except BaseException as error:
+                    errors.append(error)
+                    continue
+                if isinstance(observed, ChildStillRunning):
+                    waiting.append(job)
+            while waiting:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                still_running: list[RunningGateJob] = []
+                for job in waiting:
+                    try:
+                        if isinstance(observe_gate_child(job), ChildStillRunning):
+                            still_running.append(job)
+                    except BaseException as error:
+                        errors.append(error)
+                waiting = still_running
+                remaining = deadline - time.monotonic()
+                if waiting and remaining > 0:
+                    time.sleep(min(timing.sample_seconds, remaining))
+        finally:
+            for job in jobs:
+                try:
+                    kill_job_group(job)
+                except BaseException as error:
+                    errors.append(error)
+        if errors:
+            for error in errors[1:]:
+                errors[0].add_note(str(error))
+            raise errors[0]
 
 
 def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
@@ -1067,24 +1330,63 @@ def module_order(modules: Sequence[tuple[str, Path]], timings: dict[str, float],
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
                    kind: GateJobKind = GateJobKind.TEST_MODULE) -> RunningGateJob:
+    cleanup_timing = current_gate_cleanup_timing()
     module = test_module_name(repo, suite, path)
     output = log.open("w+")
     started = time.monotonic()
     started_at = time.time()
     try:
-        with cancellation.defer_cleanup_signals():
-            process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
-                                       cwd=repo, env={**environment, "MERGE_GATE_PARENT_PID": str(os.getpid())},
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
+        with cancellation.defer_cleanup_signals(), ExitStack() as startup, ExitStack() as owner:
+            command = [str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv]
+            writer = -1
+            reader = subprocess.DEVNULL
+            job_environment = {**environment, "MERGE_GATE_PARENT_PID": str(os.getpid())}
+            job_owner = token_hex(16)
+            inherited = environment.get(GATE_JOB_OWNERS, "")
+            job_environment[GATE_JOB_OWNERS] = f"{inherited}:{job_owner}"
+            platform = sys.platform
+            if platform == "darwin":
+                reader, writer = os.pipe()
+                _ = startup.callback(os.close, reader)
+                _ = startup.callback(os.close, writer)
+                command = ["/bin/sh", "-c", MAC_GATE_START, "gate-job", *command]
+            elif platform == "linux":
+                _ = adopt_descendants()
+            process = subprocess.Popen(command,
+                                       cwd=repo, env=job_environment,
+                                       stdin=reader, stdout=output, stderr=subprocess.STDOUT, text=True,
                                        start_new_session=True, pass_fds=copies.COMMAND_LOCKS.get())
-            job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind)
+            watcher = PendingMacGateWatcher() if platform == "darwin" else NoMacGateWatcher(job_owner)
+            job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind,
+                                 mac_watcher=watcher, cleanup_timing=cleanup_timing)
             recovery = ACTIVE_GATE_RECOVERY.get()
-            if isinstance(recovery, GateRecovery):
-                try:
+            try:
+                if platform == "darwin":
+                    leader = darwin_process_identity(process.pid)
+                    if isinstance(recovery, GateRecovery):
+                        recovery.mac_job_owners[process.pid] = MacGateJobOwner(job_owner, leader, darwin_boot_identity())
+                    watch_reader, watch_writer = os.pipe()
+                    _ = startup.callback(os.close, watch_reader)
+                    _ = owner.callback(os.close, watch_writer)
+                    job.mac_watcher = MacGateWatcher(subprocess.Popen(
+                        [sys.executable, "-P", "-c", MAC_GATE_OWNER_WATCH, GATE_JOB_OWNERS, job_owner,
+                         str(cleanup_timing.stop_seconds), *map(str, leader)],
+                        stdin=watch_reader, stdout=output, stderr=subprocess.STDOUT, text=True,
+                        env={**environment, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+                        start_new_session=True))
+                    job.owner_pipe = owner.pop_all()
+                if isinstance(recovery, GateRecovery):
                     recovery.add_group(process.pid)
-                except BaseException:
+                    if platform == "darwin" and process.pid not in recovery.groups:
+                        raise GateRefused(f"cannot record the identity of gate job {process.pid}")
+                if platform == "darwin":
+                    _ = os.write(writer, b"start\n")
+            except BaseException as error:
+                try:
                     kill_job_group(job)
-                    raise
+                except BaseException as cleanup_error:
+                    error.add_note(str(cleanup_error))
+                raise
     except BaseException:
         output.close()
         raise
@@ -1098,13 +1400,13 @@ def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str
     tools = root / "build-tool-tripwires"
     tools.mkdir()
     marker = root / "build-tool-calls.jsonl"
-    script = f"""#!{Path(__file__).resolve().parents[1] / "lib/py"}
-import fcntl, json, sys
+    program = f"""import fcntl, json, sys
 with open({str(marker)!r}, "a") as output:
     fcntl.flock(output, fcntl.LOCK_EX)
-    output.write(json.dumps(sys.argv) + "\\n")
+    output.write(json.dumps(sys.argv[1:]) + "\\n")
 raise SystemExit(99)
 """
+    script = "#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", program]) + ' "$0" "$@"\n'
     for name in ("cargo", "rustc", "rustdoc", "rustup", "cargo-nextest"):
         executable = tools / name
         _ = executable.write_text(script)
@@ -1123,6 +1425,8 @@ raise SystemExit(99)
 def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
     seconds = time.monotonic() - job.started
     kill_job_group(job)
+    if job.process.returncode is not None:
+        status = job.process.returncode
     job.output.close()
     captured = job.log.read_text(errors="replace")
     marker = job.log.parent / "build-tool-calls.jsonl"
@@ -1429,6 +1733,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
         raise GateRefused("module time limit must be positive")
     if max_running_jobs <= 0:
         raise GateRefused("running job limit must be positive")
+    cleanup_timing = read_gate_cleanup_timing()
     absent = [name for name in type_dirs if not (repo / name).exists()]
     if absent:
         raise GateRefused(f"type dirs not found under {repo}: {', '.join(absent)}")
@@ -1560,6 +1865,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
           ExitStack() as module_folders,
           (gate_reservation(repo, temporary, hold, type_dirs=type_dirs, mode=mode) if hold is not None else nullcontext(None)) as reservation,
           (shared_cpu_pool() if shared else nullcontext(NoSharedCPU())) as cpu_pool):
+        _ = module_folders.callback(GATE_CLEANUP_TIMING.reset, GATE_CLEANUP_TIMING.set(cleanup_timing))
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
@@ -1588,14 +1894,16 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
         try:
             while pending or running:
                 for job in running[:]:
-                    reap_gate_job(job)
-                    status = job.process.returncode
-                    if status is None and not job.killed_for and time.monotonic() - job.started >= module_time_limit_s:
+                    observed = observe_gate_job(job)
+                    if isinstance(observed, ChildStillRunning) and not job.killed_for and time.monotonic() - job.started >= module_time_limit_s:
                         job.killed_for = f"killed: still running after {module_time_limit_s:g} s, the module time limit"
                         print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                         stop_gate_jobs([job])
                         status = job.process.returncode
-                    if status is None:
+                        assert status is not None
+                    elif isinstance(observed, int):
+                        status = observed
+                    else:
                         continue
                     try:
                         result = finish_gate_job(job, status)
@@ -1616,6 +1924,8 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                               + (" stopped" if result.killed_for else ""), flush=True)
                     cpu_key = f"{job.suite}/{result.module}"
                     run_cpu[cpu_key] = run_cpu.get(cpu_key, 0.0) + result.cpu_seconds
+                    status = job.process.returncode
+                    assert status is not None
                     if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
                         executions[-1] = replace(result, restart="hold")
                         pending.appendleft(requests[(job.kind, job.suite, job.module)])
@@ -1760,13 +2070,20 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                 if running or pending:
                     time.sleep(0.05)
         finally:
-            # Only terminate groups created by this runner. Reap them before tmpfs cleanup.
+            # Reap the jobs before tmpfs cleanup.
+            run_error = sys.exception()
             with cancellation.defer_cleanup_signals():
-                stop_gate_jobs(running)
-                for job in running:
-                    job.output.close()
-                    if isinstance(job.cpu_slot, SharedCPUSlot):
-                        job.cpu_slot.release()
+                try:
+                    stop_gate_jobs(running)
+                except BaseException as cleanup_error:
+                    if run_error is None:
+                        raise
+                    run_error.add_note(str(cleanup_error))
+                finally:
+                    for job in running:
+                        job.output.close()
+                        if isinstance(job.cpu_slot, SharedCPUSlot):
+                            job.cpu_slot.release()
             if shared:
                 save_measures(timings_path, timings)
                 save_measures(cpu_path, cpu_measures)

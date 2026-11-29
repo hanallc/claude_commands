@@ -32,6 +32,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, only_admitted
+from scripts.lib.process_start import Gone, Unreadable, Zombie, host_process_start
 from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment, write_fixture_git_config
 from scripts.lint import memory_admit, sweep
@@ -226,10 +227,17 @@ class FixtureTest(unittest.TestCase):
             print("fixture rerun in " + suite + "/" + module.name)
         if (state / "leak-child").exists() and suite == "hooks":
             import subprocess
-            child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=(state / "detached-child").exists())
-            (state / "child-pid.tmp").write_text(str(child.pid))
+            command = [sys.executable, "-c", "import signal; signal.pause()"]
+            if (state / "child-in-new-group").exists():
+                child_pid = subprocess.check_output([sys.executable, "-c",
+                    "import subprocess, sys; print(subprocess.Popen(sys.argv[1:], env={}, "
+                    "process_group=0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)", *command],
+                    text=True).strip()
+            else:
+                child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=(state / "detached-child").exists())
+                child_pid = str(child.pid)
+            (state / "child-pid.tmp").write_text(child_pid)
             # Publish by rename: a reader must never see the file empty.
             os.replace(state / "child-pid.tmp", state / "child-pid")
         if (state / "modify-tracked").exists() and suite == "hooks":
@@ -289,6 +297,12 @@ def suites_for_case(case: unittest.TestCase) -> tuple[str, ...]:
     return cast(tuple[str, ...], getattr(method, "gate_test_suites", ("hooks",)))
 
 
+def gate_fixture_parent(configuration: Path) -> Path:
+    """Use tmpfs when available and the real temporary path otherwise."""
+    tmpfs = Path("/dev/shm")
+    return tmpfs if tmpfs.is_dir() and os.access(tmpfs, os.W_OK) else configuration.parent.resolve()
+
+
 def pin_gate_root(configuration: Path, root: Path) -> None:
     """Keep the fixture gate on its private tmpfs path."""
     _ = write_config_fixture(configuration, f"roots.gate={root}\nroots.gate.{host_name()}={root}\n")
@@ -335,7 +349,7 @@ class MergeGateFixture(unittest.TestCase):
     @classmethod
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = config_environment(directory)
-        pin_gate_root(directory / "build_folders.conf", Path("/dev/shm"))
+        pin_gate_root(directory / "build_folders.conf", gate_fixture_parent(directory))
         return environment
 
     @classmethod
@@ -647,13 +661,11 @@ class MergeGateFixture(unittest.TestCase):
     def assert_process_stopped(self, pid: int) -> None:
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while True:
-            try:
-                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-            # A process reaped between the open and the read is gone, so it is stopped.
-            except (FileNotFoundError, ProcessLookupError):
+            state = host_process_start(pid)
+            if isinstance(state, (Gone, Zombie)):
                 return
-            if state == "Z":
-                return
+            if isinstance(state, Unreadable):
+                self.fail(f"cannot read gate child {pid}: {state.reason}")
             if time.monotonic() >= deadline:
                 self.fail(f"gate left running child {pid}")
             time.sleep(0.01)

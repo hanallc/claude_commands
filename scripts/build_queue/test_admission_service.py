@@ -19,6 +19,7 @@ import io
 import json
 import math
 import errno
+import fcntl
 import os
 from pathlib import Path
 import stat
@@ -44,7 +45,8 @@ from scripts.buildlog import record as buildlog_record
 from scripts.build_hold import override_guard
 
 from scripts.lib import conf
-from scripts.lib import inotify, test_hang_guard
+from scripts.lib.build_slots_test_support import private_slot_config
+from scripts.lib import inotify, process_start, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
@@ -60,6 +62,9 @@ from scripts.build_queue import admission_records as records, progress_profile a
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted
+
+
+MACOS: bool = sys.platform == "darwin"
 
 
 def setUpModule() -> None:
@@ -119,7 +124,7 @@ class PlacementStatusTests(unittest.TestCase):
                 reader.latest = replace(evidence, host=records.HostMemory(60 * GIB, 60 * GIB),
                     pressure=records.NO_PRESSURE_HOLD, read_at=fixture.clock.now(),
                     started_monotonic=fixture.clock.monotonic())
-                os.eventfd_write(fixture.server.reading_events, 1)
+                service.signal_wake(fixture.server.reading_wake.sender)
                 admitted, = fixture.connect(request).replies()
                 self.assertIsInstance(admitted, wire.LocalPlacementGranted)
                 self.assertIn(request.episode, fixture.server.reservations)
@@ -943,7 +948,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             request = placement_request(fixture)
             key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-            worker = ObservedWorker(key, probe, fixture.clock, fixture.server.reading_events, 60)
+            worker = ObservedWorker(key, probe, fixture.clock, fixture.server.reading_wake.sender, 60)
             try:
                 self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
                 original_clear = worker.requested.clear
@@ -999,20 +1004,20 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 key, = fixture.server.host_readers
                 worker = fixture.server.host_readers[key].worker
                 original_wait = worker.requested.wait
-                original_write = os.eventfd_write
+                original_write = service.signal_wake
 
                 def wait(timeout: float | None = None) -> bool:
                     delays.append(timeout)
                     empty_wait.set()
                     return original_wait(timeout)
 
-                def notify(fd: int, value: int) -> None:
-                    original_write(fd, value)
+                def notify(fd: int) -> None:
+                    original_write(fd)
                     if threading.current_thread() is worker.thread:
                         published.set()
 
                 with mock.patch.object(worker.requested, "wait", side_effect=wait), \
-                     mock.patch.object(os, "eventfd_write", side_effect=notify):
+                     mock.patch.object(service, "signal_wake", side_effect=notify):
                     _ = fixture.server.handle_request(wire.CancelPlacement(
                         "cancel", request.episode, request.owner, "ended"))
                     with worker.lock:
@@ -1783,7 +1788,7 @@ class ReplyPublicationTests(unittest.TestCase):
 
             with mock.patch.object(service, "read_system", side_effect=read):
                 reader = service.OperatingSystemReader(expected_plan, initial, fixture.readings,
-                    fixture.proc, fixture.clock, server.reading_events)
+                    fixture.proc, fixture.clock, server.reading_wake.sender)
                 try:
                     self.assertTrue(entered.wait(3))
                     self.assertIs(reader.latest, initial)
@@ -1849,19 +1854,19 @@ class ReplyPublicationTests(unittest.TestCase):
             updated = replace(initial, read_at=initial.read_at + 1)
             with mock.patch.object(service, "read_system", side_effect=[failure, updated]) as read:
                 reader = service.OperatingSystemReader(plan, initial, fixture.readings,
-                    fixture.proc, fixture.clock, server.reading_events)
+                    fixture.proc, fixture.clock, server.reading_wake.sender)
                 server.system_reader = reader
                 try:
                     reader.request_read()
                     self.assertTrue(select.select([server.reading_events], [], [], 3)[0])
-                    _ = os.eventfd_read(server.reading_events)
+                    server.reading_wake.drain()
                     with self.assertRaises(OSError) as raised:
                         _ = server.run_pass()
                     self.assertIs(raised.exception, failure)
                     self.assertTrue(reader.thread.is_alive())
                     reader.request_read()
                     self.assertTrue(select.select([server.reading_events], [], [], 3)[0])
-                    _ = os.eventfd_read(server.reading_events)
+                    server.reading_wake.drain()
                     _ = server.run_pass()
                     self.assertEqual(server.system_evidence, updated)
                     self.assertEqual(read.call_count, 2)
@@ -1908,7 +1913,7 @@ class ReplyPublicationTests(unittest.TestCase):
                 self.assertEqual(len(server.deferred_requests), 1)
                 reader.latest = service.read_system(service.SystemReadingPlan(config, (), (), False),
                     fixture.readings, fixture.proc, fixture.clock)
-                os.eventfd_write(server.reading_events, 1)
+                service.signal_wake(server.reading_wake.sender)
                 replies = peer.replies()
                 self.assertTrue(replies)
                 self.assertFalse(any(isinstance(reply, wire.Refused) for reply in replies))
@@ -1936,7 +1941,7 @@ class ReplyPublicationTests(unittest.TestCase):
             self.assertNotIn(request.episode, server.current_assignments)
             reader.latest = service.read_system(service.SystemReadingPlan(config, (), (), False),
                 fixture.readings, fixture.proc, fixture.clock)
-            os.eventfd_write(server.reading_events, 1)
+            service.signal_wake(server.reading_wake.sender)
             server.run_once(0)
             reply, = fixture.connect(request).replies()
             self.assertIsInstance(reply, wire.Assignment)
@@ -1962,7 +1967,7 @@ class ReplyPublicationTests(unittest.TestCase):
             self.assertFalse(server.deferred_requests)
             reader.latest = service.read_system(service.SystemReadingPlan(config, (), (), False),
                 fixture.readings, fixture.proc, fixture.clock)
-            os.eventfd_write(server.reading_events, 1)
+            service.signal_wake(server.reading_wake.sender)
             server.run_once(0)
             self.assertNotIn(request.episode, server.reservations)
             self.assertNotIn(request.episode, server.ledger)
@@ -1990,7 +1995,7 @@ class ReplyPublicationTests(unittest.TestCase):
             self.assertEqual(len(server.deferred_requests), 1)
             self.assertNotIn(request.episode, server.ledger)
             reader.latest = current
-            os.eventfd_write(server.reading_events, 1)
+            service.signal_wake(server.reading_wake.sender)
             replies = peer.replies()
             self.assertTrue(replies)
             self.assertFalse(any(isinstance(reply, wire.Refused) for reply in replies))
@@ -2081,14 +2086,14 @@ class ReplyPublicationTests(unittest.TestCase):
             peer = fixture.connect(request)
             self.assertEqual(peer.replies(), [])
             reader.latest = replace(evidence, read_at=fixture.clock.now())
-            os.eventfd_write(server.reading_events, 1)
+            service.signal_wake(server.reading_wake.sender)
             self.assertEqual(peer.replies(), [])
             self.assertEqual(len(server.deferred_requests), 1)
             self.assertNotIn(request.episode, server.ledger)
             fixture.clock.advance(1)
             reader.latest = service.read_system(service.SystemReadingPlan(config, (), (), False),
                 fixture.readings, fixture.proc, fixture.clock)
-            os.eventfd_write(server.reading_events, 1)
+            service.signal_wake(server.reading_wake.sender)
             replies = peer.replies()
             self.assertTrue(replies)
             self.assertFalse(any(isinstance(reply, wire.Refused) for reply in replies))
@@ -2104,7 +2109,7 @@ class ReplyPublicationTests(unittest.TestCase):
                 running_pass_seconds=5, waiting_pass_seconds=1), (), (), False)
             with mock.patch.object(threading.Thread, "start"):
                 reader = service.OperatingSystemReader(plan, initial, fixture.readings,
-                    fixture.proc, fixture.clock, server.reading_events)
+                    fixture.proc, fixture.clock, server.reading_wake.sender)
             started: list[float] = []
 
             def delay(seconds: float) -> bool:
@@ -5367,7 +5372,7 @@ class ServiceTests(unittest.TestCase):
                     if fd == descriptor:
                         raise OSError(error, "scope removed")
                     return original_read(fd, size)
-                events.events.append((descriptor, select.EPOLLERR))
+                events.events.append((descriptor, select.POLLERR))
                 fixture.readings.counts.clear()
                 with mock.patch.object(os, "read", side_effect=removed_read):
                     fixture.server.run_once(0)
@@ -6178,11 +6183,70 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(set(fixture.server.reservations), {second.episode})
 
     def test_owner_exit_removes_waiter_and_unscoped_reservation_through_pidfd(self) -> None:
-        for waiting in (True, False):
-            with self.subTest(waiting=waiting), AdmissionFixture() as fixture:
+        for waiting, via_socket in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(waiting=waiting, via_socket=via_socket), AdmissionFixture() as fixture:
                 fixture.free(0 if waiting else 60 * GIB)
-                request = fixture.request()
-                _ = fixture.server.handle_request(request)
+                if waiting:
+                    fixture.hold_starts()
+                if via_socket:
+                    probe = r"""import os, socket, sys
+from scripts.build_queue import admission_client, admission_protocol
+outgoing = sys.stdin.buffer.readline()
+_, request = admission_protocol.parse_request_envelope(outgoing)
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(sys.argv[1])
+    admission_client.send_complete_request(peer, outgoing, request)
+    print("sent", flush=True)
+    if sys.argv[2] == "wait":
+        with peer.makefile("rb") as incoming:
+            sys.stdout.buffer.write(incoming.readline())
+            sys.stdout.buffer.flush()
+    if sys.stdin.buffer.readline() == b"exec\n":
+        peer.set_inheritable(True)
+        os.execv(sys.executable, [sys.executable, "-c",
+            "import sys; print('exec', flush=True); sys.stdin.buffer.read()"])
+"""
+                    child = subprocess.Popen(
+                        [sys.executable, "-c", probe, str(fixture.socket_path), "wait" if waiting else "start"],
+                        cwd=Path(__file__).resolve().parents[2], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    fixture.proc.children.append(child)
+                    assert child.stdin is not None and child.stdout is not None
+                    _ = fixture.callback(child.stdout.close)
+                    _ = fixture.callback(child.stdin.close)
+                    start = records.process_start_time(child.pid)
+                    assert start is not None
+                    request = fixture.request(owner=wire.Owner(child.pid, start))
+                    _ = child.stdin.write(wire.encode_request(request).encode())
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(child.stdout.readline(), b"sent\n")
+                    fixture.server.run_once(0)
+                    fixture.server.run_once(0)
+                    if waiting:
+                        self.assertTrue(select.select([child.stdout], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)[0])
+                        self.assertIsInstance(wire.parse_reply(cast(bytes, child.stdout.readline()), request), wire.Wait)
+                    if MACOS:
+                        descriptor, = [fd for fd, watch in fixture.server.watchers.items()
+                                       if watch == service.OwnerWatch(request.owner)]
+                        self.assertIsInstance(fixture.server.mac_owner_watches[descriptor].events, service.OwnerPipe)
+                        _ = child.stdin.write(b"exec\n")
+                        child.stdin.flush()
+                        self.assertTrue(select.select([child.stdout], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)[0])
+                        self.assertEqual(child.stdout.readline(), b"exec\n")
+                        self.assertTrue(select.select([descriptor], [], [], 0)[0])
+                        fixture.server.run_once(0)
+                        replacement, = [fd for fd, watch in fixture.server.watchers.items()
+                                        if watch == service.OwnerWatch(request.owner)]
+                        self.assertIsInstance(fixture.server.mac_owner_watches[replacement].events, service.KernelOwnerWatch)
+                else:
+                    request = fixture.request()
+                    replies = fixture.server.handle_request(request)
+                    if waiting:
+                        self.assertIsInstance(replies[0], wire.Wait)
+                if waiting:
+                    self.assertIn(request.episode, fixture.server.waiters)
+                else:
+                    self.assertIn(request.episode, fixture.server.reservations)
                 fixture.proc.kill(request.owner)
                 fixture.server.run_once(0)
                 self.assertFalse(fixture.server.waiters)
@@ -6191,6 +6255,37 @@ class ServiceTests(unittest.TestCase):
 
     def test_scope_outlives_its_shell_and_empty_scope_event_releases_charge(self) -> None:
         with AdmissionFixture() as fixture:
+            if MACOS:
+                source = """import os
+worker = os.fork()
+if worker:
+    print(worker, flush=True)
+os.read(0, 1)
+"""
+                with subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE) as owner, mock.patch.dict(os.environ):
+                    assert owner.stdout is not None
+                    self.assertTrue(select.select([owner.stdout], [], [], 3)[0])
+                    worker = int(cast(bytes, owner.stdout.readline()))
+                    worker_start = process_start.host_process_start(worker)
+                    self.assertIsInstance(worker_start, process_start.Started)
+                    identity = process_start.host_process_start(owner.pid)
+                    assert isinstance(identity, process_start.Started)
+                    del os.environ["BUILDLOG_PROC"]
+                    _ = os.environ.pop("VERIFY_PROC_ROOT", None)
+                    fixture.server.proc = service.SystemProc()
+                    owner_identity = wire.Owner(owner.pid, identity.start)
+                    # A stale scope entry still names the running child.
+                    sidecar = fixture.scope(owner_identity, members=(worker,))
+                    request = replace(fixture.request(owner=owner_identity), sidecar=str(sidecar))
+                    _ = only_admitted(fixture.server.handle_request(request))
+                    with process_start.process_exit_descriptor(owner.pid) as descriptor:
+                        owner.kill()
+                        self.assertTrue(select.select([descriptor], [], [], 3)[0], "owner must exit")
+                    fixture.server.run_once(0)
+                    self.assertFalse(fixture.server.reservations)
+                    self.assertEqual(process_start.host_process_start(worker), worker_start)
+                return
             owner, scope, stop = fixture.transient_scope()
             sidecar = fixture.root / "real-scope.cgroup"
             _ = sidecar.write_text(str(scope))
@@ -6209,18 +6304,41 @@ class ServiceTests(unittest.TestCase):
                  mock.patch.object(fixture.readings, "reservation", side_effect=supplied_scope_memory):
                 _ = only_admitted(fixture.server.handle_request(request))
                 _ = fixture.server.run_pass()
-                descriptor = os.pidfd_open(owner.pid)
-                try:
-                    os.kill(owner.pid, signal.SIGKILL)
-                    self.assertTrue(select.select([descriptor], [], [], 3)[0], "owner must exit")
-                finally:
-                    os.close(descriptor)
+                os.kill(owner.pid, signal.SIGKILL)
+                self.assertTrue(process_start.wait_for_process_exit({owner.pid}, 3), "owner must exit")
                 fixture.server.run_once(0)
                 self.assertEqual(len(fixture.server.reservations), 1)
                 stop()
                 fixture.server.run_once(0)
                 # Ended lifetime comes from the real empty scope, not owner polling.
                 self.assertFalse(fixture.server.reservations)
+
+    def test_slot_probe_keeps_serving_other_pools(self) -> None:
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable), AdmissionFixture() as fixture:
+                settings = private_slot_config(fixture.root, repository="widget", maximum=1)
+                with mock.patch.dict(os.environ, settings.environment):
+                    settings.slots.mkdir()
+                    first_lock = settings.slots / "widget-slot1.lock"
+                    second_lock = settings.slots / "second-slot1.lock"
+                    with first_lock.open("w") as first, second_lock.open("w") as second:
+                        for lock in (first, second):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        peers: dict[str, SocketPeer] = {}
+                        for repository in ("widget", "second"):
+                            caller = fixture.request()
+                            request = wire.RepositorySlotRequest(caller.episode, caller.owner, caller.since,
+                                repository, settings.machine, str(settings.slots), 1, caller.since + 30, caller.identity)
+                            peer = fixture.connect(request)
+                            self.assertIsInstance(peer.replies()[-1], wire.RepositorySlotWaiting)
+                            peers[repository] = peer
+                        if unreadable:
+                            first_lock.chmod(0)
+                        fcntl.flock(second, fcntl.LOCK_UN)
+                        _ = fixture.server.run_pass()
+                        self.assertEqual(peers["second"].replies(), [wire.RepositorySlotReady()])
+                        self.assertEqual([waiting.request.repository
+                                          for waiting in fixture.server.repository_slot_waiters.values()], ["widget"])
 
     def test_owner_scan_omission_keeps_a_waiter_and_its_saved_place(self) -> None:
         from scripts.lib.proc_text import read_proc_text
@@ -6303,7 +6421,7 @@ class ServiceTests(unittest.TestCase):
             assert isinstance(old_connection, service.Connection)
             descriptor = old_connection.socket.fileno()
             events = fixture.scope_events()
-            events.events = [(descriptor, select.EPOLLHUP)]
+            events.events = [(descriptor, select.POLLHUP)]
             replacement = fixture.connect(older)
             younger = fixture.request()
             _ = fixture.connect(younger)
@@ -6316,7 +6434,17 @@ class ServiceTests(unittest.TestCase):
                     reused.append(owner_descriptor)
                 return owner_descriptor
 
-            with mock.patch.object(fixture.proc, "pidfd", side_effect=open_owner_watch):
+            open_mac_watch = fixture.proc.watch_owner_on_mac
+
+            @contextmanager
+            def open_mac_owner_watch(pid: int) -> Generator[service.OwnerPipe | service.KernelOwnerWatch]:
+                with open_mac_watch(pid) as handle:
+                    if pid == younger.owner.pid:
+                        reused.append(handle.descriptor)
+                    yield handle
+
+            with (mock.patch.object(fixture.proc, "pidfd", side_effect=open_owner_watch),
+                  mock.patch.object(fixture.proc, "watch_owner_on_mac", side_effect=open_mac_owner_watch)):
                 server.run_once(0)
             self.assertEqual(reused, [descriptor])
             self.assertIn(younger.episode, set(server.waiters))
@@ -8043,7 +8171,7 @@ class RunPlaceTests(unittest.TestCase):
             ordinary = fixture.request()
             _ = fixture.server.handle_request(ordinary)
             requests: list[wire.AdmitRequest] = []
-            for identity in (wire.RunIdentity(run.pid, str(int(run.start_time) + 1)), wire.NoRun()):
+            for identity in (replace(run, start_time=run.start_time + "0"), wire.NoRun()):
                 fixture.clock.advance(1)
                 request = fixture.request(run=identity)
                 requests.append(request)
@@ -8243,7 +8371,9 @@ class AdmissionConfigurationTests(unittest.TestCase):
                         return is_dir(path)
 
                     patch = (mock.patch.object(Path, "is_dir", inaccessible) if operation == "is_dir" else
-                             mock.patch.object(inotify, "add_watch", side_effect=OSError(errno.EACCES, "watch denied")))
+                             mock.patch.object(service.ConfigFileWatch if MACOS else inotify,
+                                               "arm" if MACOS else "add_watch",
+                                               side_effect=OSError(errno.EACCES, "watch denied")))
                     with patch:
                         fixture.server.run_once(0)
                         self.assertFalse(fixture.server.stopped)
@@ -8269,7 +8399,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             fixture.proc.kill(dead.owner)
             owner_start = fixture.proc.owner_start
 
-            def current_start(pid: int) -> service.LiveOwnerIdentity | service.OwnerProcessGone:
+            def current_start(pid: int) -> service.OwnerStartReading:
                 return service.LiveOwnerIdentity(reused.owner.start_time + "1") if pid == reused.owner.pid else owner_start(pid)
 
             write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")

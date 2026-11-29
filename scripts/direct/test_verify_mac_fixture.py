@@ -4,7 +4,6 @@ from __future__ import annotations
 import unittest
 import json
 import os
-import select
 import subprocess
 import sys
 import threading
@@ -15,8 +14,10 @@ from typing import cast, final
 from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_hold import build_hold
+from scripts.direct import verify_mac_offload_test_support as fixture_support
 from scripts.direct.verify_mac_offload_test_support import TARGETS_WRAPPER
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, VERIFY as VERIFY, stub_build_tool_path as stub_build_tool_path, processes_carrying
+from scripts.lib import process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, FixtureHang
 
 
@@ -97,25 +98,69 @@ class VerifyMacFixtureTests(VerifyMacOffloadFixture):
             [sys.executable, self.environment["TEST_WAIT_HELPER"], str(release)],
             env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        observe_exits = select.select
-        observed: list[int] = []
+        wait_for_exit = process_start.wait_for_process_exit
+        observed: set[int] = set()
 
-        def release_on_exit_wait(readers: list[int], writers: list[int], errors: list[int],
-                                 timeout: float) -> tuple[list[int], list[int], list[int]]:
-            observed.extend(readers)
+        def release_on_exit_wait(pids: set[int], timeout: float) -> bool:
+            observed.update(pids)
             release.touch()
-            return observe_exits(readers, writers, errors, timeout)
+            return wait_for_exit(pids, timeout)
 
         try:
-            with mock.patch.object(select, "select", side_effect=release_on_exit_wait):
+            with mock.patch.object(process_start, "wait_for_process_exit", side_effect=release_on_exit_wait):
                 self.assert_nothing_outlives()
             output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
-            self.assertTrue(observed, "cleanup did not observe the live child's exit")
+            self.assertIn(child.pid, observed, "cleanup did not observe the live child's exit")
             self.assertEqual(child.returncode, 0, output + errors)
         finally:
             if child.poll() is None:
                 child.kill()
             _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_unreadable_process_needs_a_fixture_witness(self) -> None:
+        child_source = "import sys; sys.stdin.read()"
+        parent_source = """
+import subprocess, sys
+with subprocess.Popen([sys.executable, "-c", sys.argv[1]], cwd="/",
+                      stdin=subprocess.PIPE) as child:
+    print(child.pid, flush=True)
+    sys.stdin.read()
+"""
+        environment = verify_test_environment()
+        parent = subprocess.Popen([sys.executable, "-c", parent_source, child_source],
+                                  cwd=self.root, env=environment, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, start_new_session=True)
+        outside = subprocess.Popen([sys.executable, "-c", child_source], cwd="/", env=environment,
+                                   stdin=subprocess.PIPE)
+        try:
+            output = parent.stdout
+            assert output is not None
+            descendant = int(cast(str, output.readline()))
+            read_environment = (fixture_support.darwin_verify_environment if sys.platform == "darwin"
+                                else fixture_support.linux_verify_environment)
+
+            def unreadable_environment(pid: int) -> list[bytes]:
+                if pid in (descendant, outside.pid):
+                    raise PermissionError("fixture environment denied")
+                return read_environment(pid)
+
+            for previously_seen in (False, True):
+                with self.subTest(previously_seen=previously_seen):
+                    scan = fixture_support.VerifyProcessScan(self.child_marker())
+                    if previously_seen:
+                        self.assertIn(descendant, scan())
+                    with mock.patch.object(fixture_support, read_environment.__name__, unreadable_environment):
+                        if previously_seen:
+                            self.assertEqual(scan(), {parent.pid, descendant})
+                        else:
+                            with self.assertRaises(fixture_support.UnreadableVerifyProcesses) as raised:
+                                _ = scan()
+                            self.assertIn(f"{descendant}: environment unavailable", str(raised.exception))
+                            self.assertNotIn(f"{outside.pid}: environment unavailable", str(raised.exception))
+                            self.assertEqual(raised.exception.owned, {parent.pid})
+        finally:
+            for process in (parent, outside):
+                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_exceptional_verify_exit_stops_its_processes_before_the_next_case(self) -> None:
         for failure in (subprocess.TimeoutExpired("verify", 0), FixtureHang("the fixture stopped")):

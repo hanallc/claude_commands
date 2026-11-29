@@ -29,7 +29,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.target_config import LocalRequired, StepRoute
 from scripts.buildlog import parse
 from scripts.lib import conf
-from scripts.lib.proc_text import read_proc_text
+from scripts.lib.process_start import Started, host_process_start
 from scripts.production import staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
@@ -1527,12 +1527,9 @@ test_threads = parse.test_threads
 
 
 def process_start_time(pid: int) -> str | None:
-    try:
-        stat = read_proc_text(Path("/proc") / str(pid) / "stat")
-        fields = stat.rsplit(") ", 1)[1].split()
-        return fields[19] if fields[0] not in ("Z", "X") else None
-    except (OSError, IndexError):
-        return None
+    """Return a start time for callers that require a readable live process."""
+    reading = host_process_start(pid)
+    return reading.start if isinstance(reading, Started) else None
 
 
 def format_percent(value: float, *, complete: bool = True) -> str:

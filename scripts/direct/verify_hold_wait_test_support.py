@@ -36,7 +36,7 @@ from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.direct.verify_mac_offload_test_support import (
-    VerifyMacOffloadFixture, CallRecord, CARGO_STUB, hold_recorder_exits, install_fixed_cargo, wait_for_marker_exit,
+    VerifyMacOffloadFixture, CallRecord, CARGO_STUB, hold_recorder_exits, install_fixed_cargo,
 )
 from scripts.direct.local_release_wait import RELEASE_CHANGES, LocalReleaseEvents, episode_is_assigned, local_release_waiter
 from scripts.direct.wait_for_test_state import wait_for_file, wait_until
@@ -214,7 +214,7 @@ def release_registered_call(path: Path) -> Generator[None, None, None]:
                         if readable:
                             _ = os.read(events.descriptor, 65536)
                     else:
-                        events.wait(remaining)
+                        events.wait(min(0.01, remaining))
         except BaseException as error:
             failures.append(error)
 
@@ -435,9 +435,6 @@ exit "$status"
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         with admission.loop_turn():
             return {waiting.request.owner.pid for waiting in admission.server.waiters.values()}
-
-    def wait_for_owned_exit(self, timeout: float) -> set[int]:
-        return wait_for_marker_exit(self.fixture.child_marker(), timeout)
 
     def wait_for_call(self, process: subprocess.Popen[str], announcement: str = VERIFY_WAITING) -> None:
         self.wait_for_waiting_diagnostic(process, announcement)

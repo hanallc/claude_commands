@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-import fcntl
 import subprocess
 import os
 import signal
+import sys
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -17,6 +17,7 @@ from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_start import Gone, host_process_start
 from scripts.direct.verify_token_wait_test_support import VERIFY
 from scripts.direct.wait_for_test_state import wait_for_file, wait_for_pid
 from scripts.direct.verify_hold_wait_test_support import (
@@ -24,10 +25,11 @@ from scripts.direct.verify_hold_wait_test_support import (
     WaitObservation,
     read_cycle_file,
 )
+from scripts.direct.verify_mac_offload_test_support import VerifyProcessScan, reap_verify_processes, wait_for_verify_exit
 
 
 SIGNAL_EXIT_SECONDS = 5
-_SIGNAL_FIXTURE_PARENT = Path("/dev/shm")
+_SIGNAL_FIXTURE_PARENT = Path("/dev/shm") if Path("/dev/shm").is_dir() else None
 
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
@@ -43,14 +45,18 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertTrue(queued, "the admission service must register the waiting step")
         self.assertEqual(queued, {process.pid},
                          "the coordinator waits at admission before any step starts")
+        fixture_members = VerifyProcessScan(self.fixture.child_marker(), groups=frozenset({process.pid}))
         started = time.monotonic()
         send_process_group(process.pid, signum)
         # Drain the log pipes while the coordinator records the interrupted call.
         code, output = self.finish(process)
-        survivors = self.wait_for_owned_exit(max(0, started + SIGNAL_EXIT_SECONDS - time.monotonic()))
-        elapsed = time.monotonic() - started
+        drained = time.monotonic()
+        survivors = wait_for_verify_exit(fixture_members, max(0, started + SIGNAL_EXIT_SECONDS - drained))
+        scanned = time.monotonic()
+        elapsed = scanned - started
         remaining = self.memory_queue_pids()
         diagnostic = (f"{signum.name}: exit={code}, elapsed={elapsed:.3f}s, "
+                      + f"exit and drain={drained - started:.3f}s, scan and wait={scanned - drained:.3f}s, "
                       + f"queued={sorted(queued)}, remaining={sorted(remaining)}, survivors={sorted(survivors)}\n"
                       + "\n".join(output.splitlines()[-80:]))
         self.assertEqual(survivors, set(), diagnostic)
@@ -67,6 +73,41 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
                     self.assertTrue(self.doCleanups(), "the preceding signal fixture did not stop")
                     self.setUp()
                 self.assert_group_stop_clears_memory_wait(signum)
+
+    def test_cleanup_stops_a_detached_child_without_the_environment_marker(self) -> None:
+        marker = self.fixture.child_marker()
+        key, _, value = marker.partition("=")
+        for rescan_fails, marked_outside in ((False, False), (True, False), (False, True)):
+            environment = verify_test_environment()
+            cwd = self.fixture.root
+            if marked_outside:
+                environment[key] = value
+                cwd = Path("/")
+            with self.subTest(rescan_fails=rescan_fails, marked_outside=marked_outside), \
+                 subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                  cwd=cwd, env=environment,
+                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True) as child:
+                scanned = False
+                fixture_members = VerifyProcessScan(marker)
+
+                def scan() -> set[int]:
+                    nonlocal scanned
+                    if scanned and rescan_fails:
+                        raise OSError("The process rescan failed.")
+                    scanned = True
+                    return fixture_members()
+
+                try:
+                    if rescan_fails:
+                        with self.assertRaisesRegex(OSError, "The process rescan failed"):
+                            _ = reap_verify_processes(scan)
+                    else:
+                        self.assertIn(child.pid, reap_verify_processes(scan))
+                    self.assertEqual(child.wait(timeout=SIGNAL_EXIT_SECONDS), -signal.SIGKILL)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        _ = child.wait(timeout=SIGNAL_EXIT_SECONDS)
 
     def test_sigint_before_placement_pid_is_saved_reaps_the_waiter(self) -> None:
         hold = self.fixture.runner_state
@@ -136,7 +177,7 @@ placement_once
         except subprocess.TimeoutExpired:
             self.fail(f"Verify did not exit after SIGINT while placement PID {placement_pid} held the lock")
         self.assertEqual(status, 130)
-        self.assertFalse(Path(f"/proc/{placement_pid}").exists())
+        self.assertIsInstance(host_process_start(placement_pid), Gone)
 
     def test_hup_reaps_log_readers_when_the_output_pipe_is_full(self) -> None:
         # Fill the consumer's pipe before starting verify's real log helpers.
@@ -144,8 +185,17 @@ placement_once
         # cannot finish a pending output write.
         read_fd, write_fd = os.pipe()
         try:
-            capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
-            _ = os.write(write_fd, b"x" * capacity)
+            os.set_blocking(write_fd, False)
+            try:
+                while True:
+                    try:
+                        _ = os.write(write_fd, b"x" * 4096)
+                    except BlockingIOError:
+                        _ = os.write(write_fd, b"x")
+            except BlockingIOError:
+                pass
+            finally:
+                os.set_blocking(write_fd, True)
             log = self.fixture.root / "blocked-run.log"
             harness = shell_functions(VERIFY, "run_log_tee", "start_run_log", "stop_interrupted_run_log") + r'''
 RUN_LOG=$1 RUN_LOG_PIDS=()
@@ -167,7 +217,8 @@ read -r command
                     wait_for_file(log)
                     send_process_group(process.pid, signal.SIGHUP)
                     self.assertEqual(process.wait(timeout=5), 129)
-                    self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in readers))
+                    for pid in readers:
+                        self.assertIsInstance(host_process_start(pid), Gone)
                 finally:
                     try:
                         send_process_group(process.pid, signal.SIGKILL)

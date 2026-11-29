@@ -14,7 +14,7 @@ from pathlib import Path
 import select
 import sys
 import time
-from typing import cast, final, override
+from typing import NamedTuple, cast, final, override
 
 
 
@@ -24,6 +24,7 @@ from scripts.lib import inotify
 RELEASE_CHANGES = (inotify.IN_CLOSE_WRITE | inotify.IN_MOVED_FROM | inotify.IN_MOVED_TO
                    | inotify.IN_CREATE | inotify.IN_DELETE | inotify.IN_DELETE_SELF
                    | inotify.IN_MOVE_SELF)
+RELEASE_STATE_POLL_SECONDS = 0.25
 
 
 @final
@@ -152,6 +153,24 @@ def episode_is_assigned(state_file: Path, episode: str) -> bool:
     return isinstance(destination, dict) and cast(dict[str, object], destination).get("provider") == "local"
 
 
+class ReleaseFileRevision(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+
+
+def wake_file_revisions(paths: tuple[Path, ...]) -> dict[Path, ReleaseFileRevision]:
+    revisions: dict[Path, ReleaseFileRevision] = {}
+    for path in paths:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        revisions[path] = ReleaseFileRevision(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return revisions
+
+
 def wait_for_local_release(seconds: float, call_id: str, episode: str = "",
                            *, provider_evidence_pending: bool = False,
                            wait_for_assignment: bool = False) -> None:
@@ -170,6 +189,8 @@ def wait_for_local_release(seconds: float, call_id: str, episode: str = "",
         wake_files += (state_file.with_name("queue.json"),)
     deadline = time.monotonic() + seconds
     with local_release_waiter(holders, release, wake_files=wake_files) as events:
+        polling_evidence = provider_evidence_pending and isinstance(events, IntervalReleasePolling)
+        initial_revisions = wake_file_revisions(wake_files) if polling_evidence else {}
         while True:
             events.arm()
             # Arm before reading state: a release before this
@@ -182,13 +203,18 @@ def wait_for_local_release(seconds: float, call_id: str, episode: str = "",
                 return
             if episode and episode_is_assigned(state_file, episode):
                 return
+            if polling_evidence and wake_file_revisions(wake_files) != initial_revisions:
+                return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            events.wait(remaining)
             # A completed pass can supply the first blocked provider evidence without an assignment.
-            if provider_evidence_pending:
-                return
+            if isinstance(events, IntervalReleasePolling):
+                events.wait(min(remaining, RELEASE_STATE_POLL_SECONDS))
+            else:
+                events.wait(remaining)
+                if provider_evidence_pending:
+                    return
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import json
 import io
 import os
 from pathlib import Path
-import select
+import resource
 import sys
 import time
 from types import SimpleNamespace
@@ -19,13 +19,14 @@ from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
 from scripts.production import merge_gate
+from scripts.lib.process_start import wait_for_process_exit
 from scripts.lib import build_folders
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.merge_gate_test_support import FIXTURE_FOLDERS, MERGE_GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.merge_gate_test_support import FIXTURE_FOLDERS, MERGE_GATE_TEST_SETTINGS, MergeGateFixture, gate_fixture_parent, gate_suites
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -245,6 +246,8 @@ class LedgerJobCompletion:
     def __init__(self) -> None:
         self.jobs: list[merge_gate.RunningGateJob] = []
         self.start = merge_gate.start_gate_job
+        self.high_descriptors: bool = False
+        self.waited: bool = False
 
     def observe_start(self, suite: str, path: Path, argv: Sequence[str], repo: Path,
                       environment: dict[str, str], log: Path, *,
@@ -258,13 +261,19 @@ class LedgerJobCompletion:
         if not self.jobs:
             return
         with ExitStack() as descriptors:
-            waiter = select.poll()
-            for job in self.jobs:
-                descriptor = os.pidfd_open(job.process.pid)
-                _ = descriptors.callback(os.close, descriptor)
-                waiter.register(descriptor, select.POLLIN)
-            if not waiter.poll(TEST_HANG_GUARD_SECS * 1000):
+            if self.high_descriptors:
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                if soft < 1088 and soft != resource.RLIM_INFINITY:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (1088, hard))
+                    _ = descriptors.callback(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+                while True:
+                    descriptor = os.open(os.devnull, os.O_RDONLY)
+                    _ = descriptors.callback(os.close, descriptor)
+                    if descriptor >= 1023:
+                        break
+            if not wait_for_process_exit({job.process.pid for job in self.jobs}, TEST_HANG_GUARD_SECS):
                 raise TimeoutError("a ledger fixture job did not exit")
+            self.waited = True
 
 
 def fixture_job_memory(roots: set[int]) -> dict[int, float]:
@@ -273,11 +282,16 @@ def fixture_job_memory(roots: set[int]) -> dict[int, float]:
 
 @final
 class MergeGateLedgerTests(MergeGateFixture):
+    @override
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.completion: LedgerJobCompletion = LedgerJobCompletion()
+
     @classmethod
     @override
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = super().fixture_configuration(directory)
-        pin_ledger_settings(directory, directory, Path("/dev/shm"))
+        pin_ledger_settings(directory, directory, gate_fixture_parent(directory))
         return {**environment, "STAFF_CONFIG": str(directory / "staff.conf")}
 
     @override
@@ -310,26 +324,33 @@ class MergeGateLedgerTests(MergeGateFixture):
         _ = cast(object, self.enterContext(mock.patch.object(merge_gate, "push_nightly_result")))
         # The memory tests measure real processes. The ledger tests need only available capacity.
         _ = self.enterContext(mock.patch.object(merge_gate, "process_memory_mib", new=fixture_job_memory))
-        completion = LedgerJobCompletion()
+        completion = self.completion
         clock = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=completion.wait_for_exit)
         _ = self.enterContext(mock.patch.object(merge_gate, "start_gate_job", new=completion.observe_start))
         _ = self.enterContext(mock.patch.object(merge_gate, "time", new=clock))
 
     @gate_suites(*FIXTURE_FOLDERS)
     def test_clean_pass_records_tree_commit_host_time_checkout_suites_and_source(self) -> None:
-        result = self.run_gate("--tests-only")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.state / "build-targets/aws/cloud-gate-launches.jsonl").is_file())
-        self.assert_all_modules_started()
-        record, = self.pass_records()
-        self.assertEqual(record["tree"], self.git(self.checkout, "rev-parse", "HEAD^{tree}"))
-        self.assertEqual(record["commit"], self.base)
-        self.assertEqual(record["host"], host_name())
-        self.assertEqual(record["checkout"], str(self.checkout))
-        self.assertEqual(record["suites"], sorted(self.suites))
-        self.assertEqual(record["source"], "tests-only")
-        at = datetime.fromisoformat(cast(str, record["at"]))
-        self.assertEqual(at.utcoffset(), UTC.utcoffset(at))
+        for high_descriptors in (False, True):
+            with self.subTest(high_descriptors=high_descriptors):
+                self.clear_gate_events()
+                self.environment["MERGE_GATE_PASSED_DIR"] = str(self.state / f"pass-{high_descriptors}")
+                self.completion.high_descriptors = high_descriptors
+                self.completion.waited = False
+                result = self.run_gate("--tests-only")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(self.completion.waited, result.stdout)
+                self.assertTrue((self.state / "build-targets/aws/cloud-gate-launches.jsonl").is_file())
+                self.assert_all_modules_started()
+                record, = self.pass_records()
+                self.assertEqual(record["tree"], self.git(self.checkout, "rev-parse", "HEAD^{tree}"))
+                self.assertEqual(record["commit"], self.base)
+                self.assertEqual(record["host"], host_name())
+                self.assertEqual(record["checkout"], str(self.checkout))
+                self.assertEqual(record["suites"], sorted(self.suites))
+                self.assertEqual(record["source"], "tests-only")
+                at = datetime.fromisoformat(cast(str, record["at"]))
+                self.assertEqual(at.utcoffset(), UTC.utcoffset(at))
 
     def test_dirty_and_failed_runs_do_not_record_a_pass(self) -> None:
         for state in ("tracked", "staged", "untracked", "failed"):

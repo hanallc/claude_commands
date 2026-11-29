@@ -20,7 +20,7 @@ import sys
 import time
 import threading
 from typing import final
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from scripts.production import merge_gate
 from scripts.production.gate_modules import GateRefused
@@ -55,6 +55,7 @@ if __name__ == "__main__":
     Path(sys.argv[2]).write_text(str(spin_cpu(float(sys.argv[1]))))
 '''
 from scripts.lib import cancellation, copy_record, scratch
+from scripts.lib.process_start import Gone, Unreadable, host_process_start, process_exit_descriptor, wait_for_process_exit
 from scripts.message.process_test_support import OwnedTestProcesses
 
 
@@ -245,7 +246,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
             self.addCleanup(merge_gate.kill_job_group, job)
             jobs.append(job)
         finished, running = jobs
-        _ = os.waitid(os.P_PID, finished.process.pid, os.WEXITED | os.WNOWAIT)
+        self.assertTrue(wait_for_process_exit({finished.process.pid}, TEST_HANG_GUARD_SECS))
         wait4 = os.wait4
 
         def interrupt_after_wait(pid: int, options: int) -> tuple[int, int, resource.struct_rusage]:
@@ -626,7 +627,10 @@ class HeldModule(unittest.TestCase):
         output = io.StringIO()
         monotonic = time.monotonic
         deadline = monotonic() + TEST_HANG_GUARD_SECS
-        handles: dict[int, int] = {}
+        observer = select.poll()
+        watched: set[int] = set()
+        darwin = sys.platform == "darwin"
+        expected_event = select.POLLIN if darwin else select.POLLHUP
 
         def module_clock() -> float:
             if monotonic() >= deadline:
@@ -635,21 +639,32 @@ class HeldModule(unittest.TestCase):
             if not ready.exists():
                 return monotonic()
             pid = int(ready.read_text())
-            if pid not in handles:
-                descriptor = os.pidfd_open(pid)
-                handles[pid] = descriptor
-                self.addCleanup(os.close, descriptor)
+            if pid not in watched:
+                descriptor = exits.enter_context(process_exit_descriptor(pid))
+                observer.register(descriptor, expected_event)
+                watched.add(pid)
             return monotonic() + 2000
 
-        with mock.patch.dict(os.environ, self.environment), \
+        with ExitStack() as exits, mock.patch.dict(os.environ, self.environment), \
                 mock.patch.object(time, "monotonic", side_effect=module_clock), redirect_stdout(output):
             result = merge_gate.run_suites(self.checkout)
+            stopped = observer.poll(0)
         self.assertFalse(result.passed, output.getvalue())
         self.assertIn("hooks/test_first.py killed: still running after 1800 s, the module time limit", output.getvalue())
-        observer = select.poll()
-        for descriptor in handles.values():
-            observer.register(descriptor, select.POLLHUP)
-        self.assertTrue(observer.poll(0), "The module time limit left the detached orphan alive or unreaped")
+        self.assertFalse(any(events & (select.POLLERR | select.POLLNVAL) for _, events in stopped), stopped)
+        self.assertTrue(any(events & expected_event for _, events in stopped),
+                        "The module time limit left the detached orphan alive or unreaped")
+        if darwin:
+            pid, = watched
+            # NOTE_EXIT can arrive before the system reaps the orphan.
+            while monotonic() < deadline:
+                reading = host_process_start(pid)
+                if isinstance(reading, Gone):
+                    break
+                if isinstance(reading, Unreadable):
+                    self.fail(f"cannot read the detached orphan {pid}: {reading.reason}")
+            else:
+                self.fail(f"the system did not reap the detached orphan {pid}")
 
     def test_nonpositive_module_time_limit_refuses_without_running_modules(self) -> None:
         result = self.run_gate("--tests-only", "--module-time-limit-s", "0")

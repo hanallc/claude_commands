@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,9 @@ import signal
 import subprocess
 import sys
 from typing import TextIO, cast
+from urllib.parse import quote
 import unittest
+from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_targets import target_config
@@ -19,6 +23,8 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_cargo_front
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
+from scripts.lib import process_start
+from scripts.lib.process_start import process_exit_descriptor
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -52,19 +58,24 @@ import os
 import signal
 import sys
 import threading
-finished = threading.Event()
-signal.signal(signal.SIGUSR1, lambda number, frame: finished.set())
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
 descendant = 0
-if '--descendant' in sys.argv:
+if '--unmarked-group' in sys.argv:
+    import subprocess
+    descendant = int(subprocess.check_output([sys.executable, '-c',
+        "import subprocess, sys; print(subprocess.Popen(sys.argv[1:], env={}, process_group=0, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)",
+        sys.executable, '-c', 'import signal; signal.pause()']))
+elif '--descendant' in sys.argv:
     ready_read, ready_write = os.pipe()
     descendant = os.fork()
     if descendant == 0:
         os.close(ready_read)
         os.setsid()
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         os.write(ready_write, b'R')
         os.close(ready_write)
-        finished.wait(20)
+        threading.Event().wait(20)
         os._exit(0)
     os.close(ready_write)
     os.read(ready_read, 1)
@@ -74,24 +85,95 @@ print(json.dumps({'pid': os.getpid(), 'argv': sys.argv[1:],
     'progress': os.environ.get('CARGO_TERM_PROGRESS_WHEN'),
     'width': os.environ.get('CARGO_TERM_PROGRESS_WIDTH')}), flush=True)
 if '--version' not in sys.argv:
-    finished.wait(20)
+    signal.sigwait({signal.SIGUSR1})
 raise SystemExit(int(os.environ.get('FAKE_CARGO_STATUS', '0')))
 """
 
 DENIED_HOME_FRONT = """
-import faulthandler
 import runpy
-import signal
 from unittest import mock
 from scripts.build_queue import admission_records as records, step_estimator
 from scripts.buildlog import store
 from scripts.lib import conf
-faulthandler.register(signal.SIGUSR2)
 with mock.patch.object(records, 'read_memory_config', side_effect=PermissionError('runner config')), \\
      mock.patch.object(step_estimator, 'step_estimate', side_effect=PermissionError('runner history')), \\
      mock.patch.object(conf, 'read', side_effect=PermissionError('runner config path')), \\
      mock.patch.object(store, 'locked_rows', side_effect=PermissionError('runner history path')):
     runpy.run_module('scripts.build_queue.ci_cargo_front', run_name='__main__')
+"""
+
+CANCEL_DURING_CLEANUP = """
+import os, signal
+from scripts.build_queue import queue_place
+
+finish_place = queue_place.QueuePlace.finish
+
+def cancel_during_cleanup(place, *, failed=False):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return finish_place(place, failed=failed)
+
+queue_place.QueuePlace.finish = cancel_during_cleanup
+"""
+
+PIDFD_LIMIT_DURING_CANCEL = """
+import errno, threading
+from scripts.lib import process_start
+
+open_pidfd = process_start.linux_exit_descriptor
+
+def limit_cancel_pidfd(pid):
+    if threading.current_thread() is not threading.main_thread():
+        raise OSError(errno.EMFILE, "cancel pidfd limit")
+    return open_pidfd(pid)
+
+process_start.linux_exit_descriptor = limit_cancel_pidfd
+"""
+
+DENY_PROGRAM_CLEANUP = """
+from scripts.build_queue import queue_place
+
+def deny_program_cleanup(place, program):
+    raise PermissionError("program cleanup denied")
+
+queue_place.QueuePlace._stop_program = deny_program_cleanup
+"""
+
+CANCEL_AT_RELEASE = """
+import os, signal
+from scripts.build_queue import queue_place
+
+release_place = queue_place.release_place
+
+def cancel_at_release(reservation, status, timing):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return release_place(reservation, status, timing)
+
+queue_place.release_place = cancel_at_release
+"""
+
+CANCEL_DURING_RELEASE_CONNECT = """
+import os, signal
+from unittest import mock
+from scripts.build_queue import admission_wire as wire, queue_place
+
+release_place = queue_place.release_place
+
+def retry_release(reservation, status, timing):
+    path = wire.admission_socket_path()
+    first_attempt = True
+
+    def release_socket_path():
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            os.kill(os.getpid(), signal.SIGINT)
+            return path.with_name("absent")
+        return path
+
+    with mock.patch.object(wire, "admission_socket_path", new=release_socket_path):
+        return release_place(reservation, status, timing)
+
+queue_place.release_place = retry_release
 """
 
 
@@ -170,7 +252,7 @@ class CargoLifetimeTests(unittest.TestCase):
                     self.assertEqual(Path(record.sidecar).parent.parent, shared if use_shared else job_temporary)
                     if use_shared:
                         self.assertTrue(Path(record.sidecar).parent.name.startswith(
-                            f"{prefix}{child.pid}-{record.owner.start_time}-"))
+                            f"{prefix}{child.pid}-{quote(record.owner.start_time, safe='')}-"))
                 os.kill(int(str(data["pid"])), signal.SIGUSR1)
                 output, errors = child.communicate(timeout=8)
                 self.assertEqual(child.returncode, 0, output + errors)
@@ -192,21 +274,21 @@ class CargoLifetimeTests(unittest.TestCase):
             child = self.start_front(fixture, "build")
             data = self.started(child)
             cargo = int(str(data["pid"]))
-            descriptor = os.pidfd_open(cargo)
             try:
-                self.assertFalse(select.select([descriptor], [], [], 0)[0])
-                child.kill()
-                _ = child.communicate(timeout=3)
-                self.assertTrue(select.select([descriptor], [], [], 3)[0])
-                self.assertEqual(child.returncode, -signal.SIGKILL)
+                with process_exit_descriptor(cargo) as descriptor:
+                    self.assertFalse(select.select([descriptor], [], [], 0)[0])
+                    child.kill()
+                    _ = child.communicate(timeout=3)
+                    self.assertTrue(select.select([descriptor], [], [], 3)[0])
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
             finally:
-                os.close(descriptor)
                 try:
                     os.kill(cargo, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
 
-    def start_front(self, fixture: AdmissionFixture, *arguments: str) -> subprocess.Popen[str]:
+    def start_front(self, fixture: AdmissionFixture, *arguments: str,
+                    ignore_sigint: bool = False, setup: str = "") -> subprocess.Popen[str]:
         cargo = fixture.root / "fake-cargo"
         _ = cargo.write_text(FAKE_CARGO)
         cargo.chmod(0o755)
@@ -214,8 +296,11 @@ class CargoLifetimeTests(unittest.TestCase):
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
             "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile"}
-        child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
-            "--cargo", str(cargo), "--", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        source = setup + DENIED_HOME_FRONT
+        command = [sys.executable, "-c", source, "--cargo", str(cargo), "--", *arguments]
+        if ignore_sigint:
+            command = ["/bin/sh", "-c", 'trap "" INT; exec "$@"', "cargo-front", *command]
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment, cwd=fixture.root)
         self.addCleanup(self.stop_front, child)
         return child
@@ -307,45 +392,118 @@ class CargoLifetimeTests(unittest.TestCase):
                     self.assertFalse(fixture.server.waiters)
 
     def test_cancelled_cargo_releases_and_records_a_failed_peak(self) -> None:
-        with AdmissionFixture() as fixture, fixture.serving():
-            child = self.start_front(fixture, "build")
-            _ = self.started(child)
-            self.supply_front_memory(fixture, child)
-            child.terminate()
-            output, errors = child.communicate(timeout=8)
-            self.assertEqual(child.returncode, 143, output + errors)
-            with fixture.loop_turn():
-                self.assertFalse(fixture.server.reservations)
-            row, = fixture.history()
-            self.assertEqual((row["status"], row["outcome"]), (143, "killed"))
+        cases = (
+            (False, "running", "", 143),
+            (True, "running", "", 143),
+            (False, "pidfd limit", PIDFD_LIMIT_DURING_CANCEL, 143),
+            (False, "cleanup", CANCEL_DURING_CLEANUP, 143),
+            (False, "release entry", CANCEL_AT_RELEASE, 143),
+            (False, "failed release connection", CANCEL_DURING_RELEASE_CONNECT, 130),
+        )
+        for ignore_sigint, phase, setup, expected_status in cases:
+            with self.subTest(ignore_sigint=ignore_sigint, phase=phase), \
+                    AdmissionFixture() as fixture, fixture.serving():
+                child = self.start_front(fixture, "build", ignore_sigint=ignore_sigint, setup=setup)
+                cargo = int(str(self.started(child)["pid"]))
+                self.supply_front_memory(fixture, child)
+                with process_exit_descriptor(cargo) as descriptor:
+                    if phase in ("running", "pidfd limit"):
+                        child.terminate()
+                    else:
+                        os.kill(cargo, signal.SIGUSR1)
+                    output, errors = child.communicate(timeout=8)
+                    self.assertEqual(child.returncode, expected_status, output + errors)
+                    self.assertTrue(select.select([descriptor], [], [], 0)[0])
+                with fixture.loop_turn():
+                    self.assertFalse(fixture.server.reservations)
+                row, = fixture.history()
+                self.assertEqual((row["status"], row["outcome"]), (expected_status, "killed"))
+
+    def test_cargo_cancellation_preserves_child_ownership(self) -> None:
+        for externally_reaped in (False, True):
+            with self.subTest(externally_reaped=externally_reaped), subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE
+            ) as child:
+                interrupt = ci_cargo_front.RunnerInterrupt(signal.SIGUSR2)
+                interrupt.attach(child)
+                assert child.stdin is not None
+                try:
+                    if externally_reaped:
+                        child.stdin.close()
+                        self.assertEqual(os.waitpid(child.pid, 0), (child.pid, 0))
+                        with mock.patch.object(os, "kill") as kill, interrupt.lock:
+                            interrupt.cancel_locked(signal.SIGTERM)
+                        kill.assert_not_called()
+                        self.assertIsNone(child.returncode)
+                    else:
+                        errors = io.StringIO()
+                        with (mock.patch.object(os, "kill", side_effect=PermissionError("signal denied")),
+                              redirect_stderr(errors), interrupt.lock):
+                            interrupt.cancel_locked(signal.SIGTERM)
+                        self.assertIn("signal denied", errors.getvalue())
+                        with interrupt.lock:
+                            interrupt.cancel_locked(signal.SIGHUP)
+                        with process_exit_descriptor(child.pid) as descriptor:
+                            self.assertTrue(select.select([descriptor], [], [], 3)[0])
+                        self.assertEqual(process_start.observe_child_exit(child.pid, block=False), -signal.SIGKILL)
+                        self.assertIsNone(child.returncode)
+                    self.assertEqual(interrupt.exit_status(0), 128 + signal.SIGTERM)
+                finally:
+                    interrupt.detach()
+                if not externally_reaped:
+                    self.assertEqual(child.wait(timeout=3), -signal.SIGKILL)
+
+    def test_cargo_cleanup_failure_releases_with_nonzero_status(self) -> None:
+        for cargo_status, release_status in ((0, 1), (7, 7)):
+            with self.subTest(cargo_status=cargo_status), AdmissionFixture() as fixture, fixture.serving():
+                setup = f"import os\nos.environ['FAKE_CARGO_STATUS'] = {str(cargo_status)!r}\n" + DENY_PROGRAM_CLEANUP
+                child = self.start_front(fixture, "build", setup=setup)
+                cargo = int(str(self.started(child)["pid"]))
+                self.supply_front_memory(fixture, child)
+                with process_exit_descriptor(cargo) as descriptor:
+                    os.kill(cargo, signal.SIGUSR1)
+                    output, errors = child.communicate(timeout=8)
+                    self.assertEqual(child.returncode, 1, output + errors)
+                    self.assertIn("program cleanup denied", errors)
+                    self.assertTrue(select.select([descriptor], [], [], 0)[0])
+                with fixture.loop_turn():
+                    self.assertFalse(fixture.server.reservations)
+                row, = fixture.history()
+                self.assertEqual((row["status"], row["outcome"]), (release_status, "failed"))
 
     def test_cargo_release_waits_until_a_surviving_descendant_stops(self) -> None:
+        cases = ["--descendant"]
+        cases.extend(("--unmarked-group",) if sys.platform == "darwin" else ())
+        for option in cases:
+            with self.subTest(option=option):
+                self.check_cargo_release_after_descendant_exit(option)
+
+    def check_cargo_release_after_descendant_exit(self, option: str) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(program_sample_seconds=0.01, program_stop_seconds=0.2)
             with fixture.serving():
-                child = self.start_front(fixture, "build", "--descendant")
+                child = self.start_front(fixture, "build", option)
                 data = self.started(child)
                 self.supply_front_memory(fixture, child)
                 descendant = int(str(data["descendant"]))
-                descriptor = os.pidfd_open(descendant)
                 try:
-                    self.assertFalse(select.select([descriptor], [], [], 0)[0])
-                    with fixture.loop_turn():
-                        self.assertEqual(len(fixture.server.reservations), 1)
-                    os.kill(int(str(data["pid"])), signal.SIGUSR1)
-                    try:
-                        output, errors = child.communicate(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        os.kill(child.pid, signal.SIGUSR2)
-                        os.kill(descendant, signal.SIGKILL)
-                        output, errors = child.communicate(timeout=8)
-                        self.fail("the cargo front did not finish descendant cleanup: " + output + errors)
-                    self.assertEqual(child.returncode, 0, output + errors)
-                    self.assertTrue(select.select([descriptor], [], [], 0)[0])
-                    with fixture.loop_turn():
-                        self.assertFalse(fixture.server.reservations)
+                    with process_exit_descriptor(descendant) as descriptor:
+                        self.assertFalse(select.select([descriptor], [], [], 0)[0])
+                        with fixture.loop_turn():
+                            self.assertEqual(len(fixture.server.reservations), 1)
+                        os.kill(int(str(data["pid"])), signal.SIGUSR1)
+                        try:
+                            output, errors = child.communicate(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            os.kill(descendant, signal.SIGKILL)
+                            output, errors = child.communicate(timeout=8)
+                            self.fail("the cargo front did not finish descendant cleanup: " + output + errors)
+                        self.assertEqual(child.returncode, 0, output + errors)
+                        self.assertTrue(select.select([descriptor], [], [], 0)[0])
+                        with fixture.loop_turn():
+                            self.assertFalse(fixture.server.reservations)
                 finally:
-                    os.close(descriptor)
                     try:
                         os.kill(descendant, signal.SIGKILL)
                     except ProcessLookupError:

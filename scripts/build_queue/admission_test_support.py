@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib import process_start
 from scripts.lib import cancellation, test_phase
 
 from scripts.build_queue.queue_fixture import write_memory_config
 
 from collections import Counter
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 import errno
@@ -44,6 +45,9 @@ from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
+
+MACOS: bool = sys.platform == "darwin"
+
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
@@ -96,15 +100,15 @@ class Faults:
 
 class ScopeEvents:
     """Inject kernfs wakeups while keeping real owner and socket epoll events."""
-    def __init__(self, epoll: select.epoll) -> None:
-        self.epoll: select.epoll = epoll
+    def __init__(self, epoll: service.AdmissionPoll) -> None:
+        self.epoll: service.AdmissionPoll = epoll
         self.scopes: set[int] = set()
         self.registered: list[int] = []
         self.unregistered: list[int] = []
         self.events: list[tuple[int, int]] = []
 
     def register(self, descriptor: int, events: int) -> None:
-        if events & select.EPOLLPRI:
+        if events & select.POLLPRI:
             self.scopes.add(descriptor)
             self.registered.append(descriptor)
         else:
@@ -147,7 +151,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def wake_loop(self) -> None:
         with self.wake_lock:
             if not self.closed:
-                os.eventfd_write(self.priority_events, 1)
+                service.signal_wake(self.priority_wake.sender)
 
     @override
     def _source_paths(self) -> set[Path]:
@@ -243,23 +247,44 @@ class ObservedAdmissionServer(service.AdmissionServer):
 
 
 class TestProcesses:
-    """Real pidfds with private resident-memory files."""
+    """Track real owners and supply private resident-memory files."""
     def __init__(self, path: Path) -> None:
         self.path: Path = path
         path.mkdir(parents=True, exist_ok=True)
         self.children: list[subprocess.Popen[bytes]] = []
         self.starts: dict[int, str] = {}
         self.fixture_owners: dict[int, str] = {}
+        self.owner_pipes: dict[int, int] = {}
 
     def spawn(self, used: int = GIB) -> wire.Owner:
-        child = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.children.append(child)
+        child = self.start_child(["sleep", "300"])
         start = records.process_start_time(child.pid)
         if start is None:
             raise RuntimeError("child has no process start time")
         self.starts[child.pid] = start
         self.register(wire.Owner(child.pid, start), used)
         return wire.Owner(child.pid, start)
+
+    def start_child(self, command: list[str]) -> subprocess.Popen[bytes]:
+        with ExitStack() as descriptors:
+            if MACOS:
+                reader, writer = os.pipe()
+                _ = descriptors.callback(os.close, writer)
+                pass_fds = (writer,)
+            else:
+                reader = -1
+                pass_fds = ()
+            try:
+                child = subprocess.Popen(command, pass_fds=pass_fds,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except BaseException:
+                if reader >= 0:
+                    os.close(reader)
+                raise
+            self.children.append(child)
+            if reader >= 0:
+                self.owner_pipes[child.pid] = reader
+        return child
 
     def register(self, owner: wire.Owner, used: int = 0) -> None:
         """Supply private memory for an owner that a caller process created."""
@@ -270,12 +295,26 @@ class TestProcesses:
     def processes(self) -> dict[int, gate.ProcessIdentity]:
         return gate.process_table(self.path)
 
-    def owner_start(self, pid: int) -> service.LiveOwnerIdentity | service.OwnerProcessGone:
-        start = self.fixture_owners[pid] if pid in self.fixture_owners else records.process_start_time(pid)
+    def owner_start(self, pid: int) -> service.OwnerStartReading:
+        if pid in self.fixture_owners:
+            return service.LiveOwnerIdentity(self.fixture_owners[pid])
+        if MACOS:
+            reading = process_start.process_start(pid)
+            if isinstance(reading, process_start.Started):
+                return service.LiveOwnerIdentity(reading.start)
+            if isinstance(reading, process_start.Unreadable):
+                return service.OwnerProcessUnreadable(reading.reason)
+            return service.OwnerProcessGone()
+        start = records.process_start_time(pid)
         return service.OwnerProcessGone() if start is None else service.LiveOwnerIdentity(start)
 
     def pidfd(self, pid: int) -> int:
-        return os.pidfd_open(os.getpid() if pid in self.fixture_owners else pid)
+        return service.SystemProc().pidfd(os.getpid() if pid in self.fixture_owners else pid)
+
+    def watch_owner_on_mac(self, pid: int) -> AbstractContextManager[service.OwnerPipe | service.KernelOwnerWatch]:
+        if pid in self.owner_pipes:
+            return service.owner_pipe(os.dup(self.owner_pipes[pid]))
+        return service.kernel_owner_watch(os.getpid() if pid in self.fixture_owners else pid)
 
     def lifetime(self, row: records.Reservation, owner_live: bool) -> gate.StepLifetime:
         return gate.reservation_lifetime(row, owner_live)
@@ -290,6 +329,9 @@ class TestProcesses:
             if child.poll() is None:
                 child.kill()
             _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+        for descriptor in self.owner_pipes.values():
+            os.close(descriptor)
+        self.owner_pipes.clear()
 
 
 class PrivateReadings:
@@ -328,7 +370,12 @@ class SocketPeer:
         self.socket: socket.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.settimeout(3)
         self.socket.connect(str(fixture.socket_path))
-        self.socket.sendall((request if isinstance(request, str) else wire.encode_request(request)).encode())
+        if isinstance(request, str):
+            self.socket.sendall(request.encode())
+        else:
+            from scripts.build_queue.admission_client import send_complete_request
+
+            send_complete_request(self.socket, wire.encode_request(request).encode(), request)
         self.socket.setblocking(False)
         self.buffer: bytes = b""
 
@@ -356,8 +403,6 @@ class AdmissionFixture(ExitStack):
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
                  skip_idle_spacing: bool = False) -> None:
         super().__init__()
-        if not hasattr(os, "pidfd_open") or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
-            raise unittest.SkipTest("admission service needs Linux pidfd and cgroup v2")
         if configuration := os.environ.get("CONF_DIR"):
             _ = config_environment(Path(configuration))
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
@@ -567,7 +612,7 @@ class AdmissionFixture(ExitStack):
         with self.loop_turn():
             del self.proc.fixture_owners[pid]
             events = ScopeEvents(self.server.epoll)
-            events.events = [(descriptor, select.EPOLLIN)
+            events.events = [(descriptor, select.POLLIN)
                 for descriptor, watch in self.server.watchers.items()
                 if isinstance(watch, service.OwnerWatch) and watch.owner.pid == pid]
             with mock.patch.object(self.server, "epoll", events):
@@ -714,7 +759,7 @@ class AdmissionFixture(ExitStack):
         return (self.state_dir / "state.json").read_text()
 
     def transient_scope(self) -> tuple[wire.Owner, Path, Callable[[], None]]:
-        """A real kernfs scope event, with all memory readings still supplied privately."""
+        """Start a real Linux transient scope."""
         unit = f"admission-fixture-{uuid.uuid4().hex}.scope"
         probe = subprocess.run(["systemctl", "--user", "show-environment"],
             capture_output=True, timeout=3, check=False)
@@ -838,6 +883,8 @@ class ScriptSocket:
             raise self.exchange.connect_error
 
     def sendall(self, data: bytes) -> None:
+        if not data:
+            return
         self.sent = True
         request = wire.parse_request(data)
         self.transport.requests.append(request)
@@ -1038,17 +1085,24 @@ class PrivateHostEvidence(placement.FreshHostEvidence):
 
 
 def _register_real_ancestry(fixture: AdmissionFixture, pid: int) -> None:
-    """Copy a real claim holder and its real ancestors below the test process into the private table.
+    """Copy the holder and its ancestors below the test process into the private table.
 
     The service proves a holder descends from its submitting coordinator. A holder
     started through a launcher sits several processes below that coordinator.
     """
+    parents = ({row.pid: row.parent for row in process_start.darwin_process_rows()}
+               if MACOS else {})
     while pid > 1 and pid != os.getpid():
         start = records.process_start_time(pid)
         if start is None:
             return
         fixture.proc.register(wire.Owner(pid, start))
-        parent = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+        if MACOS:
+            if pid not in parents:
+                raise OSError(f"missing parent for fixture process {pid}")
+            parent = parents[pid]
+        else:
+            parent = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
         write_process(fixture.proc.path, pid, parent=parent, start=start)
         pid = parent
 

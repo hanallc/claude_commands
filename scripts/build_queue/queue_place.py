@@ -22,13 +22,19 @@ import threading
 import time
 from typing import BinaryIO, TypedDict, Unpack
 
-from scripts.lib import build_folders, atomic_file, cancellation, conf
+from scripts.lib import build_folders, atomic_file, cancellation, conf, process_start
 from scripts.buildlog import store
 from scripts.build_queue import admission_records
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
 from scripts.build_queue import admission_client, admission_protocol as wire
 import uuid
+
+
+MACOS: bool = sys.platform == "darwin"
+LINUX: bool = sys.platform == "linux"
+PROGRAM_OWNERS = "QUEUE_PLACE_OWNERS"
+TERMINATION_WAIT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -146,21 +152,30 @@ class ProgramTree:
     observed: dict[int, str] = field(default_factory=dict[int, str])
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def live_members(self, scope_members: set[int]) -> dict[int, str]:
+    def live_members(self, scope_members: set[int], *, include_group: bool = True) -> dict[int, str]:
         """Retain observed descendants after a session change or reparenting."""
         with self.lock:
-            processes = memory_admit.process_table(Path("/proc"))
+            group: set[int] = set()
+            if MACOS:
+                rows = [row for row in process_start.darwin_process_rows() if not row.state.startswith("Z")]
+                processes = {row.pid: memory_admit.ProcessIdentity(row.parent, row.start) for row in rows}
+                if include_group:
+                    group = {row.pid for row in rows if row.group == self.group}
+            else:
+                processes = memory_admit.process_table(Path("/proc"))
+                if include_group:
+                    for pid in processes:
+                        try:
+                            if os.getpgid(pid) == self.group:
+                                group.add(pid)
+                        except ProcessLookupError:
+                            continue
             roots = dict(self.observed)
             if isinstance(self.adopter, wire.Owner):
                 roots[self.adopter.pid] = self.adopter.start_time
             members = memory_admit.process_tree(roots, processes)
             members.update(scope_members)
-            for pid in processes:
-                try:
-                    if os.getpgid(pid) == self.group:
-                        members.add(pid)
-                except ProcessLookupError:
-                    continue
+            members.update(group)
             if isinstance(self.adopter, wire.Owner):
                 members.discard(self.adopter.pid)
             live = {pid: processes[pid].start for pid in members if pid in processes}
@@ -183,10 +198,37 @@ class StartedProgram:
 
 
 @dataclass(frozen=True)
+class MacProgramLeader:
+    """A native identity is valid in its boot session."""
+
+    boot_id: str
+    pid: int
+    unique_id: int
+    parent_unique_id: int
+    version: int
+
+    @classmethod
+    def capture(cls, pid: int) -> MacProgramLeader:
+        identity = process_start.darwin_process_identity(pid)
+        return cls(process_start.darwin_boot_identity(), identity.pid, identity.unique_id,
+                   identity.parent_unique_id, identity.version)
+
+    @property
+    def identity(self) -> process_start.DarwinProcessIdentity:
+        return process_start.DarwinProcessIdentity(self.pid, self.unique_id, self.parent_unique_id, self.version)
+
+
+@dataclass(frozen=True)
+class NoNativeProgramLeader:
+    """The program has no saved Mac identity."""
+
+
+@dataclass(frozen=True)
 class ProgramStart:
     holder: wire.Owner
     program: wire.Owner
     scope: str
+    native_leader: MacProgramLeader | NoNativeProgramLeader = NoNativeProgramLeader()
 
 
 def program_starts() -> Path:
@@ -200,10 +242,15 @@ def program_start(record: Path, holder: wire.Owner, argv: Sequence[str], *, scop
     start = admission_records.process_start_time(os.getpid())
     if start is None:
         raise QueuePlaceRefused("the program has no live process identity")
-    atomic_file.write_text_atomic(record, wire.encode_record(ProgramStart(holder, wire.Owner(os.getpid(), start), scope)))
+    native_leader = MacProgramLeader.capture(os.getpid()) if MACOS and not scope else NoNativeProgramLeader()
+    ownership = ProgramStart(holder, wire.Owner(os.getpid(), start), scope, native_leader)
+    atomic_file.write_text_atomic(record, wire.encode_record(ownership))
     if admission_records.process_start_time(holder.pid) != holder.start_time:
         record.unlink(missing_ok=True)
         raise QueuePlaceRefused("the queue place holder exited during program publication")
+    if isinstance(native_leader, MacProgramLeader):
+        inherited = os.environ.get(PROGRAM_OWNERS, "")
+        os.environ[PROGRAM_OWNERS] = f"{inherited}:{record.stem}" if inherited else record.stem
     _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
     os.execvp(argv[0], list(argv))
 
@@ -224,7 +271,8 @@ def cleanup_queue_place_folders() -> None:
         fields = path.name[len(prefix):].split("-", 2)
         if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
             continue
-        if admission_records.process_start_time(int(fields[0])) == fields[1]:
+        holder = process_start.host_process_start(int(fields[0]))
+        if isinstance(holder, process_start.Unreadable) or holder == process_start.Started(fields[1]):
             continue
         try:
             if not path.is_symlink() and path.is_dir() and path.stat().st_uid == os.getuid():
@@ -242,31 +290,46 @@ def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.
         target = atomic_file.temporary_target(path.name)
         if target is not None:
             atomic_file.remove_dead_temporary_files(directory / target)
-    for path in directory.glob("*.json"):
+    refusals: list[str] = []
+    for path in sorted(directory.glob("*.json")):
         try:
             record = wire.parse_record(path.read_text(), ProgramStart)
         except FileNotFoundError:
             continue
-        if admission_records.process_start_time(record.holder.pid) == record.holder.start_time:
+        if isinstance(record.native_leader, MacProgramLeader):
+            if not MACOS or process_start.darwin_boot_identity() != record.native_leader.boot_id:
+                path.unlink(missing_ok=True)
+                continue
+        holder = process_start.host_process_start(record.holder.pid)
+        if isinstance(holder, process_start.Unreadable) or holder == process_start.Started(record.holder.start_time):
             continue
         deadline = time.monotonic() + configuration.program_stop_seconds
         if record.scope:
             stop_scope(Path(record.scope), deadline, configuration.program_sample_seconds)
+        elif isinstance(record.native_leader, MacProgramLeader):
+            try:
+                process_start.stop_darwin_marked_processes(PROGRAM_OWNERS, path.stem,
+                    configuration.program_stop_seconds + TERMINATION_WAIT_SECONDS, leader=record.native_leader.identity)
+            except process_start.DarwinCleanupUnreadable as error:
+                refusals.append(f"cannot clean up program record {path}: {error}")
+                continue
         else:
-            start = admission_records.process_start_time(record.program.pid)
-            if start is None or start == record.program.start_time:
+            program = process_start.host_process_start(record.program.pid)
+            if MACOS:
+                if isinstance(program, process_start.Unreadable) or program == process_start.Started(record.program.start_time):
+                    refusals.append(f"cannot clean up program record {path}: missing native leader identity")
+                    continue
+                path.unlink(missing_ok=True)
+                continue
+            if isinstance(program, process_start.Unreadable):
+                continue
+            if not isinstance(program, process_start.Started) or program.start == record.program.start_time:
                 tree = ProgramTree(record.program.pid)
                 tree.observed[record.program.pid] = record.program.start_time
-                while members := tree.live_members(set()):
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, identity in members.items():
-                        try:
-                            if admission_records.process_start_time(pid) == identity:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    time.sleep(configuration.program_sample_seconds)
+                stop_linux_tree(tree, deadline, configuration.program_sample_seconds)
         path.unlink(missing_ok=True)
+    if refusals:
+        raise QueuePlaceRefused("\n".join(refusals))
 
 
 def scope_start(sidecar: Path, holder_pid: int, holder_start: str, argv: Sequence[str], *, record: Path) -> None:
@@ -285,8 +348,12 @@ def scope_start(sidecar: Path, holder_pid: int, holder_start: str, argv: Sequenc
 
 def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
     """Stop scope members until the scope is empty."""
+    stop_by = deadline + TERMINATION_WAIT_SECONDS
     while members := memory_admit.scope_members(scope):
-        number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
+        now = time.monotonic()
+        if now >= stop_by:
+            raise TimeoutError(f"the program scope did not stop: {scope}")
+        number = signal.SIGKILL if now >= deadline else signal.SIGTERM
         killed_scope = False
         if number == signal.SIGKILL:
             try:
@@ -295,13 +362,47 @@ def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
             except FileNotFoundError:
                 pass
         if not killed_scope:
-            for pid in members:
-                try:
-                    os.kill(pid, number)
-                except ProcessLookupError:
-                    pass
-        time.sleep(min(sample_seconds, max(0, deadline - time.monotonic()))
-                   if number == signal.SIGTERM else sample_seconds)
+            with ExitStack() as descriptors:
+                pinned: dict[int, int] = {}
+                for pid in members:
+                    try:
+                        pinned[pid] = descriptors.enter_context(process_start.linux_exit_descriptor(pid))
+                    except ProcessLookupError:
+                        pass
+                for pid in pinned.keys() & memory_admit.scope_members(scope):
+                    signal_linux_process(pinned[pid], number)
+        time.sleep(min(sample_seconds, max(0, (deadline if number == signal.SIGTERM else stop_by) - time.monotonic())))
+
+
+def signal_linux_process(descriptor: int, number: signal.Signals) -> None:
+    try:
+        _ = (signal.pidfd_send_signal(descriptor, number) if sys.platform == "linux"
+             else process_start.unavailable_exit_descriptor(descriptor))
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        error.add_note(f"cannot send {number.name} through pidfd {descriptor}")
+        raise
+
+
+def stop_linux_tree(tree: ProgramTree, deadline: float, sample_seconds: float, *, include_group: bool = True) -> None:
+    stop_by = deadline + TERMINATION_WAIT_SECONDS
+    while members := tree.live_members(set(), include_group=include_group):
+        now = time.monotonic()
+        if now >= stop_by:
+            raise TimeoutError(f"the program tree did not stop: {sorted(members)}")
+        number = signal.SIGKILL if now >= deadline else signal.SIGTERM
+        for pid, start in members.items():
+            try:
+                with process_start.linux_exit_descriptor(pid) as descriptor:
+                    reading = process_start.host_process_start(pid)
+                    if isinstance(reading, process_start.Unreadable):
+                        raise PermissionError(f"cannot read ownership of process {pid}: {reading.reason}")
+                    if reading == process_start.Started(start):
+                        signal_linux_process(descriptor, number)
+            except ProcessLookupError:
+                pass
+        time.sleep(min(sample_seconds, max(0, (deadline if number == signal.SIGTERM else stop_by) - time.monotonic())))
 
 
 def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
@@ -316,6 +417,18 @@ def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
     return tree.live_members(members)
 
 
+def program_has_exited(process: subprocess.Popen[bytes]) -> bool:
+    return process.returncode is not None or process_start.wait_for_child_exit(process.pid, block=False)
+
+
+def force_reap_program_child(process: subprocess.Popen[bytes]) -> None:
+    """Stop and reap the direct child after the watcher finishes."""
+    try:
+        process.kill()
+    finally:
+        _ = process.wait(timeout=TERMINATION_WAIT_SECONDS)
+
+
 @dataclass
 class QueuePlace:
     path: Path
@@ -328,6 +441,7 @@ class QueuePlace:
     configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming = field(kw_only=True, repr=False)
     purpose: ProgramPurpose = field(default=ProgramPurpose.BATCH, kw_only=True)
     arguments: tuple[str, ...] = field(default=(), kw_only=True)
+    before_reap: Callable[[], None] = field(default_factory=lambda: no_hold_wait, init=False, repr=False)
     _samples: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def publish_sample(self, suffix: str, value: str) -> None:
@@ -359,9 +473,10 @@ class QueuePlace:
         popen_arguments["start_new_session"] = True
         prefix: list[str] = []
         if self.purpose not in (ProgramPurpose.PROBE, ProgramPurpose.RUNNER) and os.environ.get("BUILDLOG_SCOPE") != "0":
-            with redirect_stdout(sys.stderr):
-                prefix = probe_scope_prefix()
-            if not prefix:
+            if not MACOS:
+                with redirect_stdout(sys.stderr):
+                    prefix = probe_scope_prefix()
+            if not prefix and (not MACOS or os.environ.get("BUILDLOG_SCOPE") == "1"):
                 raise QueuePlaceRefused(
                     "the queued program requires a memory scope; set BUILDLOG_SCOPE=0 only for tests")
         holder_pid = os.getpid()
@@ -381,7 +496,7 @@ class QueuePlace:
             tracking: ScopedProgram | ProgramTree = ScopedProgram()
             if not prefix:
                 tracking = ProgramTree(process.pid)
-                if self.purpose == ProgramPurpose.RUNNER:
+                if self.purpose == ProgramPurpose.RUNNER and LINUX:
                     tracking.adopter = wire.Owner(holder_pid, holder_start)
                 start = admission_records.process_start_time(process.pid)
                 if start is not None:
@@ -389,12 +504,12 @@ class QueuePlace:
             sampler = (UnmeasuredProbe() if self.purpose == ProgramPurpose.PROBE else
                        threading.Thread(target=self._sample, args=(tracking, stopped), daemon=True))
             self.program = StartedProgram(process, stopped, sampler, tracking, record)
-            if isinstance(sampler, threading.Thread):
-                cancellation.start_masked_thread(sampler)
             while not record.exists():
-                if process.poll() is not None and not record.exists():
+                if program_has_exited(process) and not record.exists():
                     raise QueuePlaceRefused("the program exited before it published its ownership")
                 time.sleep(self.configuration.program_sample_seconds)
+            if isinstance(sampler, threading.Thread):
+                cancellation.start_masked_thread(sampler)
             self.on_started()
         return process
 
@@ -414,7 +529,12 @@ class QueuePlace:
                         processes = memory_admit.process_table(proc)
                         matching = {pid for pid, start in members.items()
                                     if pid in processes and processes[pid].start == start}
-                    reading = memory_admit.process_memory(matching, proc)
+                    if proc == Path("/proc") and MACOS:
+                        resident = sum(row.rss_kib for row in process_start.darwin_process_rows()
+                                       if members.get(row.pid) == row.start) * 1024
+                        reading = admission_records.MeasuredMemory(resident)
+                    else:
+                        reading = memory_admit.process_memory(matching, proc)
                     if self.purpose == ProgramPurpose.RUNNER:
                         if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
                             self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
@@ -426,39 +546,73 @@ class QueuePlace:
                 return
 
     def finish(self, *, failed: bool = False) -> None:
-        if not isinstance(self.program, StartedProgram):
-            return
-        program = self.program
-        process = program.process
+        observed: int | process_start.ChildStillRunning = process_start.ChildStillRunning()
         try:
-            completed = process.poll()
-            config = self.configuration
-            deadline = time.monotonic() + config.program_stop_seconds
-            if isinstance(program.tracking, ScopedProgram):
-                stop_scope(Path(self.sidecar.read_text().strip()), deadline, config.program_sample_seconds)
-            else:
-                members = program_members(program.tracking, self.sidecar)
-                while members:
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, start in members.items():
+            if not isinstance(self.program, StartedProgram):
+                self.before_reap()
+                return
+            program = self.program
+            process = program.process
+            try:
+                with ExitStack() as cleanup:
+                    _ = cleanup.callback(self.before_reap)
+                    sampler_cleanup = cleanup.enter_context(ExitStack())
+                    if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
+                        _ = sampler_cleanup.callback(self._join_sampler, program.sampler)
+                    _ = sampler_cleanup.callback(program.stopped.set)
+                    try:
+                        observed = (process.returncode if process.returncode is not None else
+                                    process_start.observe_child_exit(process.pid, block=False))
+                    except BaseException:
                         try:
-                            if admission_records.process_start_time(pid) == start:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    _ = process.poll()
-                    time.sleep(min(config.program_sample_seconds,
-                                   max(0, deadline - time.monotonic())) if number == signal.SIGTERM
-                               else config.program_sample_seconds)
-                    members = program_members(program.tracking, self.sidecar)
-            _ = process.wait()
-            if completed is not None and not failed:
-                self.status = completed
+                            sampler_cleanup.close()
+                        finally:
+                            self._stop_program(program, include_group=False)
+                        raise
+                    else:
+                        self._stop_program(program)
+                _ = process.wait(timeout=TERMINATION_WAIT_SECONDS)
+            except BaseException:
+                force_reap_program_child(process)
+                raise
             program.record.unlink(missing_ok=True)
-        finally:
-            program.stopped.set()
-            if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
-                program.sampler.join()
+        except BaseException as error:
+            self._set_final_status(observed, failed=failed, cleanup_failed=True)
+            if isinstance(error, process_start.DarwinCleanupUnreadable) and isinstance(self.program, StartedProgram):
+                raise QueuePlaceRefused(f"cannot clean up program record {self.program.record}: {error}") from error
+            raise
+        self._set_final_status(observed, failed=failed, cleanup_failed=False)
+
+    def _set_final_status(self, observed: int | process_start.ChildStillRunning, *,
+                          failed: bool, cleanup_failed: bool) -> None:
+        if isinstance(observed, int) and not failed:
+            self.status = observed
+        if cleanup_failed and self.status == 0:
+            self.status = 1
+
+    @staticmethod
+    def _join_sampler(sampler: threading.Thread) -> None:
+        sampler.join(timeout=TERMINATION_WAIT_SECONDS)
+        if sampler.is_alive():
+            raise TimeoutError("the program sampler did not stop")
+
+    def _stop_program(self, program: StartedProgram, *, include_group: bool = True) -> None:
+        config = self.configuration
+        deadline = time.monotonic() + config.program_stop_seconds
+        if isinstance(program.tracking, ScopedProgram):
+            stop_scope(Path(self.sidecar.read_text().strip()), deadline, config.program_sample_seconds)
+            return
+        if MACOS:
+            try:
+                native_leader = wire.parse_record(program.record.read_text(), ProgramStart).native_leader
+            except FileNotFoundError as error:
+                raise QueuePlaceRefused(f"missing program record {program.record}") from error
+            if not isinstance(native_leader, MacProgramLeader):
+                raise QueuePlaceRefused(f"missing native leader identity in {program.record}")
+            process_start.stop_darwin_marked_processes(PROGRAM_OWNERS, program.record.stem,
+                config.program_stop_seconds + TERMINATION_WAIT_SECONDS, leader=native_leader.identity)
+            return
+        stop_linux_tree(program.tracking, deadline, config.program_sample_seconds, include_group=include_group)
 
 
 @dataclass(frozen=True)
@@ -490,7 +644,8 @@ def request_place(request: QueueRequest | RefreshedLaunch, output: admission_cli
     return admission_client.service_admit(request, output)
 
 
-def release_place(reservation: str, status: int, timing: wire.CleanupTiming) -> wire.Ok | wire.Refused:
+def release_place(reservation: str, status: int | admission_client.ReleaseStatusAtSend,
+                  timing: wire.CleanupTiming) -> wire.Ok | wire.Refused:
     """End a reservation with its holder's status. This is the one place that releases."""
     with cancellation.defer_cleanup_signals():
         return admission_client.release(reservation, status, timing)
@@ -499,7 +654,7 @@ def release_place(reservation: str, status: int, timing: wire.CleanupTiming) -> 
 @dataclass
 class HeldReservation:
     grant: wire.Admitted
-    status: int = 1
+    status: int | admission_client.ReleaseStatusAtSend = 1
 
 
 @contextmanager
@@ -583,8 +738,16 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                             error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
             raise
         finally:
-            with cancellation.defer_cleanup_signals():
-                place.finish(failed=failed)
+            try:
+                with cancellation.defer_cleanup_signals():
+                    place.finish(failed=failed)
+            except KeyboardInterrupt:
+                place.status = place.status or (128 + signal.SIGINT)
+                raise
+            except BaseException:
+                place.status = place.status or 1
+                raise
+            finally:
                 if isinstance(grant, HeldReservation):
                     grant.status = place.status
 
@@ -711,7 +874,10 @@ def main(argv: list[str] | None = None) -> int:
         argv = argv[1:]
     try:
         with queue_place(argv, Path.cwd()) as place:
-            return place.popen(argv).wait()
+            process = place.popen(argv)
+            if not process_start.wait_for_child_exit(process.pid):
+                raise QueuePlaceRefused("the queued program exit could not be observed")
+        return place.status
     except QueuePlaceRefused as error:
         print(f"queue place: {error}", file=sys.stderr)
         return 1

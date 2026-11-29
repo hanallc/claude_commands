@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -42,6 +42,9 @@ from scripts.lib.boot_identity import boot_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_start import (
+    NoProcessStartCutoff, ProcessStartCutoff, capture_process_start_cutoff, darwin_boot_identity,
+)
 
 
 def ci_placement_lines(proc_root: Path) -> list[str]:
@@ -504,7 +507,7 @@ def clear_queued_runs(proc_root: Path) -> None:
 def stop_queued_runs(
     processes: Mapping[int, build_hold.AuditProcess], holders: Sequence[build_hold.Holder],
     uid: int, enforcer_pid: int, claimed: frozenset[build_hold.ProcessIdentity], proc_root: Path, *,
-    before: Mapping[str, int] | None = None,
+    before: Mapping[str, ProcessStartCutoff | NoProcessStartCutoff] | None = None,
     stopped: set[build_hold.ProcessIdentity] | None = None,
     signal_process: Callable[[int, int], None] = os.kill,
 ) -> None:
@@ -516,8 +519,10 @@ def stop_queued_runs(
         identity = decision.process.identity
         if stopped is not None and identity in stopped:
             continue
-        if before is not None and int(identity.start_time) >= before[decision.holder.key]:
-            continue
+        if before is not None:
+            cutoff = before[decision.holder.key]
+            if isinstance(cutoff, NoProcessStartCutoff) or not cutoff.includes(identity.start_time):
+                continue
         current = build_hold.natedev_holds(build_hold.holder_directory()).in_force
         if current != tuple(holders):
             return
@@ -645,27 +650,42 @@ def send_overdue_notices(
         return
 
 
+def clear_cutoff_boot_identity() -> str:
+    return darwin_boot_identity() if sys.platform == "darwin" else boot_identity()
+
+
+class ClearCutoffRecord(TypedDict):
+    boot_id: str
+    before: int
+    before_wall_second: NotRequired[int]
+
+
 def record_clear_cutoff(identity: build_hold.HolderIdentity, since: datetime) -> None:
-    """Save the boot-relative cutoff before publishing the clear hold."""
-    before = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
+    """Save the process start cutoff before publishing the clear hold."""
+    cutoff = capture_process_start_cutoff()
     path = clear_cutoff_path(identity.key, since)
     override_guard.require_shared_state_write(Path(__file__), "build_hold/hold_enforcer.py", path)
-    write_text_atomic(path, json.dumps({"boot_id": boot_identity(), "before": before}) + "\n")
+    record: ClearCutoffRecord = {"boot_id": clear_cutoff_boot_identity(), "before": cutoff.boot_ticks}
+    if cutoff.wall_second:
+        record["before_wall_second"] = cutoff.wall_second
+    write_text_atomic(path, json.dumps(record) + "\n")
 
 
-def read_clear_cutoff(holder: build_hold.Holder) -> int:
+def read_clear_cutoff(holder: build_hold.Holder) -> ProcessStartCutoff | NoProcessStartCutoff:
     """Leave gates waiting if the cutoff is missing, invalid, or from another boot."""
     try:
         raw = cast(object, json.loads(clear_cutoff_path(holder.key, holder.since).read_text()))
         if isinstance(raw, dict):
             record = cast(dict[str, object], raw)
             before = record.get("before")
-            if (record.get("boot_id") == boot_identity()
-                    and type(before) is int and before >= 0):
-                return before
-    except (OSError, ValueError):
+            wall_second = record.get("before_wall_second", 0) if sys.platform == "darwin" else 0
+            if (record.get("boot_id") == clear_cutoff_boot_identity()
+                    and type(before) is int and before >= 0
+                    and type(wall_second) is int and wall_second >= 0):
+                return ProcessStartCutoff(before, wall_second)
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return 0
+    return NoProcessStartCutoff()
 
 
 def read_processes(

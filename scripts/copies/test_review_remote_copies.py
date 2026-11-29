@@ -95,7 +95,7 @@ class RemoteEntryTests(unittest.TestCase):
             self.assertTrue(claims.holds(other.path, self.mirror.parent))
             self.assertFalse(claims.holds(other.path, self.mirror.parent, exemption=identity))
             copies.remove_trees("alpha")
-            self.assertFalse(self.mirror.exists())
+            self.assertFalse(self.mirror.exists(), copies.owned_remote_mirrors("alpha"))
             with self.assertRaisesRegex(copies.CopyError, "other.*holder-session"):
                 copies.remove_trees("beta")
         self.assertEqual(copies.owned_remote_mirrors("beta"), [other])
@@ -270,7 +270,7 @@ class RemoteEntryTests(unittest.TestCase):
                 with self.assertRaisesRegex(copies.CopyError, "another owner"):
                     _ = copies.mirror_remove(mirror_arguments(replace(mirror, owner="other"), "mirror-remove"))
                 copies.remove_trees("alpha")
-                self.assertFalse(self.mirror.exists())
+                self.assertFalse(self.mirror.exists(), copies.owned_remote_mirrors("alpha"))
                 self.assertFalse(copies.remote_record_path(mirror).exists())
 
     def test_empty_owner_removes_no_remote_mirrors(self) -> None:
@@ -454,6 +454,7 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                 self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
                 copies.register_remote(replace(original, owner=expected_owner))
                 copies.remove_trees(expected_owner)
+                self.assertFalse(tree.exists(), copies.owned_remote_mirrors(expected_owner))
 
     def interrupt_receive_recovery(self, original: copies.RemoteMirror, moment: str, stage: str) -> None:
         tree = Path(original.path)
@@ -619,12 +620,9 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
             owner.terminate()
             _ = owner.wait(timeout=5)
             for pid in (runner, shell):
-                descriptor = os.pidfd_open(pid)
-                try:
+                with process_identity.process_exit_descriptor(pid) as descriptor:
                     os.kill(pid, signal.SIGKILL)
                     self.assertTrue(select.select([descriptor], [], [], 5)[0])
-                finally:
-                    os.close(descriptor)
             with self.assertRaisesRegex(copies.CopyError, "holder-session"):
                 _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
             self.assertTrue((self.mirror / ".copy-record.json").exists())

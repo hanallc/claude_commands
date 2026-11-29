@@ -38,6 +38,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, MacOnly, PinnedTarget
 from scripts.build_hold.override_guard import require_shared_state_write
 from scripts.lib import conf
+from scripts.lib.process_start import fixture_stat_start
 from scripts.lib.proc_text import read_proc_text as _read_proc_text
 
 from scripts.lib.test_phase import (
@@ -881,7 +882,7 @@ def process_table(proc: Path = PROC) -> dict[int, ProcessIdentity]:
             with open(f"{root}/{name}/stat", "rb", buffering=0) as handle:
                 fields = handle.read().rsplit(b") ", 1)[1].split()
             if fields[0] not in (b"Z", b"X"):
-                processes[int(name)] = ProcessIdentity(int(fields[1]), fields[19].decode())
+                processes[int(name)] = ProcessIdentity(int(fields[1]), fixture_stat_start(fields[19].decode()))
         except (OSError, ValueError, IndexError):
             continue
     return processes

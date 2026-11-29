@@ -11,6 +11,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import sys
+from urllib.parse import quote
 import tempfile
 from unittest import mock
 from typing import TYPE_CHECKING, cast
@@ -20,6 +22,9 @@ from scripts.buildlog import store
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, fake_memory_readings, write_config_fixture
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, NotServiceSlice, LiveBuildRun
+
+MACOS: bool = sys.platform == "darwin"
+
 
 if TYPE_CHECKING:
     from scripts.build_queue import queue_view
@@ -93,7 +98,10 @@ def write_process(proc: Path, pid: int, used: int = 0, *, parent: int = 1,
     """Write private process identity, resident use, anonymous use, and swap."""
     directory = proc / str(pid)
     directory.mkdir(parents=True, exist_ok=True)
-    fields = ["S", str(parent), *(["0"] * 17), str(pid) if start is None else start]
+    identity = str(pid) if start is None else start
+    if MACOS and any(char.isspace() for char in identity):
+        identity = "darwin:" + quote(identity, safe="")
+    fields = ["S", str(parent), *(["0"] * 17), identity]
     if (directory / "stat").write_text(f"{pid} (verify) {' '.join(fields)}\n") <= 0:
         raise OSError("empty fixture process")
     anon = used if anonymous is None else anonymous
