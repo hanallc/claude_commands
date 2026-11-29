@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import json
 import shutil
-import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, override
@@ -14,7 +13,6 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf, urgency
-from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, footer_counts, investigation, next_item, staff, update_registration
@@ -22,6 +20,7 @@ from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, review_actions, review_items, review_page, test_review_page
 from scripts.review_links import question_record
+from scripts.review_links.browser_test_support import firefox_until_complete
 
 
 CHIP_PROBE_SCRIPT = r"""
@@ -387,11 +386,9 @@ class ReviewRepairsTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                with tempfile.TemporaryDirectory(dir=self.case.fixture.temporary) as profile:
-                    done = run_process_group(['firefox','--headless','--no-remote','--profile',profile,
-                        '--window-size',f'{width},1100','--screenshot',str(self.case.fixture.temporary/'repair.png'),
-                        f'http://127.0.0.1:{server.server_port}'+place],timeout=probe_timeout+30)
-                self.assertEqual(done.returncode,0,done.stderr)
+                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
+                                                       window_size=(width,1100), timeout=probe_timeout+30),
+                                'The Review probe did not report a result.')
             finally:
                 server.shutdown()
                 thread.join(5)
