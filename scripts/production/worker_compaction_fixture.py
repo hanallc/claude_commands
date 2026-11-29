@@ -8,14 +8,13 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.agents import detached_run_process, detached_runs
+from scripts.agents import detached_run_process
 from scripts.direct import progress_history
 from scripts.herdr import herdr, worker_panes
 from scripts.message import send
@@ -40,14 +39,6 @@ def own_processes(root: int | None = None) -> list[Path]:
             except OSError:
                 continue
     return found
-
-
-@contextmanager
-def empty_run_slices() -> Generator[None]:
-    """Read run slice units from an empty folder: the machine slice can hold thousands of real units."""
-    with (TemporaryDirectory() as folder,
-          patch.object(detached_runs, "_user_run_slice_directory", return_value=Path(folder))):
-        yield
 
 
 def run_compaction_helper_fixture() -> int:
@@ -121,7 +112,7 @@ def run_compaction_helper_fixture() -> int:
     with (ExitStack() as faults, patch.object(worker_panes, "observe_worker", new=observe),
           patch.object(detached_run_process, "supervisor_records",
                        new=lambda: SUPERVISOR_RECORDS(own_processes(test_process))),
-          empty_run_slices(), patch.object(os, "fsync", new=skip_fsync),
+          patch.object(os, "fsync", new=skip_fsync),
           patch.object(worker_panes, "close", new=close_pane),
           patch.object(herdr, "check_target", new=check_target),
           patch.object(herdr, "Herdr", new=HelperPane),
