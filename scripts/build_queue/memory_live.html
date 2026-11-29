@@ -3177,8 +3177,15 @@ function renderReport(report) {
 
 const LABEL_GAP = 6;
 function placeBarLabels(container, limit) {
+  setBarLabels(container, barLabelSizes(container), limit);
+}
+
+function barLabelSizes(container) {
+  return [...container.children].map(label => label.getBoundingClientRect().width);
+}
+
+function setBarLabels(container, sizes, limit) {
   const labels = [...container.children];
-  const sizes = labels.map(label => label.getBoundingClientRect().width);
   let previousEnd = 0;
   labels.forEach((label, index) => {
     const remaining = sizes.slice(index).reduce((sum, size) => sum + size, 0) + LABEL_GAP * (sizes.length - index - 1);
@@ -3903,10 +3910,12 @@ function fitAxisLabels() {
     for (const label of labels) {
       label.hidden = false;
       label.style.marginLeft = "0px";
-      const rect = label.getBoundingClientRect();
-      const shift = Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
-      label.style.marginLeft = `${shift}px`;
     }
+    const shifts = labels.map(label => {
+      const rect = label.getBoundingClientRect();
+      return Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
+    });
+    labels.forEach((label, index) => label.style.marginLeft = `${shifts[index]}px`);
     const kept = [];
     for (const label of labels) {
       const rect = label.getBoundingClientRect();
@@ -3922,6 +3931,12 @@ function canvasFont(element) {
   return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
 }
 
+// Write a custom property on :root only when it changes, since each change recalculates the style of the whole page.
+function setRootProperty(name, value) {
+  const root = document.documentElement;
+  if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
+}
+
 const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
@@ -3932,6 +3947,9 @@ function fitWalkDetails() {
   const track = walk.querySelector(".track");
   if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
+  // A custom property inherits, so a write on :root recalculates the style of the whole page.
+  // The measure passes write on the chart and the table; :root gets each final value once.
+  const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
   walk.classList.remove("beside", "tight");
   walk.style.minWidth = "";
@@ -3944,7 +3962,7 @@ function fitWalkDetails() {
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
     const neededWidth = tableWidth() + 0.5 + tableCapGap;
-    root.style.setProperty("--amt", labelWidth);
+    chart.style.setProperty("--amt", labelWidth);
     const fullTrackWidth = walk.getBoundingClientRect().right - track.getBoundingClientRect().left;
     const reservedWidth = capFraction > 0
       ? Math.max(0, (neededWidth - fullTrackWidth * (1 - capFraction)) / capFraction)
@@ -3959,15 +3977,24 @@ function fitWalkDetails() {
     context.font = canvasFont(cell);
     return context.measureText(text).width + parseFloat(getComputedStyle(cell).paddingRight);
   }
-  function measureColumn(name, preferred = 0) {
+  function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
       .map(cell => textWidthWithPadding(cell, cell.textContent));
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
+    return widths;
+  }
+  // The text widths change only with the tight spacing, so each spacing reads its cells once, before any column write.
+  const columnTexts = new Map();
+  function measureColumns(tight) {
+    if (!columnTexts.has(tight)) columnTexts.set(tight, {duration: textWidths("duration"), step: textWidths("step")});
+    return columnTexts.get(tight);
+  }
+  function setColumn(name, widths, preferred = 0) {
     const width = Math.ceil(Math.max(preferred, ...widths));
-    root.style.setProperty(`--${name}`, `${width}px`);
+    table.style.setProperty(`--${name}`, `${width}px`);
     return width;
   }
   context.font = canvasFont(walk.querySelector(".amounts"));
@@ -4004,8 +4031,9 @@ function fitWalkDetails() {
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
     walk.classList.toggle("tight", tight);
-    measureColumn("duration");
-    const minimum = measureColumn("step");
+    const texts = measureColumns(tight);
+    setColumn("duration", texts.duration);
+    const minimum = setColumn("step", texts.step);
     const fit = measure(label);
     const width = Math.max(minimum, Math.min(preferredStepWidth, minimum + Math.floor(fit.tableSpare)));
     return {tight, label, width, fits: fit.remainingWidth >= minimumTrackWidth};
@@ -4016,8 +4044,9 @@ function fitWalkDetails() {
     if (choice.fits && choice.width >= chosen.width) chosen = choice;
   }
   walk.classList.toggle("tight", chosen.tight);
-  measureColumn("duration");
-  measureColumn("step", chosen.width);
+  const chosenTexts = measureColumns(chosen.tight);
+  setColumn("duration", chosenTexts.duration);
+  setColumn("step", chosenTexts.step, chosen.width);
   let fit = measure(chosen.label);
   // Use the available space for the cap gap before widening the walk.
   if (capFraction > 0 && fit.tableSpare < 0) {
@@ -4033,9 +4062,10 @@ function fitWalkDetails() {
     fit = measure(chosen.label);
   }
   const naturalWidth = tableWidth();
-  root.style.setProperty("--details", `${fit.reservedWidth}px`);
+  setRootProperty("--amt", chosen.label);
+  setRootProperty("--details", `${fit.reservedWidth}px`);
   // The top bar shares the chart scale; in a pane where the chart scrolls sideways it uses the card width.
-  root.style.setProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
+  setRootProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
   walk.classList.add("beside");
   walk.classList.remove("measuring");
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
@@ -4052,26 +4082,34 @@ function fitWalkDetails() {
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
   const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
-  for (const row of walk.querySelectorAll(".wrow[data-tip], .wrow.room")) {
-    const metadata = table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room");
-    if (!metadata) continue;
+  // Each pass reads or writes all rows, so the rows share one style and layout pass.
+  const pairs = [...walk.querySelectorAll(".wrow[data-tip], .wrow.room")].map(row =>
+    [row, table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room")]).filter(([, metadata]) => metadata);
+  const tableBoxLeft = table.getBoundingClientRect().left;
+  const detailWidths = pairs.filter(([row]) => row.classList.contains("cloud-work")).map(([row]) => {
     const detail = row.querySelector(".amounts");
-    if (row.classList.contains("cloud-work"))
-      detail.style.maxWidth = `${Math.max(0, table.getBoundingClientRect().left - detail.getBoundingClientRect().left - tableCapGap)}px`;
+    return [detail, Math.max(0, tableBoxLeft - detail.getBoundingClientRect().left - tableCapGap)];
+  });
+  for (const [detail, width] of detailWidths) detail.style.maxWidth = `${width}px`;
+  for (const [row, metadata] of pairs) {
     row.style.minHeight = "44px";
     metadata.style.height = "";
-    const height = Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height));
-    row.style.minHeight = `${height}px`;
-    metadata.style.height = `${height}px`;
   }
+  const heights = pairs.map(([row, metadata]) =>
+    Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height)));
+  pairs.forEach(([row, metadata], index) => {
+    row.style.minHeight = `${heights[index]}px`;
+    metadata.style.height = `${heights[index]}px`;
+  });
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
-  for (const row of walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")) {
+  const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
     field.className = row.classList.contains("queue-lift") ? "queue-emphasis lift" : "queue-emphasis";
     field.style.top = `${row.offsetTop}px`;
     field.style.height = `${row.offsetHeight}px`;
-    walk.append(field);
-  }
+    return field;
+  });
+  walk.append(...fields);
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
@@ -4104,11 +4142,12 @@ function placeMemoryBars(d) {
     const drawn = Math.min(size, chartEdge - left);
     return box(left, drawn, drawn < size ? `${className} over-cap` : className);
   };
+  // The rows write their labels first and read the label widths together, so all rows share one style and layout pass.
+  const amountContainers = [];
   function placeAmounts(row, amounts) {
     const container = row.querySelector(".amounts");
     container.innerHTML = amounts.map(amount => `<span class="bar-amount ${amount.kind}" data-start="${amount.left}" style="left:${amount.left}px">${esc(amount.text)}</span>`).join("");
-    const limit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
-    placeBarLabels(container, limit);
+    amountContainers.push(container);
   }
   let usedAt = tools, reservedAt = reserveAt;
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
@@ -4169,6 +4208,9 @@ function placeMemoryBars(d) {
     row.querySelector(".track").innerHTML = box(waitAt, drawnWidth, "waitb");
     placeAmounts(row, drawnWidth > 0 ? [{kind: "need-amount", left: waitAt, text: shown.waitReadings.get(waiter).need.text}] : []);
   }
+  const amountLimit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
+  const amountSizes = amountContainers.map(barLabelSizes);
+  amountContainers.forEach((container, index) => setBarLabels(container, amountSizes[index], amountLimit));
   const roomRow = roomTrack.closest(".wrow");
   const placeDivider = (row, top) => row.style.setProperty("--divider-top", `${top - row.getBoundingClientRect().top}px`);
   let dividerTop = Math.round(roomRow.getBoundingClientRect().top);
@@ -4234,16 +4276,18 @@ function fitWaitNotes() {
   const walk = $("walk");
   const table = walk.querySelector(".walk-table");
   const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
-  for (const note of walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")) {
-    note.style.removeProperty("--note-room");
+  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  for (const note of notes) note.style.removeProperty("--note-room");
+  const rooms = notes.map(note => {
     const line = note.getBoundingClientRect();
     const labelRight = note.closest(".row-label").getBoundingClientRect().right;
     const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
       .map(mark => mark.getBoundingClientRect())
       .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
     const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
-    note.style.setProperty("--note-room", `${Math.floor(Math.max(labelRight, end) - line.left)}px`);
-  }
+    return `${Math.floor(Math.max(labelRight, end) - line.left)}px`;
+  });
+  notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
 }
 
 function fitLabels() {
