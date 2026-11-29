@@ -389,7 +389,7 @@ done < <(printf '%s' "$MODELS_REGISTRY_BASE")
 
 # Keep models/efforts seen on another machine and never downgrade a family.
 merged_file="$(mktemp "${MODELS_CONFIG_FILE}.XXXXXX")"
-if ! "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" catalog \
+if ! "$MODELS_CONFIG_DIR/../lib/py" -m scripts.lib.models_registry catalog \
     --before <(printf '%s' "$MODELS_REGISTRY_BASE") --after "$tmp_file" > "$merged_file"; then
     rm -f "$merged_file"
     fail "cannot merge Codex catalog additions"
