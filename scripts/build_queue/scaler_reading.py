@@ -155,7 +155,7 @@ class ScalerChild:
             return self.spending_child.ask(_SpendingRequest(bindings, now))
         except Exception as error:
             # Each fault refuses the AWS gate, so the loop thread never gets an exception from the answer.
-            return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error or type(error).__name__}")
+            return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {str(error) or type(error).__name__}")
 
     def close(self) -> None:
         """End both children at once; a request that waits on one then fails."""
