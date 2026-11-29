@@ -41,6 +41,7 @@ from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -270,8 +271,9 @@ class CopyOrderTests(unittest.TestCase):
 
         server.host_probe = probe
         self.queue.clock.epoch = time.time()
+        # The startup hook gives the fixture Python starts the dataclass code cache, as scripts/lib/py does.
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment,
-            "PYTHONPATH": str(CHECKOUT), "COPY_ORDER_CHECKOUT": str(CHECKOUT),
+            "PYTHONPATH": startup_pythonpath(str(CHECKOUT)), "COPY_ORDER_CHECKOUT": str(CHECKOUT),
             "HERDR_BIN": MISSING_HERDR_BIN, "BUILDLOG_RUN": ""})))
         for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
             _ = os.environ.pop(key, None)
@@ -1110,7 +1112,7 @@ placement_once
             board = self.root / f"board-{caller}"
             temporary = self.root / f"caller-{caller}-tmp"
             temporary.mkdir()
-            capacity_command = ("env", f"PYTHONPATH={CHECKOUT}", sys.executable, str(capacity_caller), str(endpoint), str(caller),
+            capacity_command = ("env", f"PYTHONPATH={startup_pythonpath(str(CHECKOUT))}", sys.executable, str(capacity_caller), str(endpoint), str(caller),
                                 source_key, str(tools.root))
             caller_environment = {**os.environ, "NUMBERED_COPY_TEST_CALLER": str(caller), "UNIT_RUN_DIR": str(board),
                                   "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary)}
