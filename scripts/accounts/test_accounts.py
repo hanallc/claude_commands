@@ -37,6 +37,7 @@ import urllib.request
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from functools import partial
 from collections.abc import Callable, Generator, Iterator
 from typing import BinaryIO, Literal, Self, TextIO, TypedDict, cast, final, override
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -52,7 +53,7 @@ from scripts.lib import models_registry
 from scripts.production import showrunners, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker
 from scripts.agents import stop_resume
-from scripts.agents import remote, stop_results
+from scripts.agents import detached_run_process, remote, stop_results
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import sessions
@@ -102,6 +103,10 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
     _ = cast(object, unittest.enterModuleContext(patch.object(accounts, "import_module", side_effect=imports_with_nix_loader(fake_nix_loader()))))
     _ = unittest.enterModuleContext(patch.object(role_map, "is_role_map_host", return_value=True))
+    # The status read scans for detached run supervisors. An empty private folder keeps the scan off the /proc of the machine.
+    processes = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="accounts-processes-")))
+    _ = unittest.enterModuleContext(patch.object(detached_run_process, "supervisor_records",
+                                                 new=partial(detached_run_process.supervisor_records, processes)))
 
 
 def accounts_reader_calls(source: str) -> dict[str, set[str]]:
