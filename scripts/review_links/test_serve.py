@@ -2308,7 +2308,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(listing.body.count(b'data-owner-new aria-label='), 1)
         owner_control = listing.body.partition(b'data-page-owner="studio">')[2].partition(b"</div>")[0]
         self.assertRegex(owner_control, rb'data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertIn(b'aria-label="New item"', owner_control)
+        self.assertIn(b'aria-label="New item for morty"', owner_control)
         self.assertEqual(listing.body.count(b'<dialog id="review-new-item"'), 1)
         options = self.new_item_http(query="?page=list")
         self.assertEqual(options.status, 200)

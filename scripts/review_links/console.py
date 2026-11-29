@@ -279,13 +279,15 @@ class PageOwnerControl:
 
 
 def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> PageOwnerControl:
-    """Use the dialog's preselected assignee for the New item label."""
+    """Use the Studio owner or the preselected assignee for the New item label."""
     owners = review_submissions.page_owners(page, settings, members)
     routing = review_submissions.new_item_routing(page, settings, members)
     name = next((choice["name"] for choice in routing["assignees"] if choice["id"] == routing["page_assignee"]), "")
     recipient: str | page_frame.OwnerNewItem
     if not routing["recipients"]:
         recipient = page_frame.OwnerNewItem.UNAVAILABLE
+    elif page == "studio":
+        recipient = page_frame.OwnerNewItem.FOR_SHOWN_OWNER
     elif name:
         recipient = name
     else:

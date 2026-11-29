@@ -138,7 +138,8 @@ class ConsoleTests(unittest.TestCase):
                             control = markup.partition(f'data-page-owner="{route_page}"')[2].partition("</div>")[0]
                         else:
                             control = shell.partition(f'data-unavailable-owner="{page}"')[2].partition("</div>")[0]
-                        label = f"New item for {assignee}" if assignee else "New item"
+                        label_name = owner.name if route_page == "studio" else assignee
+                        label = f"New item for {label_name}" if label_name else "New item"
                         self.assertIn(f'aria-label="{label}" title="{label}"', control)
 
         without_producer = replace(members, rows=(showrunner, owners["accounts"]))
@@ -239,7 +240,7 @@ class ConsoleTests(unittest.TestCase):
   check(!control.getClientRects().length && listOwner.getClientRects().length,
         'The owner changes with the selected unavailable page.');
   const listButton=listOwner.querySelector('[data-owner-new]');
-  check(listButton.title==='New item', 'The Studio tooltip shows New item.');
+  check(listButton.title==='New item for morty', 'The Studio tooltip names its owner.');
   const listOptions=loaded();
   listButton.click();
   await listOptions;
