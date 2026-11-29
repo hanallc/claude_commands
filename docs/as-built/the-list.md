@@ -8,7 +8,7 @@ The report type names the work in the List details.
 The details keep the user's words and the source evidence.
 The item shows when it entered its current state.
 
-Studio reuses each producer's availability check for `list_producer_availability_seconds`.
+Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.

@@ -11098,7 +11098,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         root = self.root / "reviews"
         item = self.add("Check a producer's work")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
-        _ = write_config_fixture(conf.path("review_links"), "list_producer_availability_seconds=9\n")
+        _ = write_config_fixture(conf.path("review_links"), "list.producer_availability_seconds=9\n")
         moved = replace(DWIGHT, current_session=staff.StaffId(str(uuid4())))
         with (patch.object(the_list, "monotonic", return_value=100.0) as clock,
               patch.object(session_pane, "session_place", return_value=HerdrPlace("native", "w1:p1")) as place):

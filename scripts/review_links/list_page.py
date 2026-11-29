@@ -2923,7 +2923,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     top_items: list[ListRecord] = []
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
-    availability_seconds = settings.value("list_producer_availability_seconds", float, default=seconds)
+    availability_seconds = settings.value("list.producer_availability_seconds", float, default=seconds)
     routing = the_list.ListQuestionRouting(
         members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
 
