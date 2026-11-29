@@ -9,7 +9,7 @@ import signal
 import stat
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -54,6 +54,7 @@ class HardStopReport:
     killed: tuple[int, ...]
     failures: tuple[ProcessStopFailure, ...]
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
+    unverified: tuple[ProcessStopFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,6 @@ class AccountProcess:
 class CodexTreeProcess:
     member: AccountProcess
     leader: ProcessLifetime
-    depth: int
 
 
 def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountProcess | ProcessNotEligible:
@@ -153,7 +153,7 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
     visited = {pid}
     while True:
         if isinstance(branch, AccountProcess) and branch.runs_codex():
-            return CodexTreeProcess(member, branch.lifetime, len(visited) - 1)
+            return CodexTreeProcess(member, branch.lifetime)
         for line in (root / str(pid) / "status").read_bytes().splitlines():
             if line.startswith(b"PPid:") and (parent := line.removeprefix(b"PPid:").strip()).isdigit():
                 pid = int(parent)
@@ -166,14 +166,18 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
         branch = _account_process(root, pid, home)
 
 
-PrepareAccountCleanup = Callable[[tuple[CodexTreeProcess, ...]], None]
+AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
 
 
-def _stop_account(account: AccountDirectory, root: Path,
-                  signal_matches: Callable[[tuple[CodexTreeProcess, ...]], HardStopReport],
-                  before_signal: PrepareAccountCleanup | StopWithoutCleanup) -> HardStopReport:
+@dataclass(frozen=True)
+class AccountProcessScan:
+    matches: tuple[CodexTreeProcess, ...]
+    unverified: tuple[ProcessStopFailure, ...]
+
+
+def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
     processes: list[CodexTreeProcess] = []
-    failures: list[ProcessStopFailure] = []
+    unverified: list[ProcessStopFailure] = []
     for entry in root.iterdir():
         if not entry.name.isascii() or not entry.name.isdecimal() or (pid := int(entry.name)) <= 1:
             continue
@@ -185,25 +189,20 @@ def _stop_account(account: AccountDirectory, root: Path,
                 processes.append(process)
         except FileNotFoundError as error:
             if entry.is_dir():
-                failures.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
+                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
         except OSError as error:
-            failures.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
-
-    if not processes:
-        return HardStopReport((), tuple(failures))
-    selected = tuple(processes)
-    if not isinstance(before_signal, StopWithoutCleanup):
-        before_signal(selected)
-    report = signal_matches(selected)
-    return HardStopReport(report.killed, (*failures, *report.failures), report.awaiting_exit)
+            unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
+    return AccountProcessScan(tuple(processes), tuple(unverified))
 
 
-def _signal_matches(processes: tuple[CodexTreeProcess, ...],
-                    kill: Callable[[CodexTreeProcess], None]) -> HardStopReport:
+def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[CodexTreeProcess], None],
+                    before_signal: AccountCleanupStep | StopWithoutCleanup,
+                    after_signals: AccountCleanupStep | StopWithoutCleanup) -> HardStopReport:
+    if processes and not isinstance(before_signal, StopWithoutCleanup):
+        before_signal(processes)
     killed: list[int] = []
     failures: list[ProcessStopFailure] = []
-    # Keep ancestors alive until their selected descendants have been checked.
-    for process in sorted(processes, key=lambda member: -member.depth):
+    for process in processes:
         pid = process.member.lifetime.pid
         try:
             kill(process)
@@ -211,6 +210,8 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...],
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
             killed.append(pid)
+    if killed and not isinstance(after_signals, StopWithoutCleanup):
+        after_signals(processes)
     return HardStopReport(tuple(killed), tuple(failures))
 
 
@@ -221,24 +222,12 @@ def _account_directory(home: Path) -> AccountDirectory:
 
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
-         before_signal: PrepareAccountCleanup | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+         before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
+         after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Signal each account match in a snapshot of the process table."""
-    def signal_matches(selected: tuple[CodexTreeProcess, ...]) -> HardStopReport:
-        return _signal_matches(selected, lambda member: kill(member.member.lifetime))
-
-    return _stop_account(_account_directory(home), root, signal_matches, before_signal)
-
-
-def _wait_until_stopped(task: Path, deadline: float) -> None:
-    while True:
-        threads = set(task.iterdir())
-        if (threads and all(
-                any(line.split()[:2] == [b"State:", b"T"] for line in (thread / "status").read_bytes().splitlines())
-                for thread in threads) and threads == set(task.iterdir())):
-            return
-        if time.monotonic() >= deadline:
-            raise TimeoutError("process stop was not confirmed after SIGSTOP")
-        time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+    scan = _scan_account(_account_directory(home), root)
+    report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
+    return HardStopReport(report.killed, report.failures, unverified=scan.unverified)
 
 
 def _wait_for_exit(observer: select.poll, pending: dict[int, int], deadline: float) -> tuple[ProcessStopFailure, ...]:
@@ -274,55 +263,42 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
 
 
 def stop_live(home: Path, *,
-              before_signal: PrepareAccountCleanup | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
-    """Stop each pinned process before the final account check."""
+              before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
+              after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+    """Check every pinned match, then send SIGKILL."""
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
+    scan = _scan_account(account, root)
+    unverified = list(scan.unverified)
+    with ExitStack() as pins:
+        checked: dict[CodexTreeProcess, int] = {}
+        for member in scan.matches:
+            process = member.member.lifetime
+            try:
+                descriptor = pins.enter_context(pin_process(process))
+                if _codex_tree_process(root, process.pid, account) != member:
+                    raise PermissionError("the process no longer matches the account and Codex tree")
+            except OSError as error:
+                unverified.append(ProcessStopFailure(process.pid, str(error)))
+            else:
+                checked[member] = descriptor
+        if not checked:
+            return HardStopReport((), (), unverified=tuple(unverified))
 
-    def signal_matches(processes: tuple[CodexTreeProcess, ...]) -> HardStopReport:
-        deadline = time.monotonic() + grace
+        report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
+                                 before_signal, after_signals)
+
+        killed = set(report.killed)
+        pending = {fd: member.member.lifetime for member, fd in checked.items() if member.member.lifetime.pid in killed}
         observer = select.poll()
-        pending: dict[int, ProcessLifetime] = {}
+        for descriptor in pending:
+            observer.register(descriptor, select.POLLIN)
+        unconfirmed = _wait_for_exit(observer, {fd: process.pid for fd, process in pending.items()},
+                                     time.monotonic() + grace)
 
-        def require_time() -> None:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("the account stop deadline expired")
-
-        with ExitStack() as pins:
-            def kill(member: CodexTreeProcess) -> None:
-                process = member.member.lifetime
-
-                def require_match() -> None:
-                    if _codex_tree_process(root, process.pid, account) != member:
-                        raise PermissionError("the process no longer matches the account and Codex tree")
-
-                require_time()
-                with ExitStack() as pin:
-                    descriptor = pin.enter_context(pin_process(process))
-                    require_match()
-                    require_time()
-                    signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-                    try:
-                        _wait_until_stopped(root / str(process.pid) / "task", deadline)
-                        require_match()
-                        require_time()
-                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                    except BaseException:
-                        with suppress(ProcessLookupError):
-                            signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-                        raise
-                    observer.register(descriptor, select.POLLIN)
-                    pending[descriptor] = process
-                    _ = pins.enter_context(pin.pop_all())
-
-            report = _signal_matches(processes, kill)
-            unconfirmed = _wait_for_exit(observer, {fd: process.pid for fd, process in pending.items()}, deadline)
-            unconfirmed_pids = {failure.pid for failure in unconfirmed}
-            awaiting = {process for process in pending.values() if process.pid in unconfirmed_pids}
-        return HardStopReport(report.killed, (*report.failures, *unconfirmed),
-                              _remaining_processes(awaiting, root))
-
-    return _stop_account(account, root, signal_matches, before_signal)
+    unconfirmed_pids = {failure.pid for failure in unconfirmed}
+    awaiting = tuple(process for process in pending.values() if process.pid in unconfirmed_pids)
+    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified))
