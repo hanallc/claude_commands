@@ -395,6 +395,9 @@ class MergeGateFixture(unittest.TestCase):
                                  f"roots.gate={self.fixture_root.parent}\nroots.build={self.fixture_root / 'build'}\n"
                                  + f"roots.build.natedev={self.fixture_root / 'build'}\n")
         self.configure_gate("program_first_peak_gib.gate=4\n")
+        # The fixture tree has few sources. Extraction in the gate process costs less than
+        # nine spawned workers; test_affected_modules covers the worker pool.
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "affected.extract.processes=1\n")
         seed = self.fixture_seeds[folders]
         self.base, self.checkpoint = seed.base, seed.checkpoint
         if restart_admission:
