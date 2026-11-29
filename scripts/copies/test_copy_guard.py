@@ -1237,6 +1237,19 @@ outer()
         findings = copy_guard.scan_scripts(scripts, allow_list={})
         self.assertEqual({finding.path.name: finding.operation for finding in findings}, expected)
 
+    def test_large_shell_source_is_scanned_through_its_last_command(self) -> None:
+        padding = "#" + "x" * shell_syntax.MAX_SHELL_WORK + "\n"
+        script = self.root / "large.sh"
+        _ = script.write_text(padding + "git status\n")
+        self.assertEqual(copy_guard.scan_scripts(self.root, allow_list={}), [])
+
+        command = padding + "git clone source destination\n"
+        _ = script.write_text(command)
+        self.assertEqual(copy_guard.scan_scripts(self.root, allow_list={}),
+                         [copy_guard.TreeCreation(script, 2, "git clone")])
+        self.assertEqual(copy_guard.inspect_shell(command, self.root),
+                         copy_guard.UnresolvedOperation("the shell target scan reached its work limit"))
+
     def test_malformed_syntax_and_unresolved_executables_have_distinct_outcomes(self) -> None:
         for command in ('$unknown a b', '"$(cat command-file)" a b'):
             with self.subTest(command=command):

@@ -48,6 +48,7 @@ REPO_NAME = re.compile(r"(?:^|[_.])(?:repo|repository|checkout|worktree|clone)(?
 RUNNERS = frozenset({"run", "Popen", "check_call", "check_output", "call", "system", "command"})
 TREE_COMMAND = re.compile(r"\bgit\b.*\b(?:clone|worktree\s+add)\b|\b(?:cp|rsync)\b.*-[a-zA-Z]*[arR]")
 GIT_MODULES = frozenset({"copies", "scripts.copies.copies"})
+STATIC_SHELL_WORK_PER_CHARACTER = 4
 
 
 @dataclass(frozen=True)
@@ -771,6 +772,9 @@ class ShellPolicy:
 def inspect_shell(command: str, cwd: Path, *, static: bool = False,
                   inspection: CopyInspection | None = None) -> PolicyOutcome:
     active = CopyInspection() if inspection is None else inspection
+    if static and inspection is None:
+        # Allow work for tokens and nested input in proportion to the source length.
+        active.budget.remaining = max(active.budget.remaining, STATIC_SHELL_WORK_PER_CHARACTER * len(command))
     variables: dict[str, tuple[Argument, ...]] = {key: (KnownArgument(value),) for key, value in os.environ.items()}
     policy = ShellPolicy(cwd, static, variables, {cwd}, active)
     try:
