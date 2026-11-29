@@ -12,7 +12,7 @@ from unittest import mock
 
 from scripts.lib import conf
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.worktree import worktree_records
+from scripts.worktree import worktree_records, worktrees
 
 REPOSITORY_CONFIG = Path(__file__).resolve().parents[2] / "config/build_folders.conf"
 
@@ -25,9 +25,7 @@ class MainCheckoutPathTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.checkout = self.root / "etc/nixos"
-        _ = (self.root / "build_folders.conf").write_text("\n".join((
-            "repo_word.claude_commands=claude", "main_checkout.nixos=~/nixos",
-            f"main_checkout.nixos.fixturehost={self.checkout}", "")))
+        self.write_config(f"main_checkout.nixos.fixturehost={self.checkout}")
         # clear=True drops an inherited GIT_DIR; COPIES_CONFIG would name the live copies config.
         environment = {name: value for name, value in fixture_git_environment(self.root).items()
                        if name != "COPIES_CONFIG"}
@@ -39,7 +37,6 @@ class MainCheckoutPathTests(unittest.TestCase):
         self.assertEqual(worktree_records.main_checkout_path("nixos"), self.root / "nixos")
         with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
             self.assertEqual(worktree_records.main_checkout_path("nixos"), self.checkout)
-            self.assertEqual(worktree_records.configured_main_checkouts(), (self.checkout,))
         self.assertEqual(worktree_records.main_checkout_path("claude"), self.root / ".claude")
         self.assertEqual(worktree_records.main_checkout_path("hana"), self.root / "rust/hana")
 
@@ -49,12 +46,28 @@ class MainCheckoutPathTests(unittest.TestCase):
         self.assertEqual(worktree_records.main_checkout_path("NixOS"), self.root / "rust/NixOS")
 
     def test_the_word_finds_a_main_checkout_outside_rust(self) -> None:
+        self.make_checkout()
+        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
+            self.assertEqual(worktree_records.main_checkout_for_word("nixos"), self.checkout)
+
+    def test_migration_scans_each_configured_checkout_whose_origin_matches(self) -> None:
+        self.make_checkout()
+        self.write_config(f"main_checkout.nixos.fixturehost={self.checkout}",
+                          f"main_checkout.hana.fixturehost={self.checkout}", "# one of: a b", "unrelated=bad")
+        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
+            self.assertEqual(worktree_records.configured_main_checkouts(), (self.checkout,))
+            self.assertIn(self.checkout, worktrees._migration_main_checkouts(self.root))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(worktree_records.configured_main_checkouts(), ())
+
+    def write_config(self, *lines: str) -> None:
+        _ = (self.root / "build_folders.conf").write_text("\n".join((
+            "repo_word.claude_commands=claude", "main_checkout.nixos=~/nixos", *lines, "")))
+
+    def make_checkout(self) -> None:
         self.checkout.mkdir(parents=True)
         for command in (("init", "-q", "--initial-branch=main"),
                         ("remote", "add", "origin", "git@github.com:hanallc/nixos")):
             _ = subprocess.run(["git", "-C", str(self.checkout), *command], check=True, capture_output=True)
-        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
-            self.assertEqual(worktree_records.main_checkout_for_word("nixos"), self.checkout)
 
     def test_the_repository_config_names_the_nixos_checkout_of_each_machine(self) -> None:
         settings = conf.settings(REPOSITORY_CONFIG.read_text())

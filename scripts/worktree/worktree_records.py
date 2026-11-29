@@ -176,10 +176,22 @@ def main_checkout_path(repo: str) -> Path:
 
 
 def configured_main_checkouts() -> tuple[Path, ...]:
-    """Return the main checkout of each repo word that has a main_checkout key."""
+    """Return each verified main checkout that a main_checkout key names on this machine.
+
+    Only the key names are read here, so a fault in another setting does not stop the scan.
+    A checkout that is absent, or whose origin names another repo word, is left out.
+    """
+    read = conf.read_or_repository("build_folders")
+    keys = read.settings if isinstance(read.settings, dict) else read.values()
     words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
-             for key in conf.read_or_repository("build_folders").values() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
-    return tuple(main_checkout_path(word) for word in sorted(words))
+             for key in keys if key.startswith(_MAIN_CHECKOUT_PREFIX)}
+    checkouts: list[Path] = []
+    for word in sorted(words):
+        try:
+            checkouts.append(main_checkout_for_word(word))
+        except (ValueError, Refused):
+            continue
+    return tuple(checkouts)
 
 
 def main_checkout_for_word(repo: str) -> Path:
