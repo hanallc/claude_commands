@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum, auto
@@ -277,18 +277,28 @@ def _weekly_window_start(at: datetime, reset: datetime) -> datetime:
     return at - (at - reset) % WEEK
 
 
+def _partial_window_usage(readings: Iterable[Reading], since: datetime, now: datetime) -> ObservedUsage | NoUsageRate:
+    recent = {reading.at: reading for reading in readings
+              if since <= reading.at <= now and 0 <= reading.used_percent <= 100}
+    return _observed_usage(sorted(recent.values()), since)
+
+
 def _rate_before_move(arrival: RoleArrival, histories: Mapping[str, list[Reading]],
                       resets: Mapping[str, datetime], lookback: timedelta) -> LastKnownRoleRate | NoUsageRate:
     source = arrival.source
     if not isinstance(source, NumberedAccountLabel) or source.tool != arrival.destination.tool:
         return NoUsageRate()
     readings = histories.get(source.label, [])
+    cutoff = arrival.at - lookback
     if reset := resets.get(source.label):
         start = _weekly_window_start(arrival.at, reset)
-        readings = [reading for reading in readings if start <= reading.at < start + WEEK]
-    usage = _whole_window_usage(readings, arrival.at, lookback)
-    if isinstance(usage, NoUsageRate):
-        return usage
+        readings = [reading for reading in readings if reading.at >= start]
+    else:
+        start = cutoff
+    usage = (_partial_window_usage(readings, start, arrival.at) if start > cutoff
+             else _whole_window_usage(readings, arrival.at, lookback))
+    if isinstance(usage, NoUsageRate) or usage.points <= 0:
+        return NoUsageRate()
     return LastKnownRoleRate(arrival.role, source, usage.points_per_hour, arrival.at)
 
 
@@ -312,17 +322,12 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
     if since <= cutoff:
         if not is_current_weekly_reading(current, now, reset):
             return prior
-        if not any(now - MAX_GAP <= reading.at <= current.at for reading in stored):
-            return NoUsageRate()
         readings = [reading for reading in stored if reading.at < current.at] + [current]
         usage = _whole_window_usage(readings, now, lookback)
         return WholeWindowRate(usage) if isinstance(usage, ObservedUsage) else usage
 
-    partial_readings = {reading.at: reading for reading in stored
-                        if since <= reading.at <= now and 0 <= reading.used_percent <= 100}
-    if isinstance(current, Reading) and since <= current.at <= now and 0 <= current.used_percent <= 100:
-        partial_readings[current.at] = current
-    partial = _observed_usage(sorted(partial_readings.values()), since)
+    readings = [*stored, current] if isinstance(current, Reading) else stored
+    partial = _partial_window_usage(readings, since, now)
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior
 
 

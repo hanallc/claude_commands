@@ -6028,21 +6028,32 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         for path, per_hour in ((host_history, 1), (mac_history, 6)):
             _ = path.write_text("\n".join(json.dumps({"account": "claude2",
                 "at": (at - timedelta(minutes=180 - index * 10)).isoformat(),
-                "remaining": 10 - index * per_hour / 6}) for index in range(19)))
+                "remaining": 30 - index * per_hour / 6}) for index in range(19)))
+
+        def save_balance(per_hour: int) -> None:
+            store_usage("Claude", "target@example.invalid", usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                left=30 - 3 * per_hour, at=at.isoformat(), resets=(at + timedelta(days=2)).isoformat())))
+
+        save_balance(1)
         with patch.object(run_out, "READINGS_LOG", host_history):
             code, host_output, error = self.run_cli("next", "list")
         self.assertEqual((code, error), (0, ""))
-        self.assertIn("hold half a point (≈", host_output)
+        self.assertIn("hold half a point (≈30 min)", host_output)
+        save_balance(6)
         with patch.object(run_out, "READINGS_LOG", mac_history):
             code, local_estimate, error = self.run_cli("next", "list")
         self.assertEqual((code, error), (0, ""))
-        self.assertNotEqual(local_estimate, host_output)
+        self.assertIn("hold half a point (≈5 min)", local_estimate)
 
         def remote(arguments: tuple[str, ...]) -> str:
             self.assertEqual(arguments, ("next", "list"))
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  patch.object(run_out, "READINGS_LOG", host_history)):
-                code, output, error = self.run_cli(*arguments)
+            save_balance(1)
+            try:
+                with (patch.object(role_map, "is_role_map_host", return_value=True),
+                      patch.object(run_out, "READINGS_LOG", host_history)):
+                    code, output, error = self.run_cli(*arguments)
+            finally:
+                save_balance(6)
             self.assertEqual((code, error), (0, ""))
             return output
 

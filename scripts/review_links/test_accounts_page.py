@@ -1097,6 +1097,29 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
                       line)
 
+    def test_legacy_refusal_journal_names_the_source_without_move_progress(self) -> None:
+        moved_at = AT - timedelta(minutes=10)
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=40\n")
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = (
+            {"group": "units", "label": "claude3", "at": (moved_at - timedelta(days=1)).isoformat()},
+            {"group": "units", "label": "claude2", "at": moved_at.isoformat(),
+             "cause": "refusal", "why": "claude1 refused: weekly limit"},
+        )
+        _ = path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+        histories = {label: [run_out.Reading(moved_at - timedelta(minutes=age), 60 - rate * age / 60)
+                             for age in range(40, -1, -10)]
+                     for label, rate in (("claude1", 12), ("claude3", 30))}
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        self.assertEqual(accounts.read_role_move_history(), ())
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_readings", return_value=histories)):
+            markup = accounts_page.page().decode()
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      markup)
+
     def test_first_manual_move_uses_the_source_rate_from_role_history(self) -> None:
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")

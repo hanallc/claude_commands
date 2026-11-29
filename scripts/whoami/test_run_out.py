@@ -239,6 +239,27 @@ class RunOutTests(unittest.TestCase):
         self.assertEqual(rate.points_per_hour, 18)
         self.assertEqual([source.role for source in rate.sources], ["units", "showrunners"])
 
+    def test_page_rate_carries_the_valid_source_span_after_a_weekly_reset(self) -> None:
+        reset = START
+        moved_at = reset + timedelta(minutes=10)
+        source = NumberedAccountLabel("claude", 1)
+        move = run_out.RoleArrival("units", source, NumberedAccountLabel("claude", 2), moved_at)
+        history = [Reading(reset - timedelta(minutes=10), 98), *climb([0, 4, 40], start=reset)]
+        rate = run_out.page_usage_rate("claude2", Reading(moved_at, 0), moved_at, lookback=timedelta(hours=1),
+                                      histories={"claude1": history}, current_reset=NoResetKnown(),
+                                      source_resets={"claude1": reset + run_out.WEEK}, arrivals=(move,))
+        self.assertEqual(rate, run_out.LastKnownRate((run_out.LastKnownRoleRate("units", source, 24, moved_at),)))
+
+    def test_page_rate_skips_a_long_gap_before_the_fresh_weekly_balance(self) -> None:
+        lookback = timedelta(hours=1)
+        now = START + lookback
+        history = climb([10, 14, 18, 22, 26])
+        current = Reading(now, 60)
+        rate = run_out.page_usage_rate("claude1", current, now, lookback=lookback, histories={"claude1": history},
+                                      current_reset=NoResetKnown(), source_resets={}, arrivals=())
+        self.assertEqual(rate, run_out.WholeWindowRate(
+            run_out.ObservedUsage(16, timedelta(minutes=40), START, history[-1].at)))
+
     def test_page_rate_mixes_the_first_pair_in_proportion_to_its_coverage(self) -> None:
         lookback = timedelta(minutes=40)
         source = NumberedAccountLabel("claude", 1)

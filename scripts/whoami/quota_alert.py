@@ -30,7 +30,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -1915,16 +1914,17 @@ class WorkersMovedWithoutNotice:
 
 def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexCreditsSetting,
                       now: datetime, *, state: State, owner: agent_accounts.KnownCodexAccount,
-                      workers_queued: bool,
-                      pick_destination: Callable[[], accounts.PickedAccount | accounts.NoAccountWithRoom],
-                      ) -> ZeroEpisodeNotice | WorkersMovedWithoutNotice:
+                      workers_queued: bool) -> ZeroEpisodeNotice | WorkersMovedWithoutNotice:
     from scripts.accounts import accounts
     reset = report.weekly_reset
     assert reset is not None
     if isinstance(credits, agent_accounts.CreditsOff) and workers_queued:
         return ZeroEpisodeNotice(id="quota.codex_workers_stay",
                                  values={"account": label, "outcome": QUEUED_WORKERS_OUTCOME})
-    chosen = pick_destination()
+    chosen = _zero_destination(label, now, prefer_weekly_room=True,
+                               included_only=isinstance(credits, agent_accounts.CreditsOn))
+    if isinstance(credits, agent_accounts.CreditsOn) and isinstance(chosen, accounts.PickedAccount):
+        chosen = _zero_destination(label, now, prefer_weekly_room=True, included_only=True)
     stamp = now.isoformat(timespec="seconds")
     move_failed = False
     if (isinstance(chosen, accounts.PickedAccount) and not workers_queued
@@ -2117,16 +2117,11 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, now: dat
         credit_accounts = agent_accounts.codex_credit_accounts()
         setting = agent_accounts.CreditsOn() if label in credit_accounts else agent_accounts.CreditsOff()
 
-        @cache
-        def pick_destination() -> accounts.PickedAccount | accounts.NoAccountWithRoom:
-            return _zero_destination(label, now, prefer_weekly_room=True,
-                                     included_only=isinstance(setting, agent_accounts.CreditsOn))
-
         if not existing_episode:
             reset = report.weekly_reset
             assert reset is not None
             notice = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
-                                      workers_queued=workers_queued, pick_destination=pick_destination)
+                                      workers_queued=workers_queued)
             if isinstance(notice, WorkersMovedWithoutNotice):
                 return log
             episodes[label] = CodexZeroEpisode(since=stamp, weekly_reset=reset.isoformat(),
@@ -2142,7 +2137,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, now: dat
                 and isinstance(setting, agent_accounts.CreditsOn) and not workers_queued
                 and isinstance(state["fallback"], NoCodexQuotaFallback)):
             reconsidered = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
-                                            workers_queued=False, pick_destination=pick_destination)
+                                            workers_queued=False)
             if isinstance(reconsidered, WorkersMovedWithoutNotice):
                 del episodes[label]
                 return log
@@ -2153,7 +2148,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, now: dat
                 and (episode["credits"] == "on"
                      or episode.get("credits_off_fallback") == "waiting_for_next_entry" and not workers_queued)):
             changed = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
-                                       workers_queued=workers_queued, pick_destination=pick_destination)
+                                       workers_queued=workers_queued)
             assert not isinstance(changed, WorkersMovedWithoutNotice)
             episode["credits"] = "off"
             if workers_queued:
