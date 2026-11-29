@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
@@ -122,7 +122,11 @@ def shell_mutations(source: str) -> Iterator[tuple[int, list[str]]]:
 
 
 def python_mutations(source: str) -> Iterator[tuple[int, list[str]]]:
-    for node in ast.walk(ast.parse(source)):
+    return python_tree_mutations(ast.parse(source))
+
+
+def python_tree_mutations(tree: ast.AST) -> Iterator[tuple[int, list[str]]]:
+    for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             items = node.args
         elif isinstance(node, (ast.List, ast.Tuple)):
@@ -196,22 +200,34 @@ def markdown_mutations(source: str) -> Iterator[tuple[int, list[str]]]:
             yield first_line + line - 1, words
 
 
+def scans_origin_mutations(path: Path, relative: Path) -> bool:
+    """Select the repository files whose origin branch changes must use the operation."""
+    return path.suffix in (".py", ".sh", ".md") and not path.name.startswith("test_") and relative != OPERATION
+
+
+def origin_faults(relative: Path, mutations: Iterable[tuple[int, list[str]]]) -> list[str]:
+    """Name each origin branch change outside the operation."""
+    faults: list[str] = []
+    for line, words in mutations:
+        # This caller lists only refs/simplify/claim/* before deleting a claim.
+        if relative == Path("scripts/direct/simplify_daily.py") and words[-1:] in ([":?"], ["?:?"]):
+            continue
+        faults.append(f"{relative}:{line}: {' '.join(words)}")
+    return faults
+
+
 class OriginDeletionGuardTests(unittest.TestCase):
     def test_origin_mutations_use_the_operation(self) -> None:
+        """Scan the shell and Markdown files; lib/test_source_scans.py scans the Python files of scripts."""
         faults: list[str] = []
         detectors = {".py": python_mutations, ".sh": shell_mutations, ".md": markdown_mutations}
         for folder in (ROOT / "scripts", ROOT / "commands", ROOT / ".github"):
             for path in folder.rglob("*"):
                 relative = path.relative_to(ROOT)
-                if (path.suffix not in detectors or path.name.startswith("test_")
-                        or relative == OPERATION or not path.is_file()):
+                if (not scans_origin_mutations(path, relative) or not path.is_file()
+                        or folder.name == "scripts" and path.suffix == ".py"):
                     continue
-                source = path.read_text(encoding="utf-8")
-                for line, words in detectors[path.suffix](source):
-                    # This caller lists only refs/simplify/claim/* before deleting a claim.
-                    if relative == Path("scripts/direct/simplify_daily.py") and words[-1:] in ([":?"], ["?:?"]):
-                        continue
-                    faults.append(f"{relative}:{line}: {' '.join(words)}")
+                faults.extend(origin_faults(relative, detectors[path.suffix](path.read_text(encoding="utf-8"))))
         self.assertEqual(faults, [])
 
     def test_guard_recognizes_git_and_gh_command_forms(self) -> None:

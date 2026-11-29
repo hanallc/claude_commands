@@ -288,6 +288,10 @@ class StepGroupWaitErrorTests(unittest.TestCase):
         self.assertEqual(result.stdout, "exit=2\n", result.stderr)
         self.assertEqual(len(starts), 1, starts)
 
+    def test_the_child_wait_uses_no_forced_wait(self) -> None:
+        # bash 5.3 "wait -f" can spin in C on a lost job record: 1.4M "No record" lines a second.
+        self.assertNotIn("wait -f", shell_functions(VERIFY, "wait_for_verify_child"))
+
     def test_a_failed_group_wait_in_the_tree_cancel_path_keeps_the_cleanup(self) -> None:
         stubs = ('after_tree_change() { :; }; find_mac_runner_pid() { runner_pid=""; }; stop_tree_watch() { :; }; '
                  'note_event() { echo "event $1 $6"; }; TREE_WATCH_DIR=$PWD; CMD=test; RUN_STARTED=0; '

@@ -30,6 +30,7 @@ from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
 from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from textwrap import dedent
@@ -115,6 +116,47 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(result, status)
                 run_gate.assert_called_once()
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
+
+
+def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:
+    """Take real folder leases, report their paths, and hold them until the release input closes."""
+    with ExitStack() as leases:
+        paths: list[str] = []
+        for name in names:
+            if Path(name).is_absolute():
+                checkout = Path(name)
+                spec = build_folders.BuildFolderSpec(kind="legacy-stable", parent=checkout.parent,
+                                                     suffix_length=0, purpose=checkout.name, owner=owner)
+                path = leases.enter_context(build_folders.leased_build_folder(spec))
+            else:
+                spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=root, suffix_length=0,
+                                                     suffix=copies.clone_owner_prefix(owner) + name, owner=owner)
+                path = leases.enter_context(build_folders.leased_build_folder(spec))
+                scratch.write_record(path, "gate:previous", time.time())
+                copies.register_scratch_clone(path, copies.CloneSource.UNAPPROVED, owner=owner,
+                                              repository="origin", session=session)
+                copies.mark_mirror(path, owner, "origin", session)
+                copies.record_clone_setup_lease(path)
+            paths.append(str(path))
+        with os.fdopen(ready, "w", encoding="utf-8") as output:
+            print(json.dumps(paths), file=output, flush=True)
+        with os.fdopen(release, encoding="utf-8") as stop:
+            _ = stop.read(1)
+    return 0
+
+
+class LeaseMaker:
+    """A forked lease maker with the input, output and wait of a Popen."""
+
+    def __init__(self, child: ForkChild, stdin: TextIO, stdout: TextIO) -> None:
+        self.child: ForkChild = child
+        self.stdin: TextIO | None = stdin
+        self.stdout: TextIO | None = stdout
+
+    def wait(self, timeout: float) -> int:
+        result = self.child.result(timeout)
+        _ = sys.stderr.write(result.stderr)
+        return result.returncode
 
 
 class StandingTests(unittest.TestCase):
@@ -853,46 +895,22 @@ source_check_seconds=1
 
     @contextmanager
     def clone_lease_fixture(self, root: Path, owner: str, session: str, setup: list[Path], *, second: bool
-                            ) -> Generator[tuple[subprocess.Popen[str], list[Path]]]:
+                            ) -> Generator[tuple[LeaseMaker, list[Path]]]:
         """Hold real folder leases until the fixture closes the maker's input."""
-        program = """
-import json
-from contextlib import ExitStack
-from pathlib import Path
-import sys
-import time
-from scripts.copies import copies
-from scripts.lib import build_folders, scratch
-
-root, owner, session, *names = sys.argv[1:]
-with ExitStack() as leases:
-    paths = []
-    for name in names:
-        if Path(name).is_absolute():
-            checkout = Path(name)
-            spec = build_folders.BuildFolderSpec(kind="legacy-stable", parent=checkout.parent,
-                                                suffix_length=0, purpose=checkout.name, owner=owner)
-            path = leases.enter_context(build_folders.leased_build_folder(spec))
-        else:
-            spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=Path(root),
-                                                suffix_length=0, suffix=copies.clone_owner_prefix(owner) + name, owner=owner)
-            path = leases.enter_context(build_folders.leased_build_folder(spec))
-            scratch.write_record(path, "gate:previous", time.time())
-            copies.register_scratch_clone(path, copies.CloneSource.UNAPPROVED, owner=owner,
-                                         repository="origin", session=session)
-            copies.mark_mirror(path, owner, "origin", session)
-            copies.record_clone_setup_lease(path)
-        paths.append(str(path))
-    print(json.dumps(paths), flush=True)
-    sys.stdin.read(1)
-"""
         names = tuple(map(str, setup)) if setup else ("old-clone-1", "old-clone-2") if second else ("old-clone",)
-        maker: subprocess.Popen[str] = subprocess.Popen(
-            [sys.executable, "-c", program, str(root), owner, session, *names],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        with maker:
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        with ForkChildren() as children, os.fdopen(ready_read, encoding="utf-8") as output, \
+                os.fdopen(release_write, "w", encoding="utf-8") as release:
+            try:
+                # A forked maker has its own pid and start time, and needs no new Python with its imports.
+                child = children.start(lambda: hold_clone_leases(root, owner, session, names, ready_write, release_read),
+                                       close_fds=(ready_read, release_write), pass_fds=(ready_write, release_read))
+            finally:
+                os.close(ready_write)
+                os.close(release_read)
+            maker = LeaseMaker(child, release, output)
             assert maker.stdout is not None and maker.stdin is not None
-            output = cast(TextIO, maker.stdout)
             self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0],
                             "The maker did not report the leases.")
             line = output.readline()

@@ -288,18 +288,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "Example: agents set-model producers fable high", ()),
         )
         for command, usage, guidance, forbidden_text in cases:
-            with self.subTest(command=command):
-                result = subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name("shutdown.py")), command, "--help"],
-                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-                    env={**os.environ, "COLUMNS": "100"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr, "")
-                lines = [line for line in result.stdout.splitlines() if line]
+            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
+            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
+                status, output, errors = self.invoke([command, "--help"])
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(errors, "")
+                lines = [line for line in output.splitlines() if line]
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, result.stdout)
+                    self.assertNotIn(forbidden, output)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])

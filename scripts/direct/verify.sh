@@ -1797,11 +1797,16 @@ close_verify_session_temp() {
     fi
 }
 
+# Do not use "wait -f". Job control is off at each call, so -f adds nothing.
+# In bash 5.3, a trap can delete the job record while the child record still
+# reads alive. "wait -f" then calls wait_for again and again in C. Each call
+# prints "wait_for: No record of process", and one core spins with no forks.
+# A plain wait prints that line once and returns 127.
 wait_for_verify_child() {
     local completed status
     while :; do
         status=0
-        wait -f -p completed "$1" || status=$?
+        wait -p completed "$1" || status=$?
         # An interrupted wait returns a signal status without a completed child.
         if [[ -n "${completed:-}" ]] || (( status <= 128 )); then
             return "$status"

@@ -326,6 +326,10 @@ def parse_hunks(patch: str) -> tuple[Hunk, ...]:
 GIT_TEXT_ENCODING = io.TextIOWrapper(io.BytesIO()).encoding
 
 
+# The object types that `git cat-file --batch` names in a header with content.
+GIT_OBJECT_TYPES = frozenset({b"blob", b"tree", b"commit", b"tag"})
+
+
 def revision_texts(repo: Path, names: list[str]) -> dict[str, str]:
     """Read each `<revision>:<path>` blob as `git show` text, in one `git cat-file` process."""
     texts: dict[str, str] = {}
@@ -341,15 +345,15 @@ def revision_texts(repo: Path, names: list[str]) -> dict[str, str]:
             end = output.index(b"\n", offset)
             header = output[offset:end].split()
             offset = end + 1
-            if len(header) == 3 and header[1] == b"blob":
-                size = int(header[2])
-                data = output[offset:offset + size]
-                offset += size + 1
+            # Only `<object> <type> <size>` has content after it; `<name> missing` can also have three words.
+            if len(header) != 3 or header[1] not in GIT_OBJECT_TYPES or not header[2].isdigit():
+                continue
+            size = int(header[2])
+            if header[1] == b"blob":
                 # The same decoding and newline translation as `git()` text output.
-                texts[name] = (data.decode(GIT_TEXT_ENCODING, "surrogateescape")
+                texts[name] = (output[offset:offset + size].decode(GIT_TEXT_ENCODING, "surrogateescape")
                                .replace("\r\n", "\n").replace("\r", "\n"))
-            elif len(header) == 3:
-                offset += int(header[2]) + 1
+            offset += size + 1
     for name in names:
         if name not in texts:
             # Anything but a plain blob keeps the exact `git show` result or refusal.

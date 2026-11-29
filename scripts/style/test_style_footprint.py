@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import final, override
@@ -1941,6 +1942,20 @@ class StyleFootprintTests(unittest.TestCase):
         self.assertIsInstance(result, style_footprint.NoItemMoves, result)
         assert isinstance(result, style_footprint.NoItemMoves)
         self.assertIn(reason, result.reason)
+
+    def test_revision_texts_leave_missing_names_with_spaces_to_git_show(self) -> None:
+        self.write("src/lib.rs", "pub fn kept() {}\n")
+        head = self.commit()
+        # A missing name prints `<name> missing`; these names make that header three words long.
+        missing = [f"{head}:a b", f"{head}:src blob", f"{head}:src 12"]
+        for name in missing:
+            with self.subTest(name=name), self.assertRaises(style_footprint.CheckCouldNotRun):
+                _ = style_footprint.revision_texts(self.repo, [f"{head}:src/lib.rs", name])
+        with mock.patch.object(style_footprint, "git", return_value="shown\n") as shown:
+            texts = style_footprint.revision_texts(self.repo, [*missing, f"{head}:src/lib.rs", f"{head}:src"])
+        self.assertEqual(texts[f"{head}:src/lib.rs"], "pub fn kept() {}\n")
+        self.assertEqual([texts[name] for name in (*missing, f"{head}:src")], ["shown\n"] * 4)
+        self.assertEqual([call.args[2] for call in shown.call_args_list], [*missing, f"{head}:src"])
 
     def test_whole_sibling_test_file_moves_require_normal_review(self) -> None:
         source = "// Keep the fixture comment.\nuse super::*;\nconst LIMIT: usize = 3;\n"
