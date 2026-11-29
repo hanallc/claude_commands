@@ -1491,7 +1491,7 @@ esac
                         document_bytes, log_bytes = live.read_bytes(), self.log.read_bytes()
 
                         def backup_mirror(_identity: str) -> log_backup.BackupMirror:
-                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture")
+                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture", lambda: None)
 
                         with mock.patch.dict(os.environ, self.env):
                             self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)

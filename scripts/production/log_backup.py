@@ -39,6 +39,9 @@ SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes")
 BACKUP_MARKER = ".production-backup"
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
+FAILURE_ALERT = ("--to", "natedev", "--from", "production-backup", "--key", "production-backup-failed",
+                 "--repeat-minutes", "1440", "--text",
+                 "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log.")
 
 
 class NoStagedNotes(Enum):
@@ -56,6 +59,7 @@ class BackupSources:
 class BackupMirror:
     destination: str
     maintenance: Callable[[bool], str]
+    prepare: Callable[[], None]
 
 
 def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
@@ -235,9 +239,26 @@ def backup(sources: BackupSources, repository: Path) -> None:
                 "commit", "-m", "Save production files")
 
 
+def mirror_setup(root: str, identity: staff.StaffId) -> str:
+    """Make the bare mirror if absent: owner-only folders, no symbolic links, no rewrites, deletes or auto gc."""
+    folder = f"{root}/{shlex.quote(identity)}"
+    repository = f"{folder}/{MAC_BACKUP_REPOSITORY}"
+    return "\n".join((
+        "set -eu", "umask 077", f'mkdir -p -- "$(dirname -- {root})"',
+        f"for entry in {root} {folder} {repository}; do",
+        '  if [ -L "$entry" ]; then echo "log_backup: $entry is a symbolic link" >&2; exit 1; fi',
+        '  [ -d "$entry" ] || mkdir -- "$entry"', '  chmod 0700 -- "$entry"', "done",
+        f"[ -f {repository}/HEAD ] || git init --quiet --bare --initial-branch=main {repository}",
+        *(f"git --git-dir={repository} config {name} {value}" for name, value in (
+            ("receive.denyNonFastForwards", "true"), ("receive.denyDeletes", "true"),
+            ("receive.autogc", "false"), ("gc.auto", "0"))),
+    ))
+
+
 def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
     relative = (BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()
     remote_path = '"$HOME"/' + shlex.quote(relative)
+    remote_root = '"$HOME"/' + shlex.quote(BACKUP_ROOT.as_posix())
 
     def maintenance(repack: bool) -> str:
         measure = f"du -sk -- {remote_path}"
@@ -245,7 +266,10 @@ def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
         collect = f"git --git-dir={remote_path} gc --no-prune"
         return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]))
 
-    return BackupMirror(f"{peer}:{relative}", maintenance)
+    def prepare() -> None:
+        _ = command(*SSH_OPTIONS, peer, mirror_setup(remote_root, identity))
+
+    return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
 
 
 def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
@@ -265,6 +289,7 @@ def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -
                 _ = git(repository, "gc", "--no-prune")
             size = command("du", "-sk", "--", str(repository))
         else:
+            mirror.prepare()
             _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
                     "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
             size = mirror.maintenance(repack)
@@ -307,7 +332,27 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
     return int(failures != 0)
 
 
+def alert_failure() -> None:
+    """Tell natedev once a day while the hourly backup fails; a failed send prints one line."""
+    scripts = Path(__file__).resolve().parents[1]
+    try:
+        result = subprocess.run((str(scripts / "lib/py"), str(scripts / "message/send.py"), *FAILURE_ALERT),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(f"log_backup: the failure alert did not send: exit {result.returncode}", file=sys.stderr)
+
+
 def main(arguments: list[str]) -> int:
+    failed = run(arguments)
+    if failed and arguments == ["--hourly"]:
+        alert_failure()
+    return failed
+
+
+def run(arguments: list[str]) -> int:
     if len(arguments) > 1 or (arguments and arguments[0].startswith("-") and arguments != ["--hourly"]):
         print("usage: log_backup.py [--hourly | <production>]", file=sys.stderr)
         return 2
