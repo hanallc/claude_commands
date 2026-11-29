@@ -3399,12 +3399,16 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Closing a sending frame removes its toast.
+Closing the List item from the New version loaded notice hides its frame while the send finishes.
+The console keeps Undo available for the rest of the hold.
+Close and Escape both return focus to the notice link.
+The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
-Images, Review, and List hide the item while the Undo toast is available.
+Images, Review, and List usually hide the item while the Undo toast is available.
+The List keeps a row open for Tell so the user can close it with the row toggle or Escape.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.

@@ -422,7 +422,7 @@ _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
  const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
- const listDrafts=new Map();
+ const listDrafts=new Map(),hiddenCards=new Map();
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
  let refreshPending=false;
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
@@ -435,7 +435,11 @@ _VERSION_SCRIPT = r'''(() => {
   itemLink(selected)?.setAttribute('aria-expanded','true');
  }
  function closeCard(){
-  card?.remove();card=null;
+  if(card?.contentDocument?.versionListHasWork?.()){
+   card.hidden=true;
+   hiddenCards.set(requested,card);
+  }else card?.remove();
+  card=null;
   requested='';
   selectItem('');
   itemLink(opener)?.focus({preventScroll:true});
@@ -517,10 +521,28 @@ _VERSION_SCRIPT = r'''(() => {
  });
  function openCard(key){
   if(cardBusy() || key===requested) return false;
+  const hidden=hiddenCards.get(key);
+  if(hidden){
+   card?.remove();
+   hiddenCards.delete(key);
+   card=hidden;requested=key;
+   card.hidden=false;
+   card.dispatchEvent(new Event('version-card-shown'));
+   return true;
+  }
   if(!card){
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-idle',()=>{
+    if(!frame.hidden) return;
+    for(const [key,hidden] of hiddenCards){
+     if(hidden!==frame) continue;
+     hiddenCards.delete(key);
+     frame.remove();
+     break;
+    }
+   });
    frame.addEventListener('version-card-item',event=>{
     if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
    });
@@ -549,7 +571,7 @@ _VERSION_SCRIPT = r'''(() => {
   if(openCard(key)) opener=key;
  });
  document.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();if(!cardBusy()) closeCard();}
+  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();closeCard();}
  });
  document.addEventListener('visibilitychange',refresh);
  window.addEventListener('focus',refresh);
