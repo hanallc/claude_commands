@@ -4090,7 +4090,7 @@ class GateDispatchJournalTests(unittest.TestCase):
             self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
             self.assertEqual(dispatch.journal.read().state, 'prelaunch')
 
-            with mock.patch.object(ledger, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
                 self.assertIsInstance(dispatch.journal.settle(dispatch.binding.claim, dispatch.holder),
                                       placement.DispatchPathPending)
                 sync.assert_called_once_with(book.directory)
@@ -4105,7 +4105,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 self.assertIsInstance(journal.settle(dispatch.binding.claim, dispatch.holder), placement.DispatchPathPending)
             self.assertEqual(journal.read().state, 'no launch')
 
-            with mock.patch.object(ledger, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
                 self.assertEqual(journal.settle(dispatch.binding.claim, dispatch.holder), 'no launch')
                 sync.assert_called_once_with(journal.path.parent)
 
