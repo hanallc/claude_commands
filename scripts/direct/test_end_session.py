@@ -73,6 +73,7 @@ class EndSessionTests(unittest.TestCase):
         _ = shutil.copy2(UNIT_RUNS, scripts / "lib" / "unit_runs.py")
         self.script = direct_dir / "end_session.sh"
         _ = shutil.copy2(END_SESSION, self.script)
+        _ = shutil.copy2(END_SESSION.with_suffix(".py"), direct_dir / "end_session.py")
         # Import the real package, so the script's current imports resolve.
         (direct_dir / "remove_run_scratch.py").symlink_to(REMOVE_RUN_SCRATCH)
         _ = (direct_dir / "remove_workers.py").write_text("", encoding="utf-8")
@@ -82,7 +83,7 @@ class EndSessionTests(unittest.TestCase):
             # The run scan and scratch cleanup use private paths.
             "#!/usr/bin/env bash\ncase \"$1\" in */remove_run_scratch.py)"
             + " printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\";"
-            + f" exec {sys.executable} \"$@\";; -c|*/staff.py|*/unit_runs.py)"
+            + f" exec {sys.executable} \"$@\";; -c|*/staff.py|*/unit_runs.py|*/end_session.py)"
             + f" exec {sys.executable} \"$@\";;"
             + " */design_roles.py) printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\";"
             + f" exec {sys.executable} \"$@\";; esac\n"

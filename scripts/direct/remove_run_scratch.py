@@ -147,12 +147,12 @@ def remove_assignment_prompts(run: Path) -> None:
                     path.unlink(missing_ok=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     _ = parser.add_argument("runs", nargs="*", help="run folders whose scratch folders stay")
     _ = parser.add_argument("--tracked", action="store_true", help="also end tracked scratch for these runs")
     _ = parser.add_argument("--owned-workspaces", action="store_true", help="also report the caller's workspaces")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     runs = [Path(run) for run in cast("list[str]", args.runs)]
     failed = False
     reported: set[Path] = set()

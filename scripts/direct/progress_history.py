@@ -7337,11 +7337,15 @@ def end_run(session_dir: Path, request: RunEndRequested | RetryRunEnd,
     return RunEndSettled.CLOSED
 
 
-def _finish_run(args: argparse.Namespace) -> None:
-    session_dir = pass_recorder.argument_session_dir(args)
-    result = end_run(session_dir, RunEndRequested(pass_recorder.arg_string(args, "status")))
+def finish_run(session_dir: Path, status: str) -> None:
+    """End the run with this status; exit with the reason when the run end stays pending."""
+    result = end_run(session_dir, RunEndRequested(status))
     if isinstance(result, unit_runs.RunExecutionBlocker):
         raise SystemExit(f"{session_dir}: run end remains pending. {result.reason}.")
+
+
+def _finish_run(args: argparse.Namespace) -> None:
+    finish_run(pass_recorder.argument_session_dir(args), pass_recorder.arg_string(args, "status"))
 
 
 def _recover_run_ends(args: argparse.Namespace) -> None:
