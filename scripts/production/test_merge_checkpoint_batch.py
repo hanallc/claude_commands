@@ -46,12 +46,18 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
     def land_batch(self, lines: list[str]) -> subprocess.CompletedProcess[str]:
         batch = self.root / "batch.txt"
         _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        self.executable(self.origin / "hooks/post-receive", '''#!/usr/bin/env python3
+        pushed = self.state / "pushed-refs"
+        if self._testMethodName == "test_two_code_items_share_tests_push_and_promotion":
+            # One test keeps a Python hook start; the shell hook writes the same lines faster.
+            hook = '''#!/usr/bin/env python3
 from pathlib import Path
 import sys
-with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output:
+with Path(''' + repr(str(pushed)) + ''').open("a") as output:
     output.write(sys.stdin.read())
-''')
+'''
+        else:
+            hook = "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done >> " + shlex.quote(str(pushed)) + "\n"
+        self.executable(self.origin / "hooks/post-receive", hook)
         return self.invoke(["--production", "example", "--batch", str(batch)])
 
     def assert_landed(self, start: str, checkpoints: list[str]) -> list[str]:
