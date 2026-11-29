@@ -50,6 +50,7 @@ from scripts.direct import test_verify_lint_scope as verify_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 from scripts.style.style_reader_test_support import oracle_reader
 
@@ -226,6 +227,8 @@ class StyleSyncTests(unittest.TestCase):
             "SCRATCH_COPIES_ROOT": str(self.root / "copies"),
             # A child's fresh gate copy goes in the test folder, so a killed child leaves nothing outside it.
             "TMPDIR": str(self.root),
+            # The startup hook gives the lint_keeper and lint_driver starts the dataclass code cache, as scripts/lib/py does.
+            "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", "")),
         })))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
@@ -1325,7 +1328,6 @@ subprocess.Popen = launch_keeper_fixture
                     self.assertEqual(process.wait(timeout=STOP_BOUND_SECS), -signum)
                 self.assert_stopped_lint_releases_resources(original_worktrees)
                 self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), STOP_BOUND_SECS))
-                self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), TEST_HANG_GUARD_SECS))
 
     def test_a_stopped_verifier_is_killed_after_the_term_grace_period(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
