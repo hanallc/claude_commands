@@ -54,6 +54,75 @@ def _run(action: Callable[[], int], stdout: TextIO, stderr: TextIO, close_fds: t
         os._exit(status)
 
 
+def _run_command(main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str], folder: Path,
+                 prepare: Callable[[], None] | None, stdout: int, stderr: int, keep: int | None = None) -> int:
+    """Run a command main in this forked child as a new interpreter runs it, and return its exit status.
+
+    The child keeps only the standard streams, gets the default signal handlers of a new interpreter,
+    and gets the given environment, folder and argv. Before it returns, it waits for its own threads
+    that are not daemon threads, as an interpreter does. The keep descriptor stays open until the exit.
+    """
+    code: int | None = 1
+    try:
+        _ = os.dup2(stdout, 1)
+        _ = os.dup2(stderr, 2)
+        if keep is None:
+            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+        else:
+            os.closerange(3, keep)
+            os.closerange(keep + 1, os.sysconf("SC_OPEN_MAX"))
+        # A new interpreter starts with the default handlers, not the handlers of the test runner.
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2):
+            if signal.getsignal(number) != signal.SIG_IGN:
+                _ = signal.signal(number, signal.SIG_DFL)
+        if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+            _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+        sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
+        os.environ.clear()
+        os.environ.update(environment)
+        tempfile.tempdir = None
+        warnings.resetwarnings()
+        # The filters are a list at run time; the type stubs give a Sequence.
+        cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
+        os.chdir(folder)
+        sys.argv = list(argv)
+        if prepare is not None:
+            prepare()
+        code = main()
+    except SystemExit as stop:
+        if isinstance(stop.code, int) or stop.code is None:
+            code = stop.code
+        else:
+            print(stop.code, file=sys.stderr)
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and not thread.daemon:
+                thread.join()
+        with suppress(OSError, ValueError):
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+    return code or 0
+
+
+def _run_main(main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str], folder: Path,
+              prepare: Callable[[], None] | None, stdout: int, stderr: int, exit_writer: int,
+              new_session: bool) -> None:
+    status = 1
+    try:
+        if new_session:
+            # As with start_new_session, the child leads a new session before the parent goes on.
+            _ = os.setsid()
+            _ = os.write(exit_writer, b"1")
+        else:
+            os.setpgid(0, 0)
+        status = _run_command(main, argv, environment, folder, prepare, stdout, stderr, keep=exit_writer)
+    finally:
+        os._exit(status)
+
+
 @dataclass(frozen=True)
 class ForkChild(AbstractContextManager["ForkChild"]):
     """One child whose lifetime and output files belong to a ForkChildren scope."""
@@ -61,6 +130,9 @@ class ForkChild(AbstractContextManager["ForkChild"]):
     _process: BaseProcess
     _stdout: TextIO
     _stderr: TextIO
+    # The read end of a pipe whose write end only the child holds: it reads end of file at the exit.
+    # A child that closes all other descriptors also closes the end that Process.join waits on.
+    _exit_reader: int | None = None
 
     @property
     def pid(self) -> int:
@@ -72,14 +144,49 @@ class ForkChild(AbstractContextManager["ForkChild"]):
     def is_alive(self) -> bool:
         return self._process.is_alive()
 
+    @property
+    def returncode(self) -> int | None:
+        """The exit status as subprocess.Popen gives it: None while the child runs, -N after signal N."""
+        return self._process.exitcode
+
+    def poll(self) -> int | None:
+        return self._process.exitcode
+
+    def send_signal(self, number: int) -> None:
+        """Send a signal to the child; after the child exits, do nothing, as subprocess.Popen does."""
+        if self._process.exitcode is None:
+            os.kill(self.pid, number)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        """Wait for the exit and give the output, as subprocess.Popen.communicate does."""
+        wait = TEST_HANG_GUARD_SECS if timeout is None else timeout
+        try:
+            result = self.result(wait)
+        except TimeoutError as error:
+            raise subprocess.TimeoutExpired([], wait) from error
+        return result.stdout, result.stderr
+
     def result(self, timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
+        if (self._exit_reader is not None and self._process.exitcode is None
+                and not select([self._exit_reader], [], [], timeout)[0]):
+            raise TimeoutError("The forked test child did not finish.")
         self._process.join(timeout=timeout)
         status = self._process.exitcode
         if status is None:
             raise TimeoutError("The forked test child did not finish.")
         _ = self._stdout.seek(0)
+        output = self._stdout.read()
+        # A child with combined output writes stderr to the stdout file.
+        if self._stderr is self._stdout:
+            return subprocess.CompletedProcess([], status, output, "")
         _ = self._stderr.seek(0)
-        return subprocess.CompletedProcess([], status, self._stdout.read(), self._stderr.read())
+        return subprocess.CompletedProcess([], status, output, self._stderr.read())
 
     @override
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
@@ -147,22 +254,60 @@ class ForkChildren(AbstractContextManager["ForkChildren"]):
         _ = self._scope.enter_context(child)
         try:
             process.start()
-            try:
-                os.setpgid(child.pid, child.pid)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                try:
-                    group = os.getpgid(child.pid)
-                except ProcessLookupError:
-                    pass
-                else:
-                    if group != child.pid:
-                        raise
+            self._set_group(child)
         finally:
             for descriptor in passed:
                 self._close_descriptor(descriptor)
         return child
+
+    def start_main(self, main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str],
+                   folder: Path, *, combined_output: bool = False, new_session: bool = False,
+                   prepare: Callable[[], None] | None = None,
+                   fork_guard: AbstractContextManager[object] | None = None) -> ForkChild:
+        """Start a command main in a live forked child in place of a new interpreter.
+
+        The child is set up as forked_main sets it up, and the call returns while it runs.
+        With combined_output, stderr goes to the stdout file, as with `stderr=subprocess.STDOUT`.
+        With new_session, the child leads a new session, as with `start_new_session=True`;
+        else it leads a new process group. The parent holds fork_guard only for the fork.
+        """
+        stdout = self._scope.enter_context(TemporaryFile(mode="w+"))
+        stderr = stdout if combined_output else self._scope.enter_context(TemporaryFile(mode="w+"))
+        self._streams.extend((stdout, stderr))
+        reader, writer = self.pipe()
+        process = self._context.Process(target=_run_main, args=(
+            main, tuple(argv), dict(environment), folder, prepare, stdout.fileno(), stderr.fileno(), writer,
+            new_session))
+        child = ForkChild(process, stdout, stderr, reader)
+        _ = self._scope.enter_context(child)
+        _ = sys.stdout.flush()
+        _ = sys.stderr.flush()
+        with fork_guard if fork_guard is not None else nullcontext():
+            process.start()
+        self._close_descriptor(writer)
+        if not new_session:
+            self._set_group(child)
+            return child
+        # The child writes one byte after setsid; an empty read means that it exited first.
+        if not select([reader], [], [], TEST_HANG_GUARD_SECS)[0]:
+            raise TimeoutError("The forked test child did not start its session.")
+        _ = os.read(reader, 1)
+        return child
+
+    @staticmethod
+    def _set_group(child: ForkChild) -> None:
+        try:
+            os.setpgid(child.pid, child.pid)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                group = os.getpgid(child.pid)
+            except ProcessLookupError:
+                pass
+            else:
+                if group != child.pid:
+                    raise
 
 
 def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str], folder: Path, *,
@@ -187,45 +332,12 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
     with fork_guard if fork_guard is not None else nullcontext():
         pid = os.fork()
     if pid == 0:
-        code: int | None = 1
+        status = 1
         try:
-            _ = os.dup2(output_write, 1)
-            _ = os.dup2(output_write if combined_output else errors_write, 2)
-            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-            # A new interpreter starts with the default handlers, not the handlers of the test runner.
-            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2):
-                if signal.getsignal(number) != signal.SIG_IGN:
-                    _ = signal.signal(number, signal.SIG_DFL)
-            if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
-                _ = signal.signal(signal.SIGINT, signal.default_int_handler)
-            sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
-            sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
-            os.environ.clear()
-            os.environ.update(environment)
-            tempfile.tempdir = None
-            warnings.resetwarnings()
-            # The filters are a list at run time; the type stubs give a Sequence.
-            cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
-            os.chdir(folder)
-            sys.argv = list(argv)
-            if prepare is not None:
-                prepare()
-            code = main()
-        except SystemExit as stop:
-            if isinstance(stop.code, int) or stop.code is None:
-                code = stop.code
-            else:
-                print(stop.code, file=sys.stderr)
-        except BaseException:
-            traceback.print_exc()
+            status = _run_command(main, argv, environment, folder, prepare, output_write,
+                                  output_write if combined_output else errors_write)
         finally:
-            for thread in threading.enumerate():
-                if thread is not threading.current_thread() and not thread.daemon:
-                    thread.join()
-            with suppress(OSError, ValueError):
-                _ = sys.stdout.flush()
-                _ = sys.stderr.flush()
-            os._exit(code or 0)
+            os._exit(status)
     os.close(output_write)
     os.close(errors_write)
     read = {output_read: bytearray(), errors_read: bytearray()}
