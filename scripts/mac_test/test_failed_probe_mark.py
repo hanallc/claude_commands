@@ -18,6 +18,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -26,6 +27,7 @@ from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -295,14 +297,14 @@ class FailedProbeTests(OffloadCommandFixture):
             '    if [[ " $* " != *" --files-from="* ]]; then\n'
             + f'        {shlex.quote(sys.executable)} {shlex.quote(str(receiver))} "${{@: -2:1}}" "${{!#}}" || exit $?\n'
             + '    fi\n    exit "$rsync_status"')
-        os.environ["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib/python_startup")
+        os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
         self.environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
         source = source.replace('exit "$probe_status"',
             'printf "end %s\\n" "$EPOCHREALTIME" >> "$root/probe-timing"\nexit "$probe_status"')
         _ = stub.write_text(source)
         real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
                                   text=True, check=True).stdout.strip()
-        self.write_executable(self.bin_directory / "git",
+        write_stdlib_tool(self.bin_directory / "git",
             'import os, sys\nfrom pathlib import Path\nargs=sys.argv[1:]\n'
             + 'if "ls-files" in args and "scripts" in args and "config" in args:\n print("scripts/mac_test/linux_runner.py", end="\\0")\n'
             + 'elif "rev-parse" in args and args[-1] == "HEAD":\n print("fixture")\n'
@@ -587,7 +589,7 @@ fi
         df.chmod(0o755)
         ssh = self.bin_directory / "ssh"
         ssh.unlink()
-        self.write_executable(ssh, r'''
+        write_stdlib_tool(ssh, r'''
 import os
 from pathlib import Path
 import subprocess
@@ -689,11 +691,11 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             + '    *" diff HEAD --quiet -- scripts/mac_test/linux_runner.py "*) exit 0 ;;\nesac\n')
         _ = git.write_text(source.replace('#!/bin/sh\n', '#!/bin/sh\n' + prefix, 1)
             if source.startswith('#!/bin/sh\n') else '#!/bin/bash\n' + prefix + source.removeprefix('#!/bin/bash\n'))
-        self.write_executable(self.root / "bin/rsync",
+        write_stdlib_tool(self.root / "bin/rsync",
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
-        self.write_executable(self.root / "bin/ssh", r'''
+        write_stdlib_tool(self.root / "bin/ssh", r'''
 import json
 import os
 from pathlib import Path
