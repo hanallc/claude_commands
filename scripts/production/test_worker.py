@@ -29,6 +29,7 @@ from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.environment_test_support import patched_environment
 from scripts.agents import detached_run_process, detached_runs, restart_support, shutdown, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
 from scripts.agents.test_support import write_machine_config
@@ -500,7 +501,7 @@ class WorkerCommandTests(unittest.TestCase):
         root = self.fixture.root
         _ = self.enterContext(patch.object(send, "STATE", root / "message-state"))
         (root / "worker-tmp").mkdir()
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+        _ = cast(object, self.enterContext(patched_environment({
             "TMPDIR": str(root / "worker-tmp"),
             "SCRATCH_ROOT": str(root / "scratch"),
             "SCRATCH_COPIES_ROOT": str(root / "copies"),
@@ -511,7 +512,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.run_dir = self.fixture.root / "unit" / "run"
         self.run_dir.mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.run_dir.parent))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"SCRATCH_ROOT": str(self.fixture.root / "scratch")})))
+        _ = cast(object, self.enterContext(patched_environment({"SCRATCH_ROOT": str(self.fixture.root / "scratch")})))
         _ = staff.set_run(self.fixture.parent.id, staff.OpenRun(self.run_dir))
         atomic_file.write_text_atomic(Path.home() / ".codex/sessions" / f"{self.fixture.parent.current_session}.jsonl",
                                       json.dumps({"type": "turn_context", "payload": {
@@ -528,7 +529,7 @@ class WorkerCommandTests(unittest.TestCase):
             "main_agent": {"session_id": str(self.fixture.parent.current_session),
                            "family": "claude", "model": "fixture", "effort": "high"},
         }))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": str(self.fixture.parent.current_session),
+        _ = cast(object, self.enterContext(patched_environment({"CODEX_THREAD_ID": str(self.fixture.parent.current_session),
             "UNIT_PASS_OWNER": "launcher", "UNIT_TEAM_ROLE": "impl", "UNIT_SYNC_WRITES": "0"})))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.agent.run))
 
