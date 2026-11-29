@@ -7,7 +7,7 @@ import json
 import subprocess
 import unittest
 from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
-from scripts.mac_test import claim_state, offload
+from scripts.mac_test import claim_state, mac_test, offload
 from scripts.lint.memory_test_support import write_config_fixture
 
 
@@ -127,6 +127,30 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertEqual(self.remote_claim()["worktree"], old["worktree"])
         self.assertEqual(len(self.events()), 1)
         self.assertEqual(self.leftover_events()[0]["args"][-2], "previous-mac")
+
+    def test_a_live_taker_gives_a_failed_cleanup_back_so_the_next_step_ends_it(self) -> None:
+        # Replay of 2026-11-29: a long-lived taker kept a failed cleanup, and the Mac
+        # stayed busy until the idle release. This process is the taker, so it stays live.
+        old = self.write_kept_claim()
+        self.set_leftover_answer("remaining")
+        result = self.command("--no-fail-fast", assigned_adapter=True)
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assert_wire("declined", "busy")
+        given = self.remote_claim()
+        self.assertEqual((given["pid"], given["proc_start"]), (old["pid"], old["proc_start"]))
+        self.assertNotIn("cleanup_previous_pid", given)
+        self.assertNotIn("cleanup_previous_proc_start", given)
+        decoded = mac_test.read_run(self.claim_file)
+        self.assertNotIsInstance(decoded, mac_test.NoRun)
+        if not isinstance(decoded, mac_test.NoRun):
+            self.assertTrue(mac_test.recoverable_kept_claim(decoded))
+            self.assertIs(decoded.get("cleanup_pending"), True)
+        self.clear_events()
+        self.set_leftover_answer("settled")
+        settled = self.command("--no-fail-fast", assigned_adapter=True)
+        self.assertEqual(settled.returncode, 0, settled.stdout)
+        self.assertEqual(self.leftover_events()[0]["args"][-2], "previous-mac")
+        self.assertFalse(self.claim_file.exists(), settled.stdout + repr(self.events()))
 
     def test_takeover_check_failure_declines_unreachable_keeps_claim_and_sets_backoff(self) -> None:
         _ = self.write_kept_claim()

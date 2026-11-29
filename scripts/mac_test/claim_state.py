@@ -340,6 +340,9 @@ class RemoteJobClaim(ClaimOwnerRecord):
     mac_watch_origin: NotRequired[MacWatchOrigin]
     cleanup_pending: NotRequired[bool]
     cleanup_request_id: NotRequired[str]
+    # A takeover saves the ended owner here, so a failed cleanup gives the claim back to it.
+    cleanup_previous_pid: NotRequired[int]
+    cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
     slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
     replaced_reservation: NotRequired[ReplacedMacReservation]
@@ -939,6 +942,15 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
             if not request_id:
                 raise StateReadError(f"{path} has an invalid cleanup_request_id")
             remote["cleanup_request_id"] = request_id
+        if "cleanup_previous_pid" in values or "cleanup_previous_proc_start" in values:
+            previous_pid = values.get("cleanup_previous_pid")
+            previous_start = values.get("cleanup_previous_proc_start")
+            if type(previous_pid) is not int or previous_pid <= 0:
+                raise StateReadError(f"{path} has an invalid cleanup_previous_pid")
+            if not isinstance(previous_start, str) or not previous_start:
+                raise StateReadError(f"{path} has an invalid cleanup_previous_proc_start")
+            remote["cleanup_previous_pid"] = previous_pid
+            remote["cleanup_previous_proc_start"] = previous_start
     return remote
 
 

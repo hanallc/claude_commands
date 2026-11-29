@@ -2080,6 +2080,30 @@ def release_claim(
     return ClaimReleaseUnconfirmed("the provider did not confirm exact release")
 
 
+def give_back_claim(controller: ProcessController, target: str = "") -> None:
+    """Give a taken-over claim back to its ended owner when this cleanup cannot end it.
+
+    The claim then shows an ended owner, so the watcher rechecks the Mac each pass.
+    """
+    identity = controller.claim_identity
+    if not isinstance(controller.pending, SettledDispatchOperations) or isinstance(identity, claim_state.NoClaimIdentity):
+        return
+    result = controller.capture([
+        str(Path(__file__).resolve().parents[1] / "lib/py"),
+        str(Path(__file__).with_name("mac_test.py")),
+        "give-back",
+        "--pid", str(os.getpid()),
+        "--claim-id", identity.claim_id,
+        "--episode", identity.episode,
+        "--attempt", identity.attempt,
+        *(["--target", target] if target else []),
+    ])
+    if isinstance(result, CommandOutput) and result.status == 0:
+        controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
+    elif isinstance(result, CommandOutput):
+        print(result.stderr.strip() or f"give-back exited {result.status}", file=sys.stderr)
+
+
 def save_lost_native_fence(controller: ProcessController, target: str) -> bool:
     """Save the remote fence before returning the lost verdict."""
     identity = controller.claim_identity
@@ -4207,12 +4231,15 @@ def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfi
     report_leftover_check(checked, request)
     if isinstance(checked, LeftoverCheckFailed):
         write_backoff(time.time() + config.unreachable_backoff_s, request.target)
+        give_back_claim(controller, request.target)
         return declined("unreachable", started)
     if isinstance(checked, LeftoversRemain) or isinstance(controller.pending, PendingStartOperation):
         controller.attempt_evidence.cleanup = "unconfirmed"
+        give_back_claim(controller, request.target)
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
     released = release_claim(controller, request.target)
     if isinstance(released, ClaimReleaseUnconfirmed):
+        give_back_claim(controller, request.target)
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
     return released
 
@@ -4278,6 +4305,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     request = replace(request, admission=UnclaimedMacRun())
     if isinstance(claim, (TakenOverMacClaim, TakeoverHostUnreadable)):
         if not cleanup_takeover:
+            give_back_claim(controller, request.target)
             return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
         lease.close()
         if isinstance(claim, TakenOverMacClaim):

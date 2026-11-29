@@ -2121,6 +2121,8 @@ def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobCl
     proc_start = process_identity.process_start(args.pid)
     if not isinstance(proc_start, process_identity.Started):
         return ClaimDenied(1, f"cannot claim: process {args.pid} is not running", to_stderr=True)
+    kept["cleanup_previous_pid"] = kept["pid"]
+    kept["cleanup_previous_proc_start"] = kept["proc_start"]
     kept["pid"] = args.pid
     kept["proc_start"] = proc_start.start
     kept["submitting_session"] = claim_state.session_id(session)
@@ -2423,6 +2425,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     record["pid"] = args.pid
     record["proc_start"] = start.start
     _ = record.pop("cleanup_request_id", None)
+    _ = record.pop("cleanup_previous_pid", None)
+    _ = record.pop("cleanup_previous_proc_start", None)
     cleanup_only = record.get("cleanup_pending") is True
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
@@ -2782,6 +2786,36 @@ def release_exact_claims(
 def print_claim_release(released: ClaimsReleased) -> None:
     if released.transfers:
         print("copy_bytes=" + json.dumps(list(released.transfers)))
+
+
+def command_give_back(args: CliArguments, paths: StatePaths) -> int:
+    """Give a taken-over claim back to its ended owner after a failed cleanup.
+
+    The claim then shows an ended owner again, so the watcher rechecks the Mac
+    each pass and one next step can take over the cleanup.
+    """
+    identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
+    start = process_identity.process_start(args.pid)
+    if isinstance(start, process_identity.Started):
+        with locked(paths.lock):
+            for claim in read_claims(paths):
+                record = claim.record
+                if ("remote_host" not in record or record.get("cleanup_pending") is not True
+                        or "replaced_reservation" in record or "cleanup_previous_pid" not in record
+                        or "cleanup_previous_proc_start" not in record
+                        or claim_state.claim_identity(record) != identity
+                        or record["pid"] != args.pid or record["proc_start"] != start.start):
+                    continue
+                given: RemoteJobClaim = {**record, "pid": record["cleanup_previous_pid"],
+                                         "proc_start": record["cleanup_previous_proc_start"]}
+                _ = given.pop("cleanup_previous_pid")
+                _ = given.pop("cleanup_previous_proc_start")
+                _ = given.pop("cleanup_request_id", None)
+                write_json(claim.path, given)
+                print("given back")
+                return 0
+    print(f"cannot give back: process {args.pid} holds no taken-over claim", file=sys.stderr)
+    return 12
 
 
 def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held: bool = False,
@@ -3266,9 +3300,11 @@ def parser() -> argparse.ArgumentParser:
     _ = release.add_argument("--pid", type=int, required=True)
     _ = release.add_argument("--settings", default="")
     _ = release.add_argument("--deadline-monotonic", type=float, help=argparse.SUPPRESS)
-    for command in (claim, wait_claim, release):
+    give_back = commands.add_parser("give-back")
+    _ = give_back.add_argument("--pid", type=int, required=True)
+    for command in (claim, wait_claim, release, give_back):
         for field in ("claim-id", "episode", "attempt"):
-            _ = command.add_argument("--" + field, required=command is release, default="")
+            _ = command.add_argument("--" + field, required=command in (release, give_back), default="")
     for command in (claim, wait_claim):
         _ = command.add_argument("--identity", action="store_true")
         _ = command.add_argument("--assignment-file", default="")
@@ -3329,6 +3365,8 @@ def dispatch_command(args: CliArguments, paths: StatePaths) -> int:
         return command_claim_wait(args, paths, session=args.session)
     if args.command == "release":
         return command_release(args, paths)
+    if args.command == "give-back":
+        return command_give_back(args, paths)
     if args.command == "free-now":
         return command_free_now(args, paths)
     if args.command == "off-on-purpose":

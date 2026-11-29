@@ -2509,11 +2509,10 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(executions["new"], execution_identity.ExecutionEvidenceUnavailable(
                     "remote execution remains unresolved", evidence.observed_at))
                 self.assertNotIn("old", executions)
-            request = server.host_requests[keys[0]]
-            reply, = server.handle_request(request)
-            assert isinstance(reply, wire.PlacementWait)
-            self.assertEqual(reply.eligibility, (placement.CandidateEligibility(
-                keys[0].destination, placement.TemporaryExclusion("busy")),))
+            # The cleanup owner ended, so one step takes over the cleanup.
+            reply, = server.handle_request(server.host_requests[keys[0]])
+            assert isinstance(reply, wire.Assignment)
+            self.assertEqual(reply.assignment.destination, keys[0].destination)
 
     def test_mac_cycle_applies_each_mirrors_setup_result(self) -> None:
         from scripts.mac_test import floor_claims, offload
