@@ -286,6 +286,9 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
         self.runner_state: Path = self.root / "runner-state"
         self.cargo_events_path: Path = self.root / "cargo-events.jsonl"
         self.environment: dict[str, str] = self.fixture_environment.copy()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         self.placement_policy: dict[str, str] = {}
