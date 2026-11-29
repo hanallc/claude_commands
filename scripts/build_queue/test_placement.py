@@ -33,7 +33,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import limits_view, memory_feed
+from scripts.build_queue import limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, ObservedAdmissionServer, only_admitted,
@@ -808,6 +808,29 @@ class AwsGatePlacementTests(unittest.TestCase):
         self.assertEqual(binding.journal.parent, fixture.server.state_dir)
         self.assertEqual(binding.directory, fixture.root / "queue-target-state" / "aws")
         return request, assignment, binding
+
+    def test_consumed_aws_gate_shows_its_module_counter_in_the_queue_view(self) -> None:
+        with PlacementFixture() as fixture:
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                request, assignment, binding = self.assigned_gate(fixture)
+                owner = request.owner
+                holder = placement.ClaimHolderIdentity(owner.host, owner.pid, owner.start_time)
+                aws_ledger.GateDispatchJournal(binding.journal).begin(binding, holder)
+                reply, = fixture.server.handle_request(
+                    wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim))
+                assert isinstance(request.local, wire.LocalAdmissionContext)
+                for counter in (progress_profile.NoCounter(), progress_profile.ProgressCounter("modules", 7, 12)):
+                    with self.subTest(counter=counter):
+                        if isinstance(counter, progress_profile.ProgressCounter):
+                            progress_profile.publish_counter(Path(request.local.sidecar), counter)
+                        _ = fixture.run_pass()
+                        view, = fixture.server.handle_request(wire.ViewRequest())
+                        assert isinstance(view, wire.ViewReply)
+                        step, = [step for step in view.reading.view.running
+                                 if step.assignment_host == assignment.destination.host]
+                        self.assertEqual(step.counter, counter)
 
     def test_dead_caller_after_prelaunch_closes_without_a_launch(self) -> None:
         for consumed in (True, False):
