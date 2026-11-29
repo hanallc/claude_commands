@@ -297,6 +297,25 @@ def run_fake(path: str, *, run_name: str = '__main__') -> dict[str, object]:
     return namespace
 
 
+@contextmanager
+def exact_environment(environment: Mapping[str, str]) -> Generator[None]:
+    """Make os.environ equal to environment, then restore it. Only the keys that differ change."""
+    previous = dict(os.environ)
+    for key in previous.keys() - environment.keys():
+        del os.environ[key]
+    for key, value in environment.items():
+        if previous.get(key) != value:
+            os.environ[key] = value
+    try:
+        yield
+    finally:
+        for key in os.environ.keys() - previous.keys():
+            del os.environ[key]
+        for key, value in previous.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+
+
 class FixtureExecutor:
     """Run Python fixture commands without starting another interpreter."""
 
@@ -316,7 +335,7 @@ class FixtureExecutor:
         assert capture_output and text
         stdout, stderr = StringIO(), StringIO()
         status = 0
-        with (mock.patch.dict(os.environ, environment, clear=True),
+        with (exact_environment(environment),
               mock.patch.object(sys, 'argv', [str(path), *arguments[1:]]),
               mock.patch.object(runpy, 'run_path', side_effect=run_fake),
               redirect_stdout(stdout), redirect_stderr(stderr)):
