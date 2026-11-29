@@ -800,7 +800,7 @@ class OffloadSettingsTests(unittest.TestCase):
         request = offload.OffloadRequest(self.root, "hana", "log-limit", offload.NO_RESULT_FILE, (),
                                         owner="verify", holder_session="fixture-session")
         with mock.patch.object(subprocess, "run", RUN_SUBPROCESS), mock.patch.object(subprocess, "Popen", START_SUBPROCESS):
-            self.assertIn(" run 36 52 ", offload.remote_test_command(config, request, HANA))
+            self.assertIn(" run-trim 36 52 ", offload.remote_test_command(config, request, HANA))
 
     def test_sender_normalizes_multiline_tool_versions_before_parity(self) -> None:
         versions = {"rustc": " rustc fixture \n", "nextest":
