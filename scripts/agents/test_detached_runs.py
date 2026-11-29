@@ -54,6 +54,7 @@ from scripts.message import roster, send, send_later, sessions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
@@ -89,6 +90,7 @@ def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
     _ = unittest.enterModuleContext(patch.object(detached_runs, "CompletionSources", SharedCompletionSources))
+    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 def private_supervisor(test: unittest.TestCase, path: Path) -> int:
