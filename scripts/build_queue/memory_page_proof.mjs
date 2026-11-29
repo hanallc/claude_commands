@@ -1877,10 +1877,8 @@ try {
       } finally {
         if (!chrome) {
           // A tab left open would keep its page timers running in the shared Chrome.
-          if (targetId && ws.readyState === WebSocket.OPEN) await new Promise((resolve, reject) => {
-            pending.set(-1, {resolve,reject});
-            ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
-          });
+          // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
+          if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
           ws?.close();
         } else {
           if (killProof && ws?.readyState === WebSocket.OPEN) {
@@ -5228,7 +5226,9 @@ try {
       await rm(profile,{recursive:true,force:true,maxRetries:3});
     }
   } finally {
+    // A shared Chrome keeps its connections to this server open after its tab closes, and they keep node running.
     server.close();
+    server.closeAllConnections();
   }
 } finally {
   if (!callerFolder) await rm(folder,{recursive:true,force:true});
