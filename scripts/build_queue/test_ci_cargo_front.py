@@ -215,11 +215,12 @@ class CargoLifetimeTests(unittest.TestCase):
                 self.assertTrue(select.select([descriptor], [], [], 3)[0])
                 self.assertEqual(child.returncode, -signal.SIGKILL)
             finally:
-                os.close(descriptor)
                 try:
-                    os.kill(cargo, signal.SIGKILL)
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                finally:
+                    os.close(descriptor)
 
     def start_front(self, fixture: AdmissionFixture, *arguments: str) -> subprocess.Popen[str]:
         cargo = fixture.root / "fake-cargo"
@@ -353,7 +354,7 @@ class CargoLifetimeTests(unittest.TestCase):
                         output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                     except subprocess.TimeoutExpired:
                         os.kill(child.pid, signal.SIGUSR2)
-                        os.kill(descendant, signal.SIGKILL)
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                         output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                         self.fail("the cargo front did not finish descendant cleanup: " + output + errors)
                     self.assertEqual(child.returncode, 0, output + errors)
@@ -361,11 +362,12 @@ class CargoLifetimeTests(unittest.TestCase):
                     with fixture.loop_turn():
                         self.assertFalse(fixture.server.reservations)
                 finally:
-                    os.close(descriptor)
                     try:
-                        os.kill(descendant, signal.SIGKILL)
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    finally:
+                        os.close(descriptor)
 
 
 class JobStartTests(unittest.TestCase):

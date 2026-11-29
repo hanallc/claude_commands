@@ -11,7 +11,7 @@ import signal
 import time
 import unittest
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct.verify_token_wait_test_support import VERIFY
 from scripts.direct.wait_for_test_state import wait_for_file, wait_for_pid
@@ -208,14 +208,22 @@ printf '%8192s' x
 printf '%s\n' "${RUN_LOG_PIDS[*]}" >&3
 read -r command
 '''
-            with subprocess.Popen(["bash", "-c", harness, "test", str(log)],
-                                  env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
-                                  stderr=subprocess.PIPE, start_new_session=True, text=True) as process:
+            with (
+                subprocess.Popen(["bash", "-c", harness, "test", str(log)],
+                                 env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
+                                 stderr=subprocess.PIPE, start_new_session=True, text=True) as process,
+                ExitStack() as cleanup,
+            ):
+                descriptors: list[int] = []
                 try:
                     assert process.stderr is not None
                     reader_pids = cast(str, process.stderr.readline())
                     readers = [int(pid) for pid in reader_pids.split()]
                     self.assertEqual(len(readers), 2)
+                    for pid in readers:
+                        descriptor = open_descendant_pidfd(pid)
+                        _ = cleanup.callback(os.close, descriptor)
+                        descriptors.append(descriptor)
                     wait_for_file(log)
                     send_process_group(process.pid, signal.SIGHUP)
                     try:
@@ -223,12 +231,16 @@ read -r command
                     except subprocess.TimeoutExpired:
                         self.fail("The log harness did not exit after SIGHUP.")
                     self.assertEqual(status, 129)
-                    self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in readers))
+                    for descriptor in descriptors:
+                        identity = Path("/proc/self/fdinfo") / str(descriptor)
+                        self.assertIn("Pid:\t-1", identity.read_text().splitlines())
                 finally:
-                    try:
-                        send_process_group(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    if process.poll() is None:
+                        with suppress(ProcessLookupError):
+                            send_process_group(process.pid, signal.SIGKILL)
+                    for descriptor in descriptors:
+                        with suppress(ProcessLookupError):
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     try:
                         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     except subprocess.TimeoutExpired:

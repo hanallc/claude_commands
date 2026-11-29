@@ -10,10 +10,10 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, conf_fixture
+from scripts.lib import build_folders, conf, conf_fixture
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import (
-    ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, commit_config_fixture, config_environment,
+    ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, FixtureConfigValues, commit_config_fixture, config_environment,
     copy_config_file_fixture, copy_config_fixture, write_config_fixture,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -115,7 +115,8 @@ class ConfigFixtureTests(unittest.TestCase):
         template = cast(Callable[[str], Path], getattr(memory_test_support, "_template"))
         committed = {source.name for source in template("build_targets.conf").parent.glob("*.conf")}
         with tempfile.TemporaryDirectory() as directory:
-            first, second = Path(directory) / "first", Path(directory) / "second"
+            root = Path(directory)
+            first, second = root / "first", root / "second"
             _ = config_environment(first)
             _ = config_environment(second)
             names = sorted(path.name for path in first.iterdir())
@@ -126,8 +127,19 @@ class ConfigFixtureTests(unittest.TestCase):
                     name, source.read_text(encoding="utf-8"), settings=conf.settings, decimal=conf.decimal,
                     explicit=source == ADMISSION_CONFIG_FIXTURE)) + "\n"
                 with self.subTest(name=name):
-                    self.assertEqual((first / name).read_text(encoding="utf-8"), expected)
-                    self.assertEqual((second / name).read_bytes(), (first / name).read_bytes())
+                    first_text = (first / name).read_text(encoding="utf-8")
+                    second_text = (second / name).read_text(encoding="utf-8")
+                    if name == "build_folders.conf":
+                        for folder, actual in ((first, first_text), (second, second_text)):
+                            reference = root / "reference" / name
+                            reference.parent.mkdir(exist_ok=True)
+                            _ = reference.write_text(expected, encoding="utf-8")
+                            memory_test_support.write_private_build_roots(reference, folder.resolve() / "build")
+                            self.assertEqual(actual, reference.read_text(encoding="utf-8"))
+                        self.assertEqual(second_text.replace(str(second.resolve()), str(first.resolve())), first_text)
+                    else:
+                        self.assertEqual(first_text, expected)
+                        self.assertEqual(second_text, first_text)
 
     def test_config_environment_reads_a_changed_template_and_folder_again(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -184,6 +196,51 @@ class ConfigFixtureTests(unittest.TestCase):
                 _ = config_environment(root / "after")
             self.assertEqual(conf.read(root / "before" / "copies.conf").whole("fixture_count"), 5)
             self.assertEqual(conf.read(root / "after" / "copies.conf").whole("fixture_count"), 8)
+
+    def test_config_environment_sets_a_private_build_root_for_every_host(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for values in FixtureConfigValues:
+                root = Path(directory).resolve() / values.name
+                environment = config_environment(root, values=values)
+                config = Path(environment["CONF_DIR"]) / "build_folders.conf"
+                settings = conf.read(config)
+                hosts = [key.removeprefix("roots.build.") for key in conf.settings(config.read_text())
+                         if key.startswith("roots.build.")]
+                self.assertIn("natedev", hosts)
+                for host in ("fixture-host", *hosts):
+                    with self.subTest(values=values, host=host), mock.patch.object(
+                        conf, "local_host_key_name", return_value=host,
+                    ):
+                        self.assertEqual(build_folders.build_root(settings=settings), root / "build")
+
+    def test_config_environment_replaces_preexisting_live_build_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "build_folders.conf"
+            _ = path.write_bytes(b"roots.build=/build\nroots.build.natedev=/build/other\nroots.gate=/tmp/fixture\n")
+            _ = config_environment(root)
+            self.assertEqual(
+                path.read_text(),
+                f"roots.build={root}/build\nroots.build.natedev={root}/build\nroots.gate=/tmp/fixture\n",
+            )
+            _ = path.write_text("roots.build.natedev=/build\n")
+            _ = config_environment(root)
+            self.assertEqual(path.read_text(), f"roots.build.natedev={root}/build\nroots.build={root}/build\n")
+
+    def test_config_environment_refuses_a_directory_outside_the_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            inherited = Path(directory)
+            config = inherited / "build_folders.conf"
+            original = b"roots.build=/build\n"
+            _ = config.write_bytes(original)
+            with (mock.patch.dict(os.environ, {"CONF_DIR": str(inherited)}),
+                  mock.patch.object(os, "geteuid", return_value=-1),
+                  mock.patch("scripts.lint.memory_test_support._template",
+                             side_effect=AssertionError("Do not read templates for a refused directory"))):
+                with self.assertRaises(ConfigFixtureRefused):
+                    _ = config_environment(inherited)
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(list(inherited.iterdir()), [config])
 
     def test_decimal_shift_uses_high_midpoint_when_only_high_side_has_room(self) -> None:
         setting = conf.Setting("4", "# range: 4..4.5", 0)

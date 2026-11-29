@@ -8,6 +8,7 @@ from pathlib import Path
 from scripts.buildlog.store import host_name
 from scripts.lib import conf
 from scripts.lib.git_test_support import write_fixture_git_config
+from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 
@@ -22,11 +23,8 @@ def write_private_build_roots(settings: Path, root: Path, machine: str) -> None:
     """Set a private build root for the fixture."""
     if not settings.exists():
         _ = write_config_fixture(settings)
-    lines = [line for line in settings.read_text().splitlines() if not line.startswith("roots.build")]
-    lines.append(f"roots.build={root / 'build'}")
-    for host in sorted({"natedev", conf.host_key_name(machine)}):
-        lines.append(f"roots.build.{host}={root / 'build'}")
-    _ = settings.write_text("\n".join(lines) + "\n")
+    hosts = tuple(sorted({"natedev", conf.host_key_name(machine)}))
+    memory_test_support.write_private_build_roots(settings, root / "build", hosts=hosts)
 
 
 def private_copy_config(root: Path) -> CopyTestConfiguration:
@@ -34,7 +32,6 @@ def private_copy_config(root: Path) -> CopyTestConfiguration:
     environment = config_environment(root / "config")
     settings = Path(environment["CONF_DIR"]) / "build_folders.conf"
     machine = host_name()
-    host = conf.host_key_name(machine)
     fixed = f"""# whole: 1..
 names.suffix_length=8
 # whole: 1..64
@@ -43,8 +40,6 @@ names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
 roots.system=/tmp
 roots.gate=/dev/shm
 roots.temporary={root / 'temporary'}
-roots.build={root / 'build'}
-roots.build.natedev={root / 'build'}
 roots.workspace={root / 'workspaces'}
 roots.session={root / 'session'}
 roots.scratch={root / 'scratch'}
@@ -67,14 +62,13 @@ locks.probe_retry_seconds=0.005
 # whole: 1..
 folders.unused_days=2"""
     fixed_lines = fixed.splitlines()
-    if host != "natedev":
-        fixed_lines.append(f"roots.build.{host}={root / 'build'}")
     keys = {line.partition("=")[0] for line in fixed_lines if "=" in line}
     replaced_prefixes = tuple(f"{key}." for key in keys)
     lines = [line for line in settings.read_text().splitlines()
              if (key := line.partition("=")[0].strip()) not in keys and not key.startswith(replaced_prefixes)]
     lines.extend(fixed_lines)
     _ = settings.write_text("\n".join(lines) + "\n")
+    write_private_build_roots(settings, root, machine)
     copies = settings.with_name("copies.conf")
     _ = write_config_fixture(copies, f"remote_registry={root / 'remote-mirrors'}\ngit_timeout_seconds=10\n")
     git_config = write_fixture_git_config(root)

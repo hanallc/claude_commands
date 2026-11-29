@@ -6,13 +6,14 @@ from scripts.lib.checkout_test_support import copy_startup
 
 import ast
 from collections.abc import Callable
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 import io
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shlex
 import shutil
 import signal
@@ -223,6 +224,78 @@ class ProcessGroupTests(PrivateGroupFixture):
         with patch.object(os, "killpg") as send:
             self.assertEqual(process_group.main([str(child.pid), "KILL"]), 0)
             send.assert_called_once_with(child.pid, signal.SIGKILL)
+
+
+class DescendantSignalTests(unittest.TestCase):
+    def test_fixture_lifeline_releases_the_child_and_removes_the_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as children:
+            path = Path(temporary) / "lifeline"
+            source = ("import sys\n"
+                      + "with open(sys.argv[1], 'rb') as control:\n"
+                      + "    print('ready', flush=True)\n"
+                      + "    assert control.read(1) == b''\n")
+            with process_group.fixture_process_lifeline(path):
+                child = children.enter_context(subprocess.Popen([sys.executable, "-c", source, str(path)],
+                                                                 stdout=subprocess.PIPE, text=True))
+                assert child.stdout is not None
+                self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                self.assertIsNone(child.poll())
+            self.assertEqual(child.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            self.assertFalse(path.exists())
+
+    def test_signals_a_grandchild_through_a_pidfd(self) -> None:
+        if sys.platform != "linux":
+            owner = os.getpid()
+            child = process_group.ProcessParentLink(owner, 100)
+            grandchild = process_group.ProcessParentLink(2, 101)
+            with (patch.object(process_group, "_read_process_parent", side_effect=(grandchild, child, child, grandchild)),
+                  patch.object(os, "pidfd_open", return_value=8, create=True),
+                  patch.object(os, "close") as close,
+                  patch.object(signal, "pidfd_send_signal", create=True) as send):
+                process_group.signal_descendant(3, signal.SIGTERM)
+                send.assert_called_once_with(8, signal.SIGTERM)
+                close.assert_called_once_with(8)
+            return
+        command = (
+            "import signal, subprocess, sys; "
+            "child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], "
+            "stdin=subprocess.PIPE); "
+            "print(child.pid, flush=True); "
+            "raise SystemExit(0 if child.wait() == -signal.SIGTERM else 1)"
+        )
+        parent = subprocess.Popen([sys.executable, "-c", command],
+                                  stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(process_group.stop_process_group, parent)
+        assert parent.stdout is not None
+        child = int(cast(str, parent.stdout.readline()))
+        process_group.signal_descendant(child, signal.SIGTERM)
+        self.assertEqual(parent.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+
+    def test_refuses_the_callers_parent(self) -> None:
+        parent = os.getppid()
+        link = process_group.ProcessParentLink(1, 100)
+        with (patch.object(process_group, "_read_process_parent", return_value=link),
+              patch.object(os, "pidfd_open", return_value=8, create=True),
+              patch.object(os, "close") as close,
+              patch.object(signal, "pidfd_send_signal", create=True) as send):
+            with self.assertRaises(process_group.NotDescendantProcess):
+                process_group.signal_descendant(parent, signal.SIGTERM)
+            send.assert_not_called()
+            if parent > 1:
+                close.assert_called_once_with(8)
+
+    def test_refuses_a_reused_pid(self) -> None:
+        original = process_group.ProcessParentLink(os.getpid(), 100)
+        replacement = process_group.ProcessParentLink(os.getpid(), 101)
+        with (patch.object(process_group, "_read_process_parent", side_effect=(original, replacement)),
+              patch.object(os, "pidfd_open", return_value=8, create=True),
+              patch.object(os, "close") as close,
+              patch.object(signal, "pidfd_send_signal", create=True) as send):
+            with self.assertRaises(process_group.ChangedProcessIdentity):
+                process_group.signal_descendant(2, signal.SIGTERM)
+            send.assert_not_called()
+            close.assert_called_once_with(8)
 
 
 def process_ended(pid: int) -> bool:

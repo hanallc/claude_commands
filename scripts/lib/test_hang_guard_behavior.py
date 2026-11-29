@@ -4,10 +4,14 @@ from concurrent.futures import Future
 from contextlib import redirect_stderr
 import io
 import os
+from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -53,10 +57,20 @@ class HangGuardTests(unittest.TestCase):
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         written = io.StringIO()
-        with redirect_stderr(written):
-            test_hang_guard.write_process_tree("hung fixture")
+        parent = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                      if line.startswith("PPid:"))
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            _ = (proc / "uptime").write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)} 0\n")
+            for pid in (os.getpid(), child.pid):
+                entry = proc / str(pid)
+                entry.mkdir()
+                for name in ("stat", "cmdline", "io"):
+                    _ = shutil.copyfile(Path("/proc") / str(pid) / name, entry / name)
+            with patch.object(test_hang_guard, "Path", return_value=proc), redirect_stderr(written):
+                test_hang_guard.write_process_tree("hung fixture")
         lines = written.getvalue().splitlines()
         self.assertIn("hung fixture: process tree", lines[0])
-        self.assertEqual(lines[1].split()[:2], [str(os.getpid()), str(os.getppid())])
+        self.assertEqual(lines[1].split()[:2], [str(os.getpid()), parent])
         self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
         self.assertTrue(any(line.endswith("sleep 60") for line in lines))

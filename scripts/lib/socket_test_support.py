@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import socket
-import os
 from contextlib import ExitStack
 from types import TracebackType
 
 from scripts.lib import build_folders, conf
-from scripts.lint.memory_test_support import config_environment
 from pathlib import Path
 from typing import override
 
@@ -32,8 +30,6 @@ class ShortSocketDirectory:
     """Keep a short socket folder in its own parent under the configured system root."""
 
     def __init__(self, prefix: str) -> None:
-        if configuration := os.environ.get("CONF_DIR"):
-            _ = config_environment(Path(configuration))
         self._lifetime: ExitStack = ExitStack()
         folder = self._lifetime.enter_context(build_folders.temporary_build_folder(
             build_folders.UniqueBuildFolder(prefix, build_folders.ExplicitBuildParent(socket_parent()))))
