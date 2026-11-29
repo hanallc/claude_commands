@@ -1677,19 +1677,29 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
         self.assertNotIsInstance(failures[0], change_page.UnconfirmedDeliveryFailure)
 
-    def test_a_busy_key_stays_unconfirmed_without_an_alert(self) -> None:
+    def test_a_busy_key_or_a_missing_header_stays_unconfirmed_without_an_alert(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         busy = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "key has a delivery in progress", ""))
-        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(unrouted_alert, "message_outcome", return_value=(busy, ""))):
-            failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
-        self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(runner.id, "The sender has not confirmed delivery.")])
-        with patch.object(change_page, "send_to_staff") as alert:
-            self.assertFalse(change_page.alert_delivery_failures(
-                failures, 1, source=self.review_list, row="C1", message="Saved answer",
-                recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"))
-        alert.assert_not_called()
+        for outcome in (busy, send_result.UnconfirmedSendOutcome()):
+            with (self.subTest(outcome=outcome), patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
+                failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
+                self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                    runner.id, "The sender has not confirmed delivery.")])
+                with patch.object(change_page, "send_to_staff") as alert:
+                    self.assertFalse(change_page.alert_delivery_failures(
+                        failures, 1, source=self.review_list, row="C1", message="Saved answer",
+                        recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"))
+                alert.assert_not_called()
+
+    def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
+        failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
+        for result, reached in (("pending", False), (None, True)):
+            with self.subTest(result=result), patch.object(change_page, "send_to_staff", return_value=result):
+                self.assertEqual(change_page.alert_delivery_failures(
+                    [failure], 1, source=self.review_list, row="C1", message="Saved answer",
+                    recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"), reached)
 
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
         self.assertEqual(self.request(self.page_path, self.answer()).status, 303)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import tempfile
@@ -361,16 +362,24 @@ class PageQuestionTests(unittest.TestCase):
                 if outcome == "skipped":
                     self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
 
-    def test_a_send_without_a_result_header_fails_like_a_refusal(self) -> None:
-        refused = (send_result.UnconfirmedSendOutcome(), "send.py: the roster entry cannot receive messages")
-        with (patch.object(change_page, "alert_delivery_failures"),
-              patch.object(change_page, "send_question", return_value=refused)):
-            delivery = self.ask("image-refused")
-            change_page.deliver(delivery, self.status)
-        result = self.attempt(delivery)
-        self.assertEqual(result.state, delivery_state.QuestionSendState.FAILED)
-        self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
-        self.assertEqual(set(self.status.take_deferred_questions()), set())
+    def test_a_refusal_before_transport_fails_and_a_send_without_a_header_stays_unconfirmed(self) -> None:
+        state = delivery_state.QuestionSendState
+
+        def send(recipient: staff.StaffId, message: str, key: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            return change_page.console_words_outcome("session:fixture", "fixture", message, key, recipient)
+
+        for code, expected in ((2, state.FAILED), (1, state.UNKNOWN)):
+            stopped = subprocess.CompletedProcess([], code, "", "send.py: the roster entry cannot receive messages")
+            with (self.subTest(code=code), patch.object(change_page, "alert_delivery_failures"),
+                  patch.object(change_page, "send_question", side_effect=send),
+                  patch.object(subprocess, "run", return_value=stopped)):
+                delivery = self.ask(f"image-exit-{code}")
+                change_page.deliver(delivery, self.status)
+                result = self.attempt(delivery)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
+                path = self.status.path(delivery.page, delivery.row)
+                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

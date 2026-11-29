@@ -816,9 +816,6 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
             return replace(result, state=QuestionSendState.QUEUED, receipt=QuestionSendReceipt("queued", header.detail))
         if header.outcome in ("failed", "refused", "replaced"):
             return replace(result, state=QuestionSendState.FAILED, error=error)
-    if isinstance(outcome, send_result.UnconfirmedSendOutcome):
-        # No result header: the sender refused before transport or stopped.
-        return replace(result, state=QuestionSendState.FAILED, error=error)
     return replace(result, state=QuestionSendState.UNKNOWN, error=error)
 
 
@@ -2318,10 +2315,6 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
     return outcome, error
 
 
-class UnconfirmedSend(RuntimeError):
-    """The sender gave no result header, for example after a refusal before transport. It counts as a failed send."""
-
-
 class FinalSendFailure(RuntimeError):
     """The sender returned a terminal failure."""
 
@@ -2337,14 +2330,11 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
         outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
-    if isinstance(outcome, UnprovedDelivery):
+    # No result header can follow a delivery, and another sender of the key can still deliver it.
+    if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
+            or outcome.header.outcome == "retry"):
         return "pending"
-    if isinstance(outcome, send_result.UnconfirmedSendOutcome):
-        raise UnconfirmedSend(error)
     result = outcome.header.outcome
-    if result == "retry":
-        # Another sender owns the key and can still deliver the message.
-        return "pending"
     if result in ("skipped", "pending"):
         return result
     if result == "queued" and purpose == "console words":
@@ -3070,8 +3060,8 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
         key = review_delivery_key(source, row, attempt, purpose=f"alert:{failure.recipient}")
         for runner in targets:
             try:
-                _ = send_to_staff(runner, SENDER, alert, key=key, purpose="alert")
-                reached = True
+                if send_to_staff(runner, SENDER, alert, key=key, purpose="alert") != "pending":
+                    reached = True
             except errors as failure:
                 print(f"review-links delivery alert {row}: " + " ".join(str(failure).splitlines()), file=sys.stderr)
                 return reached
