@@ -31,7 +31,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Event, current_thread
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -69,9 +69,26 @@ DEAD_PID = 2 ** 22 + 12345
 PASS_COMPLETION_ID = "pass-1-2"
 
 
+_SOURCE_SCANS: dict[Path, dict[str, detached_runs.CompletionSourceLoader]] = {}
+
+
+@final
+class SharedCompletionSources(detached_runs.CompletionSources):
+    """Scan the source tree one time per module run; each supervisor still skips modules that are already imported."""
+
+    def __init__(self, root: Path) -> None:
+        scan = _SOURCE_SCANS.get(root)
+        if scan is None:
+            super().__init__(root)
+            _SOURCE_SCANS[root] = dict(self.modules)
+        else:
+            self.modules = {module: loader for module, loader in scan.items() if module not in sys.modules}
+
+
 def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
+    _ = unittest.enterModuleContext(patch.object(detached_runs, "CompletionSources", SharedCompletionSources))
 
 
 def private_supervisor(test: unittest.TestCase, path: Path) -> int:
