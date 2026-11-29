@@ -541,6 +541,11 @@ def _begin_direct_test() -> None:
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
         return
+    # The session hook of another checkout selects that checkout in a test child whose folder
+    # is outside every checkout. Children keep this checkout's hook, and so import this checkout.
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast

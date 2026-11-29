@@ -126,11 +126,14 @@ class MarionetteFirefox(Browser):
                 "script": """
 Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
 Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
+// A narrowed tab draws overlay scrollbars, as a narrow private window does, so a scrollbar takes no page width.
+if (arguments[2]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
+else Services.prefs.clearUserPref("ui.useOverlayScrollbars");
 const flags = Ci.nsIClearDataService;
 Services.clearData.deleteData(
     flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[2]);
-""", "args": [int(dark), int(reduced_motion)],
+    arguments[3]);
+""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH)],
             }))
             if cleared["value"] != 0:
                 raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")

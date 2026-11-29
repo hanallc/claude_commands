@@ -34,7 +34,6 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -47,9 +46,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
                                   studio_page)
 from scripts.review_links import change_browser, change_page, new_item_dialog, page_question, question_record
 from scripts.review_links import review_items, review_link, review_page, search_fold, send_hold
-from scripts.review_links.browser_test_support import (FIREFOX_MIN_SHARED_WIDTH, UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results,
-                                                       private_firefox_command, shared_firefox)
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
+                                                       assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -445,15 +443,7 @@ class ListPageTests(unittest.TestCase):
     def firefox_view(self, destination: str, path: Path | None, width: int, height: int,
                      complete: threading.Event | None = None, *, dark: bool = False
                      ) -> subprocess.CompletedProcess[str]:
-        if width < FIREFOX_MIN_SHARED_WIDTH:
-            if self._chrome is not None:
-                self._chrome.close()
-            with tempfile.TemporaryDirectory(dir=self.root, prefix="firefox-view-") as temporary:
-                root = Path(temporary)
-                command, environment = private_firefox_command(root / "profile", width, height, dark=dark)
-                screenshot = path if path is not None else root / "page.png"
-                return run_process_group([*command, "--screenshot", str(screenshot), destination],
-                                         timeout=45, env=environment)
+        # The shared Firefox also shows a page narrower than its window.
         try:
             browser = self.firefox()
             with browser.page(destination, width, height, dark=dark):
@@ -2085,6 +2075,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
  if(event.source!==parent || event.origin!==location.origin || !event.data.clickListLink) return;
+ // The status line grows in the same task as the click, before the frozen top is measured again.
+ if(event.data.tallBanner){
+  document.querySelector('[data-page-status]').style.minHeight='60px';
+  document.documentElement.dataset.topAtClick=String(scrollY);
+ }
  if(event.data.pendingWords){
   const search=document.querySelector('#list-search');
   search.value=event.data.pendingWords;search.dispatchEvent(new Event('input'));
@@ -2142,7 +2137,6 @@ frame.addEventListener('load',async()=>{
    check(win.scrollY===270,'the previous page can scroll to 270');
   }
   const banner=doc.querySelector('[data-page-status]');
-  if(scenario==='banner') banner.style.minHeight='60px';
   const originalTop=win.scrollY,beforeJump=win.location.href;
   const original=new URL(beforeJump),params=new URLSearchParams(original.hash.slice(1));
   if(pendingWords){params.set('q',pendingWords);original.hash=String(params);}
@@ -2160,7 +2154,7 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
-  win.postMessage({clickListLink:number,pendingWords},location.origin);await updated;await frames(win);
+  win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   if(debounced){
    await debounced;
    check(!target.hidden && expanded(target) && search.value==='','the target stays open after the pending input settles');
@@ -2231,7 +2225,9 @@ frame.addEventListener('load',async()=>{
     check(win.scrollY===270,'Back restores scroll to 270, got '+win.scrollY);
    }else{
     check(win.location.href===originalPlace,'Back restores the frame address');
-    check(inView(link) && Math.abs(win.scrollY-originalTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+originalTop);
+    // The taller status line moves the page before the click, so Back returns to the place at the click.
+    const clickTop=scenario==='banner' ? Number(doc.documentElement.dataset.topAtClick) : originalTop;
+    check(inView(link) && Math.abs(win.scrollY-clickTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+clickTop);
    }
    check(selected('show')===originalShow && !source.hidden && expanded(source),'Back restores the open source');
    check(filters().every((value,index)=>value===originalFilters[index]),'Back restores the staff chips, search and switch.');

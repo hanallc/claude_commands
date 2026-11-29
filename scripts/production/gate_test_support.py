@@ -62,6 +62,12 @@ MAC_GATE_TEST_SETTINGS = (
     "admission_client_command=" + shlex.join((sys.executable, "-c", "raise SystemExit(125)"))
     + "\n# range: 5e-324..\nterminate_grace_seconds=3\n"
 )
+# copies.py run and a first step export these to their command. The fixture has its own runs.
+CALLER_RUN_VARIABLES = (
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN",
+    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
+    "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR",
+)
 
 
 def install_test_runner(checkout: Path) -> Path:
@@ -70,60 +76,103 @@ def install_test_runner(checkout: Path) -> Path:
     return checkout / "scripts/test_times/module_run.py"
 
 
-TOOL_STUB = '''#!/usr/bin/env python3
+# The fake tools on PATH are Bash: a Python start for each call cost about 60 ms.
+TOOL_STUB = r'''#!__BASH__
+quote() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    REPLY="\"$value\""
+}
+wait_for() {
+    local deadline=$((SECONDS + __TEST_HANG_GUARD_SECS__))
+    until [[ -e $1 ]]; do
+        if ((SECONDS >= deadline)); then
+            echo "fixture state never became ready under $state" >&2
+            exit 1
+        fi
+        sleep 0.01
+    done
+}
+state=$GATE_TEST_STATE
+name=${0##*/}
+cd -P . || exit 1
+directory=$PWD
+arguments="" separator=""
+for argument in "$@"; do quote "$argument"; arguments+="$separator$REPLY"; separator=", "; done
+quote "$name"
+event="{\"tool\": $REPLY, \"args\": [$arguments], "
+quote "$directory"
+printf '%s\n' "$event\"cwd\": $REPLY, \"pid\": $$}" >> "$state/tools.jsonl" || exit 1
+case $name in
+systemd-run)
+    [[ -e $state/scope-fails ]] && exit 1
+    while (($#)) && [[ $1 != -- ]]; do shift; done
+    (($#)) || exit 1
+    shift
+    exec "$@"
+    ;;
+basedpyright)
+    printf ran > "$state/types-ran" || exit 1
+    [[ -e $state/types-barrier ]] && wait_for "$state/modules.jsonl"
+    # The parent publishes only after measuring this type job's real RSS.
+    [[ -e $state/types-hold ]] && wait_for "$state/types-sampled"
+    if [[ -e $state/types-red ]]; then
+        printf 'scripts/fixture.py:1: error: fixture type error\n1 error, 0 warnings, 0 notes\n'
+        exit 1
+    fi
+    printf '0 errors, 0 warnings, 0 notes\n'
+    exit 0
+    ;;
+uv)
+    if [[ -e $state/uv-fails ]]; then
+        echo "fixture: no network" >&2
+        exit 2
+    fi
+    if [[ ${1-} == venv ]]; then
+        python=${!#}/bin/python
+        mkdir -p "${python%/*}" && : > "$python" || exit 1
+    fi
+    exit 0
+    ;;
+ssh)
+    if [[ -e $state/mac-answer ]]; then
+        cat "$state/mac-answer" || exit 1
+    else
+        printf 'ff_rc=0\nfixture-head\n'
+    fi
+    exit 0
+    ;;
+suite-python)
+    exec __PYTHON__ "$@"
+    ;;
+esac
+echo "unexpected tool: $name" >&2
+exit 1
+'''.replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS)).replace(
+    "__BASH__", shutil.which("bash") or "/bin/bash").replace("__PYTHON__", shlex.quote(sys.executable))
+
+# The gate starts these tools with an interpreter. The stub imports only the standard library.
+PY_TOOL_STUB = '''#!__PYTHON__
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
-TEST_HANG_GUARD_SECS = __TEST_HANG_GUARD_SECS__
-with open(Path(os.environ["GATE_TEST_REPO"]) / "scripts/lib/package_root.py") as package_root:
-    exec(package_root.read(), {"__file__": package_root.name})
-from scripts.direct.wait_for_test_state import wait_until
 state = Path(os.environ["GATE_TEST_STATE"])
 name = Path(sys.argv[0]).name
 with (state / "tools.jsonl").open("a") as output:
     output.write(json.dumps({"tool": name, "args": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid()}) + "\\n")
-if name == "systemd-run":
-    if (state / "scope-fails").exists():
-        raise SystemExit(1)
-    command = sys.argv[sys.argv.index("--") + 1:]
-    os.execvp(command[0], command)
-if name == "basedpyright":
-    (state / "types-ran").write_text("ran")
-    if (state / "types-barrier").exists():
-        wait_until((state / "modules.jsonl").exists, state, timeout=TEST_HANG_GUARD_SECS)
-    if (state / "types-hold").exists():
-        # The parent publishes only after measuring this type job's real RSS.
-        wait_until((state / "types-sampled").exists, state, timeout=TEST_HANG_GUARD_SECS)
-    if (state / "types-red").exists():
-        print("scripts/fixture.py:1: error: fixture type error")
-        print("1 error, 0 warnings, 0 notes")
-        raise SystemExit(1)
-    print("0 errors, 0 warnings, 0 notes")
-    raise SystemExit(0)
-if name == "uv":
-    if (state / "uv-fails").exists():
-        print("fixture: no network", file=sys.stderr)
-        raise SystemExit(2)
-    if sys.argv[1] == "venv":
-        python = Path(sys.argv[-1]) / "bin" / "python"
-        python.parent.mkdir(parents=True, exist_ok=True)
-        python.write_text("")
-    raise SystemExit(0)
-if name == "ssh":
-    answer = (state / "mac-answer").read_text() if (state / "mac-answer").exists() else "ff_rc=0\\nfixture-head\\n"
-    print(answer, end="")
-    raise SystemExit(0)
-if name == "suite-python":
-    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 if name == "style_sync.py":
-    import subprocess
     args = sys.argv[1:]
     repo = args[args.index("--repo-dir") + 1]
     branch = args[args.index("--branch") + 1]
     observed = subprocess.run(["git", "-C", repo, "ls-remote", "origin", "refs/heads/" + branch],
-                              capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.split()[0]
+                              capture_output=True, text=True, check=True, timeout=__TEST_HANG_GUARD_SECS__).stdout.split()[0]
     (state / "notified-tip").write_text(observed)
     raise SystemExit(1 if (state / "notify-fails").exists() else 0)
 if name == "send.py":
@@ -132,7 +181,7 @@ if name == "send.py":
         raise SystemExit(3)
     raise SystemExit(0)
 raise SystemExit("unexpected tool: " + name)
-'''.replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS))
+'''.replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS)).replace("__PYTHON__", sys.executable)
 
 SUITE_MODULE = '''import fcntl
 import json
@@ -365,7 +414,9 @@ class MergeGateFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-", dir="/tmp")))
         environment = fixture_git_environment(configuration)
-        for key in ("BASH_ENV", "STAFF_CONFIG"):
+        # A test run inside copies.py run or a queue placement inherits that run's gate targets,
+        # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
+        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES):
             _ = environment.pop(key, None)
         environment.update(cls.fixture_configuration(configuration))
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
@@ -672,7 +723,7 @@ class MergeGateFixture(unittest.TestCase):
         self.checkpoint = self.commit(self.unit, "unit checkpoint")
         _ = self.git(self.unit, "push", "-u", "origin", "unit-phase")
         for name in ("basedpyright", "uv", "ssh", "suite-python", "style_sync.py", "systemd-run", "send.py"):
-            self.write(self.bin / name, TOOL_STUB.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+            self.write(self.bin / name, PY_TOOL_STUB if name.endswith(".py") else TOOL_STUB)
             (self.bin / name).chmod(0o755)
 
     def write(self, path: Path, content: str) -> None:

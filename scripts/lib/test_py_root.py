@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import cast
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -253,6 +254,48 @@ class PythonRootTests(unittest.TestCase):
             environment = {**os.environ, "PYTHONPATH": str(inherited), "XDG_CACHE_HOME": str(root / "cache")}
             output = self.run_shim(shim, ["--isolated", str(script)], Path("/"), environment)
             self.assertEqual(json.loads(output), ["selected", None, 1])
+
+    def isolated_hook_globals(self, shim: Path, root: Path) -> dict[str, str]:
+        """Run an isolated script and return the hook globals that the hook body saw, as repr strings."""
+        script = shim.parents[1] / "example/hook_globals.py"
+        _ = script.write_text(
+            "import json, sys\nhook = sys.modules['_devtools_python_startup']\n"
+            + "names = ('__name__', '__file__', '__cached__', '__loader__', '__package__', '__spec__', 'MARK')\n"
+            + "values = {name: repr(hook.__dict__.get(name, 'missing')) for name in names}\n"
+            + "values['temporary entry'] = repr('_shim_python_startup' in sys.modules)\n"
+            + "print(json.dumps(values))\n")
+        environment = {**os.environ, "XDG_CACHE_HOME": str(root / "cache")}
+        output = self.run_shim(shim, ["--isolated", str(script)], Path("/"), environment)
+        return cast(dict[str, str], json.loads(output))
+
+    def test_isolated_hook_without_bytecode_gets_the_run_path_globals_and_writes_none(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shim = self.checkout(root / "selected", "selected")
+            startup = shim.with_name("python_startup")
+            values = self.isolated_hook_globals(shim, root)
+            self.assertEqual(values, {
+                "__name__": repr("_shim_python_startup"), "__file__": repr(str(startup / "sitecustomize.py")),
+                "__cached__": "None", "__loader__": "None", "__package__": repr(""), "__spec__": "None",
+                "MARK": repr("missing"), "temporary entry": "False"})
+            self.assertFalse((startup / "__pycache__").exists())
+
+    def test_isolated_hook_runs_a_changed_source_and_not_its_old_bytecode(self) -> None:
+        import compileall
+        import py_compile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shim = self.checkout(root / "selected", "selected")
+            hook = shim.with_name("python_startup") / "sitecustomize.py"
+            # As in a gate: the bytecode checks the hash of its source.
+            self.assertTrue(compileall.compile_file(hook, quiet=2,
+                                                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH))
+            self.assertEqual(self.isolated_hook_globals(shim, root)["MARK"], repr("missing"))
+            stamp = hook.stat()
+            _ = hook.write_text(hook.read_text() + "MARK = 'changed source'\n")
+            os.utime(hook, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(self.isolated_hook_globals(shim, root)["MARK"], repr("changed source"))
 
     def test_startup_hook_sees_native_arguments_and_children_inherit_no_checkout_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

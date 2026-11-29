@@ -58,6 +58,7 @@ from functools import cache, partial
 import hashlib
 import inspect
 from importlib import import_module
+import importlib.util
 import json
 import math
 import os
@@ -1299,8 +1300,33 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
-# compileall skips each path that this pattern finds. One process imports each test module.
+# One process imports each test module, so its bytecode file gives no gain.
 _TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
+# Flags 3 mark a bytecode file that checks the hash of its source at each import.
+_CHECKED_HASH_FLAGS = 3
+
+
+def _bytecode_is_current(source: str) -> bool:
+    """Return true when the bytecode file of a source checks the hash of that source and the hash matches."""
+    try:
+        with open(importlib.util.cache_from_source(source), "rb") as compiled:
+            header = compiled.read(16)
+        source_hash = importlib.util.source_hash(Path(source).read_bytes())
+    except OSError:
+        return False
+    return header == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little") + source_hash
+
+
+class _SkipTestsAndCurrent:
+    """Tell compileall to skip a test module and a source whose bytecode file is current.
+
+    Without force, compileall skips only a source whose file has the timestamp form.
+    A hash-checked file never has that form, so without this check each call compiles each source again.
+    The gate passes force, so this check is the only skip, and a timestamp file is compiled again.
+    """
+
+    def search(self, path: str) -> bool:
+        return _TEST_MODULE_PATH.search(path) is not None or (path.endswith(".py") and _bytecode_is_current(path))
 
 
 def compile_bytecode(repo: Path) -> None:
@@ -1311,6 +1337,7 @@ def compile_bytecode(repo: Path) -> None:
     No bytecode prefix is set, so children read the compiled standard library of the interpreter.
     The gate interpreter runs each module, so the files match its cache tag.
     Each file checks the hash of its source at import, so a changed source compiles again.
+    A source whose file is current keeps that file, so a second call compiles only the changed sources.
     A file that does not compile stays out, and its import reports the error.
     A Git checkout that does not ignore __pycache__ gets no files, so the gate sees no change to its tree.
     Without a git command, the folder gets no files, because no check can prove that Git ignores them.
@@ -1326,7 +1353,7 @@ def compile_bytecode(repo: Path) -> None:
     previous = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        _ = compileall.compile_dir(repo / "scripts", quiet=2, rx=_TEST_MODULE_PATH,
+        _ = compileall.compile_dir(repo / "scripts", force=True, quiet=2, rx=_SkipTestsAndCurrent(),
                                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
     finally:
         sys.pycache_prefix = previous

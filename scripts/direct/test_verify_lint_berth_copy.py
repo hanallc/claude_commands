@@ -82,7 +82,8 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         self.run_git("-c", "user.name=Lint fixture", "-c", "user.email=lint@example.invalid",
                      "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "neighbors")
         self.write_executable(self.root / "bin" / "cargo-berth", BERTH_STUB)
-        cargo = self.root / "bin" / "cargo"
+        # The copy hook goes into the Python stub; the shell front sends each copy call to it.
+        cargo = self.root / "bin" / "cargo-stub"
         _ = cargo.write_text(cargo.read_text(encoding="utf-8").replace("arguments = sys.argv[1:]\n", COPY_HOOK, 1),
                              encoding="utf-8")
         metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
