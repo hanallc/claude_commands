@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 from typing import TextIO, cast, final, override
 
 from scripts.lib import process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lint.memory_test_support import config_environment
 
 
@@ -291,6 +292,8 @@ class FixtureAccountTests(unittest.TestCase):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith("STAFF_ROW_FD_") and key not in (
                                "STAFF_OPERATION_FD", "PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY")}
+            # The startup hook gives the fixture starts the dataclass code cache, as scripts/lib/py does.
+            environment["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
             result = subprocess.run(
                 [sys.executable, "-c", textwrap.dedent(PREPARE) + textwrap.dedent(body),
                  temporary, family, selection],
