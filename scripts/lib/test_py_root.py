@@ -394,8 +394,10 @@ class PythonRootTests(unittest.TestCase):
             base = Path(directory)
             selected, other = base / "copy", base / "other"
             for checkout in (selected, other):
-                _ = shutil.copytree(repository / "scripts", checkout / "scripts",
-                                    ignore=shutil.ignore_patterns("__pycache__"))
+                # The copy keeps the bytecode, so each child loads a module and does not compile it. A checked-hash .pyc
+                # stays valid because the source bytes are the same; a time-based .pyc stays valid because copytree keeps the times.
+                # Python names each loaded module by its path in the copy, so the audit still sees only the copy.
+                _ = shutil.copytree(repository / "scripts", checkout / "scripts")
                 _ = (checkout / "scripts/build_targets/test_copy_imports.py").write_text(COPY_IMPORT_TEST)
             _ = shutil.copytree(repository / "config", selected / "config")
             wrapper = selected / "targeted_probe.py"
