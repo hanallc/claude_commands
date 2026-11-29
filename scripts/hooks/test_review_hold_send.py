@@ -16,6 +16,9 @@ from scripts.message.process_identity import process_start
 
 
 HOOK = Path(__file__).resolve().with_name("pre-tool-use-review-hold-send.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="review-hold-send-bytecode-")
 SESSION = "review-session"
 NAME = "review owner"
 MESSAGE = "The checks completed."
@@ -31,7 +34,8 @@ class ReviewHoldSendTests(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.home / "configured"
-        self.environment = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config)}
+        self.environment = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config),
+                            "PYTHONPYCACHEPREFIX": BYTECODE.name}
 
     def write_session(self, config: Path, *, started: str, session: str = SESSION) -> None:
         pid = os.getpid()
@@ -48,7 +52,7 @@ class ReviewHoldSendTests(unittest.TestCase):
         self.write_session(config, started=started, session=session)
 
     def run_hook(self, payload: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-S", "-B", str(HOOK)], input=payload,
+        return subprocess.run([sys.executable, "-S", str(HOOK)], input=payload,
                               env=self.environment, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
@@ -130,6 +134,10 @@ class ReviewHoldSendTests(unittest.TestCase):
     def test_allows_a_bad_payload(self) -> None:
         result = self.run_hook('{"tool_name": "SendMessage",')
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":
