@@ -26,6 +26,15 @@ from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parent
 BRANCH = "unit-topic"
+# Each worktrees.py start compiles its imports again without a bytecode folder.
+BYTECODE = tempfile.TemporaryDirectory(prefix="perform-deletion-bytecode-")
+
+
+def fixture_environment(root: Path) -> dict[str, str]:
+    """Keep compiled imports for the script starts of this module."""
+    environment = fixture_git_environment(root)
+    _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    return {**environment, "PYTHONPYCACHEPREFIX": BYTECODE.name}
 
 
 class DeletionRerunTests(unittest.TestCase):
@@ -58,7 +67,7 @@ class DeletionRerunTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text('{"schema": 2, "rows": []}')
         self.environment = {
-            **fixture_git_environment(self.root),
+            **fixture_environment(self.root),
             **interpreter_cache_environment(self.root / "cache"),
             "CONF_DIR": str(settings), "WORKTREES_STATE_DIR": str(self.root / "state"),
             "GIT_CONFIG_SYSTEM": os.devnull, "GIT_ALLOW_PROTOCOL": "file", "STAFF_FILE": str(staff_file),
@@ -220,7 +229,7 @@ class ProtectedDeletionTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema": 2, "rows": []}')
         self.enterContext(isolated_staff_file(staff_file, {}))
         self.enterContext(patch.dict(os.environ, {
-            **fixture_git_environment(self.root), "HOME": str(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+            **fixture_environment(self.root), "HOME": str(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
             "WORKTREES_STATE_DIR": str(self.root / "worktrees-state"),
             "XDG_STATE_HOME": str(self.root / "state"), "GIT_ALLOW_PROTOCOL": "file",
         }, clear=True))
@@ -384,6 +393,9 @@ class ProtectedDeletionTests(unittest.TestCase):
                     self.assertIn("refs/heads/integration", git(checkout, "show-ref"))
                 self.assertEqual(tuple(git(folder, *pattern) for folder in protected_repos), protected_refs)
 
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":
