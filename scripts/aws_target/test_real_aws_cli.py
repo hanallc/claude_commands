@@ -36,7 +36,8 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import admin_secrets, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
-from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, execute_command
+from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
+from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -475,12 +476,15 @@ def fake_environment(root: Path, endpoint: str, path: str) -> dict[str, str]:
     }
 
 
+def run_command(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=CLI_TIME_LIMIT_S, check=False)
+
+
 @dataclass(frozen=True)
 class CliCall:
-    """One prepared CLI call: the program and its words, the environment, and whether the production executor runs it."""
+    """One prepared CLI call: the program and its words, and the environment."""
     arguments: list[str]
     environment: dict[str, str]
-    executor: bool
 
 
 def prepare_call(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> CliCall:
@@ -512,17 +516,15 @@ def prepare_call(binary: str, root: Path, endpoint: str, item: tuple[int, CliCom
         environment['AWS_DATA_PATH'] = str(work)
     arguments = [binary, '--endpoint-url', endpoint, *arguments[1:]]
     if '--cli-error-format' in words:
-        return CliCall(arguments, environment, executor=False)
-    return CliCall(['aws', *arguments[1:]], environment, executor=True)
+        return CliCall(arguments, environment)
+    # A call without its own error format gets the words that the production executor gives.
+    return CliCall(command_arguments(['aws', *arguments[1:]]), environment)
 
 
 def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
     call = prepare_call(binary, root, endpoint, item)
     try:
-        if call.executor:
-            result = execute_command(call.arguments, capture_output=True, text=True, env=call.environment, timeout=15, check=False)
-        else:
-            result = subprocess.run(call.arguments, capture_output=True, text=True, env=call.environment, timeout=15, check=False)
+        result = run_command(call.arguments, call.environment)
     except subprocess.TimeoutExpired:
         return cli_verdict(item[1], endpoint, CLI_TIMED_OUT)
     return cli_verdict(item[1], endpoint, CliReply(result.returncode, result.stderr))
@@ -646,22 +648,6 @@ class CliDriver:
         self.process.kill()
         _ = self.process.wait()
         self.replies.close()
-
-
-def cli_words(call: CliCall) -> list[str]:
-    """Give the CLI words after the program name, as the production executor gives them for its calls.
-
-    It replaces subprocess.run for the whole process, so only the main thread calls it.
-    """
-    if not call.executor:
-        return call.arguments[1:]
-    words: list[list[str]] = []
-    def record(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        words.append(list(command))
-        return subprocess.CompletedProcess(command, 0, '', '')
-    with mock.patch.object(subprocess, 'run', side_effect=record):
-        _ = execute_command(call.arguments, capture_output=True, text=True, timeout=CLI_TIME_LIMIT_S, check=False)
-    return words[0][1:]
 
 
 class CliDrivers:
@@ -867,6 +853,31 @@ class RealAwsCliTests(unittest.TestCase):
                 with self.subTest(operation=command.operation, arguments=command.arguments):
                     self.assertEqual(validate(binary, root, endpoint, (index, command)), '')
 
+    def test_cli_host_gives_the_result_of_a_new_cli_process(self) -> None:
+        binary = shutil.which('aws')
+        if binary is None:
+            self.skipTest('The aws binary is absent')
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            work = root / 'work'
+            work.mkdir()
+            environment = fake_environment(work, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+            _ = (work / 'aws-credentials').write_text(
+                '[fixture]\naws_access_key_id = AKIAFAKEFAKEFAKE\naws_secret_access_key = fixture-secret\n')
+            commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
+            with AwsCliHosts(root / 'host-home') as hosts:
+                for arguments in commands:
+                    with self.subTest(arguments=arguments):
+                        hosted = hosts.run(arguments, environment)
+                        real = run_command(arguments, environment)
+                        self.assertEqual((hosted.returncode, hosted.stdout, hosted.stderr),
+                                         (real.returncode, real.stdout, real.stderr))
+                # On Linux a host runs the commands; elsewhere each command is a new process.
+                self.assertEqual(len(hosts.hosts), int(sys.platform == 'linux'))
+
     def test_fixture_commands_pass_the_real_aws_cli_parser(self) -> None:
         binary = shutil.which('aws')
         if binary is None:
@@ -895,7 +906,7 @@ class RealAwsCliTests(unittest.TestCase):
                             else:
                                 call = prepare_call(binary, root, endpoint, item)
                                 replayed[command] = replays.submit(drivers.verdict, command, endpoint,
-                                                                   cli_words(call), call.environment)
+                                                                   call.arguments[1:], call.environment)
                 covered = {site for sites in origins.values() for site in sites}
                 missing = sorted(expected - covered)
                 if missing:

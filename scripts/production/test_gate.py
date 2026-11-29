@@ -79,6 +79,24 @@ class GateModuleOwnerTests(unittest.TestCase):
         self.assertFalse(child.keys() & (environment.keys() - {"PATH"}))
 
 
+class GateBytecodeTests(unittest.TestCase):
+    def test_compile_fills_only_the_private_folder_with_hash_checked_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo, folder = Path(temporary) / "repo", Path(temporary) / "bytecode"
+            (repo / "scripts/lib").mkdir(parents=True)
+            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
+            _ = source.write_text("VALUE = 1\n")
+            _ = test.write_text("VALUE = 2\n")
+            previous = sys.pycache_prefix
+            gate.compile_bytecode(repo, folder)
+            self.assertEqual(sys.pycache_prefix, previous)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+            compiled = Path(folder, *source.with_suffix(f".{sys.implementation.cache_tag}.pyc").parts[1:])
+            # Flags 3 mark a file that checks the hash of its source at each import.
+            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
+            self.assertEqual([path.name for path in folder.rglob("*.pyc")], [compiled.name])
+
+
 class DirectGatePlacementTests(unittest.TestCase):
     def checkout(self, folder: str) -> Path:
         source = Path(folder).resolve()

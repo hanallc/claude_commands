@@ -30,12 +30,11 @@ import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import land_main, main_push_lock
 from scripts.lib import process_group
 
-from scripts.copies import copies
-from scripts.production import checkpoint_gate
 from scripts.lib import build_folders, conf
+from scripts.build_queue.admission_records import CopyError
+from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 
@@ -154,7 +153,7 @@ class GitRunner:
             return self._objects[key]
         literal_paths = {**(os.environ if environment is None else environment), "GIT_LITERAL_PATHSPECS": "1"}
         result = subprocess.run(["git", "-C", str(repo), *arguments], env=literal_paths,
-                                input=input, capture_output=True, check=False, pass_fds=copies.COMMAND_LOCKS.get())
+                                input=input, capture_output=True, check=False, pass_fds=COMMAND_LOCKS.get())
         # A ref write cannot change an object addressed by its full hash.
         # Do not cache failed reads. A later fetch can supply the object.
         if cacheable and result.returncode == 0:
@@ -427,7 +426,7 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         raise Refused("over the fast-track time limit; use the normal path")
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(command, cwd=repo, env=environment, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True, pass_fds=copies.COMMAND_LOCKS.get())
+                                   stderr=subprocess.STDOUT, start_new_session=True, pass_fds=COMMAND_LOCKS.get())
         try:
             _ = process.wait(timeout=remaining)
         except subprocess.TimeoutExpired as error:
@@ -725,7 +724,7 @@ def reconcile(runner: GitRunner, repo: Path, unit: str, *, finish: bool = False,
 
 
 def promote(production: str, repo: Path, commit: str, unit: str) -> None:
-    from scripts.production import merge_checkpoint, production_doc, promotion as publication
+    from scripts.production import checkpoint_gate, merge_checkpoint, production_doc, promotion as publication
 
     try:
         destinations = production_doc.promotion_from_doc(production_doc.read_production(production).doc.read_text().splitlines())
@@ -752,6 +751,11 @@ def commit_identity(runner: GitRunner, repo: Path) -> list[str]:
 
 def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: str, paths: list[str],
                selection: SelectedPatch, config: FastTrackLimits, settings_read: conf.ConfigRead) -> str:
+    # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
+    from scripts.copies import copies
+    from scripts.lib import land_main, main_push_lock
+    from scripts.production import checkpoint_gate
+
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
@@ -849,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
             commit = push_patch(runner, repo, args.production, args.unit, args.why.strip(), paths, selection, config, settings_read)
         print(f"fast-track {args.unit} pushed main at {commit[:12]}")
         return 0
-    except (Refused, PublishedFailure, copies.CopyError, OSError, ValueError, KeyError) as error:
+    except (Refused, PublishedFailure, CopyError, OSError, ValueError, KeyError) as error:
         print(f"fast-track: {error}", file=sys.stderr)
         return 1 if isinstance(error, PublishedFailure) else 2
 
