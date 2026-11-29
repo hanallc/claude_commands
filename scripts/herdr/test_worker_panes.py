@@ -4224,6 +4224,152 @@ class WorkerPaneTests(StaffTestCase):
                               "terminal may be held by editor because its stdin is unavailable")
                     self.assertEqual(send.body_text(options), f"Worker {row.name}: anomaly: {reason}\n{body}")
 
+    def test_unreadable_pane_with_a_launch_record_does_not_hide_sibling_absence(self) -> None:
+        unreadable = self.worker("unreadable")
+        absent = self.worker("absent")
+        self.world.add(unreadable, "w1:p1")
+        self.world.unknown["w1:p1"] = "process permission denied"
+        record = staff.snapshot()
+        found = {state.row.id: state for state in worker_panes.observe(self.parent.id, record)}
+        self.assertEqual(found[unreadable.id], worker_panes.ProcessUnknownWorker(
+            unreadable, "w1:p1", "terminal-w1:p1", "process permission denied"))
+        self.assertEqual(found[absent.id], worker_panes.ClosedWorker(absent))
+
+    def test_failed_process_read_for_a_worker_with_a_custom_label_blocks_restart(self) -> None:
+        row = self.worker()
+        self.world.add(row, "w1:p1", label="custom label")
+        (pane_launch.record_directory() / "agents.json").unlink()
+        self.world.unknown["w1:p1"] = "process permission denied"
+        record = staff.snapshot()
+        self.assertIsInstance(worker_panes.observe_worker(self.parent.id, row, record), worker_panes.UncertainWorker)
+        self.assertIsInstance(self.start(), worker_panes.UncertainWorker)
+        self.assertIsInstance(worker_panes.close(self.parent.id, staff.WorkerName.parse(row.name)),
+                              worker_panes.UncertainWorker)
+        self.assertEqual((self.world.launches, self.world.closed), ([], []))
+
+    def test_unreadable_pane_label_cannot_identify_an_absent_sibling(self) -> None:
+        unreadable = self.worker("unreadable")
+        absent = self.worker("absent")
+        stopped = self.worker("stopped")
+        self.world.add(unreadable, "w1:p1", label=absent.name)
+        (pane_launch.record_directory() / "agents.json").unlink()
+        self.world.add(stopped, "w1:p2", live=False)
+        self.world.unknown["w1:p1"] = "process permission denied"
+        record = staff.snapshot()
+        for row in (unreadable, absent):
+            with self.subTest(worker=row.name):
+                self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+                self.assertIsInstance(worker_panes.observe_worker(self.parent.id, row, record),
+                                      worker_panes.UncertainWorker)
+        self.assertEqual(self.observation(stopped), worker_panes.StoppedWorker(stopped, "w1:p2", "terminal-w1:p2"))
+
+    def test_renamed_agent_cannot_identify_an_unreadable_pane_as_its_sibling(self) -> None:
+        unreadable = self.worker("unreadable")
+        absent = self.worker("absent")
+        self.world.add(unreadable, "w1:p1", label="custom label")
+        (pane_launch.record_directory() / "agents.json").unlink()
+        self.world.unknown["w1:p1"] = "process permission denied"
+        server_result = self.world.result
+
+        def result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            if arguments == ("agent", "list"):
+                return {"agents": [{"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle",
+                                    "name": worker_panes.agent_name(self.parent, absent.name)}]}
+            return server_result(*arguments, deadline=deadline)
+
+        record = staff.snapshot()
+        with patch.object(self.world, "result", side_effect=result):
+            for row in (unreadable, absent):
+                with self.subTest(worker=row.name):
+                    self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+                    self.assertIsInstance(worker_panes.observe_worker(self.parent.id, row, record),
+                                          worker_panes.UncertainWorker)
+            self.world.locations["w1:p1"]["agent_session"] = {"kind": "id", "value": unreadable.current_session}
+            self.assertIsInstance(self.observation(unreadable), worker_panes.UncertainWorker)
+            self.assertIsInstance(self.observation(absent), worker_panes.UncertainWorker)
+
+    def test_unreadable_panes_with_no_proved_parent_tab_leave_workers_uncertain(self) -> None:
+        live, absent = self.worker("live"), self.worker("absent")
+        self.world.add(live, "w1:p1")
+        (pane_launch.record_directory() / "agents.json").unlink()
+        self.world.unknown.update({"w1:p0": "cannot read parent process", "w1:p1": "cannot read worker process"})
+        for row in (live, absent):
+            with self.subTest(worker=row.name):
+                self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+
+    def test_stale_session_report_cannot_prove_absence_after_a_failed_process_read(self) -> None:
+        live, absent = self.worker("live"), self.worker("absent")
+        self.world.add(live, "w1:p1")
+        (pane_launch.record_directory() / "agents.json").unlink()
+        self.world.locations["w1:p1"]["agent_session"] = {"kind": "id", "value": absent.current_session}
+        self.assertIsInstance(self.observation(live), worker_panes.OpenWorker)
+        self.world.unknown["w1:p1"] = "cannot read worker process"
+        record = staff.snapshot()
+        for row in (live, absent):
+            with self.subTest(worker=row.name):
+                self.assertIsInstance(worker_panes.observe_worker(self.parent.id, row, record),
+                                      worker_panes.UncertainWorker)
+
+    def test_failed_recovery_read_leaves_a_retained_worker_uncertain(self) -> None:
+        row = self.worker()
+        self.world.add(row, "w1:p1", live=False)
+        server_result = self.world.result
+        process_reads = 0
+
+        def result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            nonlocal process_reads
+            if arguments == ("pane", "process-info", "--pane", "w1:p1"):
+                process_reads += 1
+                if process_reads == 2:
+                    raise herdr_types.HerdrFailure("cannot read recovery process")
+            return server_result(*arguments, deadline=deadline)
+
+        with patch.object(self.world, "result", side_effect=result):
+            observed = self.observation(row)
+        self.assertEqual(process_reads, 2)
+        self.assertIsInstance(observed, worker_panes.UncertainWorker)
+        assert isinstance(observed, worker_panes.UncertainWorker)
+        self.assertIn("w1:p1: cannot read recovery process", observed.reason)
+
+    def test_unreadable_worker_moved_to_another_tab_keeps_its_recorded_pane(self) -> None:
+        row = self.worker()
+        self.world.add(row, "w1:p1")
+        self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)
+        self.world.locations["w1:p1"]["tab_id"] = "w1:t2"
+        self.world.unknown["w1:p1"] = "cannot read moved worker process"
+
+        self.assertEqual(self.observation(row), worker_panes.ProcessUnknownWorker(
+            row, "w1:p1", "terminal-w1:p1", "cannot read moved worker process"))
+
+    def test_failed_foreign_recovery_read_does_not_hide_a_local_shell(self) -> None:
+        row = self.worker()
+        self.world.add(row, "w1:p1", live=False)
+        self.world.add(row, "w2:p1", live=False, workspace="w2", tab="w2:t2")
+        server_result = self.world.result
+
+        def result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            if arguments == ("pane", "process-info", "--pane", "w2:p1") and "w2:p1" in self.world.process_reads:
+                raise herdr_types.HerdrFailure("cannot read foreign recovery process")
+            return server_result(*arguments, deadline=deadline)
+
+        with patch.object(self.world, "result", side_effect=result):
+            observed = self.observation(row)
+        self.assertEqual(observed, worker_panes.StoppedWorker(row, "w1:p1", "terminal-w1:p1"))
+        self.assertEqual(self.world.process_reads.count("w2:p1"), 1)
+        self.assertEqual(self.world.process_reads.count("w1:p1"), 2)
+
+    def test_newer_foreign_recovery_record_does_not_displace_a_local_shell(self) -> None:
+        row = self.worker()
+        self.world.add(row, "w1:p1", live=False)
+        self.world.add(row, "w2:p1", live=False, workspace="w2", tab="w2:t2")
+        path = pane_launch.record_directory() / "agents.json"
+        entries = pane_launch.read(path)
+        entries["w1:p1"]["written_at"] = "2026-11-28T14:00:00+00:00"
+        entries["w2:p1"]["written_at"] = "2026-11-28T14:01:00+00:00"
+        pane_launch.save(path, entries)
+
+        self.assertEqual(self.observation(row), worker_panes.StoppedWorker(row, "w1:p1", "terminal-w1:p1"))
+
     def test_unknown_pane_in_the_parents_tab_leaves_an_absent_worker_uncertain(self) -> None:
         absent = self.worker("absent")
         self.world.add(self.parent, "w1:p9", live=False, label="foreign")

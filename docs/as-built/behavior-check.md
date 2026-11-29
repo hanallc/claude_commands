@@ -25,6 +25,9 @@ If several messages contain relevant words, the reviewer quotes the newest messa
 The gate checks the finding for each changed test.
 Source verification applies only to `requested` findings.
 The check accepts typed Claude turns, sent List Tell feedback from Nate, and Nate's saved List or Question answers.
+Typed turns include human prompt attachments that Claude queues during a running turn.
+The check keeps the words on either side of a complete paste as separate parts.
+It refuses a turn with an unclosed paste or paste metadata.
 It matches consecutive full sentences or lines and treats each run of whitespace as one space.
 The check reports the date from the source. A `requested` finding needs a question if the source cannot prove the author or quote.
 Status fails if it cannot read or parse the saved proof for a clear record.

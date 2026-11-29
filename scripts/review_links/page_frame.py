@@ -16,15 +16,20 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
-from scripts.review_links import send_hold, setting_controls
+from scripts.review_links import console_theme, send_hold, setting_controls
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
+STUDIO_PAGE_PATH = "/console/studio.html"
 
 
-def list_item_fragment(keeper: str, number: int) -> str:
-    return "#" + urlencode({"item": f"{keeper}/L{number}"})
+def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
+    key = f"{keeper}/L{number}"
+    fields = {"item": key}
+    if only_item:
+        fields["key"] = key
+    return "#" + urlencode(fields)
 
 
 OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
@@ -133,7 +138,8 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
 :root{scroll-padding-top:var(--page-top-height,0px)}
-main:has(>.page-top>.page-status,>.page-top>.page-heading>h1):not(.page-wide){max-width:1124px}
+main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
+max-width:1124px}
 .page-top{position:sticky;top:0;z-index:4;display:flow-root;flex:0 0 100%;min-width:0;
 margin-block:-8px 12px;padding-block:8px;background:var(--bg,Canvas)}
 .page-top>.page-status{position:relative;top:auto;z-index:auto;padding-block:0;margin:0}
@@ -232,20 +238,6 @@ document.addEventListener('DOMContentLoaded',()=>{
 ACTIONS_SCRIPT = """<script>
 (()=>{
  const root=document.documentElement, windows=[];
- let clicked=null, reopen='', reopenClick=null;
- // Remove the window name from the address before the page reads it.
- const named=location.hash.match(/(?:^#|&)console-window=([^&]*)/);
- if(named){
-  try{reopen=decodeURIComponent(named[1]);}catch(_){}
-  const hash=location.hash.replace(named[0],named[0].startsWith('#') ? '#' : '').replace(/^#&/,'#');
-  history.replaceState(history.state,'',location.pathname+location.search+(hash==='#' ? '' : hash));
- }
- document.addEventListener('click',event=>{
-  clicked=event.target instanceof Element ? event.target : null;
-  setTimeout(()=>{clicked=null;});
- },true);
- // A link that opens no window must not move the page.
- addEventListener('click',event=>{if(event===reopenClick) event.preventDefault();});
  // A page action button opens its dialog. When the dialog closes, focus goes back to the button.
  // A press on the copy inside the open dialog moves the focus to the first control of the dialog.
  document.addEventListener('click',event=>{
@@ -262,13 +254,19 @@ ACTIONS_SCRIPT = """<script>
   dialog.addEventListener('close',()=>button.focus({preventScroll:true}),{once:true});
   dialog.showModal();
  });
- // A scroll does not change the left and right edges, so it only moves the copy and the value (measure=false).
+ let frozenBottom=0;
+ // On scroll, keep the last measured bottom of the frozen top and move the action copy.
  function place(measure=true){
   if(!windows.length) return;
   const home=pageActionsArea();
   if(!home) return;
   const box=home.getBoundingClientRect(), area=pageActionsBox(home);
   const top=Math.max(box.top,8);
+  if(measure){
+   const frozen=home.closest('.page-top:has(>[data-page-top-controls])');
+   frozenBottom=frozen?.getBoundingClientRect().bottom ?? 0;
+  }
+  const bottom=Math.max(top+area.height,frozenBottom);
   for(const entry of windows){
    const {dialog,copy}=entry;
    Object.assign(copy.style,{top:top+'px',left:box.left+'px',width:box.width+'px'});
@@ -284,7 +282,7 @@ ACTIONS_SCRIPT = """<script>
     entry.meets=meets() || (dialog.style.getPropertyValue('--page-window-top')!==''
      && (dialog.style.removeProperty('--page-window-top'),meets()));
    }
-   const value=entry.meets ? (top+area.height)+'px' : '';
+   const value=entry.meets ? bottom+'px' : '';
    if(dialog.style.getPropertyValue('--page-window-top')!==value) dialog.style.setProperty('--page-window-top',value);
   }
  }
@@ -297,9 +295,7 @@ ACTIONS_SCRIPT = """<script>
    const copy=home.cloneNode(true);
    copy.toggleAttribute('data-page-window-actions',true);
    copy.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
-   // The control that opened the window names it in a screenshot address.
-   const launcher=clicked?.closest('[data-window-place],a[href]');
-   windows.push({dialog,copy,place:launcher ? launcher.dataset.windowPlace ?? launcher.getAttribute('href') : ''});
+   windows.push({dialog,copy});
    // The copy comes last, so the window keeps its own first focus.
    dialog.append(copy);
    // The window has its box only after it opens. The measure runs before the browser shows it.
@@ -316,33 +312,7 @@ ACTIONS_SCRIPT = """<script>
  addEventListener('scroll',()=>place(false),{passive:true});
  // A picture in a window gets its width when it loads.
  document.addEventListener('load',()=>place(),true);
- window.pageCapturePlace=(except)=>{
-  const address=location.pathname+location.search+location.hash;
-  const shown=windows.filter(entry=>entry.dialog!==except && entry.dialog.open).at(-1)?.place;
-  return shown ? address+(location.hash ? '&' : '#')+'console-window='+encodeURIComponent(shown) : address;
- };
- function openNamed(){
-  if(!reopen) return true;
-  let launcher=null;
-  try{
-   launcher=document.querySelector('[data-window-place="'+CSS.escape(reopen)+'"]')
-    || document.querySelector('a[href="'+CSS.escape(reopen)+'"]');
-  }catch(_){reopen='';return true;}
-  if(!launcher) return false;
-  reopen='';
-  reopenClick=new MouseEvent('click',{bubbles:true,cancelable:true,button:0,view:window});
-  launcher.dispatchEvent(reopenClick);
-  reopenClick=null;
-  return true;
- }
- if(reopen){
-  // The page can add its controls after it loads its data. The screenshot waits only for the load event.
-  const watch=new MutationObserver(()=>{if(openNamed()) watch.disconnect();});
-  document.addEventListener('DOMContentLoaded',()=>{
-   if(!openNamed()) watch.observe(root,{childList:true,subtree:true});
-  },{once:true});
-  addEventListener('load',()=>{openNamed();watch.disconnect();reopen='';},{once:true});
- }
+ window.pageCaptureWindows=()=>windows.map(entry=>entry.dialog);
  addEventListener('page-top-resize',()=>place());
 })();
 </script>"""
@@ -376,18 +346,21 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, version: str = "", *, status_companion: str = "") -> str:
-    """Build the title and refresh status with a script version and an optional control."""
+def title(text: str, page: str, version: str = "", *, status_companion: str = "",
+          frozen_controls: str = "") -> str:
+    """Build the title, refresh status, and optional frozen controls."""
     settings = conf.read_or_repository("console")
+    status_page = "list" if page == "studio" else page
     options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
                "renderLimit": settings.number("status.render_limit_seconds"),
                "readingDelay": settings.number("status.reading_delay_seconds"),
-               "ageLimit": settings.number(f"status.{page}.age_limit_seconds"), "zone": str(user_zone())}
+               "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
+    controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
     return (PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
@@ -396,7 +369,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
             + '<span data-status-age hidden></span><span data-status-trip hidden></span>'
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
             + '<span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>'
-            + status_companion + '</div>'
+            + status_companion + controls + '</div>'
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
@@ -410,6 +383,179 @@ def action_failure(notice: str | None, message: str = "") -> str:
     identity = f' id="{html.escape(notice, quote=True)}"' if notice else ""
     hidden = " hidden" if not message else ""
     return f'<p class="action-failure"{identity} role="alert"{hidden}>{html.escape(message)}</p>'
+
+
+def with_version_notice(content: bytes, endpoint: str) -> bytes:
+    """Place the notice above all console page frames."""
+    notice = ('<section class="version-notice" aria-labelledby="version-notice-title" hidden>'
+              + '<header><h2 id="version-notice-title">New version loaded</h2>'
+              + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
+              + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
+              + action_failure("version-clear-failure") + '<ul></ul></form></section>')
+    return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
+            .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
+            .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
+
+
+_VERSION_STYLE = '<style>' + console_theme.TOKENS.replace(':root', '.workspace:has(>.version-notice:not([hidden]))') + '''
+.workspace:has(>.version-notice:not([hidden])){background:var(--bg)}
+.version-notice{flex:none;margin:16px auto 0;width:min(1060px,calc(100% - 48px));max-height:45dvh;overflow:auto;
+border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:12px;
+background:var(--card);color:var(--ink);padding:6px 16px;font:15px/1.45 system-ui,sans-serif}
+.version-notice header,.version-notice li{display:flex;align-items:center;gap:16px;padding-block:4px}
+.version-notice h2{margin:0;font-size:16px;font-weight:650}
+.version-notice button{margin-inline-start:auto;flex:none;padding:5px 12px;border-radius:8px;
+background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/18px system-ui,sans-serif;cursor:pointer}
+.version-notice button:hover{background:var(--hover)}
+.version-notice ul{list-style:none;padding:0;margin:0}
+.version-notice li{border-top:1px solid var(--line);color:var(--ink-2)}
+.version-notice li span{min-width:0;overflow-wrap:anywhere}
+.version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
+.version-notice a[aria-expanded=true]{color:var(--ink)}
+.version-notice [role=alert]{color:var(--error)}
+.frame-area > iframe[data-version-card]{z-index:8;background:transparent}
+@media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
+.version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
+</style>'''
+
+_VERSION_SCRIPT = r'''(() => {
+ const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
+ const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
+ const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
+ const listDrafts=new Map();
+ let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
+ let refreshPending=false;
+ const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
+ const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
+ const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
+ function selectItem(key){
+  if(key===selected) return;
+  itemLink(selected)?.setAttribute('aria-expanded','false');
+  selected=key;
+  itemLink(selected)?.setAttribute('aria-expanded','true');
+ }
+ function closeCard(){
+  card?.remove();card=null;
+  requested='';
+  selectItem('');
+  itemLink(opener)?.focus({preventScroll:true});
+  opener='';
+ }
+ function render(data){
+  current=data;
+  const signature=JSON.stringify(data.changes);
+  const focused=notice.contains(document.activeElement);
+  const changed=signature!==visible;
+  const position=changed ? [...rows.children].findIndex(row=>row.contains(document.activeElement)) : -1;
+  if(changed){
+   visible=signature;
+   renderRows(data.changes);
+  }
+  notice.hidden=!data.changes.length && failure.hidden;
+  if(focused && position>=0){
+   const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
+   (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
+    ?.focus({preventScroll:true});
+  }else if(focused && notice.hidden) document.querySelector('.nav-entry[aria-current]')?.focus({preventScroll:true});
+ }
+ function renderRows(changes){
+  rows.replaceChildren(...changes.map(change=>{
+   const row=document.createElement('li'),link=document.createElement('a');
+   const title=document.createElement('span'),button=document.createElement('button');
+   link.href=itemURL(change.key);
+   link.textContent='#'+change.number;
+   link.dataset.versionItem=change.key;
+   link.setAttribute('aria-haspopup','dialog');
+   link.setAttribute('aria-expanded',String(selected===change.key));
+   title.textContent=change.title;
+   button.type='submit';button.name='clear';button.value=String(change.number);button.textContent='Clear';
+   button.setAttribute('aria-label','Clear #'+change.number);
+   row.append(link,title,button);
+   return row;
+  }));
+ }
+ function reportFailure(message){
+  showActionFailure(failure,message);
+  notice.hidden=false;
+ }
+ async function refresh(){
+  if(document.visibilityState!=='visible') return;
+  if(reading){refreshPending=true;return;}
+  if(clearing) return;
+  refreshPending=false;
+  const started=edit;
+  reading=true;
+  try{
+   const response=await fetch(form.action,{cache:'no-store'});
+   if(response.ok){
+    const data=await response.json();
+    if(started===edit) render(data);
+   }
+  }catch(_){}finally{
+   reading=false;
+   if(refreshPending) void refresh();
+  }
+ }
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(clearing || !current) return;
+  clearing=true;
+  edit++;
+  showActionFailure(failure);
+  try{
+   const {revision,token}=current,clear=event.submitter.value;
+   const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
+   const data=await response.json();
+   if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
+   render(data);
+  }catch(error){
+   reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
+  }finally{
+   clearing=false;
+   if(refreshPending && !reading) void refresh();
+  }
+ });
+ function openCard(key){
+  if(cardBusy() || key===requested) return false;
+  if(!card){
+   const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
+   frame.listDrafts=listDrafts;
+   frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-item',event=>{
+    if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
+   });
+   frame.addEventListener('version-card-target',event=>{
+    if(card===frame) openCard(event.detail);
+   });
+   frame.addEventListener('load',()=>{
+    if(card!==frame || frame.contentDocument?.versionListBusy) return;
+    closeCard();
+    reportFailure('The List item could not open. Try again.');
+   });
+  }
+  requested=key;
+  selectItem('');
+  const url=itemURL(key);
+  url.searchParams.set('version-card','1');
+  card.src=url;
+  if(!card.isConnected) frames.append(card);
+  return true;
+ }
+ rows.addEventListener('click',event=>{
+  const link=event.target.closest('a');
+  if(!link || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const key=link.dataset.versionItem;
+  if(openCard(key)) opener=key;
+ });
+ document.addEventListener('keydown',event=>{
+  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();if(!cardBusy()) closeCard();}
+ });
+ document.addEventListener('visibilitychange',refresh);
+ window.addEventListener('focus',refresh);
+ setInterval(refresh,Number(shell.dataset.refreshSeconds)*1000);
+ void refresh();
+})();'''
 
 
 ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
@@ -450,7 +596,7 @@ function pageHoldsInput(){
  // The address restores a [data-reload-safe] field after a short wait, so its text is a draft only while it has focus.
  const draft=field=>!field.hasAttribute('data-reload-safe') || field===document.activeElement && document.hasFocus();
  return [...document.querySelectorAll('textarea,input:is([type=text],[type=search],[type=url],[type=email],[type=number],:not([type]))')]
-  .some(field=>shown(field) && field.value!==field.defaultValue && draft(field));
+  .some(field=>!field.readOnly && shown(field) && field.value!==field.defaultValue && draft(field));
 }
 // A fragment from a changed page script can need a newer script than this page runs.
 // Each page refresh calls this first, before any page early return.
@@ -551,8 +697,10 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
   await frame();if(own!==request) return;
   if(held() && !status){pending={value,began,own};draw();return;}
-  last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;
-  trip=(performance.now()-began)/1000;failure=value.failure || '';reading=false;pending=null;draw();
+  const {aroundStatusDraw,...facts}=value;
+  last=facts;if(line) line.dataset.renderSeconds=facts.renderSeconds;
+  trip=(performance.now()-began)/1000;failure=facts.failure || '';reading=false;pending=null;
+  if(aroundStatusDraw) aroundStatusDraw(draw); else draw();
   }catch(error){failed(error,own);}
  }
  async function refresh(supersede=false){
@@ -604,13 +752,31 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
 }
 '''
 
-CODE_BLOCK = re.compile(r"(?m)^[ \t]*```[^`\n]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)"
-                        + r"|^[ \t]*`([^`\n]+)`[ \t]*(?=\n|$)")
+CODE_FENCE_CLOSE = r"[ \t]*```[ \t]*\r?$"
+CODE_BLOCK = re.compile(
+    rf"(?m)^[ \t]*```[^`\n]*\n((?:(?!{CODE_FENCE_CLOSE})[^\n]*\n)*){CODE_FENCE_CLOSE}"
+    + r"|^[ \t]*`([^`\n]+)`[ \t]*\r?$"
+)
+
+
+def code_block_run(text: str) -> tuple[re.Match[str], ...]:
+    """Find consecutive code blocks when the text has no prose."""
+    blocks: list[re.Match[str]] = []
+    start = 0
+    for block in CODE_BLOCK.finditer(text):
+        if text[start:block.start()].strip():
+            return ()
+        blocks.append(block)
+        start = block.end()
+    return () if text[start:].strip() else tuple(blocks)
 
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1] if block[1] is not None else block[2]
+    text = block[1]
+    if text is None:
+        return copy_code_block(block[2])
+    text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
     return copy_code_block(text)
 
 
@@ -653,7 +819,7 @@ inset 0 0 0 100vmax light-dark(rgb(0 0 0 / 32%),rgb(0 0 0 / 64%))}
 # The heading row with its title also sets the column, so the action area script measures the final width.
 # A page that measures its layout uses the desktop gutter.
 STYLE = (BUTTON_STATES
-         + ':root{scrollbar-gutter:stable}'
+         + ':root{scrollbar-gutter:stable;scrollbar-color:var(--ink-3,CanvasText) var(--bg,Canvas)}'
          + 'body{background:var(--bg,Canvas);color:var(--ink,CanvasText)}'
          + 'main{box-sizing:border-box;margin:0 auto;padding:32px 32px 64px}'
          + '.page-title{font:700 26px/1.25 system-ui,sans-serif;letter-spacing:normal;margin:0 0 8px;color:var(--ink,CanvasText)}'
@@ -710,13 +876,66 @@ NEGATIVE_VERDICT_LABELS = {
 }
 
 
+class SendWithoutName(StrEnum):
+    SAVE_ONLY = "save without a send"
+    UNAVAILABLE = "receiver name unavailable"
+
+
+@dataclass(frozen=True)
+class SendTo:
+    """The displayed name of the send destination."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("A send destination needs a name.")
+
+
+type SendReceiver = SendTo | SendWithoutName
+
+
+@dataclass(frozen=True)
+class SendControl:
+    label_html: str
+    attributes: str
+
+
+def send_control(label: str, receiver: SendReceiver, *, show_receiver: bool = False) -> SendControl:
+    """Use one receiver name for the control and its send message."""
+    if receiver is SendWithoutName.SAVE_ONLY:
+        return SendControl(html.escape(label), ' data-send-receiver=""')
+    if receiver is SendWithoutName.UNAVAILABLE:
+        return SendControl(html.escape(label), "")
+    receiver_html = html.escape(receiver.name, quote=True)
+    attributes = f' data-send-receiver="{receiver_html}"'
+    if show_receiver:
+        label = f"{label} {receiver.name}" if label else receiver.name
+    else:
+        attributes += f' aria-label="{html.escape(label, quote=True)}, {receiver_html}"'
+    return SendControl(html.escape(label), attributes)
+
+
+def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_receiver: bool = False,
+                with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+    control = send_control(label, receiver, show_receiver=show_receiver)
+    alternative = ""
+    if with_words is not SendWithoutName.UNAVAILABLE:
+        named = send_control("", with_words, show_receiver=True)
+        alternative = f'<template data-send-with-words{named.attributes}></template>'
+    return f'<button{control.attributes} {attributes}>{control.label_html}{alternative}</button>'
+
+
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
-                   primary: bool = False, selected: bool = False) -> str:
+                   primary: bool = False, selected: bool = False,
+                   receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
+                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
     style = ' class="primary"' if primary else ""
-    return f'<button {pressed}name="{item_type}" value="{action}"{style}>{label}</button>'
+    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}',
+                       with_words=with_words)
 
 
 def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
@@ -1167,25 +1386,48 @@ function trackHeldRequest(key,id){
  heldRequests.set(key,request);
  return request;
 }
-function showSendUndo(request,seconds,receiver,resumable,onExpiry){
- const {hold}=request,host=sendUndoHost();
- const view=host.defaultView;
+function createSendToast(){
+ const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
   // Install the observer in the top window so it stays active after a frame closes.
   const script=host.createElement('script');script.textContent=SEND_UNDO_STACK_SCRIPT;
   host.head.append(script);script.remove();
  }
- const stack=view.getSendUndoStack();
- const toast=host.createElement('div'),text=host.createElement('span'),button=host.createElement('button');
- const bar=host.createElement('div');
+ const toast=host.createElement('div'),text=host.createElement('span');
+ toast.dataset.sendUndo='';toast.append(text);view.getSendUndoStack().append(toast);
+ return {host,view,toast,text};
+}
+function fadeSendToast(toast,duration){
+ return toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'});
+}
+function filedReceiptText(response,result,filedReceipt){
+ return response?.ok && result && !result.send_failure && filedReceipt?.(result);
+}
+function showFiledReceipt(toast,text,message,remove){
+ toast.dataset.reportReceipt='';
+ text.textContent=message;toast.hidden=false;
+ fadeSendToast(toast,3000).finished.then(remove,remove);
+}
+async function showImmediateReceipt(request,response,filedReceipt){
+ if(!filedReceipt || !response.ok || request.closed) return;
+ const result=await response.clone().json().catch(()=>null);
+ const message=filedReceiptText(response,result,filedReceipt);
+ if(!message || request.closed) return;
+ const {toast,text}=createSendToast();
+ showFiledReceipt(toast,text,message,()=>toast.remove());
+}
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry}={}){
+ const {hold}=request,{host,view,toast,text}=createSendToast();
+ const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
- toast.dataset.sendUndo='';text.textContent=receiver || receiver===null ? sent : 'Sending.';
+ text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
+ if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
- bar.dataset.sendUndoBar='';toast.append(text,button,bar);stack.append(toast);
- // The Undo stays clear for the first half of the time, then fades out until the send leaves.
+ const canUndo=!saved || Boolean(hold);
+ if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
- const fade=toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],timing);
- const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
+ const countdown=fadeSendToast(toast,timing.duration);
+ const removeUndo=()=>{button.remove();bar.remove();};
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
   const remove=()=>{
@@ -1200,6 +1442,13 @@ function showSendUndo(request,seconds,receiver,resumable,onExpiry){
   const reportResult=async(response,late=false,warning)=>{
    const result=await response?.clone().json().catch(()=>null);
    if(request.closed || !toast.parentNode) return;
+   const message=filedReceiptText(response,result,filedReceipt);
+   if(message){
+    removeUndo();
+    countdown.cancel();
+    showFiledReceipt(toast,text,(late ? 'Too late to undo. ' : '')+message,remove);
+    return;
+   }
    if(!late && !result?.send_failure && (!warning || response?.ok)){
     if(warning) warning.then(remove);
     else remove();
@@ -1209,7 +1458,7 @@ function showSendUndo(request,seconds,receiver,resumable,onExpiry){
     ? (result.no_message ? 'Saved.' : sent)
     : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
-   fade.cancel();toast.hidden=false;
+   countdown.cancel();toast.hidden=false;
    removalTimer=view.setTimeout(remove,3000);
   };
   const close=()=>{
@@ -1218,32 +1467,40 @@ function showSendUndo(request,seconds,receiver,resumable,onExpiry){
   };
   request.closeToast=close;
   window.addEventListener('pagehide',close);
-  fade.finished.then(()=>{
+  countdown.finished.then(()=>{
    if(done) return;
+   if(saved){finish(false);return;}
    done=true;
-   button.remove();bar.remove();toast.hidden=true;
-   onExpiry();
+   removeUndo();toast.hidden=true;
+   onExpiry?.();
    resolve(reportResult);
   },()=>{});
+  if(!canUndo) return;
+  const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
   button.addEventListener('click',async()=>{
-   button.disabled=true;fade.pause();shrink.pause();
-   const signal=resumable ? undoRequestSignal() : undefined;
+   button.disabled=true;countdown.pause();shrink.pause();
+   const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
     try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST',signal}); }
     catch{ if(!signal?.aborted) await pause(500); }
    }
-   if(answer?.ok && (!resumable || (await answer.json().catch(()=>null))?.outcome==='undone')){
-    finish(true);return;
-   }
+   const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
+   if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   if(saved){
+    done=true;remove();
+    reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
+     {undone:result?.outcome==='undone'}));
+    return;
+   }
    if(signal?.aborted){
     done=true;remove();
     reject(new Error('The Undo response timed out. The send can still leave.'));
     return;
    }
    done=true;
-   button.remove();bar.remove();fade.cancel();
+   removeUndo();countdown.cancel();
    if(answer?.status===409){
     text.textContent='Too late to undo. Checking the result…';
     resolve(response=>reportResult(response,true));
@@ -1256,12 +1513,12 @@ function showSendUndo(request,seconds,receiver,resumable,onExpiry){
   });
  });
 }
-async function heldFetch(url,{requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
- const key=holdId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
- const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? newHoldId());
+ const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
+ const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
@@ -1273,8 +1530,10 @@ async function heldFetch(url,{requestTimeoutSeconds,...init}={},receiver,onHold,
   if(!keepalive) throw error;
   return post(false);
  });
- if(first.headers.get('X-Send-Hold')!=='held'){
-  if(!(first.status>=500)) request.finish();
+ const holdStatus=first.headers.get('X-Send-Hold');
+ if(holdStatus!=='held'){
+  if(first.status<500 || holdStatus==='refused') request.finish();
+  if(filedReceipt) await showImmediateReceipt(request,first,filedReceipt);
   return first;
  }
  const {hold,seconds}=await first.json();
@@ -1285,18 +1544,20 @@ async function heldFetch(url,{requestTimeoutSeconds,...init}={},receiver,onHold,
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,resumable,()=>{
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
    undoExpired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
-  });
+  }});
   onHold?.();
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
- return readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired});
+ const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired});
+ if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
+ return result;
 }
-async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}){
- let signal;
+async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
+ let signal=resumable ? undoRequestSignal() : undefined;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
@@ -1331,18 +1592,41 @@ heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
-function sendActionReceiver(form,data){
- const action=data.get('outcome') ?? data.get('action');
- if(data.get('action')==='works') return null;
- if(data.get('action')==='not works') return form.dataset.repairReceiver;
- const verdict=action==='works' && data.get('feedback')?.trim() ? 'works-with-words' : action;
+heldFetch.showSaved=({hold,seconds,reason})=>{
+ const request={hold,closed:false};
+ const done=showSendUndo(request,seconds,null,{saved:true,reason});
+ return {done,close(){request.closed=true;request.closeToast();}};
+};
+function sendReceiver(control){
+ const form=control?.form;
+ const assignee=control?.hasAttribute('data-send-assignee') && form?.elements.assignee;
+ const withWords=control?.querySelector('[data-send-with-words]');
+ if(assignee?.value) control=assignee.selectedOptions[0];
+ else if(withWords && form?.elements.feedback?.value.trim()) control=withWords;
+ const receiver=control?.getAttribute('data-send-receiver');
+ return receiver==='' ? null : receiver ?? undefined;
+}
+function sendActionReceiver(form,data,button){
+ const changeAction=data.get('action');
+ if(changeAction==='works') return null;
+ if(changeAction==='not works') return form.dataset.repairReceiver;
+ if(button?.hasAttribute('data-send-receiver')) return sendReceiver(button);
+ const action=data.get('outcome') ?? changeAction;
  if(action==='approve' && data.get('assignee')){
   const option=form.elements.assignee?.selectedOptions[0];
   return option?.value===data.get('assignee') ? option.dataset.sendReceiver : undefined;
  }
- return JSON.parse(form.dataset.sendLabels || '{}')[verdict];
+ const labels=JSON.parse(form.dataset.sendLabels || '{}');
+ const withWords=action+'-with-words';
+ return labels[data.get('feedback')?.trim() && Object.hasOwn(labels,withWords) ? withWords : action];
 }
-window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceiver=sendActionReceiver;
+function updateSendLabel(button){
+ const receiver=sendReceiver(button);
+ if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
+ else button.removeAttribute('aria-label');
+}
+window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
+window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();
 '''
 

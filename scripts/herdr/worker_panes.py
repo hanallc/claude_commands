@@ -604,13 +604,29 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         return PaneEvidence([], herdr.RowPaneScan({}, []), [_uncertain(row, read.reason) for row in selected],
                             frozenset(), frozenset())
     panes, scan, statuses, launch_owners = read.panes, read.scan, read.statuses, read.launch_owners
-    parent_panes = scan.found.get(parent, []) + [pane for pane in panes
+    proved_parent_panes = scan.found.get(parent, [])
+    parent_panes = proved_parent_panes + [pane for pane in panes
         if launch_owners.get(_text(pane, "pane_id")) == parent
         and not any(pane in found for owner, found in scan.found.items() if owner != parent)]
     parent_tabs = {_text(pane, "tab_id") for pane in parent_panes} - {""}
+    locations = {_text(pane, "pane_id"): pane for pane in panes}
+    unknown_workers: dict[StaffId, list[herdr.UnknownPane]] = {}
+    absence_unproved = False
+    for item in scan.unknown:
+        launch_id = launch_owners.get(item.pane)
+        owner = record.by_id(launch_id) if launch_id is not None else None
+        # A session report needs a successful process read to prove ownership.
+        if owner is None:
+            if not parent_tabs or not item.tab or item.tab in parent_tabs:
+                absence_unproved = True
+        elif owner.id == parent and not proved_parent_panes:
+            absence_unproved = True
+        else:
+            unknown_workers.setdefault(owner.id, []).append(item)
     # Only a worker that launched a pane in a parent tab can recover one.
-    launched_here = {launch_owners[pane_id] for pane in panes
-                     if (pane_id := _text(pane, "pane_id")) in launch_owners and _text(pane, "tab_id") in parent_tabs}
+    parent_tab_panes = [pane for pane in panes if _text(pane, "tab_id") in parent_tabs]
+    launched_here = {launch_owners[pane_id] for pane in parent_tab_panes
+                     if (pane_id := _text(pane, "pane_id")) in launch_owners}
     states: list[WorkerPane] = []
     for row in selected:
         matches = scan.found.get(row.id, [])
@@ -629,19 +645,26 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         if isinstance(read.launches, LaunchRecordsUnavailable):
             states.append(_uncertain(row, read.launches.reason))
             continue
-        recovery = [] if row.id not in launched_here else [pane for pane in pane_launch.reference_panes(
-                    pane_launch.StaffLaunchReference(row.id), record, client, read.launches.entries,
-                    evidence=pane_launch.NativePaneEvidence(panes, scan))
-                    if launch_owners.get(_text(pane, "pane_id")) == row.id
-                    and _text(pane, "tab_id") in parent_tabs
-                    and not any(pane in scan.found.get(sibling.id, []) for sibling in workers)]
-        related_unknown = [item for item in scan.unknown
-                           if launch_owners.get(item.pane) == row.id and item.tab in parent_tabs]
-        if related_unknown:
+        related_unknown = unknown_workers.get(row.id, [])
+        if len(related_unknown) == 1:
             unknown = related_unknown[0]
-            location = next(pane for pane in panes if _text(pane, "pane_id") == unknown.pane)
-            states.append(ProcessUnknownWorker(row, unknown.pane, _text(location, "terminal_id"), unknown.reason))
-        elif len(recovery) > 1:
+            terminal = _text(locations[unknown.pane], "terminal_id")
+            states.append(ProcessUnknownWorker(row, unknown.pane, terminal, unknown.reason))
+            continue
+        incomplete_reason = "pane evidence is incomplete; absence is unproved" if absence_unproved else None
+        recovery: list[dict[str, object]] = []
+        if related_unknown:
+            incomplete_reason = "multiple unreadable panes have launch records for the worker"
+        elif row.id in launched_here:
+            try:
+                recovery = [pane for pane in pane_launch.reference_panes(
+                    pane_launch.StaffLaunchReference(row.id), record, client, read.launches.entries,
+                    evidence=pane_launch.NativePaneEvidence(parent_tab_panes, scan), strict_retained_reads=True)
+                    if launch_owners.get(_text(pane, "pane_id")) == row.id
+                    and not any(pane in scan.found.get(sibling.id, []) for sibling in workers)]
+            except (pane_launch.PaneProcessUnreadable, subprocess.SubprocessError) as error:
+                incomplete_reason = f"recovery pane evidence is incomplete: {error}"
+        if len(recovery) > 1:
             states.append(_uncertain(row, "multiple recovery panes"))
         elif recovery:
             pane = recovery[0]
@@ -649,13 +672,12 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
             if not terminal or sum(_text(item, "terminal_id") == terminal for item in panes) != 1:
                 states.append(_uncertain(row, "recovery terminal identity is missing or duplicated"))
                 continue
-            owners = [key for key, found in scan.found.items() if pane in found]
-            if owners:
+            if any(pane in found for found in scan.found.values()):
                 states.append(_uncertain(row, "recovery pane belongs to another native session"))
                 continue
             states.append(StoppedWorker(row, identity, terminal))
-        elif not isinstance(selection, SelectedWorkers) and any(item.tab in parent_tabs for item in scan.unknown):
-            states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
+        elif incomplete_reason is not None:
+            states.append(_uncertain(row, incomplete_reason))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()

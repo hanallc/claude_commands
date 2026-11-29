@@ -17,6 +17,7 @@ from typing import cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib import conf
 from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -28,6 +29,27 @@ from scripts.review_links.browser_test_support import STATUS_PAGES, firefox_prob
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
                             current_session=staff.StaffId("session-owner"))
+
+
+class CodeBlockTests(unittest.TestCase):
+    def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            with self.subTest(line_end=line_end):
+                code = "  printf x" + line_end * 2
+                adjacent = line_end.join(("```sh", "```", "```sh", code, "```"))
+                self.assertIsNone(page_frame.CODE_BLOCK.fullmatch(adjacent))
+                self.assertEqual(page_frame.render_code_blocks(adjacent, self.fail),
+                                 page_frame.copy_code_block("") + page_frame.copy_code_block(code))
+
+    def test_one_fence_fullmatches_with_lf_and_crlf(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            for code in ("", "  printf x" + line_end + "printf y  " + line_end):
+                with self.subTest(line_end=line_end, code=code):
+                    lines = ("```sh", code, "```") if code else ("```sh", "```")
+                    match = page_frame.CODE_BLOCK.fullmatch(line_end.join(lines))
+                    if match is None:
+                        self.fail("The code fence must match the complete text.")
+                    self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
 
 
 class PageStatusTests(unittest.TestCase):
@@ -1201,22 +1223,16 @@ async function newItemOver(under,description){
  check(under.open,description+' stays open under New item.');
  return captures.at(-1);
 }
+async function capturedDocument(capture){
+ const bytes=Uint8Array.from(atob(capture.document_gzip),char=>char.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new DOMParser().parseFromString(await new Response(stream).text(),'text/html');
+}
 async function closeNewItem(under,description){
  newItem().querySelector('[data-cancel]').click();
  await painted();
  check(!newItem().open && under.open && under.contains(document.activeElement),
   'Closing New item leaves '+description+' open with the focus in it.');
-}
-// The screenshot service loads the address and takes the picture at the load event.
-async function opensAgain(place,ready,description){
- const frame=document.createElement('iframe');
- frame.style.cssText='border:0;width:'+innerWidth+'px;height:'+innerHeight+'px';
- const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
- frame.src=place;document.body.append(frame);
- await loaded;
- check(ready(frame.contentDocument),'The screenshot address opens '+description+' by the load event.');
- check(!frame.contentWindow.location.hash.includes('console-window'),'The page removes the window name from its address.');
- frame.remove();
 }
 async function report(){await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 '''
@@ -1271,12 +1287,13 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
             # Each browser takes its screenshot after the load event, and /complete holds that event for the results.
             profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
             profile.mkdir()
-            command = (['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',
+            command = (['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
                         f'--user-data-dir={profile}', '--window-size=1440,900', f'--screenshot={shot}', url]
                        if browser == 'chrome' else
                        ['firefox', '--headless', '--no-remote', '--profile', str(profile),
                         '--window-size', '1440,900', '--screenshot', str(shot), url])
-            done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            with browser_socket_environment() as browser_env:
+                done = subprocess.run(command, capture_output=True, text=True, timeout=60, env=browser_env)
             if done.returncode or not complete.is_set():
                 raise AssertionError(f'{browser} did not report the window probe: {done.stderr}')
         finally:
@@ -1344,10 +1361,12 @@ class PageWindowTests(unittest.TestCase):
    'The copy in the window has no plate and no ring around its controls.');
   check(pressNewItem('over the picture')!==null,'The press reaches New item.');
   const capture=await newItemOver(picture,'the picture');
-  check(capture.place===location.pathname+'#console-window='+encodeURIComponent('/fixture/picture.svg'),
-   'The screenshot address names the open picture: '+capture.place);
+  const copy=await capturedDocument(capture);
+  const zoom=copy.querySelector('dialog[data-image-zoom-dialog][open][data-capture-modal]');
+  check(zoom?.querySelector('img').getAttribute('src')==='/fixture/picture.svg',
+   'The snapshot keeps the open picture.');
+  check(!copy.querySelector('#review-new-item,[data-new-item-draft]'),'The snapshot omits New item.');
   await closeNewItem(picture,'the picture');
-  await opensAgain(capture.place,doc=>doc.querySelector('[data-image-zoom-dialog]')?.open===true,'the picture');
  }catch(error){failures.push(String(error));}
  await report();
 })();''')
@@ -1362,7 +1381,8 @@ class PageWindowTests(unittest.TestCase):
   await until(()=>captures.length>0,'the first New item screenshot request');
   const dialog=newItem();
   check(dialog.open && onTop(dialog),'New item opens.');
-  check(captures[0].place===location.pathname,'With no other window open the screenshot address is the page.');
+  const snapshot=await capturedDocument(captures[0]);
+  check(!snapshot.querySelector('dialog[open]'),'The snapshot omits New item.');
   const copy=pressNewItem('over New item');
   check(copy!==null && dialog.contains(copy),'The New item button over New item belongs to its window.');
   await painted();

@@ -30,6 +30,7 @@
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
+import {gunzipSync} from 'node:zlib';
 import {accessSync, constants, statSync} from 'node:fs';
 import {readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
@@ -77,6 +78,9 @@ const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const newItemProof = previousPage === '--new-item-focus';
+const swapFocusProof = previousPage === '--swap-focus';
+const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
@@ -87,7 +91,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -193,6 +197,19 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
     if (path !== 'before.html') assert.ok(!kinds.has('tools'), `Running shows a Build tools row at ${width} px.`);
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
       `Orders 2 and 4: the table has a Unit or Slot column at ${width} px.`);
+    if (path === 'memory_live.html') {
+      const gateReasons = [
+        ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
+        ['wait:gate-proof-aws-off', 'aws: cloud gates are off (cloud_gate.conf enabled=off)'],
+        ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+      ];
+      for (const [key, reason] of gateReasons) {
+        const row = shown.rows.find(row => row.key === key);
+        assert.ok(row, `Missing ${key} at ${width} px.`);
+        assert.equal(row.hover.split(reason).length - 1, 1, `${key} at ${width} px: ${row.hover}`);
+      }
+    }
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.some(([kind]) => kind === 'wait-note')),
       `The real-shape rows show no waiting note at ${width} px.`);
@@ -275,10 +292,12 @@ async function assertRowCenters(evaluate) {
 const folder = callerFolder ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
-  const fixtureOutput = liveAwsCostSource ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'from pathlib import Path; import json,sys; from scripts.build_queue.test_memory_feed import write_browser_fixture; write_browser_fixture(Path(sys.argv[1])); from scripts.build_queue.test_memory_hover import RAM_FIXTURE, aws_cost_fixture; (Path(sys.argv[1]) / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE)); (Path(sys.argv[1]) / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture())); from scripts.review_links import new_item_dialog, page_frame; from scripts.production import staff; page = Path(sys.argv[1]) / "memory_live.html"; page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(), staff.StaffSnapshot(()), new_item_dialog.render))' + (focusedProof || awsCostShots ? '' : '; from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())'), folder],
-    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}).trim();
-  const systemTemporaryRoot = focusedProof || awsCostShots ? tmpdir() : fixtureOutput;
+  const writeFixture = 'from pathlib import Path; import json,sys; from scripts.build_queue.test_memory_feed import write_browser_fixture; write_browser_fixture(Path(sys.argv[1])); from scripts.build_queue.test_memory_hover import RAM_FIXTURE, aws_cost_fixture; (Path(sys.argv[1]) / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE)); (Path(sys.argv[1]) / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture())); from scripts.review_links import new_item_dialog, page_frame; from scripts.production import staff; page = Path(sys.argv[1]) / "memory_live.html"; page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(), staff.StaffSnapshot(()), new_item_dialog.render))';
+  const readSocketSettings = 'from pathlib import Path; from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
+  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
+    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c', writeFixture + '; ' + readSocketSettings, folder],
+    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -632,15 +651,15 @@ try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, 'memory-proof-chrome-'));
+    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
     try {
-      const temporary = join(profile, 'tmp');
+      const temporary = join(profile, chromeTemp);
       await mkdir(temporary);
       const chrome = spawn(chromePath, [
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
+      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
         chrome.once('exit', resolve);
         chrome.once('error', resolve);
@@ -737,6 +756,51 @@ try {
           const shots = approvedAwsCostShot ? await captureApprovedAwsCosts(evaluate, call)
             : await captureAwsCosts(evaluate, call, base.report.aws_costs.today);
           console.log(JSON.stringify({shots,output:folder}));
+          break browserProof;
+        }
+        if (newItemProof) {
+          await checkNewItem(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
+          break browserProof;
+        }
+        if (swapFocusProof) {
+          await navigate('memory_live.html', false);
+          const focus = await evaluate(`(() => {
+            document.querySelector('#pill').click();
+            const dialog = document.querySelector('#builds-swap-dialog');
+            const selector = '.pool-toggle[data-owner-key="pool:outside"]';
+            const button = dialog.querySelector(selector);
+            button.focus();
+            const before = dialog.matches(':modal') && document.activeElement === button;
+            render({...latest, read_at:latest.read_at + 1});
+            return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
+          })()`);
+          assert.deepEqual(focus, {before:true, replaced:true, restored:true});
+          console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
+          break browserProof;
+        }
+        if (parentSpaceProof) {
+          await navigate('memory_live.html');
+          const states = await evaluate(`(async () => {
+            const checked = [];
+            for (const tag of ['select', 'button']) {
+              const control = document.createElement(tag);
+              document.body.append(control);
+              await new Promise(resolve => {
+                window.addEventListener('message', () => {
+                  checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
+                  resolve();
+                }, {once:true});
+                parent.postMessage('console-space', location.origin);
+                control.focus();
+              });
+              control.remove();
+              if (paused) setPaused(false);
+            }
+            return checked;
+          })()`);
+          assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
+          console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
           break browserProof;
         }
         if (killProof) {
@@ -1910,6 +1974,40 @@ try {
         await exited;
       }
 
+      async function checkNewItem(navigate, evaluate, call) {
+        const openDraft = async () => {
+          await navigate('memory_live.html', false);
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('.row-add').click();
+            const dialog = document.querySelector('#review-new-item');
+            window.draft = dialog.querySelector('textarea');
+            draft.focus();
+            return dialog.matches(':modal') && document.activeElement === draft;
+          })()`), true, 'The New item textarea must have focus before the update.');
+          await call('Input.insertText', {text:'Hello world'});
+          await evaluate('draft.setSelectionRange(5, 5)');
+        };
+        const draftState = () => evaluate(`({
+          focus:document.activeElement === draft ? 'textarea' : document.activeElement.id,
+          caret:draft.selectionStart, end:draft.selectionEnd,
+          text:draft.value
+        })`);
+        const expected = {focus:'textarea',caret:5,end:5,text:'Hello world'};
+        await openDraft();
+        assert.deepEqual(await draftState(), expected);
+        await evaluate('render({...latest, read_at:latest.read_at+1})');
+        const queue = await draftState();
+        await evaluate("draft.focus(); renderReport({kind:'IndexUnavailable', reason:'Proof report update'})");
+        const report = await draftState();
+        await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
+        await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
+        const space = {...await draftState(), paused:await evaluate('paused')};
+        assert.deepEqual({queue,report,space}, {
+          queue:expected, report:expected,
+          space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
+        });
+      }
+
       async function checkQueueDrag(navigate, evaluate, call) {
         const template = readings.spacing.waiters.find(row => row.kind !== 'cloud');
         const units = ['natemerge', 'unit-board', 'aws', 'postmaster', 'typesafe'];
@@ -2969,11 +3067,11 @@ try {
               const opened=await evaluate(`(() => {
                 const dialog=document.querySelector('#${action}-dialog'), body=dialog.querySelector('.console-dialog-body');
                 return {modal:dialog.matches(':modal'),right:dialog.getBoundingClientRect().right,
-                  capturePlace:pageCapturePlace(),
+                  captureWindows:pageCaptureWindows().map(window=>window.id),
                   sideways:body.scrollWidth-body.clientWidth};
               })()`);
               assert.ok(opened.modal, action+' does not open its dialog.');
-              assert.equal(opened.capturePlace, '/memory_live.html#console-window=' + action + '-dialog');
+              assert.deepEqual(opened.captureWindows, [action + '-dialog']);
               assert.ok(opened.right<=width, action+' leaves the window at '+width+' px.');
               assert.ok(opened.sideways<=0, action+' scrolls sideways at '+width+' px.');
               if (action==='builds-swap') {
@@ -5327,21 +5425,13 @@ try {
             return document.querySelector('#review-new-item').matches(':modal');
           })()`).then(open => assert.ok(open, 'New item does not open above Swap.')),
         ]);
-        assert.equal(captureRequest.place, '/memory_live.html#console-window=builds-swap-dialog');
-        const captureDialogs = await evaluate(`(async () => {
-          const frame = document.createElement('iframe');
-          frame.src = ${JSON.stringify(captureRequest.place)};
-          frame.style.cssText = 'position:fixed;left:-2000px;width:1400px;height:1100px';
-          const loaded = new Promise(resolve => frame.addEventListener('load', resolve, {once:true}));
-          document.body.append(frame);
-          try {
-            await loaded;
-            return [...frame.contentDocument.querySelectorAll('dialog:modal')].map(dialog => dialog.id);
-          } finally {
-            frame.remove();
-          }
+        assert.equal(captureRequest.place, '/memory_live.html');
+        const snapshot = gunzipSync(Buffer.from(captureRequest.document_gzip, 'base64')).toString('utf8');
+        const captureDialogs = await evaluate(`(() => {
+          const copy = new DOMParser().parseFromString(${JSON.stringify(snapshot)}, 'text/html');
+          return [...copy.querySelectorAll('dialog[open][data-capture-modal]')].map(dialog => dialog.id);
         })()`);
-        assert.deepEqual(captureDialogs, ['builds-swap-dialog'], 'The screenshot address does not restore Swap.');
+        assert.deepEqual(captureDialogs, ['builds-swap-dialog'], 'The snapshot keeps Swap open and omits New item.');
 
         if (comparisonImages) {
           await writeFile(join(folder,'proof.json'),JSON.stringify({proofs,comparisons,
