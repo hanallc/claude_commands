@@ -25,6 +25,11 @@ from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+
+# The fixture ~/.claude/scripts/lib/py gives each start the startup hook and its dataclass code cache, as the real one does.
+FIXTURE_PY = ("export PYTHONPATH=" + shlex.quote(startup_pythonpath("")) + "\n"
+              + "exec " + shlex.quote(sys.executable) + ' -B "$@"\n')
 
 
 class MacDiskFloorTests(unittest.TestCase):
@@ -102,7 +107,7 @@ class FloorSweepTests(unittest.TestCase):
         home = self.root / "home"
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        write_shell(shim, "exec " + shlex.quote(sys.executable) + ' -B "$@"\n')
+        write_shell(shim, FIXTURE_PY)
         mirror = home / "mirrors/hana"
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\n")
         _ = write_config_fixture(conf.path("build_admission"), "waiting_pass_seconds=12\n")
@@ -142,7 +147,7 @@ class FloorSweepTests(unittest.TestCase):
         home = self.root / "home"
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        write_shell(shim, "exec " + shlex.quote(sys.executable) + ' -B "$@"\n')
+        write_shell(shim, FIXTURE_PY)
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=2\nprobe_timeout_s=20\n")
         mirrors = (eligibility.LegacyMirrorName("first"), eligibility.LegacyMirrorName("second"))
         ready = eligibility.LegacyMirrorName("ready")
@@ -175,7 +180,7 @@ class FloorSweepTests(unittest.TestCase):
         home = self.root / "home"
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        write_shell(shim, "exec " + shlex.quote(sys.executable) + ' -B "$@"\n')
+        write_shell(shim, FIXTURE_PY)
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=180\nprobe_timeout_s=12\n")
         mirror = self.repository.legacy_mirror_name
         commands = "df() { printf 'header\\nfs a b 164\\n'; }\n" + "hostname() { printf 'fixture-mac\\n'; }\n"
@@ -303,7 +308,7 @@ class FloorSweepTests(unittest.TestCase):
         home.mkdir()
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        write_shell(shim, "exec " + shlex.quote(sys.executable) + ' -B "$@"\n')
+        write_shell(shim, FIXTURE_PY)
         script = "df() { printf 'Available\\n120\\n' | awk '{print \"0 0 0 \" $1}'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
         script += offload.probe_script(self.repository)
@@ -326,6 +331,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
         remote = offload.after_mac_floor_group(str(mirror), launch)
         command = shlex.quote(sys.executable) + remote.removeprefix("~/.claude/scripts/lib/py")
         with subprocess.Popen(["sh", "-c", "read start; exec " + command],
+                              env={**os.environ, "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", ""))},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
             assert process.stdin is not None and process.stdout is not None
