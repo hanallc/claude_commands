@@ -40,20 +40,23 @@ class ReviewHoldTests(unittest.TestCase):
         review_hold.set_count(session, 3, at, self.fail, record_keys=review_hold_delivery.record_keys)
 
     def test_a_clear_keeps_the_count_and_the_held_messages(self) -> None:
-        native, later = "native-before-clear", "native-after-clear"
+        native, later = "native-before-staff-keys", "native-after-clear"
         self.open_review(native, RELEASE_AT - 60)
         message = review_hold.ReviewMessage("Sender", RELEASE_AT - 30, "Kept message.")
         self.assertTrue(review_hold.keep_native_message(native, message))
         rows = {native: SimpleNamespace(id="fixed-staff-id"), later: SimpleNamespace(id="fixed-staff-id")}
         with mock.patch("scripts.production.staff.local_by_current_session", side_effect=rows.get):
             root = Path(os.environ["HOME"]) / ".local/state/adhoc_review"
-            self.assertEqual(review_hold.count_file(native), root / "fixed-staff-id")
-            self.assertFalse((root / native).exists())
-            self.assertFalse((root / ".holds" / (native + ".json")).exists())
+            # The review that began under the native id keeps its files; nothing moves.
+            self.assertEqual(review_hold.count_file(native), root / native)
+            self.assertEqual(review_hold.item_count(native), 3)
+            # After a /clear, a new review starts under the staff id and every later id finds it.
+            self.open_review(later, RELEASE_AT - 20)
+            self.assertTrue(review_hold.keep_native_message(later, message))
             self.assertIn("Kept message.", (root / ".holds" / "fixed-staff-id.json").read_text(encoding="utf-8"))
-            for session in (native, later):
-                with self.subTest(session=session):
-                    self.assertEqual(review_hold.item_count(session), 3)
+            rows["after-second-clear"] = SimpleNamespace(id="fixed-staff-id")
+            self.assertEqual(review_hold.count_file("after-second-clear"), root / "fixed-staff-id")
+            self.assertEqual(review_hold.item_count("after-second-clear"), 3)
             self.assertEqual(review_hold.count_file("other-session"), root / "other-session")
 
     def test_end_now_uses_the_idle_release(self) -> None:

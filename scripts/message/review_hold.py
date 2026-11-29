@@ -171,10 +171,6 @@ class AlreadyKeptForReview:
     """A held message already owns this key."""
 
 
-# Each file of one review: the count, then the hold state, the held messages, the lock and the last prompt.
-_HOLD_SUFFIXES = (".json", ".held.md", ".lock", ".prompt")
-
-
 def _review_root() -> Path:
     return Path.home() / ".local/state/adhoc_review"
 
@@ -190,30 +186,19 @@ def _staff_key(session: str) -> str:
     return session if row is None else str(row.id)
 
 
-def _migrate(root: Path, native: str, key: str) -> None:
-    """Move the files that a native session id still names to its staff id, once."""
-    holds = root / ".holds"
-    if not (root / native).exists() and not (holds / (native + ".json")).exists():
-        return
-    holds.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (holds / ".migrate.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if (root / key).exists() or (holds / (key + ".json")).exists():
-            return
-        for old, new in ((root / native, root / key),
-                         *((holds / (native + suffix), holds / (key + suffix)) for suffix in _HOLD_SUFFIXES)):
-            if old.exists():
-                os.replace(old, new)
-
-
 def count_file(session: str) -> Path:
     """The count file of a review, named by the staff id of the session."""
     if not session or Path(session).name != session or session.startswith("."):
         raise ValueError("invalid review session ID")
     root = _review_root()
     key = _staff_key(session)
-    if key != session:
-        _migrate(root, session, key)
+    if key == session:
+        return root / key
+    # A review that began before staff keys keeps its native files until a /clear; nothing moves, so no lock splits.
+    native = root / session
+    started = (root / key).exists() or (root / ".holds" / (key + ".json")).exists()
+    if not started and (native.exists() or (root / ".holds" / (session + ".json")).exists()):
+        return native
     return root / key
 
 
