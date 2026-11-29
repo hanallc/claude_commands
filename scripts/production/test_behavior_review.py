@@ -25,7 +25,8 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
-    behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
+    behavior_check, behavior_request, behavior_review, record_store, session_staff, staff, the_list,
+    update_registration, worker,
 )
 from scripts.review_links import list_draft, question_record, reply_proofs, review_events, review_items
 
@@ -464,6 +465,18 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         compressed.unlink()
         self.assertIn("no valid proof", self.cli("check", *args)[1])
         self.assertEqual(self.cli("status", "--key", key), (1, f"{key}: the saved approval has no valid proof.\n"))
+
+    def test_transcript_words_ignore_the_config_override(self) -> None:
+        words = "Keep the current title."
+        row = json.dumps(self.typed_turn(words)) + "\n"
+        relative = Path("projects/fixture/conversation.jsonl")
+        override = self.root / "other-config"
+        outside = self.write(override / relative, row)
+        account = self.write(self.home / ".claude2" / relative, row)
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(override)}):
+            self.assertEqual([turn.text for turn in behavior_request.transcript_words(account)], [words])
+            self.assertEqual(list(behavior_request.transcript_words(outside)), [])
 
     def test_transcript_requests_match_complete_words_from_human_turns(self) -> None:
         queued_words = "Yes on the waiting and validating as items piece"
