@@ -86,7 +86,7 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
         self.environment = self.fixture_environment.copy()
         admission = caller_admission(self, self.root, self.environment)
-        admission.configure(waiting_pass_seconds=0.05)
+        admission.configure(waiting_pass_seconds=0.25)
         admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
         _ = caller_provider_controls(self, admission)
 
