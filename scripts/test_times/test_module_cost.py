@@ -837,6 +837,38 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         self.assertGreater(float(rows[0][-2]), float(rows[1][-2]))
         self.assertGreater(float(rows[0][-1]), 0)
 
+    def test_modules_read_the_tree_bytecode_compiled_once_as_in_a_gate(self) -> None:
+        self.assert_bytecode_run([], "self.assertTrue(str(cached).startswith(os.environ['PYTHONPYCACHEPREFIX'] + os.sep))\n"
+                                 + "        self.assertTrue(cached.is_file())\n")
+
+    def test_no_bytecode_leaves_each_process_to_compile_its_imports(self) -> None:
+        self.assert_bytecode_run(["--no-bytecode"], "self.assertNotIn('PYTHONPYCACHEPREFIX', os.environ)\n"
+                                 + "        self.assertFalse(cached.is_file())\n")
+
+    def assert_bytecode_run(self, options: list[str], checks: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            self.enterContext(mock.patch.dict(os.environ, {
+                "PYTHONPATH": os.pathsep.join((str(tree / "scripts/lib/python_startup"), os.environ.get("PYTHONPATH", ""))),
+                "PYTHONPYCACHEPREFIX": str(tree / "inherited-bytecode"),
+            }))
+            copy_test_runner(tree)
+            folder = tree / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "product.py").write_text("VALUE = 1\n", encoding="utf-8")
+            # Test processes write no bytecode, so the file exists only when module_cost compiled the tree first.
+            _ = (folder / "test_bytecode.py").write_text(
+                "import importlib.util, os, pathlib, unittest\n"
+                + "class Bytecode(unittest.TestCase):\n"
+                + "    def test_product_bytecode(self):\n"
+                + "        cached = pathlib.Path(importlib.util.cache_from_source(str(pathlib.Path(__file__).with_name('product.py'))))\n"
+                + "        self.assertEqual(os.environ['PYTHONDONTWRITEBYTECODE'], '1')\n"
+                + "        " + checks, encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = module_cost.main([*options, "--tree", str(tree), "fixture/test_bytecode.py"])
+        self.assertEqual(status, 0, output.getvalue())
+
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_ends_a_detached_child_and_keeps_the_module_status(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
