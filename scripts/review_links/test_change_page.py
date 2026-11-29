@@ -592,8 +592,9 @@ class ChangePageTests(unittest.TestCase):
         self.unit = staff.StaffRow(staff.StaffId(""), "unit", "", staff.StaffRoot(), current_session=staff.StaffId(""), unit_type=staff.UnitDetails("direct"))
 
     def command(self, module: ModuleType, main: Callable[[list[str]], int],
-                arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        if process_boundary_for_case(self):
+                arguments: list[str], *, in_process: bool = False) -> subprocess.CompletedProcess[str]:
+        # A boundary test still runs a later repeat in the test process; its first call proves the boundary.
+        if process_boundary_for_case(self) and not in_process:
             return subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"),
                                    "-m", "scripts.console_text.test_support", str(module.__file__), *arguments],
                                   capture_output=True, text=True, check=False)
@@ -2097,13 +2098,14 @@ class ChangePageTests(unittest.TestCase):
     def browser_fields(self, forms: BrowserForms, key: str, outcome: str = "works", feedback: str = "") -> dict[str, str]:
         return forms.rows[key] | {"row": key, "outcome": outcome, "feedback": feedback}
 
-    def answer_question(self, text: str, row: str = "C1", *, question_id: str = "") -> subprocess.CompletedProcess[str]:
+    def answer_question(self, text: str, row: str = "C1", *, question_id: str = "",
+                        in_process: bool = False) -> subprocess.CompletedProcess[str]:
         if not question_id:
             question = change_page.DeliveryStatus(self.root).slots(self.page, row).question
             question_id = question.question_id if not isinstance(question, change_page.NoQuestion) else "unknown"
         return self.command(change_page, change_page.main,
                             ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
-                             "--row", row, "--question", question_id, "--text", text])
+                             "--row", row, "--question", question_id, "--text", text], in_process=in_process)
 
     def file_user_question(self, text: str = "Choose the layout", *, asker: staff.StaffRow | None = None,
                            question: str = "Which layout gives each review card enough space for its controls?\n"
@@ -3464,13 +3466,13 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("no open question", result.stderr)
         status = change_page.DeliveryStatus(self.root)
         _ = status.ask(self.page, "C1", "Which groups?")
-        self.assertEqual(self.answer_question("All groups.").returncode, 0)
+        self.assertEqual(self.answer_question("All groups.", in_process=True).returncode, 0)
         record = status.path(self.page, "C1")
         before = (record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes())
-        result = self.answer_question("All groups.")
+        result = self.answer_question("All groups.", in_process=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes()), before)
-        self.assertEqual(self.answer_question("Some groups.").returncode, 1)
+        self.assertEqual(self.answer_question("Some groups.", in_process=True).returncode, 1)
         self.assertEqual(record.read_bytes(), before[0])
 
     def test_answer_question_accepts_current_and_list_ids_without_changing_delivery_keys(self) -> None:
