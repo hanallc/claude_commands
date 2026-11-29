@@ -227,6 +227,53 @@ class ConfigFixtureTests(unittest.TestCase):
             _ = config_environment(root)
             self.assertEqual(path.read_text(), f"roots.build.natedev={root}/build\nroots.build={root}/build\n")
 
+    def test_config_environment_clears_numeric_limits_from_build_root_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / "build_folders.conf"
+            _ = config.write_text(
+                "# whole: 1..\nnames.suffix_length=8\n"
+                + "# test config shift: 8 9\n# whole: 1..\nroots.build=/build\n"
+                + "# whole: 1..\nroots.build.natedev=/build\n"
+            )
+            _ = config_environment(root)
+            settings = conf.read(config)
+            self.assertEqual(settings.whole("names.suffix_length"), 8)
+            with mock.patch.object(conf, "local_host_key_name", return_value="natedev"):
+                self.assertEqual(settings.text("roots.build"), str(root / "build"))
+            with mock.patch.object(conf, "local_host_key_name", return_value="fixture-host"):
+                self.assertEqual(settings.text("roots.build"), str(root / "build"))
+
+    def test_private_copy_config_does_not_apply_the_suffix_limit_to_the_build_root(self) -> None:
+        from scripts.lib.build_copies_test_support import private_copy_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            configuration = root / "config"
+            configuration.mkdir()
+            _ = (configuration / "build_folders.conf").write_text(
+                "# whole: 1..\nnames.suffix_length=8\nroots.build=/build\nroots.build.natedev=/build\n"
+            )
+            private = private_copy_config(root)
+            settings = conf.read(private.settings)
+            self.assertEqual(settings.whole("names.suffix_length"), 8)
+            for host in ("natedev", "fixture-host"):
+                with self.subTest(host=host), mock.patch.object(conf, "local_host_key_name", return_value=host):
+                    self.assertEqual(settings.text("roots.build"), str(root / "build"))
+
+    def test_config_environment_preserves_build_roots_inside_the_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            configuration = root / "configuration"
+            _ = config_environment(configuration)
+            settings = configuration / "build_folders.conf"
+            build_root = root / "copy-pool"
+            memory_test_support.write_private_build_roots(settings, build_root)
+            before = settings.read_bytes()
+            _ = config_environment(configuration)
+            self.assertEqual(settings.read_bytes(), before)
+            self.assertEqual(conf.read(settings).text("roots.build"), str(build_root))
+
     def test_config_environment_refuses_a_directory_outside_the_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             inherited = Path(directory)

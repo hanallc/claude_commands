@@ -1146,10 +1146,13 @@ class MacLinuxRouteTests(unittest.TestCase):
     def test_route_build_roots_stay_inside_the_fixture(self) -> None:
         config = self.root / 'config/build_folders.conf'
         copied = self.repo / 'config/build_folders.conf'
-        self.assertEqual(copied.read_bytes(), config.read_bytes())
+        expected_copy = config.read_bytes().replace(os.fsencode(self.root / 'build'), b'~/build')
+        self.assertEqual(copied.read_bytes(), expected_copy)
         for host in ('natedev', 'fixture-host'):
             with self.subTest(host=host), patch.object(conf, 'local_host_key_name', return_value=host):
-                self.assertEqual(build_folders.build_root(settings=conf.read(copied)), self.root / 'build')
+                self.assertEqual(build_folders.build_root(settings=conf.read(config)), self.root / 'build')
+                with patch.dict(os.environ, {'HOME': str(self.guest_home)}):
+                    self.assertEqual(build_folders.build_root(settings=conf.read(copied)), self.guest_home / 'build')
 
     @override
     def setUp(self) -> None:
@@ -1240,7 +1243,9 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = self.git('remote', 'add', 'origin', 'https://example.test/claude_commands.git')
         for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
             (self.repo / folder).mkdir(parents=True)
-        _ = shutil.copyfile(config / 'build_folders.conf', self.repo / 'config/build_folders.conf')
+        guest_config = self.repo / 'config/build_folders.conf'
+        _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
+        write_private_build_roots(guest_config, Path('~/build'))
         _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
         for module in ('test_first.py', 'test_second.py'):
             (self.repo / 'scripts/fixture' / module).touch()

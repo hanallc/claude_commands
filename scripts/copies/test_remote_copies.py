@@ -697,17 +697,23 @@ signal.pause()
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
         command = self.mirror_receiver("cut-session", sys.executable, "-c", program)
-        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=hook_environment()) as receiver,
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors,
+              subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                               text=True, env=hook_environment()) as receiver,
               ExitStack() as descriptors):
             try:
                 assert receiver.stdin is not None and receiver.stdout is not None
                 self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                                 "The receiver did not start")
-                leader, child = map(int, cast(str, receiver.stdout.readline()).split())
-                child_exit = os.pidfd_open(child)
+                fields = cast(str, receiver.stdout.readline()).split()
+                if len(fields) != 2:
+                    _ = errors.seek(0)
+                    self.fail(f"The receiver did not report two PIDs. {errors.read()}")
+                leader, child = map(int, fields)
+                child_exit = open_descendant_pidfd(child)
                 _ = descriptors.callback(os.close, child_exit)
                 _ = descriptors.callback(stop_child, child_exit)
-                leader_exit = os.pidfd_open(leader)
+                leader_exit = open_descendant_pidfd(leader)
                 _ = descriptors.callback(os.close, leader_exit)
                 _ = receiver.stdin.write("x")
                 receiver.stdin.flush()

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import atomic_file, conf, conf_fixture
+from scripts.lib import atomic_file, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
@@ -203,25 +203,57 @@ class FixtureConfigValues(Enum):
     EXACT = "copy committed bytes"
 
 
+_BUILD_ROOT_ASSIGNMENT = re.compile(r"^([ \t]*roots\.build(?:\.[^=\s]+)?[ \t]*=)")
+
+
 def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str, ...] = ()) -> None:
     """Set the default build root and all host overrides in a fixture file."""
     if path.is_symlink():
         raise ConfigFixtureRefused(f"{path} is a symbolic link")
     source = path.read_text(encoding="utf-8")
-    roots = re.compile(r"^([ \t]*roots\.build(?:\.[^=\s]+)?[ \t]*=)[^\r\n]*", re.MULTILINE)
-    updated = roots.sub(lambda match: f"{match[1]}{build_root}", source)
+    lines: list[str] = []
+    for line in source.splitlines(keepends=True):
+        if match := _BUILD_ROOT_ASSIGNMENT.match(line):
+            if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES):
+                _ = lines.pop()
+                if lines and lines[-1].startswith(conf_reads.SHIFT_MARK):
+                    _ = lines.pop()
+                lines.append("\n")
+            ending = "\n" if line.endswith("\n") else ""
+            line = f"{match[1]}{build_root}{ending}"
+        lines.append(line)
+    updated = "".join(lines)
     existing = conf.settings(updated)
     keys = ("roots.build", *(f"roots.build.{host}" for host in hosts))
     missing = [f"{key}={build_root}" for key in keys if key not in existing]
     if missing:
-        updated = updated.rstrip("\n") + "\n" + "\n".join(missing) + "\n"
+        separator = "\n\n" if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES) else "\n"
+        updated = updated.rstrip("\n") + separator + "\n".join(missing) + "\n"
     if updated != source:
         atomic_file.write_text_atomic(path, updated)
 
 
-def private_config_directory(root: Path) -> Path:
-    """Require a directory under a private temporary folder that the test owns."""
-    folder = root.resolve()
+def _has_private_build_roots(path: Path, owner: Path) -> bool:
+    """Check that each build root resolves below the fixture directory."""
+    if path.is_symlink():
+        raise ConfigFixtureRefused(f"{path} is a symbolic link")
+    settings = conf.settings(path.read_text(encoding="utf-8"))
+    if "roots.build" not in settings:
+        return False
+    for key, setting in settings.items():
+        if key != "roots.build" and not key.startswith("roots.build."):
+            continue
+        root = Path(setting.value)
+        if not root.is_absolute() or setting.limit.startswith(conf_fixture.LIMIT_PREFIXES):
+            return False
+        resolved = root.resolve()
+        if resolved == owner or not resolved.is_relative_to(owner):
+            return False
+    return True
+
+
+def _private_fixture_directory(folder: Path) -> Path:
+    """Find the private temporary directory that contains the configuration."""
     temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
     for parent in (folder, *folder.parents):
         if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
@@ -231,14 +263,14 @@ def private_config_directory(root: Path) -> Path:
         except FileNotFoundError:
             continue
         if parent.is_dir() and metadata.st_uid == os.geteuid() and not metadata.st_mode & 0o077:
-            return folder
+            return parent
     raise ConfigFixtureRefused(f"{folder} is outside a private temporary fixture")
 
 
 def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfigValues.SHIFTED) -> dict[str, str]:
     """Give subprocess fixtures a configuration folder with the requested values."""
-    folder = private_config_directory(root)
-    build_root = folder / "build"
+    folder = root.resolve()
+    owner = _private_fixture_directory(folder)
     made = False
     for name in _template_names(_template("build_targets.conf").parent):
         # Each fixture call checks every template, so the check uses plain strings.
@@ -251,8 +283,12 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
-        if name == "build_folders.conf":
-            write_private_build_roots(Path(path), build_root)
+        if name == "build_folders.conf" and not _has_private_build_roots(Path(path), owner):
+            default_root = folder / "build"
+            resolved = default_root.resolve()
+            if not resolved.is_relative_to(owner) or resolved == owner:
+                raise ConfigFixtureRefused(f"{default_root} resolves outside the fixture")
+            write_private_build_roots(Path(path), default_root)
     return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
 
 

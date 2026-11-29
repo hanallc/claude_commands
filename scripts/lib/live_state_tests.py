@@ -106,7 +106,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
-        (901, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
+        (900, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
          'self.assertTrue(tree.is_relative_to(Path(tempfile.gettempdir())))'),
     )),
     *kept_sites("scripts/agents/test_stop_resume.py", Access.CONFIG, Effect.READ,
@@ -151,23 +151,23 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read the machine ID to compare the guest fixture’s identity.", (
         (662, "test_guest_checkout_ignores_cd_output_in_the_probe_and_guard",
          "expected = mac_linux.GuestCheckoutIdentity(Path('/etc/machine-id').read_text().strip(),"),
-        (1941, "test_guest_reconciliation_refuses_a_new_guest_behind_the_same_alias",
+        (1946, "test_guest_reconciliation_refuses_a_new_guest_behind_the_same_alias",
          "actual = Path('/etc/machine-id').read_text().strip()"),
-        (3523, "test_armed_attempt_record_round_trip",
+        (3528, "test_armed_attempt_record_round_trip",
          "'machine_id': Path('/etc/machine-id').read_text(encoding='ascii').strip(),"),
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.PROCESS, Effect.READ,
                 "Read kernel process state to check that the fixture descendants have ended.", (
-        (3368, "test_a_stopped_natedev_side_ends_the_guest_run_with_no_cleanup",
+        (3373, "test_a_stopped_natedev_side_ends_the_guest_run_with_no_cleanup",
          "for entry in Path('/proc').iterdir():"),
-        (3368, "test_the_link_watcher_ends_with_the_run_and_leaves_no_process",
+        (3373, "test_the_link_watcher_ends_with_the_run_and_leaves_no_process",
          "for entry in Path('/proc').iterdir():"),
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.PROCESS, Effect.READ,
                 "Read the kernel boot ID to give the fixture records the current boot identity.", (
-        (3437, "test_cleanup_cancels_an_attempt_before_it_takes_the_lock",
+        (3442, "test_cleanup_cancels_an_attempt_before_it_takes_the_lock",
          "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()"),
-        (3524, "test_armed_attempt_record_round_trip",
+        (3529, "test_armed_attempt_record_round_trip",
          "'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip(),"),
     )),
     *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
@@ -257,7 +257,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lint/test_memory_test_support.py", Access.TEMPORARY, Effect.READ,
                 "Use the temporary parent itself in a refusal test.", (
-        (351, "test_a_folder_inside_a_repository_or_outside_the_temporary_root_is_refused",
+        (398, "test_a_folder_inside_a_repository_or_outside_the_temporary_root_is_refused",
          'commit_config_fixture(Path(tempfile.gettempdir()) / "build_admission.conf")'),
     )),
     *kept_sites("scripts/mac_test/test_copy_watch.py", Access.PROCESS, Effect.READ,
@@ -298,27 +298,27 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/message/test_roster.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a session record.", (
-        (766, "test_transferred_director_keeps_its_new_production_without_a_new_document_row",
-         'self._write_session(str(os.getppid()), "receiving-runner", "522e6367-86e1-5829-ada8-2c71b5c28c97", self.home / "receiving",'),
         (767, "test_transferred_director_keeps_its_new_production_without_a_new_document_row",
+         'self._write_session(str(os.getppid()), "receiving-runner", "522e6367-86e1-5829-ada8-2c71b5c28c97", self.home / "receiving",'),
+        (768, "test_transferred_director_keeps_its_new_production_without_a_new_document_row",
          'pid=os.getppid())'),
     )),
     *kept_sites("scripts/message/test_roster.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for relay records.", (
-        (1807, "test_a_recorded_relay_is_absent_even_without_its_entrypoint",
-         'status="relaying", updated=9, entrypoint="", pid=os.getppid())'),
         (1808, "test_a_recorded_relay_is_absent_even_without_its_entrypoint",
+         'status="relaying", updated=9, entrypoint="", pid=os.getppid())'),
+        (1809, "test_a_recorded_relay_is_absent_even_without_its_entrypoint",
          'write_relay_record(self.root / "state/message", os.getppid(), "free-claude")'),
     )),
     *kept_sites("scripts/message/test_roster.py", Access.PROCESS, Effect.READ,
                 "Use the runner’s parent PID in the synthetic director record.", (
-        (3127, "test_codex_thread_labels_equal_full_roster_without_mocking_readers",
+        (3128, "test_codex_thread_labels_equal_full_roster_without_mocking_readers",
          'for pid, sid, name in ((os.getppid(), self.director_id, "report-director"),'),
-        (3127, "test_twenty_run_lookup_is_well_inside_the_cli_budget",
+        (3128, "test_twenty_run_lookup_is_well_inside_the_cli_budget",
          'for pid, sid, name in ((os.getppid(), self.director_id, "report-director"),'),
-        (3136, "test_codex_thread_labels_equal_full_roster_without_mocking_readers",
+        (3137, "test_codex_thread_labels_equal_full_roster_without_mocking_readers",
          'self.process(os.getppid(), 991099, ["claude"],'),
-        (3136, "test_twenty_run_lookup_is_well_inside_the_cli_budget",
+        (3137, "test_twenty_run_lookup_is_well_inside_the_cli_budget",
          'self.process(os.getppid(), 991099, ["claude"],'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
@@ -423,7 +423,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/whoami/test_quota_alert.py", Access.PROCESS, Effect.READ,
                 "Uses the runner parent's PID as the initial lookup key.", (
-        (330, "test_current_session_is_found_up_the_process_tree",
+        (358, "test_current_session_is_found_up_the_process_tree",
          'parent = os.getppid()'),
     )),
     *kept_sites("scripts/direct/test_verify_tree_cancel_lint.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -1279,7 +1279,7 @@ class TestCaseScan:
                 directory = ast.BinOp(left=node.args[0], op=ast.Div(), right=ast.Constant("config"))
                 self.install_build_configuration(directory, frame, private_by_default=True)
 
-    def activate_fixture_case(self, expression: ast.expr, frame: Frame) -> None:
+    def activate_fixture_case(self, expression: ast.expr, frame: Frame, *, assigned_to: str = "") -> None:
         candidate = frame.bindings.get(dotted(expression), expression)
         constructor = self.methods.get("__init__")
         if candidate is expression and not isinstance(candidate, ast.Call) and constructor is not None:
@@ -1289,7 +1289,12 @@ class TestCaseScan:
                     candidate = statement.value
         if isinstance(candidate, ast.Call):
             name = self.source.target(candidate.func)
-            case_fixture(name.rpartition(".")[2], frame, dotted(expression))
+            receiver = assigned_to or dotted(expression)
+            case_fixture(name.rpartition(".")[2], frame, receiver)
+            if name == "scripts.review_links.test_review_submissions.ReviewSubmissionTests":
+                frame.isolation.covered.update({Access.CONFIG, Access.HOME, Access.STAFF, Access.STATE})
+                if receiver:
+                    frame.paths[f"{receiver}.root"] = frozenset({Origin.PRIVATE})
             if name == "scripts.build_targets.test_ssh_eligibility.SshEligibilityTests":
                 frame.isolation.covered.update({Access.CONFIG, Access.HOME})
                 frame.isolation.private_build = True
@@ -1724,6 +1729,14 @@ class TestCaseScan:
                 return True
         return False
 
+    def bind_assignment(self, target: ast.expr, expression: ast.expr, frame: Frame) -> None:
+        if name := dotted(target):
+            frame.bindings[name] = self.save_binding(expression, frame)
+            if (isinstance(expression, ast.Call)
+                    and self.source.target(expression.func) == "scripts.lib.fixture_test_support.set_up_fixture"
+                    and len(expression.args) == 2):
+                self.activate_fixture_case(expression.args[1], frame, assigned_to=name)
+
     def block(self, body: list[ast.stmt], frame: Frame) -> Origins:
         returns: set[Origin] = set()
         for node in body:
@@ -1827,12 +1840,10 @@ class TestCaseScan:
                     frame.assign(target, value)
                     if isinstance(target, ast.Subscript) and self.source.target(target.value) == "os.environ":
                         self.environment_override(string(target.slice), node.value, frame)
-                    if name := dotted(target):
-                        frame.bindings[name] = self.save_binding(node.value, frame)
+                    self.bind_assignment(target, node.value, frame)
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 frame.assign(node.target, self.expression(node.value, frame))
-                if name := dotted(node.target):
-                    frame.bindings[name] = self.save_binding(node.value, frame)
+                self.bind_assignment(node.target, node.value, frame)
             elif isinstance(node, ast.Return) and node.value is not None:
                 returns.update(self.expression(node.value, frame))
             else:

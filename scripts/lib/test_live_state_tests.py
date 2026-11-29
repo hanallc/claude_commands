@@ -740,6 +740,34 @@ class Tests(TestCase):
         self.assertEqual([finding.access for finding in self.findings(source.replace(
             "{self.root / 'build'}", "/build"))], [check.Access.BUILD_WRITE, check.Access.HOME])
 
+    def test_review_fixture_setup_proves_private_config_and_staff(self) -> None:
+        source = """\
+import os
+from unittest import TestCase
+from unittest.mock import patch
+from scripts.lib import conf
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.production import staff
+from scripts.review_links import test_review_submissions
+class Tests(TestCase):
+    def test_nested(self):
+        case = set_up_fixture(self.addCleanup, test_review_submissions.ReviewSubmissionTests())
+        self.enterContext(patch.dict(os.environ, {"STAFF_FILE": str(case.root / "staff.json")}))
+        staff.local_snapshot()
+        conf.path("machines").read_text()
+    def test_direct_setup(self):
+        case = test_review_submissions.ReviewSubmissionTests()
+        case.setUp()
+        conf.path("machines").read_text()
+"""
+        self.assertEqual(self.findings(source), [])
+        findings = self.findings(source.replace("test_review_submissions.ReviewSubmissionTests()", "OtherFixture()"))
+        self.assertEqual([(finding.test, finding.access) for finding in findings], [
+            ("test_nested", check.Access.STAFF),
+            ("test_nested", check.Access.CONFIG),
+            ("test_direct_setup", check.Access.CONFIG),
+        ])
+
     def test_repository_uses_private_state_or_named_kept_places(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         self.assertEqual([finding.message() for finding in check.violations(repository)], [])
