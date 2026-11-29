@@ -628,8 +628,7 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
     return f"Item {number}: {notice.text}"
 
 
-def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str
-                              ) -> review_submissions.NoticeDelivery:
+def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str) -> bool:
     message = _assignment_message(notice, identity)
     try:
         outcome, error = change_page.console_words_outcome(
@@ -641,11 +640,9 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
             error = outcome.reason
         elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
                 "sent", "queued", "skipped"}:
-            return review_submissions.NoticeDelivery.DELIVERED
-        elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "retry":
-            return review_submissions.NoticeDelivery.UNCONFIRMED
+            return True
     print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
-    return review_submissions.NoticeDelivery.FAILED
+    return False
 
 
 def _load_list_draft(keeper: staff.StaffId, identity: str) -> list_draft.ListDraftOrigin:

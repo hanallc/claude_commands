@@ -2000,15 +2000,8 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
         return saved
 
 
-class NoticeDelivery(Enum):
-    DELIVERED = "delivered"
-    FAILED = "failed"
-    # Another sender owns the notice key and can still deliver it.
-    UNCONFIRMED = "unconfirmed"
-
-
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
-                         deliver: Callable[[ListAssignmentNotice, str, str], NoticeDelivery]) -> None:
+                         deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
     """Retry the unconfirmed notices from the published receipt."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
@@ -2021,24 +2014,16 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         settings = conf.read("review_links")
         tries = settings.whole("delivery_tries")
         pause = settings.number("delivery_pause_seconds")
-        unconfirmed: set[ListAssignmentNotice] = set()
         for attempt in range(tries):
             if not saved.pending_notices:
                 return
             if attempt and pause:
                 time.sleep(pause)
             for notice in saved.pending_notices:
-                result = deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}")
-                if result is NoticeDelivery.DELIVERED:
+                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
                     saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
                     _write_location(receipt, saved)
-                if result is NoticeDelivery.UNCONFIRMED:
-                    unconfirmed.add(notice)
-                else:
-                    unconfirmed.discard(notice)
         for notice in saved.pending_notices:
-            if notice in unconfirmed:
-                continue
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
                 f"The assignment notice to {notice.recipient} could not be delivered.", (notice.recipient,),

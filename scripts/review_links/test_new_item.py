@@ -555,9 +555,7 @@ class NewItemTests(ServerFixture):
 class ScheduledNoticeTests(unittest.TestCase):
     def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
         notice = review_submissions.ListAssignmentNotice(staff.StaffId("staff-producer"), "producer", "Fix the page.")
-        delivery = review_submissions.NoticeDelivery
-        for word, code, delivered in (("SENT", 0, delivery.DELIVERED), ("KEPT", 0, delivery.FAILED),
-                                      ("QUEUED", 1, delivery.DELIVERED), ("RETRY", 6, delivery.UNCONFIRMED)):
+        for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):
             with self.subTest(outcome=word):
                 result = subprocess.CompletedProcess([], code, f"{word}: fixture\n", "")
                 with (mock.patch.object(subprocess, "run", return_value=result) as run,

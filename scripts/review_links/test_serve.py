@@ -4555,23 +4555,6 @@ class ReviewLinksServerTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
 
-    def test_a_scheduled_notice_with_a_busy_key_stays_pending_without_an_alert(self) -> None:
-        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
-        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
-        busy = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "key has a delivery in progress", ""))
-
-        def deliver(recipient: str, _sender: str, _message: str, *_options: str
-                    ) -> tuple[send_result.ConfirmedSendOutcome, str]:
-            return (busy, "") if recipient == producer else (sent, "")
-
-        with (patch.object(unrouted_alert, "message_outcome", side_effect=deliver),
-              patch.object(unrouted_alert, "send_message") as alert):
-            reply = self.new_item_http(body, finished=True)
-        self.assertEqual(reply.status, 200, reply.body)
-        saved = cast(dict[str, object], json.loads(receipt.read_text()))
-        self.assertEqual(saved["confirmed"], [showrunner])
-        alert.assert_not_called()
-
     def test_scheduled_retry_and_restart_send_only_unconfirmed_notices(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
