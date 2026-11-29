@@ -406,7 +406,9 @@ def write_files(checkout: Path, files: Mapping[str, str | None]) -> None:
 
 
 def tree_text(checkout: Path, commit: str, path: str) -> str | None:
-    return show(checkout, commit, path) if git(checkout, "ls-tree", commit, "--", path) else None
+    # One cat-file call reads the file or reports it missing, in place of ls-tree and then show.
+    header, _, text = git(checkout, "cat-file", "--batch", input_text=f"{commit}:{path}\n").partition("\n")
+    return None if header.endswith(" missing") else text.removesuffix("\n")
 
 
 def tree_value(checkout: Path, commit: str, stem: str, key: str) -> str | None:
