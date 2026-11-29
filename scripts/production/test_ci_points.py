@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import ClassVar, TypedDict, cast, final, override
 
 from scripts.agents import remote
-from scripts.production import ci_points, promotion
+from scripts.production import ci_points, production_lifecycle, promotion
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.merge_checkpoint import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -29,7 +29,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
 SCRIPT = Path(__file__).with_name("ci_points.py")
-LIFECYCLE = SCRIPT.with_name("production_lifecycle.py")
 PUSH_REPO = "github.com/example/example"
 PUSH_URL = f"git@{PUSH_REPO.replace('/', ':', 1)}.git"
 PUSH_URL_443 = "ssh://git@ssh.github.com:443/example/example.git"
@@ -343,6 +342,12 @@ class CiPointsTests(unittest.TestCase):
     def run_ci(self, *args: str, production: str = "example") -> subprocess.CompletedProcess[str]:
         arguments = [*args, "--production", production]
         return invoke_cli(ci_points, ci_points.main, arguments, self.env, self.checkout)
+
+    def promote_main(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # In process, as production_lifecycle_test_support.run_lifecycle runs the lifecycle CLI.
+        return invoke_cli(production_lifecycle, production_lifecycle.main,
+                          ["promote-main", "--production", "example", *args], self.env, self.checkout,
+                          production_state=True)
 
     def calls(self, name: str) -> list[list[str]]:
         path = self.stub_state / "calls.jsonl"
@@ -1370,17 +1375,11 @@ PY
         self.assert_step(collected, "ci collect", True)
         flag, value = collected.stdout.splitlines()[-1].split()
         self.assertEqual((flag, value), ("--ci-green", tip))
-        promoted = subprocess.run([sys.executable, str(LIFECYCLE), "promote-main", "--production",
-                                   "example", flag, value, "--smoke-passed", tip],
-                                  cwd=self.checkout, env=self.env, capture_output=True,
-                                  text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        promoted = self.promote_main(flag, value, "--smoke-passed", tip)
         self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
         self.assertIn("ci: ok", promoted.stdout)
         _ = self.merge(2)
-        held = subprocess.run([sys.executable, str(LIFECYCLE), "promote-main", "--production",
-                               "example", flag, value, "--smoke-passed", tip],
-                              cwd=self.checkout, env=self.env, capture_output=True,
-                              text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        held = self.promote_main(flag, value, "--smoke-passed", tip)
         self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
         self.assertIn("ci: held", held.stdout)
 
