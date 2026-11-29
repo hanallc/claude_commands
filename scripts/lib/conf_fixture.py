@@ -148,6 +148,7 @@ TEST_CONFIG_DEFAULTS = {
         "queue_timeout_seconds=30\n"
     ),
     "copies.conf": (
+        "remote_registry=~/.local/state/copies/remote-mirrors\n"
         "git_timeout_seconds=30\n"
         "guard_timeout_seconds=10\n"
     ),
@@ -163,6 +164,7 @@ TEST_CONFIG_DEFAULTS = {
         "pane_agent_start_seconds=30\n"
         "worker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
+        "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
     ),
     "disks.conf": (
         "measure.timeout_seconds=30\n"
