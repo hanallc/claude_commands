@@ -1980,7 +1980,11 @@ def save_guest_no_start(dispatch: GuestGateDispatch) -> None:
 
 
 def _report_warning(line: str) -> None:
-    """Write the warning and newline together so another thread cannot split the line."""
+    """Write a report thread's warning line and its newline in one write.
+
+    With PYTHONUNBUFFERED, print writes the text and the newline apart, so a line from another thread on a
+    shared pipe can land between them.
+    """
     _ = sys.stderr.write(line + '\n')
     _ = sys.stderr.flush()
 
