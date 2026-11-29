@@ -397,6 +397,14 @@ Retirement, checkout moves, running-session attach and nix-shell healing use thi
 Retirement reads process facts with the reader for the host that owns the worktree.
 Retirement keeps the recorded pane address and its terminal identity before cleanup.
 The remote retirement journal keeps both identities for completion retries.
+
+Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
+The command requires an absent checkout and a recorded branch.
+Each known branch tip must be merged or absent.
+The command keeps Git refs and files.
+The staff authority checks the checkout and the origin tip again before the record write.
+It uses half the staff operation lock wait limit for these checks.
+If the result is uncertain, retry the command with the printed staff ID.
 Cleanup excludes only that pane's proved idle shell from the remaining processes.
 After successful retirement, it closes that pane as its last step on the pane's machine.
 It sends no signal to that shell.

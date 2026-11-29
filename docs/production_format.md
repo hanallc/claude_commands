@@ -219,6 +219,9 @@ Retire records a removed worktree in staff and parks `.unit.toml` under the fixe
 It releases holds, reservations, and Mac claims.
 It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
 `/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+
+`agents retire NAME --remove-record` removes the records for a retired unit.
+Removing a retired unit record also removes its worker rows.
 The showrunner asks the user yes or no before it runs `--retired`.
 
 A retired unit keeps its staff row. The status script, the waits and the stall watch
