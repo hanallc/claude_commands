@@ -492,13 +492,16 @@ def _pair_tint(colors: Mapping[str, str]) -> str:
 
 
 
-def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
+def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
     def stamp(at: datetime) -> str:
         return at.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
 
     if isinstance(rate, run_out.WholeWindowRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.CreditUsageRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"Credit readings from {start} to {end}."
     if isinstance(rate, run_out.PartialWindowRate):
         minutes = rate.usage.duration.total_seconds() / 60
         detail = f"Partial data: {round(minutes)} min of readings since {stamp(rate.since)}"
@@ -514,19 +517,30 @@ def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
     return ""
 
 
-def _weekly_empty_cell(run_out_time: run_out.WeeklyRunOut, zone: tzinfo) -> str:
-    if isinstance(run_out_time, run_out.WeeklyRunOutAt):
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, *, title: str = "") -> str:
+    if isinstance(run_out_time, run_out.RunOutAt):
         empty = run_out_time.at
         label = empty.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
-        return f'<time datetime="{empty.isoformat()}">{label}</time>'
+        tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
+        return f'<time datetime="{empty.isoformat()}"{tooltip}>{label}</time>'
     reasons = {
-        run_out.WeeklyRunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
-        run_out.WeeklyRunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
-        run_out.WeeklyRunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
-        run_out.WeeklyRunOutWithoutTime.NO_RESET_TIME: "The weekly reset time is unavailable.",
-        run_out.WeeklyRunOutWithoutTime.LASTS_UNTIL_RESET: "Quota lasts until the weekly reset.",
+        run_out.RunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
+        run_out.RunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
+        run_out.RunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
+        run_out.RunOutWithoutTime.NO_CREDIT_BALANCE: "No current credit balance is available.",
+        run_out.RunOutWithoutTime.UNLIMITED_CREDITS: "Credits have no limit.",
+        run_out.RunOutWithoutTime.BEYOND_CALENDAR: "The forecast is beyond the supported calendar range.",
     }
     return _forecast_dash(reasons[run_out_time])
+
+
+def _credit_empty(rate: run_out.CreditUsageRate | run_out.NoUsageRate, row: accounts.StatusRow,
+                  now: datetime) -> run_out.RunOut:
+    if row.credits == "unlimited":
+        return run_out.RunOutWithoutTime.UNLIMITED_CREDITS
+    if isinstance(row.credits, accounts.StatusUnavailable):
+        return run_out.RunOutWithoutTime.NO_CREDIT_BALANCE
+    return run_out.credit_run_out(rate, row.credits, now)
 
 
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
@@ -534,8 +548,11 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival]) -> str:
     settings = conf.read("accounts")
-    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, reading.checked_at, account_config=settings,
+    now = reading.checked_at
+    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
+    credit_history = (run_out.read_credit_readings(run_out.READINGS_LOG)
+                      if any(row.use_credits and row.weekly_left_percent == 0 for row in reading.rows) else {})
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []
@@ -553,17 +570,31 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         current, reset = accounts.weekly_rate_reading(row)
-        forecast = accounts.account_usage_rate(label, reading.checked_at, account_config=settings, inputs=rate_inputs)
-        empty = run_out.weekly_run_out(forecast, reset, current, reading.checked_at)
-        empty_text = _weekly_empty_cell(empty, reading.zone)
-        rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
-        rate_text = f"{rate:.1f}%" if rate is not None else _forecast_dash("No usage rate is available.")
+        empty_title = ""
+        if (row.use_credits and row.weekly_left_percent == 0
+                and run_out.is_current_weekly_reading(current, now, reset)):
+            forecast = run_out.hourly_credit_rate(credit_history.get(label, []), now, lookback=rate_inputs.lookback)
+            empty = _credit_empty(forecast, row, now)
+            rate = forecast.credits_per_hour if isinstance(forecast, run_out.CreditUsageRate) else None
+            rate_unit = " credits"
+        else:
+            forecast = accounts.account_usage_rate(label, now, account_config=settings, inputs=rate_inputs)
+            empty = run_out.weekly_run_out(forecast, reset, current, now)
+            rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
+            rate_unit = "%"
+            if isinstance(empty, run_out.RunOutAt):
+                if not isinstance(reset, datetime):
+                    empty_title = "The weekly reset time is unavailable."
+                elif empty.at >= reset:
+                    empty_title = "At this rate, quota lasts until the weekly reset."
+        empty_text = _empty_cell(empty, reading.zone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
             "used / hour": rate,
-            "empty at": empty.at.timestamp() if isinstance(empty, run_out.WeeklyRunOutAt) else None,
+            "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None,
             "credits": float("inf") if row.credits == "unlimited" else
             row.credits if isinstance(row.credits, (int, float)) else None,

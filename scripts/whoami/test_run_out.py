@@ -28,6 +28,19 @@ def climb(used: Sequence[float], *, start: datetime = START) -> list[Reading]:
 
 
 class RunOutTests(unittest.TestCase):
+    def test_credit_run_out_uses_valid_spans_in_the_last_hour(self) -> None:
+        now = START + timedelta(hours=1)
+        readings = [run_out.CreditReading(START + timedelta(minutes=minute), balance)
+                    for minute, balance in ((-5, 550), (5, 450), (15, 400), (25, 500),
+                                            (45, 380), (55, 330), (60, 310), (65, 100))]
+        rate = run_out.hourly_credit_rate(readings, now, lookback=timedelta(hours=1))
+        assert isinstance(rate, run_out.CreditUsageRate)
+        self.assertEqual(rate.credits_per_hour, 340)
+        self.assertEqual(run_out.credit_run_out(rate, 340, now), run_out.RunOutAt(now + timedelta(hours=1)))
+        for short in (readings[1:], readings[:4]):
+            self.assertEqual(run_out.hourly_credit_rate(short, now, lookback=timedelta(hours=1)),
+                             run_out.NoUsageRate())
+
     def credit_history(self, values: Sequence[tuple[int, float]]) -> Path:
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "readings.jsonl"
         _ = path.write_text("".join(json.dumps({"account": "codex1", "at":
