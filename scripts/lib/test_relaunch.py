@@ -19,6 +19,7 @@ from unittest.mock import patch
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -114,8 +115,10 @@ class RelaunchTests(ShutdownTestCase):
     def start(self, child: str) -> subprocess.Popen[str]:
         process = subprocess.Popen(
             [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
+            # The startup hook gives the supervisor and child starts the dataclass code cache, as scripts/lib/py does.
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
-                "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
+                "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old",
+                "PYTHONPATH": startup_pythonpath("")},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, start_new_session=True, restore_signals=False,
         )
