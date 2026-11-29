@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import test_hang_guard
+from scripts.lib import process_group, test_hang_guard
 
 
 class HangGuardTests(unittest.TestCase):
@@ -32,9 +32,12 @@ class HangGuardTests(unittest.TestCase):
 
     def test_synchronous_io_has_a_named_escape_and_restores_the_handler(self) -> None:
         handler = signal.getsignal(signal.SIGALRM)
-        with self.assertRaisesRegex(test_hang_guard.FixtureHang, "provider refusal RPC.*synchronous fixture"):
+        written = io.StringIO()
+        with redirect_stderr(written), \
+             self.assertRaisesRegex(test_hang_guard.FixtureHang, "provider refusal RPC.*synchronous fixture"):
             with test_hang_guard.LauncherHangGuard("provider refusal RPC").protect():
                 signal.raise_signal(signal.SIGALRM)
+        self.assertIn("provider refusal RPC: process tree", written.getvalue())
         self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
@@ -60,3 +63,20 @@ class HangGuardTests(unittest.TestCase):
         self.assertEqual(lines[1].split()[:2], [str(os.getpid()), str(os.getppid())])
         self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
         self.assertTrue(any(line.endswith("sleep 60") for line in lines))
+
+    @unittest.skipUnless(sys.platform == "linux", "the process tree reads /proc")
+    def test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree(self) -> None:
+        leader = subprocess.Popen(["sh", "-c", "(sleep 60 &); echo ready; exec sleep 61"],
+                                  stdout=subprocess.PIPE, text=True, process_group=0)
+        self.addCleanup(leader.wait)
+        self.addCleanup(process_group.send_process_group, leader.pid, signal.SIGKILL)
+        assert leader.stdout is not None
+        self.assertEqual(leader.stdout.readline(), "ready\n")
+        written = io.StringIO()
+        with redirect_stderr(written):
+            test_hang_guard.write_process_tree("hung step")
+        tree, _, outside = written.getvalue().partition("hung step: processes outside the tree in a group of the tree\n")
+        self.assertIn(f"  {leader.pid} {os.getpid()} {leader.pid} ", tree)
+        orphans = [line.split() for line in outside.splitlines()]
+        self.assertEqual([row[2] for row in orphans], [str(leader.pid)])
+        self.assertNotEqual(orphans[0][1], str(leader.pid))
