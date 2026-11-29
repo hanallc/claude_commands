@@ -33,6 +33,7 @@ from scripts.lib import build_folders, conf, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
@@ -132,6 +133,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 source.mkdir()
                 environment = fixture_git_environment(fixture.root)
                 environment['BUILDLOG_GATE_TARGETS'] = target
+                environment['PYTHONPATH'] = startup_pythonpath(environment.get('PYTHONPATH', ''))
                 for name in ('BUILDLOG_PLACEMENT_FILE', 'BUILDLOG_PLACEMENT_EPISODE', 'BUILDLOG_PREPARED_COPY'):
                     _ = environment.pop(name, None)
                 _ = subprocess.run(['git', 'init', '-q'], cwd=source, env=environment, check=True,
@@ -314,7 +316,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 """))
             assignment = placed("aws")
             admitted = inherited_admission(assignment)
-            with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
+            with (mock.patch.dict(os.environ, {"PYTHONPATH": startup_pythonpath(str(REPOSITORY))}, clear=True),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--targets", "aws", "--", *command]), 0)
             admit.assert_called_once_with(command, source, targets=("aws",))
@@ -364,7 +366,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         assert gate.main() == 0
                     run.assert_called_once_with(Path.cwd(), [{module!r}], gate.SuiteMode.TARGETED)
                 """))
-            with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
+            with (mock.patch.dict(os.environ, {"PYTHONPATH": startup_pythonpath(str(REPOSITORY))}, clear=True),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(
                       inherited_admission(assignment))) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--targets", "natedev", "--", *command]), 0)
@@ -542,7 +544,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(dedent(program))
         repository = Path(__file__).resolve().parents[2]
-        with (mock.patch.dict(os.environ, {**scaler_registry(tree), "BUILDLOG_GATE_TARGETS": "claude-aws", "PYTHONPATH": str(repository)},
+        with (mock.patch.dict(os.environ, {**scaler_registry(tree), "BUILDLOG_GATE_TARGETS": "claude-aws", "PYTHONPATH": startup_pythonpath(str(repository))},
                               clear=True),
               mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch("scripts.copies.copies._command_copy",
