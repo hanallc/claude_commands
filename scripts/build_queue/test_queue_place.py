@@ -508,6 +508,83 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         self.assertEqual(place.peak_bytes, 0)
                         self.assertEqual(list(samples.iterdir()), [])
 
+    def test_tree_sampler_skips_incomplete_readings_until_the_next_complete_sample(self) -> None:
+        from scripts.lint.memory_test_support import admission_configuration_fixture
+
+        class SingleTreeSample(queue.QueuePlace):
+            def sample_once(self, tree: queue.ProgramTree) -> None:
+                stopped = threading.Event()
+                stopped.set()
+                self._sample(tree, stopped)
+
+        with tempfile.TemporaryDirectory(prefix="tree-sample-test-") as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            sidecar = root / "program.cgroup"
+            _ = sidecar.write_text("")
+            write_process(proc, 100, 3 * GIB, anonymous=GIB)
+            table = gate.process_table
+            with mock.patch.dict(os.environ, {"BUILDLOG_PROC": str(proc)}), \
+                 mock.patch.object(gate, "process_table", side_effect=lambda _proc=gate.PROC: table(proc)), \
+                 mock.patch.object(os, "getpgid", return_value=100):
+                for purpose, expected in ((queue.ProgramPurpose.BATCH, 5 * GIB), (queue.ProgramPurpose.RUNNER, 2 * GIB)):
+                    with self.subTest(purpose=purpose):
+                        place = SingleTreeSample(root / purpose.name, sidecar, purpose=purpose,
+                                                 configuration=admission_configuration_fixture())
+                        tree = queue.ProgramTree(100, observed={100: "100", 101: "101"})
+                        maximum = place.path.with_suffix(".max")
+                        wave = place.path.with_suffix(".wave")
+                        for missing in ("status", "stat"):
+                            with self.subTest(missing=missing):
+                                write_process(proc, 101, 2 * GIB, parent=100, anonymous=GIB)
+                                (proc / "101" / missing).unlink()
+                                place.sample_once(tree)
+                                self.assertFalse(maximum.exists())
+                                self.assertFalse(wave.exists())
+                        write_process(proc, 101, 2 * GIB, parent=100, anonymous=GIB)
+                        place.sample_once(tree)
+                        self.assertEqual(int(maximum.read_text()), expected)
+                        self.assertEqual(int(wave.read_text().split()[0]), expected)
+
+    def test_tree_sampler_skips_a_peak_when_a_child_starts_during_the_read(self) -> None:
+        from scripts.lint.memory_test_support import admission_configuration_fixture
+
+        class SingleTreeSample(queue.QueuePlace):
+            def sample_once(self, tree: queue.ProgramTree) -> None:
+                stopped = threading.Event()
+                stopped.set()
+                self._sample(tree, stopped)
+
+        with tempfile.TemporaryDirectory(prefix="tree-member-test-") as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            sidecar = root / "program.cgroup"
+            _ = sidecar.write_text("")
+            write_process(proc, 100, 3 * GIB, anonymous=GIB)
+            read_samples = gate.read_process_samples
+            process_table = gate.process_table
+            place = SingleTreeSample(root / "program", sidecar, configuration=admission_configuration_fixture())
+            tree = queue.ProgramTree(100, observed={100: "100"})
+            maximum = place.path.with_suffix(".max")
+            wave = place.path.with_suffix(".wave")
+
+            def start_child(pids: Iterable[int], path: Path) -> dict[int, str | OSError]:
+                samples = read_samples(pids, path)
+                write_process(proc, 101, 2 * GIB, parent=100)
+                return samples
+
+            with mock.patch.dict(os.environ, {"BUILDLOG_PROC": str(proc)}), \
+                 mock.patch.object(gate, "process_table", side_effect=lambda _proc=gate.PROC: process_table(proc)), \
+                 mock.patch.object(os, "getpgid", return_value=100):
+                with mock.patch.object(gate, "read_process_samples", side_effect=start_child):
+                    place.sample_once(tree)
+                    self.assertFalse(maximum.exists())
+                    self.assertFalse(wave.exists())
+                place.sample_once(tree)
+
+            self.assertEqual(int(maximum.read_text()), 5 * GIB)
+            self.assertEqual(int(wave.read_text().split()[0]), 5 * GIB)
+
     def test_program_admission_carries_the_unit_override(self) -> None:
         with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, {records.BUILDLOG_UNIT: "queue-unit"}):
             with queue.queue_place("rust-analyzer", fixture.root):

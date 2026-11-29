@@ -65,7 +65,7 @@ from scripts.build_queue import admission_code, queue_snapshot, queue_view, head
 from scripts.build_queue import admission_records as records, progress_profile as progress, step_estimator
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
-from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted
+from scripts.build_queue.admission_test_support import AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted
 
 
 def setUpModule() -> None:
@@ -1934,26 +1934,6 @@ class SwapInReadingsTests(unittest.TestCase):
                         self.assertIn(str(path), reading.reason)
 
 
-class FixedSystemReader:
-    """Publish private evidence without an operating-system reader."""
-    def __init__(self, latest: service.SystemEvidence) -> None:
-        self.latest: service.SystemEvidence = latest
-        self.plans: list[service.SystemReadingPlan] = []
-        self.requests: int = 0
-
-    def update(self, plan: service.SystemReadingPlan) -> None:
-        self.plans.append(plan)
-
-    def request_read(self) -> None:
-        self.requests += 1
-
-    def raise_failure(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
 class ReferenceActivityReader(ScopeActivityReader):
     """Keep the original ancestry traversal as an independent test reference."""
 
@@ -2351,7 +2331,7 @@ class ReplyPublicationTests(unittest.TestCase):
             assert isinstance(memory, records.MeasuredMemory)
             self.assertEqual(memory.observed_peak, 8 * GIB)
 
-    def test_width_change_uses_the_current_frozen_need_with_the_same_raw_reading(self) -> None:
+    def test_width_change_keeps_the_accepted_need_with_unverified_phase_evidence(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(need=12 * GIB)
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
@@ -2379,9 +2359,8 @@ class ReplyPublicationTests(unittest.TestCase):
             assert isinstance(inputs, records.QueueInputs)
             memory, = (step.measured for step in inputs.running if gate.running_has_reservation(step))
             assert isinstance(memory, records.MeasuredMemory)
-            self.assertIsInstance(memory.peak_history, records.TestPhaseStarted)
-            assert isinstance(memory.peak_history, records.TestPhaseStarted)
-            self.assertEqual(memory.peak_history.need, new_need)
+            self.assertEqual(memory.peak_history, records.PeakFileUnreadable(grant.need))
+            self.assertEqual(gate.reservation_need(service.reservation_row(record), memory), grant.need)
             fixture.free(6 * GIB)
             fixture.allow_next_start()
             following = fixture.request(need=4 * GIB)

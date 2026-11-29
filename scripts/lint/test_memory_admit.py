@@ -42,6 +42,7 @@ from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib import conf
+from scripts.lib.atomic_file import atomic_sample
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, LiveBuildRun, NoLiveBuildRun
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service, queue_view, queue_evidence
@@ -2239,7 +2240,7 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         } for peak in peaks))
 
 
-    def test_test_phase_selects_its_need_and_shows_the_same_run_keep_aside(self) -> None:
+    def test_unverified_test_phase_keeps_the_same_full_need_and_keep_aside(self) -> None:
         for peak in (3 * GIB, 4 * GIB):
             with self.subTest(peak=peak):
                 history = replace(self.phase_need, bytes=3 * GIB)
@@ -2252,24 +2253,22 @@ class TestPhaseChargeTests(MemoryQueueFixture):
                 room = reading.explanation.room
                 assert isinstance(room, admission_records.MemoryRoom)
                 hold, = room.runs
-                expected = 3.6 if peak == 3 * GIB else 4.8
-                self.assertAlmostEqual(hold.memory.need / GIB, expected, places=6)
-                self.assertAlmostEqual(hold.bytes / GIB, expected - 3, places=6)
+                self.assertEqual(hold.memory.need, 12 * GIB)
+                self.assertEqual(hold.bytes, 9 * GIB)
                 self.assertEqual(hold.memory.use, admission_records.AnonymousRunUse(3 * GIB))
-                self.assertNotEqual(hold.bytes, 9 * GIB)
                 running, = reading.explanation.running
                 self.assertEqual(running.promise, hold.memory.need)
                 assert isinstance(running.step.measured, admission_records.MeasuredMemory)
-                self.assertIsInstance(running.step.measured.peak_history, admission_records.TestPhaseStarted)
+                self.assertEqual(running.step.measured.peak_history, admission_records.PeakFileUnreadable(12 * GIB))
                 self.assertEqual(gate.read_reservation(path)["need"], 12 * GIB)
 
-    def test_test_peak_grows_past_the_frozen_baseline_with_the_frozen_margin(self) -> None:
+    def test_unverified_test_peak_growth_keeps_the_full_need_and_frozen_margin(self) -> None:
         path = self.phase_step(peak=GIB)
         first = gate.queue_read()
         room = first.explanation.room
         assert isinstance(room, admission_records.MemoryRoom)
         hold, = room.runs
-        self.assertEqual(hold.memory.need, math.ceil(2 * GIB * 1.2))
+        self.assertEqual(hold.memory.need, 11 * GIB)
         _ = write_config_fixture(self.root / "build_admission.conf", "test_phase_margin=1.8")
         self.phase_samples([9 * GIB])
         phase_path = gate.test_phase_path(gate.read_reservation(path))
@@ -2279,13 +2278,11 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         room = later.explanation.room
         assert isinstance(room, admission_records.MemoryRoom)
         hold, = room.runs
-        self.assertEqual(hold.memory.need, math.ceil(5 * GIB * 1.2))
+        self.assertEqual(hold.memory.need, 11 * GIB)
         running, = later.explanation.running
         assert isinstance(running.step.measured, admission_records.MeasuredMemory)
-        phase = running.step.measured.peak_history
-        assert isinstance(phase, admission_records.TestPhaseStarted)
-        self.assertEqual(phase.need, self.phase_need)
-        self.assertEqual(phase.peak_so_far, 5 * GIB)
+        self.assertEqual(running.step.measured.peak_history, admission_records.PeakFileUnreadable(11 * GIB))
+        self.assertEqual(gate.read_test_phase_need(gate.read_reservation(path).get("test_phase_need")), self.phase_need)
 
     def test_full_step_need_remains_before_tests_or_without_history_or_an_observed_window(self) -> None:
         for missing in ("before tests", "stored need", "window"):
@@ -4686,6 +4683,171 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 assert isinstance(room, admission_records.MemoryRoom)
                 self.assertEqual(room.kept, kept)
 
+    def test_incomplete_process_memory_keeps_the_accepted_need_with_a_profile(self) -> None:
+        row = self.reservation("gate", need=4 * GIB)
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            write_process(proc, 100, GIB)
+            write_process(proc, 101, GIB, parent=100)
+            status = proc / "101" / "status"
+            _ = status.write_text("RssAnon: 1048576 kB\nRssShmem: 0 kB\n")
+            reading = gate.process_memory({100, 101}, proc)
+        self.assertEqual(reading.anonymous, admission_records.AnonymousRunUse(GIB))
+        source = reading.anonymous_source
+        assert isinstance(source, admission_records.ProcessSource)
+        self.assertTrue(source.memory_read_incomplete)
+        adjusted = gate.progress_memory(row, reading, gate.AttributedStepUse(reading.anonymous, True),
+            progress.ProgressCounter("suites:1", 80, 100), self.profile("suites:1", 3 * GIB // 2),
+            admission_policy_fixture())
+        self.assertEqual(gate.reservation_need(row, adjusted), row["need"])
+        self.assertIsInstance(adjusted.window, progress.NoMatchingProfile)
+
+    def test_progress_history_skips_incomplete_process_memory(self) -> None:
+        with AdmissionFixture() as fixture:
+            owner = fixture.proc.spawn(used=GIB)
+            request = fixture.request(step="gate", owner=owner, need=4 * GIB)
+            sidecar = fixture.root / "gate.cgroup"
+            _ = sidecar.write_text("")
+            child = owner.pid + 1_000_000
+            write_process(fixture.proc.path, child, GIB, parent=owner.pid)
+            _ = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            status = fixture.proc.path / str(child) / "status"
+            complete = status.read_text()
+            _ = status.write_text("RssAnon: 1048576 kB\nRssShmem: 0 kB\n")
+            incomplete = progress.ProgressCounter("suites:1", 20, 100)
+            progress.publish_counter(sidecar, incomplete)
+            _ = fixture.run_pass()
+            history = fixture.server.progress_history
+            self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+            _ = status.write_text(complete)
+            observed = progress.ProgressCounter("suites:1", 80, 100)
+            progress.publish_counter(sidecar, observed)
+            _ = fixture.run_pass()
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(incomplete.percent)], progress.UnmeasuredBin())
+            self.assertEqual(phase.bins[progress.bin_index(observed.percent)], 2 * GIB)
+
+    def test_unreadable_child_stat_blocks_the_profile_and_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            owner = fixture.proc.spawn(used=GIB)
+            request = fixture.request(step="gate", owner=owner, need=4 * GIB)
+            sidecar = fixture.root / "gate.cgroup"
+            _ = sidecar.write_text("")
+            child = owner.pid + 1_000_000
+            write_process(fixture.proc.path, child, GIB, parent=owner.pid)
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            stat = fixture.proc.path / str(child) / "stat"
+            complete = stat.read_text()
+            stat.unlink()
+            counter = progress.ProgressCounter("suites:1", 80, 100)
+            progress.publish_counter(sidecar, counter)
+            history = fixture.server.progress_history
+            with patch.object(history, "matching", return_value=self.profile(counter.phase, GIB)):
+                self.assertEqual(self.current_service_need(fixture), grant.need)
+                self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+                _ = stat.write_text(complete)
+                self.assertLess(self.current_service_need(fixture), grant.need)
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(counter.percent)], 2 * GIB)
+
+    def test_child_start_during_fast_tree_read_keeps_the_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            owner = fixture.fixture_owner(100, "owner")
+            proc = fixture.proc.path
+            write_process(proc, owner.pid, GIB, start=owner.start_time)
+            request = fixture.request(step="gate", owner=owner, need=4 * GIB)
+            sidecar = fixture.root / "gate.cgroup"
+            _ = sidecar.write_text("")
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            counter = progress.ProgressCounter("suites:1", 80, 100)
+            progress.publish_counter(sidecar, counter)
+            history = fixture.server.progress_history
+            read_samples = gate.read_process_samples
+
+            def start_child(pids: Iterable[int], root: Path) -> dict[int, str | OSError]:
+                samples = read_samples(pids, root)
+                write_process(proc, 101, 2 * GIB, parent=owner.pid)
+                return samples
+
+            with patch.object(history, "matching", return_value=self.profile(counter.phase, 2 * GIB)):
+                with patch.object(gate, "read_process_samples", side_effect=start_child):
+                    self.assertEqual(self.current_service_need(fixture), grant.need)
+                    self.assertEqual(list(history.root.glob("*/*.active")), [])
+                self.assertLess(self.current_service_need(fixture), grant.need)
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(counter.percent)], 3 * GIB)
+
+    def test_invalid_vm_rss_keeps_the_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            owner = fixture.fixture_owner(100, "owner")
+            proc = fixture.proc.path
+            write_process(proc, owner.pid, GIB, start=owner.start_time)
+            request = fixture.request(step="gate", owner=owner, need=4 * GIB)
+            sidecar = fixture.root / "gate.cgroup"
+            _ = sidecar.write_text("")
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            counter = progress.ProgressCounter("suites:1", 80, 100)
+            progress.publish_counter(sidecar, counter)
+            history = fixture.server.progress_history
+            status = proc / str(owner.pid) / "status"
+            complete = status.read_text()
+
+            with patch.object(history, "matching", return_value=self.profile(counter.phase, 2 * GIB)):
+                for rss in ("VmRSS:", "VmRSS: invalid kB", "VmRSS: -1 kB", "VmRSS: 1 B"):
+                    with self.subTest(rss=rss):
+                        _ = status.write_text(rss + "\n" + complete.split("\n", 1)[1])
+                        self.assertEqual(self.current_service_need(fixture), grant.need)
+                        self.assertEqual(list(history.root.glob("*/*.active")), [])
+                _ = status.write_text(complete)
+                self.assertLess(self.current_service_need(fixture), grant.need)
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(counter.percent)], GIB)
+
+    def test_wave_without_maximum_keeps_the_accepted_need(self) -> None:
+        row = self.reservation("gate")
+        policy = admission_policy_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "step.json"
+            self.assertEqual(gate.reservation_peak_history(row, gate.PeakSamples.read(path), 200, policy),
+                             (0, admission_records.NoPeakRecorded()))
+            _ = path.with_suffix(".wave").write_text(f"{row['need']} 100\n")
+            samples = gate.PeakSamples.read(path)
+        self.assertEqual(gate.reservation_peak_history(row, samples, 200, policy),
+                         (0, admission_records.PeakFileUnreadable(row["need"])))
+
+    def test_legacy_test_steps_use_the_current_peak_hold(self) -> None:
+        policy = replace(admission_policy_fixture(),
+                         peak_hold=admission_records.PeakHold(1500, {"gate": 180, "test-affected": 90}))
+        need = 4 * GIB
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "step.json"
+            _ = path.with_suffix(".max").write_text(str(need))
+            _ = path.with_suffix(".wave").write_text(f"{need} 100\n")
+            samples = gate.PeakSamples.read(path)
+        for step, hold in (("merge-gate", 180), ("targeted-test", 90)):
+            with self.subTest(step=step):
+                row = self.reservation(step, need=need)
+                peak, history = gate.reservation_peak_history(row, samples, 99 + hold, policy)
+                self.assertEqual(peak, need)
+                assert isinstance(history, admission_records.PeakSoFar)
+                self.assertTrue(history.near_peak_is_fresh)
+                self.assertEqual(gate.reservation_peak_history(row, samples, 100 + hold, policy),
+                                 (0, admission_records.PeakDecayed(0, need, 100, 100 + hold, False)))
+
     def test_test_steps_use_the_peak_after_decay_until_compilation_resumes(self) -> None:
         row = self.reservation("merge-gate", need=46 * GIB // 10)
         use = 3 * GIB // 10
@@ -5140,6 +5302,470 @@ class ProgressKeepAsideTests(unittest.TestCase):
                     self.assertEqual(self.current_service_need(fixture), grant.need)
                 self.assertEqual(self.current_service_need(fixture), math.ceil(GIB * 1.2))
 
+    def test_new_peak_sample_blocks_admission_with_a_cached_decay(self) -> None:
+        for sample in ("max", "wave"):
+            with self.subTest(sample=sample), AdmissionFixture() as fixture:
+                server = fixture.server
+                fixture.configure(peak_hold_seconds=1)
+                request = fixture.request(step="test", need=8 * GIB)
+                self.executable(fixture.proc.path, request.owner.pid)
+                sidecar = fixture.scope(request.owner)
+                grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+                fixture.scoped_peak(grant, grant.need)
+                wave = Path(grant.wave_path)
+                _ = wave.write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+                fixture.clock.advance(10)
+                fixture.allow_next_start()
+                fixture.free(10 * GIB)
+                following = fixture.request(need=4 * GIB)
+                _ = server.run_pass()
+                inputs = server.last_inputs
+                assert isinstance(inputs, admission_records.QueueInputs)
+                (run,) = gate.run_memories(inputs)
+                self.assertLess(run.need, grant.need)
+
+                evidence = server.system_evidence
+                assert isinstance(evidence, service.SystemEvidence)
+                if sample == "max":
+                    fixture.scoped_peak(grant, grant.need + GIB)
+                else:
+                    _ = wave.write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+
+                with patch.object(server, "system_reader") as reader:
+                    reader.latest = evidence
+                    replies = server.handle_request(following)
+                self.assertFalse(any(isinstance(reply, wire.Admitted) for reply in replies), replies)
+                self.assertTrue(any(isinstance(reply, wire.Wait) for reply in replies), replies)
+                inputs = server.last_inputs
+                assert isinstance(inputs, admission_records.QueueInputs)
+                (run,) = gate.run_memories(inputs)
+                self.assertEqual(run.need, grant.need)
+
+    def test_runner_peak_copied_in_the_pass_blocks_admission_with_a_cached_decay(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            fixture.configure(peak_hold_seconds=1)
+            request = fixture.request(step="test", need=8 * GIB, episode=f"uid:{os.getuid()}:runner-test")
+            self.executable(fixture.proc.path, request.owner.pid)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            fixture.scoped_peak(grant, grant.need)
+            wave = Path(grant.wave_path)
+            _ = wave.write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+            fixture.clock.advance(10)
+            fixture.allow_next_start()
+            fixture.free(10 * GIB)
+            following = fixture.request(need=4 * GIB)
+            self.assertLess(self.current_service_need(fixture), grant.need)
+            evidence = server.system_evidence
+            assert isinstance(evidence, service.SystemEvidence)
+
+            runner_peak = grant.need + GIB
+            runner_wave = f"{runner_peak} {int(fixture.clock.now())}\n"
+            _ = sidecar.with_suffix(".max").write_text(str(runner_peak))
+            _ = sidecar.with_suffix(".wave").write_text(runner_wave)
+            with patch.object(server, "system_reader") as reader:
+                reader.latest = evidence
+                replies = server.handle_request(following)
+            self.assertEqual(int(Path(grant.max_path).read_text()), runner_peak)
+            self.assertEqual(wave.read_text(), runner_wave)
+            self.assertFalse(any(isinstance(reply, wire.Admitted) for reply in replies), replies)
+            self.assertTrue(any(isinstance(reply, wire.Wait) for reply in replies), replies)
+
+            fixture.clock.advance(10)
+            fixture.hold_starts()
+            self.assertLess(self.current_service_need(fixture), grant.need)
+
+    def test_runner_wave_keeps_the_newest_timestamp_for_the_same_peak(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(peak_hold_seconds=10)
+            request = fixture.request(step="test", need=8 * GIB, episode=f"uid:{os.getuid()}:runner-test")
+            self.executable(fixture.proc.path, request.owner.pid)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            fixture.scoped_peak(grant, grant.need)
+            now = int(fixture.clock.now())
+            wave = Path(grant.wave_path)
+            runner_wave = sidecar.with_suffix(".wave")
+            newest = f"{grant.need} {now}\n"
+            _ = wave.write_text(newest)
+            _ = sidecar.with_suffix(".max").write_text(str(grant.need))
+            _ = runner_wave.write_text(f"{grant.need} {now - 9}\n")
+            fixture.clock.advance(2)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(wave.read_text(), newest)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+
+            newest = f"{grant.need} {now + 2}\n"
+            _ = runner_wave.write_text(newest)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(wave.read_text(), newest)
+
+            higher_peak = grant.need + GIB
+            _ = sidecar.with_suffix(".max").write_text(str(higher_peak))
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(int(Path(grant.max_path).read_text()), grant.need)
+            self.assertEqual(wave.read_text(), newest)
+
+            newest = f"{higher_peak} {now + 2}\n"
+            _ = runner_wave.write_text(newest)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(int(Path(grant.max_path).read_text()), higher_peak)
+            self.assertEqual(wave.read_text(), newest)
+
+    def test_progress_history_skips_memory_after_a_peak_version_change(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            fixture.configure(peak_hold_seconds=1)
+            request = fixture.request(step="test", need=8 * GIB)
+            self.executable(fixture.proc.path, request.owner.pid)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            fixture.scoped_peak(grant, grant.need)
+            wave = Path(grant.wave_path)
+            _ = wave.write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+            fixture.clock.advance(10)
+            self.assertLess(self.current_service_need(fixture), grant.need)
+            evidence = server.system_evidence
+            assert isinstance(evidence, service.SystemEvidence)
+
+            _ = wave.write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+            stale = progress.ProgressCounter("test:1", 20, 100)
+            progress.publish_counter(sidecar, stale)
+            history = server.progress_history
+            with patch.object(server, "system_reader") as reader:
+                reader.latest = evidence
+                self.assertEqual(self.current_service_need(fixture), grant.need)
+                self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+            fresh = progress.ProgressCounter("test:1", 80, 100)
+            progress.publish_counter(sidecar, fresh)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(stale.percent)], progress.UnmeasuredBin())
+            self.assertEqual(phase.bins[progress.bin_index(fresh.percent)], GIB)
+
+    def test_sample_change_during_profile_lookup_keeps_the_need_and_skips_history(self) -> None:
+        for suffix in (".max", ".wave", ".test-phase.json"):
+            with self.subTest(suffix=suffix), AdmissionFixture() as fixture:
+                request = fixture.request(step="nextest", need=8 * GIB)
+                sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+                grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+                sample, payload = {
+                    ".max": (Path(grant.max_path), f"{grant.need}\n"),
+                    ".wave": (Path(grant.wave_path), f"{grant.need} {int(fixture.clock.now())}\n"),
+                    ".test-phase.json": (sidecar.with_suffix(".test-phase.json"), "{}\n"),
+                }[suffix]
+                counter = progress.ProgressCounter("test:1", 80, 100)
+                progress.publish_counter(sidecar, counter)
+                history = fixture.server.progress_history
+
+                def replace_sample(*_args: object, **_kwargs: object) -> progress.ProgressProfile:
+                    atomic_sample(sample, payload)
+                    return self.profile(counter.phase, 2 * GIB)
+
+                with patch.object(history, "matching", side_effect=replace_sample):
+                    need = self.current_service_need(fixture)
+                self.assertTrue(sample.exists())
+                self.assertEqual((need, len(list(history.root.glob("*/*.active")))), (grant.need, 0))
+
+    def test_counter_change_during_memory_read_keeps_the_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            owner = fixture.fixture_owner(100, "owner")
+            request = fixture.request(step="gate", owner=owner, need=4 * GIB)
+            sidecar = fixture.scope(owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            before = progress.ProgressCounter("suites:1", 20, 100)
+            after = progress.ProgressCounter("suites:1", 60, 100)
+            later = progress.ProgressCounter("suites:1", 80, 100)
+            progress.publish_counter(sidecar, before)
+            history = server.progress_history
+            read_scope = gate.slice_working_set
+
+            def advance_counter(path: Path) -> admission_records.MeasuredMemory:
+                reading = read_scope(path)
+                progress.publish_counter(sidecar, after)
+                return reading
+
+            late_peak = 3 * GIB
+            matching = progress.ProgressProfile((progress.PhaseProfile(before.phase,
+                (2 * GIB,) * 17 + (late_peak,) * 3),))
+            with patch.object(history, "matching", return_value=matching):
+                with patch.object(gate, "slice_working_set", side_effect=advance_counter):
+                    self.assertEqual(self.current_service_need(fixture), grant.need)
+                    self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+                self.assertLess(self.current_service_need(fixture), grant.need)
+                evidence = server.system_evidence
+                assert isinstance(evidence, service.SystemEvidence)
+                progress.publish_counter(sidecar, later)
+                with patch.object(server, "system_reader") as reader:
+                    reader.latest = evidence
+                    self.assertEqual(self.current_service_need(fixture), grant.need)
+
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(before.percent)], progress.UnmeasuredBin())
+            self.assertEqual(phase.bins[progress.bin_index(after.percent)], GIB)
+            self.assertEqual(phase.bins[progress.bin_index(later.percent)], progress.UnmeasuredBin())
+
+    def test_first_service_peak_cannot_look_like_a_legacy_maximum(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(step="build", need=4 * GIB, episode=f"uid:{os.getuid()}:first-peak")
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            server = fixture.server
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            record = server.reservations[request.episode]
+            row = service.reservation_row(record)
+            path = Path(record.path)
+            Path(grant.max_path).unlink(missing_ok=True)
+            Path(grant.wave_path).unlink(missing_ok=True)
+            now = fixture.clock.now()
+            observations: list[admission_records.PeakHistory] = []
+
+            def read_after_write(target: Path, value: str) -> None:
+                atomic_sample(target, value)
+                samples = gate.PeakSamples.read(path)
+                _, history = gate.reservation_peak_history(row, samples, now, admission_policy_fixture())
+                observations.append(history)
+
+            with patch.object(service, "atomic_sample", side_effect=read_after_write):
+                _ = self.current_service_need(fixture)
+
+            self.assertEqual(observations[0], admission_records.PeakFileUnreadable(grant.need))
+            self.assertIsInstance(observations[1], admission_records.PeakSoFar)
+            Path(grant.wave_path).unlink()
+            samples = gate.PeakSamples.read(path)
+            self.assertEqual(gate.reservation_peak_history(row, samples, now, admission_policy_fixture()),
+                             (0, admission_records.PeakFileUnreadable(grant.need)))
+            _ = row.pop("reservation_id")
+            _, legacy = gate.reservation_peak_history(row, samples, now, admission_policy_fixture())
+            assert isinstance(legacy, admission_records.PeakSoFar)
+            self.assertTrue(legacy.old_sampler)
+
+    def test_failed_compiler_service_reads_keep_the_need_and_skip_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = fixture.request(step="build", need=4 * GIB)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            directory = fixture.root / "builds.slice" / "sccache.service"
+            write_scope(directory, current=GIB, anonymous=GIB)
+            counter = progress.ProgressCounter("build:1", 40, 100)
+            progress.publish_counter(sidecar, counter)
+            history = server.progress_history
+            with patch.object(fixture.readings, "compilers", side_effect=lambda: gate.sccache_memory(fixture.proc.path)), patch.object(
+                    history, "matching", return_value=self.profile(counter.phase, 2 * GIB)):
+                for name in ("cgroup.procs", "memory.current"):
+                    with self.subTest(file=name):
+                        path = directory / name
+                        content = path.read_text()
+                        path.unlink()
+                        try:
+                            self.assertEqual(self.current_service_need(fixture), grant.need)
+                            self.assertEqual(list(history.root.glob("*/*.active")), [])
+                        finally:
+                            _ = path.write_text(content)
+
+                complete = progress.ProgressCounter(counter.phase, 80, 100)
+                progress.publish_counter(sidecar, complete)
+                self.assertEqual(self.current_service_need(fixture), 2 * GIB)
+
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(counter.percent)], progress.UnmeasuredBin())
+            self.assertEqual(phase.bins[progress.bin_index(complete.percent)], GIB)
+
+    def test_compiler_job_start_during_memory_read_keeps_the_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(step="build", need=4 * GIB)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            scope = Path(sidecar.read_text())
+            proc = fixture.proc.path
+            pid = request.owner.pid + 1_000_000
+            write_process(proc, pid, GIB)
+            self.executable(proc, pid, "rustc")
+            _ = (proc / str(pid) / "environ").write_bytes(b"BUILDLOG_STEP_SCOPE=" + os.fsencode(scope) + b"\0")
+            compiler_service = fixture.root / "builds.slice" / "sccache.service"
+            read_scope = gate.slice_working_set
+
+            def start_compiler(path: Path) -> admission_records.MeasuredMemory:
+                reading = read_scope(path)
+                if path == scope:
+                    write_scope(compiler_service, members=(pid,), current=GIB, anonymous=GIB)
+                return reading
+
+            counter = progress.ProgressCounter("build:1", 80, 100)
+            progress.publish_counter(sidecar, counter)
+            history = fixture.server.progress_history
+            with patch.object(fixture.readings, "compilers", side_effect=lambda: gate.sccache_memory(proc)), patch.object(
+                    history, "matching", return_value=self.profile(counter.phase, 2 * GIB)):
+                with patch.object(gate, "slice_working_set", side_effect=start_compiler):
+                    need = self.current_service_need(fixture)
+                self.assertTrue(compiler_service.exists())
+                self.assertEqual((need, len(list(history.root.glob("*/*.active")))), (grant.need, 0))
+                self.assertEqual(self.current_service_need(fixture), 2 * GIB)
+                profile, = map(progress.read_profile_record, history.root.glob("*/*.active"))
+                assert isinstance(profile, progress.RecordedProfile)
+                phase, = profile.profile.phases
+                self.assertEqual(phase.bins[progress.bin_index(counter.percent)], 2 * GIB)
+
+    def test_incomplete_compiler_attribution_keeps_build_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = fixture.request(step="build", need=4 * GIB)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            scope = Path(sidecar.read_text().strip())
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            proc = fixture.proc.path
+            compilers = (request.owner.pid + 1_000_000, request.owner.pid + 1_000_001)
+            compiler_service = fixture.root / "builds.slice" / "sccache.service"
+            write_scope(compiler_service, members=compilers, current=2 * GIB, anonymous=2 * GIB)
+            tag = b"BUILDLOG_STEP_SCOPE=" + os.fsencode(scope) + b"\0"
+            for pid in compilers:
+                write_process(proc, pid, GIB)
+                self.executable(proc, pid, "rustc")
+                _ = (proc / str(pid) / "environ").write_bytes(tag)
+            environment = proc / str(compilers[1]) / "environ"
+            _ = environment.write_bytes(b"HOME=/fixture\0")
+            incomplete = progress.ProgressCounter("build:1", 40, 100)
+            progress.publish_counter(sidecar, incomplete)
+            history = server.progress_history
+            with patch.object(fixture.readings, "compilers", side_effect=lambda: gate.sccache_memory(proc)), patch.object(
+                    history, "matching", return_value=self.profile(incomplete.phase, 2 * GIB)):
+                self.assertEqual(self.current_service_need(fixture), grant.need)
+                self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+                _ = environment.write_bytes(tag)
+                complete = progress.ProgressCounter(incomplete.phase, 80, 100)
+                progress.publish_counter(sidecar, complete)
+                self.assertEqual(self.current_service_need(fixture), 2 * GIB)
+
+            path, = history.root.glob("*/*.active")
+            profile = progress.read_profile_record(path)
+            assert isinstance(profile, progress.RecordedProfile)
+            phase, = profile.profile.phases
+            self.assertEqual(phase.bins[progress.bin_index(incomplete.percent)], progress.UnmeasuredBin())
+            self.assertEqual(phase.bins[progress.bin_index(complete.percent)], 3 * GIB)
+
+    def test_incomplete_runner_peak_keeps_the_need_until_the_wave_matches(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(peak_hold_seconds=1)
+            request = fixture.request(step="test", need=8 * GIB, episode=f"uid:{os.getuid()}:partial-peak")
+            self.executable(fixture.proc.path, request.owner.pid)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+            fixture.scoped_peak(grant, grant.need)
+            wave = Path(grant.wave_path)
+            old_wave = f"{grant.need} {int(fixture.clock.now())}\n"
+            _ = wave.write_text(old_wave)
+            runner_wave = sidecar.with_suffix(".wave")
+            _ = runner_wave.write_text(old_wave)
+            runner_peak = sidecar.with_suffix(".max")
+            _ = runner_peak.write_text(str(grant.need))
+            fixture.clock.advance(10)
+            self.assertLess(self.current_service_need(fixture), grant.need)
+
+            higher_peak = grant.need + GIB
+            _ = runner_peak.write_text(str(higher_peak))
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(int(Path(grant.max_path).read_text()), grant.need)
+            self.assertEqual(wave.read_text(), old_wave)
+
+            new_wave = f"{higher_peak} {int(fixture.clock.now())}\n"
+            _ = runner_wave.write_text(new_wave)
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(int(Path(grant.max_path).read_text()), higher_peak)
+            self.assertEqual(wave.read_text(), new_wave)
+            fixture.clock.advance(10)
+            self.assertLess(self.current_service_need(fixture), grant.need)
+
+    def test_mismatched_peak_and_wave_keep_build_and_check_needs_and_skip_history(self) -> None:
+        for step in ("build", "check"):
+            with self.subTest(step=step), AdmissionFixture() as fixture:
+                server = fixture.server
+                owner = fixture.fixture_owner(100, "owner")
+                request = fixture.request(step=step, owner=owner, need=4 * GIB)
+                sidecar = fixture.scope(owner, current=GIB, anonymous=GIB)
+                grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+                fixture.scoped_peak(grant, grant.need)
+                wave = Path(grant.wave_path)
+                timestamp = int(fixture.clock.now())
+                _ = wave.write_text(f"{2 * GIB} {timestamp}\n")
+                torn = progress.ProgressCounter("build:1", 40, 100)
+                progress.publish_counter(sidecar, torn)
+                history = server.progress_history
+                with patch.object(history, "matching", return_value=self.profile(torn.phase, 2 * GIB)):
+                    self.assertEqual(self.current_service_need(fixture), grant.need)
+                    self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+                    _ = wave.write_text(f"{grant.need} {timestamp}\n")
+                    complete = progress.ProgressCounter(torn.phase, 80, 100)
+                    progress.publish_counter(sidecar, complete)
+                    self.assertLess(self.current_service_need(fixture), grant.need)
+                path, = history.root.glob("*/*.active")
+                profile = progress.read_profile_record(path)
+                assert isinstance(profile, progress.RecordedProfile)
+                phase, = profile.profile.phases
+                self.assertEqual(phase.bins[progress.bin_index(torn.percent)], progress.UnmeasuredBin())
+                self.assertEqual(phase.bins[progress.bin_index(complete.percent)], GIB)
+
+    def test_stale_nextest_phase_keeps_the_accepted_need_and_skips_history(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = fixture.request(step="nextest", need=8 * GIB)
+            sidecar = fixture.scope(request.owner, current=GIB, anonymous=GIB)
+            grant = only_admitted(server.handle_request(replace(request, sidecar=str(sidecar))))
+            record = replace(server.reservations[request.episode],
+                             test_phase_need=admission_records.TestPhaseNeed(2 * GIB, 1, 8, 8, "same_width", 1.0))
+            server.reservations[request.episode] = record
+            phase = gate.test_phase_path(service.reservation_row(record))
+            assert isinstance(phase, Path)
+            fields: dict[str, object] = {
+                "test_phase_peak_bytes": None, "test_phase_started_at": None, "test_threads": 8,
+                "call_id": "call-1", "test_scope": "full", "repo_identity": "fixture", "package": "", "filters": []}
+            _ = phase.write_text(wire.encode_record(fields))
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            evidence = server.system_evidence
+            assert isinstance(evidence, service.SystemEvidence)
+
+            progress.publish_counter(sidecar, progress.ProgressCounter("test:1", 80, 100))
+            history = server.progress_history
+            _ = phase.write_text(wire.encode_record(fields))
+            with patch.object(server, "system_reader") as reader:
+                reader.latest = evidence
+                self.assertEqual(self.current_service_need(fixture), grant.need)
+                self.assertEqual(list(history.root.glob("*/*.active")), [])
+            inputs = server.last_inputs
+            assert isinstance(inputs, admission_records.QueueInputs)
+            reading, = (step.measured for step in inputs.running if gate.running_has_reservation(step))
+            assert isinstance(reading, admission_records.MeasuredMemory)
+            self.assertEqual(reading.peak_history, admission_records.PeakFileUnreadable(grant.need))
+
+            _ = phase.write_text("{")
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+            fixture.scoped_peak(grant, 3 * GIB)
+            _ = Path(grant.wave_path).write_text(f"{3 * GIB} {int(fixture.clock.now())}\n")
+            _ = phase.write_text(wire.encode_record({**fields, "test_phase_peak_bytes": GIB,
+                "test_phase_started_at": fixture.clock.now()}))
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(list(history.root.glob("*/*.active")), [])
+
+            _ = phase.write_text(wire.encode_record(fields))
+            self.assertEqual(self.current_service_need(fixture), grant.need)
+            self.assertEqual(len(list(history.root.glob("*/*.active"))), 1)
+
     def test_first_peak_published_during_memory_read_keeps_the_full_need(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(step="merge-gate")
@@ -5284,7 +5910,7 @@ class ProgressKeepAsideTests(unittest.TestCase):
         base = self.inputs((row,), (reading,))
         inputs = replace(base, running=(*base.running, admission_records.RunningStep(
             "", "sccache.service", "compile", "builds.slice", 0, compilers, pid=7)))
-        (_, _, use), = gate.attributed_step_uses(inputs, compiler_uses=gate.compiler_job_uses(inputs.running))
+        (_, _, use), = gate.attributed_step_uses(inputs, compiler_uses=gate.compiler_job_uses(inputs.running).uses)
         self.assertEqual(use, gate.AttributedStepUse(admission_records.AnonymousRunUse(6 * GIB + GIB // 10), True))
         room = gate.inputs_room(inputs, admission_policy_fixture())
         assert isinstance(room, admission_records.MemoryRoom)
@@ -5359,6 +5985,16 @@ class ProgressKeepAsideTests(unittest.TestCase):
             self.assertEqual(unreadable_status.bytes, 7 * GIB)
             self.assertEqual(len(unreadable_status.jobs), 2)
             self.assertIsInstance(unreadable_status.jobs[0].use, admission_records.RunUseUnavailable)
+            attribution = gate.compiler_job_uses((step,))
+            self.assertEqual(attribution.completeness, gate.COMPLETE_READ)
+            for job in unreadable_status.jobs:
+                completeness = gate.memory_completeness(
+                    admission_records.MeasuredMemory(GIB, anonymous=admission_records.AnonymousRunUse(GIB)),
+                    compiler=attribution.completeness, attributed=attribution.uses[job.scope])
+                if job.scope == Path(scope):
+                    self.assertIsInstance(completeness, gate.IncompleteRead)
+                else:
+                    self.assertEqual(completeness, gate.COMPLETE_READ)
             self.assertEqual(unreadable_status.jobs[1:], (reading.jobs[1],))
 
     def test_sccache_reading_distinguishes_no_job_from_an_incomplete_read(self) -> None:
@@ -5368,8 +6004,10 @@ class ProgressKeepAsideTests(unittest.TestCase):
             service.mkdir(parents=True)
             _ = (service / "memory.current").write_text(str(GIB))
             _ = (service / "memory.stat").write_text(f"anon {GIB}\nshmem 0\ninactive_file 0\n")
-            member = root / "proc" / "7"
-            member.mkdir(parents=True)
+            proc = root / "proc"
+            member = proc / "7"
+            write_process(proc, 7, GIB)
+            self.executable(proc, 7, "sccache")
             _ = (member / "comm").write_text("sccache\n")
             environment = member / "environ"
             _ = environment.write_bytes(b"HOME=/h\0")
@@ -5397,7 +6035,10 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 ("unreadable members", unreadable_members, admission_records.PidNotRecorded()),
             ):
                 with self.subTest(name=name):
-                    self.assertEqual(reading, admission_records.CompilerServiceMemory(GIB, pid=pid))
+                    assert isinstance(reading, admission_records.CompilerServiceMemory)
+                    self.assertEqual(reading.bytes, GIB)
+                    self.assertEqual(reading.pid, pid)
+                    self.assertIsInstance(reading.compiler_evidence, admission_records.CompilerEvidenceIncomplete)
 
     def test_reused_compiler_service_pid_marks_evidence_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -5465,7 +6106,7 @@ class ProgressKeepAsideTests(unittest.TestCase):
             anonymous=admission_records.AnonymousRunUse(3 * GIB), anonymous_source=source)
         readings = (shared, shared)
         inputs = self.inputs(rows, readings)
-        attributed = tuple(item[2] for item in gate.attributed_step_uses(inputs, compiler_uses=gate.compiler_job_uses(inputs.running)))
+        attributed = tuple(item[2] for item in gate.attributed_step_uses(inputs, compiler_uses=gate.compiler_job_uses(inputs.running).uses))
         self.assertEqual(attributed, (gate.AttributedStepUse(admission_records.AnonymousRunUse(0), False),
                                      gate.AttributedStepUse(admission_records.AnonymousRunUse(3 * GIB), True)))
         adjusted = tuple(gate.progress_memory(row, reading, use,

@@ -156,7 +156,7 @@ class ProgramTree:
     observed: dict[int, str] = field(default_factory=dict[int, str])
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def live_members(self, scope_members: set[int]) -> dict[int, str]:
+    def live_members(self, scope_members: set[int], *, require_complete: bool = False) -> dict[int, str]:
         """Retain observed descendants after a session change or reparenting."""
         with self.lock:
             processes = memory_admit.process_table(Path("/proc"))
@@ -174,7 +174,9 @@ class ProgramTree:
             if isinstance(self.adopter, wire.Owner):
                 members.discard(self.adopter.pid)
             live = {pid: processes[pid].start for pid in members if pid in processes}
-            self.observed = live
+            self.observed = self.observed | live if processes.incomplete else live
+            if require_complete and processes.incomplete:
+                raise OSError("process table reading is incomplete")
             return live
 
 
@@ -278,16 +280,17 @@ def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
                    if number == signal.SIGTERM else sample_seconds)
 
 
-def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
+def program_members(tree: ProgramTree, sidecar: Path, *, require_complete: bool = False) -> dict[int, str]:
     """Find observed tree members and scope members, including nested scopes."""
     members: set[int] = set()
     try:
         scope = sidecar.read_text().strip()
         if scope:
-            members = memory_admit.scope_members(Path(scope))
+            members = memory_admit.scope_members(Path(scope), require_complete=require_complete)
     except FileNotFoundError:
-        pass
-    return tree.live_members(members)
+        if require_complete:
+            raise
+    return tree.live_members(members, require_complete=require_complete)
 
 
 @dataclass
@@ -397,24 +400,28 @@ class QueuePlace:
         while True:
             try:
                 scope = self.sidecar.read_text().strip()
+                reading = None
                 if scope:
                     reading = memory_admit.slice_working_set(Path(scope))
-                    if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
-                        self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
                 elif isinstance(tracking, ProgramTree):
-                    members = program_members(tracking, self.sidecar)
-                    proc = Path(os.environ.get("BUILDLOG_PROC", "/proc"))
-                    matching = set(members)
-                    if proc != Path("/proc"):
+                    proc = Path(os.environ.get("BUILDLOG_PROC", str(memory_admit.PROC)))
+                    tree = tracking
+
+                    def read_members() -> dict[int, str]:
+                        members = program_members(tree, self.sidecar, require_complete=True)
+                        if proc == memory_admit.PROC:
+                            return members
                         processes = memory_admit.process_table(proc)
-                        matching = {pid for pid, start in members.items()
-                                    if pid in processes and processes[pid].start == start}
-                    reading = memory_admit.process_memory(matching, proc)
-                    if self.purpose == ProgramPurpose.RUNNER:
-                        if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
-                            self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
-                    else:
-                        self.observe(reading.bytes, reading.bytes)
+                        if processes.incomplete:
+                            raise OSError("process table reading is incomplete")
+                        return {pid: start for pid, start in members.items()
+                                if pid in processes and processes[pid].start == start}
+
+                    reading = memory_admit.process_memory(read_members(), proc, read_members_again=read_members)
+                if (reading is not None and isinstance(memory_admit.memory_completeness(reading), memory_admit.CompleteRead)
+                        and isinstance(reading.anonymous, admission_records.AnonymousRunUse)):
+                    used = reading.anonymous.bytes if scope or self.purpose == ProgramPurpose.RUNNER else reading.bytes
+                    self.observe(used, used)
             except (OSError, ValueError, StopIteration):
                 pass  # A process or scope can disappear between sampling reads.
             if stopped.wait(self.configuration.program_sample_seconds):

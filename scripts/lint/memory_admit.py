@@ -862,18 +862,40 @@ def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: P
         return NoTestPhaseNeed("no_history")
 
 
+@dataclass(frozen=True)
+class CompleteRead:
+    """The read found all required evidence."""
+
+
+@dataclass(frozen=True)
+class IncompleteRead:
+    """The evidence cannot support a lower need or a history sample."""
+    reason: str
+
+
+type ReadCompleteness = CompleteRead | IncompleteRead
+COMPLETE_READ = CompleteRead()
+
+
 def test_phase_path(row: Reservation) -> Path | NoTestPhaseFile:
     sidecar = row["sidecar"]
     return Path(sidecar.removesuffix(".cgroup") + ".test-phase.json") if sidecar.endswith(".cgroup") else NoTestPhaseFile()
 
 
-def observed_test_phase(row: Reservation) -> ObservedTestPhase | UnobservedTestPhase:
+def read_test_phase_evidence(row: Reservation) -> ObservedTestPhase | UnobservedTestPhase | IncompleteRead:
     path = test_phase_path(row)
     if isinstance(path, Path):
         phase = record.read_test_phase(path)
-        if isinstance(phase, TestPhaseRecord) and isinstance(phase.window, ObservedTestPhase):
+        if isinstance(phase, TestPhaseRecord):
             return phase.window
+        if isinstance(phase, record.UnreadableTestPhaseRecord):
+            return IncompleteRead("test phase evidence unavailable")
     return UnobservedTestPhase()
+
+
+def observed_test_phase(row: Reservation) -> ObservedTestPhase | UnobservedTestPhase:
+    phase = read_test_phase_evidence(row)
+    return UnobservedTestPhase() if isinstance(phase, IncompleteRead) else phase
 
 
 TOOLCHAIN_VERSION = re.compile(rb"-[0-9]+(?:\.[0-9]+)*$")
@@ -1079,30 +1101,20 @@ def scope_memory(directory: Path, membership: ScopeMembershipPass) -> MeasuredMe
 
 
 @dataclass(frozen=True)
-class MemberReadFailed:
-    reason: str
-
-
-@dataclass(frozen=True)
-class CompleteMembership:
-    pass
-
-
-@dataclass(frozen=True)
 class MemberSnapshot:
     identities: Mapping[int, MemberIdentity | MemberIdentityUnavailable]
     jobs: Mapping[int, Path] = field(default_factory=dict[int, Path])
-    membership: CompleteMembership | MemberReadFailed = CompleteMembership()
+    membership: ReadCompleteness = COMPLETE_READ
     unreadable_scopes: frozenset[int] = frozenset()
 
-    def membership_read(self) -> CompleteMembership | MemberReadFailed:
-        if isinstance(self.membership, MemberReadFailed):
+    def membership_read(self) -> ReadCompleteness:
+        if isinstance(self.membership, IncompleteRead):
             return self.membership
         for pid, identity in self.identities.items():
             if isinstance(identity, MemberIdentityUnavailable):
-                return MemberReadFailed(f"process {pid}: identity unavailable")
+                return IncompleteRead(f"process {pid}: identity unavailable")
             if isinstance(identity.executable, ExecutableUnreadable):
-                return MemberReadFailed(f"process {pid}: executable unavailable")
+                return IncompleteRead(f"process {pid}: executable unavailable")
         return self.membership
 
     def compiling(self) -> bool:
@@ -1131,14 +1143,20 @@ class MemberEvidence:
                          and isinstance(last := self.after.members.identities.get(pid), MemberIdentity)
                          and first.start == last.start)
 
-    def compiler_evidence(self) -> records.CompilerEvidence:
+    def completeness(self) -> ReadCompleteness:
         for snapshot in (self.before, self.after):
             for members in (snapshot.members, snapshot.compiler_jobs):
                 membership = members.membership_read()
-                if isinstance(membership, MemberReadFailed):
-                    return records.CompilerEvidenceIncomplete(membership.reason)
+                if isinstance(membership, IncompleteRead):
+                    return membership
         if self.before != self.after:
-            return records.CompilerEvidenceIncomplete("process members, identities, or compiler jobs changed")
+            return IncompleteRead("process members, identities, or compiler jobs changed")
+        return COMPLETE_READ
+
+    def compiler_evidence(self) -> records.CompilerEvidence:
+        completeness = self.completeness()
+        if isinstance(completeness, IncompleteRead):
+            return records.CompilerEvidenceIncomplete(completeness.reason)
         return records.CompilerSeen() if self.before.compiling() else records.NoCompilerSeen()
 
 
@@ -1160,7 +1178,7 @@ def scope_contains_job(scope: Path, job_scope: Path) -> bool:
     return job_scope.is_relative_to(scope)
 
 
-def tree_member_cgroups(members: MemberSnapshot, proc: Path) -> set[Path] | MemberReadFailed:
+def tree_member_cgroups(members: MemberSnapshot, proc: Path) -> set[Path] | IncompleteRead:
     """Read the unified cgroup of each live tree member."""
     cgroups: set[Path] = set()
     for pid, identity in members.identities.items():
@@ -1173,9 +1191,9 @@ def tree_member_cgroups(members: MemberSnapshot, proc: Path) -> set[Path] | Memb
                     cgroups.add(Path("/sys/fs/cgroup") / line[4:].lstrip("/"))
                     break
             else:
-                return MemberReadFailed(f"{path}: unified cgroup unavailable")
+                return IncompleteRead(f"{path}: unified cgroup unavailable")
         except OSError as error:
-            return MemberReadFailed(f"{path}: {error}")
+            return IncompleteRead(f"{path}: {error}")
     return cgroups
 
 
@@ -1188,11 +1206,11 @@ def read_with_members[T](members: Callable[[], MemberSnapshot], read: Callable[[
         if isinstance(compiler_scope, SkipCompilerJobs):
             return MemorySnapshot(selected, MemberSnapshot({}))
         snapshot = compiler_members(proc)
-        if not snapshot.jobs or isinstance(snapshot.membership, MemberReadFailed):
+        if not snapshot.jobs or isinstance(snapshot.membership, IncompleteRead):
             return MemorySnapshot(selected, MemberSnapshot({}, membership=snapshot.membership))
         scopes = ({compiler_scope} if isinstance(compiler_scope, Path)
                   else tree_member_cgroups(selected, proc))
-        if isinstance(scopes, MemberReadFailed):
+        if isinstance(scopes, IncompleteRead):
             return MemorySnapshot(selected, MemberSnapshot({}, membership=scopes))
         matching = {pid: job_scope for pid, job_scope in snapshot.jobs.items()
                     if any(scope_contains_job(scope, job_scope) for scope in scopes)}
@@ -1218,14 +1236,14 @@ def scope_snapshot(directory: Path, proc: Path) -> MemberSnapshot:
     try:
         return capture_members(scope_members(directory, require_complete=True), proc)
     except (OSError, ValueError) as error:
-        return MemberSnapshot({}, membership=MemberReadFailed(f"{directory}: {error}"))
+        return MemberSnapshot({}, membership=IncompleteRead(f"{directory}: {error}"))
 
 
 def scoped_memory(directory: Path, proc: Path) -> MeasuredMemory:
     reading, evidence = read_with_members(lambda: scope_snapshot(directory, proc),
                                           lambda _: slice_working_set(directory), proc, directory)
     membership = evidence.before.members.membership
-    anonymous = RunUseUnavailable(membership.reason) if isinstance(membership, MemberReadFailed) else reading.anonymous
+    anonymous = RunUseUnavailable(membership.reason) if isinstance(membership, IncompleteRead) else reading.anonymous
     compilers = evidence.compiler_evidence()
     if isinstance(anonymous, RunUseUnavailable):
         compilers = records.CompilerEvidenceIncomplete(anonymous.reason)
@@ -1251,16 +1269,29 @@ def matching_process_starts(starts: Mapping[int, str], proc: Path) -> frozenset[
 
 
 def process_memory(source: set[int] | Mapping[int, str] | PopulatedStepScope, proc: Path = PROC, *,
-                   track_compilers: bool = False) -> MeasuredMemory:
+                   track_compilers: bool = False, membership_incomplete: bool = False,
+                   read_members_again: Callable[[], Mapping[int, str]] | None = None) -> MeasuredMemory:
     """Read resident memory and swap from a scope or its processes."""
     if isinstance(source, PopulatedStepScope):
         if track_compilers:
             return scoped_memory(source.directory, proc)
-        return scope_memory(source.directory, ScopeMembershipPass())
+        return scope_memory(source.directory, ScopeMembershipPass(require_complete=True))
     starts = live_process_starts(source, proc) if isinstance(source, set) else source
     samples = read_process_samples(source, proc)
-    return measured_processes(samples, matching_process_starts(starts, proc), proc,
-                              compilers=records.CompilerEvidenceNotRecorded())
+    current = None
+    if read_members_again is not None:
+        try:
+            current = read_members_again()
+        except OSError:
+            membership_incomplete = True
+    if current is None:
+        stable = matching_process_starts(starts, proc)
+    else:
+        stable = frozenset(pid for pid, start in starts.items() if current.get(pid) == start)
+        membership_incomplete = membership_incomplete or starts != current
+    return measured_processes(samples, stable, proc,
+                              compilers=records.CompilerEvidenceNotRecorded(),
+                              membership_incomplete=membership_incomplete)
 
 
 def read_process_samples(pids: Iterable[int], proc: Path) -> dict[int, str | OSError]:
@@ -1274,10 +1305,11 @@ def read_process_samples(pids: Iterable[int], proc: Path) -> dict[int, str | OSE
 
 
 def measured_processes(samples: Mapping[int, str | OSError], stable: Collection[int], proc: Path, *,
-                       compilers: records.CompilerEvidence | records.CompilerEvidenceNotRecorded) -> MeasuredMemory:
+                       compilers: records.CompilerEvidence | records.CompilerEvidenceNotRecorded,
+                       membership_incomplete: bool = False) -> MeasuredMemory:
     """Count memory only for processes with a matching start time."""
     used, swapped = 0, 0
-    memory_read_incomplete = False
+    memory_read_incomplete = membership_incomplete
     process_uses: list[ProcessAnonymousUse] = []
     for child, sample in samples.items():
         path = proc / str(child) / "status"
@@ -1299,14 +1331,15 @@ def measured_processes(samples: Mapping[int, str | OSError], stable: Collection[
             if not parts:
                 continue
             if parts[0] == "VmRSS:":
-                rss_present = True
-            if parts[0] in ("VmRSS:", "VmSwap:"):
+                rss = kib_fields(parts).get("VmRSS")
+                if rss is None:
+                    memory_read_incomplete = True
+                else:
+                    rss_present = True
+                    used += rss
+            elif parts[0] == "VmSwap:":
                 try:
-                    size = int(parts[1]) * 1024
-                    if parts[0] == "VmSwap:":
-                        swapped += size
-                    else:
-                        used += size
+                    swapped += int(parts[1]) * 1024
                 except (ValueError, IndexError):
                     pass
             elif parts[0] in ("RssAnon:", "RssShmem:") and parts[0] not in swap_backed_seen:
@@ -1321,14 +1354,15 @@ def measured_processes(samples: Mapping[int, str | OSError], stable: Collection[
             use = RunUseUnavailable(f"{path}: swap-backed memory unavailable (RssAnon or RssShmem missing or invalid)")
         process_uses.append(ProcessAnonymousUse(child, use))
     anonymous = sum_swap_backed_use(item.use for item in process_uses)
-    if not isinstance(compilers, records.CompilerEvidenceNotRecorded):
-        if isinstance(anonymous, RunUseUnavailable):
-            compilers = records.CompilerEvidenceIncomplete(anonymous.reason)
-        elif memory_read_incomplete:
-            compilers = records.CompilerEvidenceIncomplete("process memory reading is incomplete")
-    return MeasuredMemory(used, swap_bytes=swapped, anonymous=anonymous,
-        anonymous_source=ProcessSource(tuple(process_uses), memory_read_incomplete=memory_read_incomplete,
-                                      compiler_evidence=compilers))
+    source = ProcessSource(tuple(process_uses), memory_read_incomplete=memory_read_incomplete,
+                           compiler_evidence=compilers)
+    reading = MeasuredMemory(used, swap_bytes=swapped, anonymous=anonymous, anonymous_source=source)
+    if not isinstance(compilers, (records.CompilerEvidenceNotRecorded, records.CompilerEvidenceIncomplete)):
+        completeness = memory_completeness(reading)
+        if isinstance(completeness, IncompleteRead):
+            return replace(reading, anonymous_source=replace(
+                source, compiler_evidence=records.CompilerEvidenceIncomplete(completeness.reason)))
+    return reading
 
 
 def sum_swap_backed_use(readings: Iterable[AnonymousRunUse | RunUseUnavailable]) -> AnonymousRunUse | RunUseUnavailable:
@@ -1358,24 +1392,37 @@ def tree_memory(pid: int, start: str, processes: dict[int, ProcessIdentity],
     if owner is None or owner.start != start:
         return GoneMemory()
     roots = {pid: start}
+
+    def tree_starts(table: dict[int, ProcessIdentity]) -> dict[int, str]:
+        return {member: table[member].start for member in process_tree(roots, table)}
+
     if not track_compilers:
-        return process_memory({member: processes[member].start for member in process_tree(roots, processes)}, proc)
+        def current_starts() -> dict[int, str]:
+            table = process_table(proc)
+            if table.incomplete:
+                raise OSError("process tree is incomplete")
+            return tree_starts(table)
+
+        return process_memory(tree_starts(processes), proc, read_members_again=current_starts,
+                              membership_incomplete=isinstance(processes, ProcessTable) and processes.incomplete)
 
     def members() -> MemberSnapshot:
         try:
             table = process_table(proc)
         except OSError as error:
-            return MemberSnapshot({}, membership=MemberReadFailed(str(error)))
+            return MemberSnapshot({}, membership=IncompleteRead(str(error)))
         descendants = process_tree(roots, table)
         starts = {member: processes.get(member, table[member]).start for member in descendants}
         snapshot = capture_members(starts, proc)
         if not descendants or table.incomplete:
-            return replace(snapshot, membership=MemberReadFailed("process tree is incomplete"))
+            return replace(snapshot, membership=IncompleteRead("process tree is incomplete"))
         return snapshot
 
     samples, evidence = read_with_members(members, lambda snapshot: read_process_samples(snapshot.identities, proc),
                                           proc, MatchTreeCompilerJobs())
-    return measured_processes(samples, evidence.stable_pids(), proc, compilers=evidence.compiler_evidence())
+    return measured_processes(samples, evidence.stable_pids(), proc, compilers=evidence.compiler_evidence(),
+                              membership_incomplete=any(isinstance(snapshot.members.membership, IncompleteRead)
+                                                        for snapshot in (evidence.before, evidence.after)))
 
 
 @dataclass(frozen=True)
@@ -1457,11 +1504,6 @@ class MissingSample:
 
 
 @dataclass(frozen=True)
-class UnreadableSample:
-    """The sampler file could not be read."""
-
-
-@dataclass(frozen=True)
 class SampleFileVersion:
     device: int
     inode: int
@@ -1476,8 +1518,8 @@ class SampleFileVersion:
 
 @dataclass(frozen=True)
 class PeakFileSample:
-    text: str | MissingSample | UnreadableSample
-    version: SampleFileVersion | MissingSample | UnreadableSample
+    text: str | MissingSample | IncompleteRead
+    version: SampleFileVersion | MissingSample | IncompleteRead
 
 
 def sample_peak_file(path: Path) -> PeakFileSample:
@@ -1489,80 +1531,108 @@ def sample_peak_file(path: Path) -> PeakFileSample:
         missing = MissingSample()
         return PeakFileSample(missing, missing)
     except (OSError, UnicodeError):
-        unreadable = UnreadableSample()
+        unreadable = IncompleteRead("peak evidence unavailable")
         return PeakFileSample(unreadable, unreadable)
 
 
-def sample_file_version(path: Path) -> SampleFileVersion | MissingSample | UnreadableSample:
+def sample_file_version(path: Path | NoTestPhaseFile) -> SampleFileVersion | MissingSample | IncompleteRead:
+    if isinstance(path, NoTestPhaseFile):
+        return MissingSample()
     try:
         return SampleFileVersion.from_stat(path.stat())
     except FileNotFoundError:
         return MissingSample()
     except OSError:
-        return UnreadableSample()
-
-
-@dataclass(frozen=True)
-class PeakSamplesChanged:
-    """The peak evidence changed during the memory read."""
+        return IncompleteRead("peak evidence unavailable")
 
 
 @dataclass(frozen=True)
 class PeakSamples:
     peak: PeakFileSample
     wave: PeakFileSample
+    phase_path: Path | NoTestPhaseFile
+    phase_version: SampleFileVersion | MissingSample | IncompleteRead
 
     @classmethod
-    def read(cls, path: Path) -> PeakSamples:
-        return cls(sample_peak_file(path.with_suffix(".max")), sample_peak_file(path.with_suffix(".wave")))
+    def read(cls, path: Path, *, row: Reservation | None = None) -> PeakSamples:
+        phase_path = test_phase_path(row) if row is not None and row["step"] == "nextest" else NoTestPhaseFile()
+        return cls(sample_peak_file(path.with_suffix(".max")), sample_peak_file(path.with_suffix(".wave")),
+                   phase_path, sample_file_version(phase_path))
 
-    def after_memory_read(self, path: Path) -> PeakSamples | PeakSamplesChanged:
+    def pair(self) -> tuple[int, int] | MissingSample | IncompleteRead:
+        """Read a matching peak and wave from a sampler that writes both."""
+        if isinstance(self.peak.text, MissingSample) and isinstance(self.wave.text, MissingSample):
+            return MissingSample()
+        peak = peak_sample_bytes(self.peak.text)
+        timestamp = peak_wave_at(self.wave.text, peak)
+        if timestamp is None:
+            return IncompleteRead("peak evidence unavailable")
+        return peak, timestamp
+
+    def after_memory_read(self, path: Path) -> PeakSamples | IncompleteRead:
         if (self.peak.version != sample_file_version(path.with_suffix(".max"))
-                or self.wave.version != sample_file_version(path.with_suffix(".wave"))):
-            return PeakSamplesChanged()
+                or self.wave.version != sample_file_version(path.with_suffix(".wave"))
+                or isinstance(self.phase_version, IncompleteRead)
+                or self.phase_version != sample_file_version(self.phase_path)):
+            return IncompleteRead("peak evidence unavailable")
         return self
 
 
-def reservation_peak_history(row: Reservation, samples: PeakSamples | PeakSamplesChanged,
-                             now: float, policy: AdmissionPolicy) -> tuple[int, PeakHistory]:
-    """Use the recorded peak and wave to determine whether the peak has decayed."""
-    if isinstance(samples, PeakSamplesChanged):
-        return 0, PeakFileUnreadable(row["need"])
-    peak_file, wave_file = samples.peak, samples.wave
-    decaying_test = row["step"] in DECAYING_TEST_STEPS
-    try:
-        if isinstance(peak_file.text, UnreadableSample):
-            raise ValueError("unreadable peak")
-        peak = 0 if isinstance(peak_file.text, MissingSample) else int(peak_file.text)
-        if peak < 0:
-            raise ValueError("negative peak")
-    except ValueError:
-        return 0, PeakFileUnreadable(row["need"])
-    last_near_peak = now
-    peak_at = (peak_file.version.modified_ns / 1_000_000_000
-               if peak > 0 and isinstance(peak_file.version, SampleFileVersion) else PeakTimeUnknown())
-    peak_time: float | PeakTimeUnknown = PeakTimeUnknown()
-    old_sampler = False
-    if isinstance(wave_file.text, MissingSample) and peak > 0:
-        old_sampler = True
-        if isinstance(peak_at, float):
-            last_near_peak = peak_at
-            peak_time = peak_at
-    elif isinstance(wave_file.text, str):
+def peak_sample_bytes(sample: str | MissingSample | IncompleteRead) -> int:
+    if isinstance(sample, str):
         try:
-            sampled, recorded = map(int, wave_file.text.split())
-            if sampled == peak and recorded >= 0:
-                last_near_peak = recorded
-                peak_time = recorded
+            return max(0, int(sample))
         except ValueError:
             pass
-    hold = policy.peak_hold.seconds_for(row.get("step", ""))
-    fresh_peak = peak > 0 and not isinstance(peak_time, PeakTimeUnknown) and now - last_near_peak < hold
-    history: PeakHistory = (PeakSoFar(peak, peak_at, peak_time, old_sampler,
-        near_peak_is_fresh=decaying_test and fresh_peak) if peak > 0 else NoPeakRecorded())
-    if decaying_test and peak > 0 and isinstance(peak_time, PeakTimeUnknown):
+    return 0
+
+
+def peak_wave_sample(sample: str | MissingSample | IncompleteRead) -> tuple[int, int] | None:
+    if isinstance(sample, str):
+        try:
+            peak, recorded = map(int, sample.split())
+        except ValueError:
+            return None
+        if peak > 0 and recorded >= 0:
+            return peak, recorded
+    return None
+
+
+def peak_wave_at(sample: str | MissingSample | IncompleteRead, peak: int) -> int | None:
+    """Read the timestamp for the matching positive peak."""
+    wave = peak_wave_sample(sample)
+    return wave[1] if wave is not None and wave[0] == peak else None
+
+
+def reservation_peak_history(row: Reservation, samples: PeakSamples | IncompleteRead,
+                             now: float, policy: AdmissionPolicy) -> tuple[int, PeakHistory]:
+    """Use the recorded peak and wave to determine whether the peak has decayed."""
+    if isinstance(samples, IncompleteRead):
+        return 0, PeakFileUnreadable(row["need"])
+    pair = samples.pair()
+    if isinstance(pair, MissingSample):
+        return 0, NoPeakRecorded()
+    peak_at = (samples.peak.version.modified_ns / 1_000_000_000
+               if isinstance(samples.peak.version, SampleFileVersion) else PeakTimeUnknown())
+    step = row["step"]
+    decaying_test = step in DECAYING_TEST_STEPS
+    # A live reservation can publish its maximum before its wave.
+    old_sampler = "reservation_id" not in row and isinstance(samples.wave.text, MissingSample)
+    if isinstance(pair, tuple):
+        peak, last_near_peak = pair
+        peak_time: float | PeakTimeUnknown = last_near_peak
+    elif old_sampler and (peak := peak_sample_bytes(samples.peak.text)) > 0:
+        peak_time = peak_at
+        last_near_peak = peak_at if isinstance(peak_at, float) else now
+    else:
+        return 0, PeakFileUnreadable(row["need"])
+    hold = policy.peak_hold.seconds_for(LEGACY_TEST_STEP_NAMES.get(step, step))
+    fresh_peak = not isinstance(peak_time, PeakTimeUnknown) and now - last_near_peak < hold
+    history: PeakHistory = PeakSoFar(peak, peak_at, peak_time, old_sampler,
+                                   near_peak_is_fresh=decaying_test and fresh_peak)
+    if decaying_test and isinstance(peak_time, PeakTimeUnknown):
         history = PeakFileUnreadable(row["need"])
-    elif peak > 0 and not release_build(row) and now - last_near_peak >= hold:
+    elif not release_build(row) and now - last_near_peak >= hold:
         history = PeakDecayed(0, peak, last_near_peak, last_near_peak + hold, old_sampler)
         peak = 0
     return peak, history
@@ -1574,18 +1644,27 @@ def track_test_compilers(row: Reservation, history: PeakHistory) -> bool:
 
 def reservation_memory(path: Path, row: Reservation, now: datetime,
                        processes: dict[int, ProcessIdentity], proc: Path, policy: AdmissionPolicy) -> StepMemory:
-    before = PeakSamples.read(path)
+    before = PeakSamples.read(path, row=row)
     peak, history = reservation_peak_history(row, before, now.timestamp(), policy)
     reading = step_memory(row, processes, proc, track_compilers=track_test_compilers(row, history))
-    if row["step"] in DECAYING_TEST_STEPS:
+    phase = read_test_phase_evidence(row) if row["step"] == "nextest" else UnobservedTestPhase()
+    if row["step"] in PROGRESS_STEPS:
         peak, history = reservation_peak_history(row, before.after_memory_read(path), now.timestamp(), policy)
-    phase_history = test_phase_history(row, reading, observed_test_phase(row))
-    if (isinstance(phase_history, TestPhaseStarted) and isinstance(reading, MeasuredMemory)
-            and not isinstance(history, PeakFileUnreadable)):
-        return replace(reading, peak_history=phase_history)
+    return reservation_peak_charge(row, reading, peak, history, phase)
+
+
+def reservation_peak_charge(row: Reservation, reading: StepMemory, peak: int, history: PeakHistory,
+                            phase: ObservedTestPhase | UnobservedTestPhase | IncompleteRead) -> StepMemory:
+    """Select the peak evidence for a reservation."""
     if isinstance(reading, MeasuredMemory):
-        if isinstance(history, PeakFileUnreadable) and peak == 0:
-            return replace(reading, unknown_peak_promise=row["need"], peak_history=history)
+        # The phase writer can record memory read before the first test starts.
+        if isinstance(history, PeakFileUnreadable) or isinstance(phase, (IncompleteRead, ObservedTestPhase)):
+            return replace(reading, unknown_peak_promise=row["need"], peak_history=PeakFileUnreadable(row["need"]))
+        fresh_peak = isinstance(history, PeakSoFar) and history.near_peak_is_fresh
+        phase_history = test_phase_history(row, reading, phase)
+        if (isinstance(phase_history, TestPhaseStarted) and not fresh_peak
+                and not isinstance(history, PeakDecayed)):
+            return replace(reading, peak_history=phase_history)
         return replace(reading, observed_peak=peak, peak_history=history)
     if isinstance(reading, PromisedMemory):
         return PromisedMemory(max(reading.bytes, peak))
@@ -1628,15 +1707,17 @@ def named_step_scope(pid: int, proc: Path) -> Path | NoStepScope:
     return NoStepScope()
 
 
-def compiler_members(proc: Path) -> MemberSnapshot:
+def compiler_members(proc: Path, *, directory: Path | None = None) -> MemberSnapshot:
     """Capture the members and job scopes of the compiler service."""
-    directory = builds_slice_cgroup() / "sccache.service"
+    require_service = directory is not None
+    if directory is None:
+        directory = builds_slice_cgroup() / "sccache.service"
     try:
         _ = directory.stat()
-    except FileNotFoundError:
-        return MemberSnapshot({})
     except OSError as error:
-        return MemberSnapshot({}, membership=MemberReadFailed(str(error)))
+        if not require_service and isinstance(error, FileNotFoundError):
+            return MemberSnapshot({})
+        return MemberSnapshot({}, membership=IncompleteRead(str(error)))
     snapshot = scope_snapshot(directory, proc)
     membership = snapshot.membership
     jobs: dict[int, Path] = {}
@@ -1647,9 +1728,10 @@ def compiler_members(proc: Path) -> MemberSnapshot:
             jobs[pid] = scope
         elif scope.read_error:
             unreadable.add(pid)
+            membership = IncompleteRead(scope.read_error)
         if (not isinstance(identity, MemberIdentity) or isinstance(identity.executable, ExecutableUnreadable)
                 or not isinstance(scope, Path) and identity.build_tool() and not identity.sccache_daemon()):
-            membership = MemberReadFailed("compiler service job identity is incomplete")
+            membership = IncompleteRead("compiler service job identity is incomplete")
     return replace(snapshot, jobs=jobs, membership=membership, unreadable_scopes=frozenset(unreadable))
 
 
@@ -1661,9 +1743,15 @@ def sccache_memory(proc: Path = PROC) -> list[StepMemory]:
         return slice_working_set(directory), read_process_samples(members.jobs, proc)
 
     try:
-        (reading, samples), evidence = read_with_members(lambda: compiler_members(proc), read, proc)
-    except (OSError, ValueError):
-        return []
+        try:
+            _ = directory.stat()
+        except FileNotFoundError:
+            check_memory_reading(directory / "memory.current")
+            return []
+        (reading, samples), evidence = read_with_members(lambda: compiler_members(proc, directory=directory), read, proc)
+    except (OSError, ValueError) as error:
+        return [CompilerServiceMemory(0, pid=PidNotRecorded(),
+                                      compiler_evidence=records.CompilerEvidenceIncomplete(str(error)))]
 
     before, after = evidence.before.members, evidence.after.members
     pids = before.identities.keys() & after.identities.keys()
@@ -1677,30 +1765,30 @@ def sccache_memory(proc: Path = PROC) -> list[StepMemory]:
     source: ScopeSource | records.NoSource = records.NoSource()
     if (before.identities.keys() == after.identities.keys()
             and not before.unreadable_scopes and not after.unreadable_scopes
-            and (pids or isinstance(before.membership, CompleteMembership)
-                 and isinstance(after.membership, CompleteMembership))):
+            and (pids or isinstance(before.membership, CompleteRead)
+                 and isinstance(after.membership, CompleteRead))):
         source = ScopeSource(directory, frozenset(stable.union(servers)))
 
-    compilers: records.CompilerEvidence | records.CompilerEvidenceNotRecorded = evidence.compiler_evidence()
+    completeness = evidence.completeness()
+    if isinstance(completeness, CompleteRead):
+        completeness = memory_completeness(reading)
     scopes: dict[Path, dict[int, str | OSError]] = {}
     for pid, scope in before.jobs.items():
         if pid in stable and before.identities[pid] == after.identities[pid] and after.jobs.get(pid) == scope:
             scopes.setdefault(scope, {})[pid] = samples[pid]
     jobs: list[CompilerJob] = []
     for scope, processes in sorted(scopes.items()):
-        measured = measured_processes(processes, stable, proc, compilers=compilers)
-        use = measured.anonymous
-        if (isinstance(use, AnonymousRunUse) and isinstance(measured.anonymous_source, ProcessSource)
-                and measured.anonymous_source.memory_read_incomplete):
-            use = RunUseUnavailable(f"{scope}: compiler job memory unavailable")
+        measured = measured_processes(processes, stable, proc, compilers=records.CompilerEvidenceNotRecorded())
+        job_read = memory_completeness(measured)
+        use = RunUseUnavailable(job_read.reason) if isinstance(job_read, IncompleteRead) else measured.anonymous
         jobs.append(CompilerJob(scope, use))
-        if isinstance(use, RunUseUnavailable):
-            compilers = records.CompilerEvidenceIncomplete(use.reason)
-    if isinstance(reading.anonymous, RunUseUnavailable):
-        compilers = records.CompilerEvidenceIncomplete(reading.anonymous.reason)
-    if not before.jobs and not after.jobs and before.identities.keys() | after.identities.keys() == set(servers):
-        # An idle service supplies display data. The reservation reader checks compiler evidence separately.
+    compilers: records.CompilerEvidence | records.CompilerEvidenceNotRecorded
+    if isinstance(completeness, IncompleteRead):
+        compilers = records.CompilerEvidenceIncomplete(completeness.reason)
+    elif not before.jobs and not after.jobs and before.identities.keys() | after.identities.keys() == set(servers):
         compilers = records.CompilerEvidenceNotRecorded()
+    else:
+        compilers = records.CompilerSeen() if evidence.before.compiling() else records.NoCompilerSeen()
     charged = sum(job.use.bytes for job in jobs if isinstance(job.use, AnonymousRunUse))
     return [CompilerServiceMemory(max(0, reading.bytes - charged), swap_bytes=reading.swap_bytes,
         pid=min(servers) if servers else PidNotRecorded(), jobs=tuple(jobs), anonymous_source=source,
@@ -2337,29 +2425,28 @@ def test_phase_charge(phase: TestPhaseStarted) -> int:
 
 
 # Saved queue records can still use the former gate and targeted-test names.
-DECAYING_TEST_STEPS = frozenset({"gate", "test-affected", "merge-gate", "targeted-test", "nextest", "test"})
+LEGACY_TEST_STEP_NAMES = {"merge-gate": "gate", "targeted-test": "test-affected"}
+DECAYING_TEST_STEPS = frozenset({"gate", "test-affected", "nextest", "test", *LEGACY_TEST_STEP_NAMES})
 
 
 def test_need_override(row: Reservation, reading: StepMemory, compiling_scopes: Collection[Path]
                        ) -> records.TestNeedOverride | records.NoTestNeedOverride:
-    """Select a test need that takes precedence over progress or phase estimates."""
+    """Select the test need for a complete reading."""
     if row["step"] not in DECAYING_TEST_STEPS or not isinstance(reading, MeasuredMemory):
         return records.NoTestNeedOverride()
     history = reading.peak_history
     source = reading.anonymous_source
     accepted = row["need"]
     if (isinstance(reading.compiler_evidence, records.CompilerSeen)
+            or (isinstance(source, (ScopeSource, ProcessSource))
+                and isinstance(source.compiler_evidence, records.CompilerSeen))
             or isinstance(source, ScopeSource)
             and any(scope_contains_job(source.directory, job_scope) for job_scope in compiling_scopes)):
         return records.TestNeedOverride(accepted, "compiler")
     if isinstance(history, PeakSoFar) and history.near_peak_is_fresh:
         return records.TestNeedOverride(accepted, "near-peak sample")
-    if isinstance(reading.compiler_evidence, records.CompilerEvidenceIncomplete):
-        return records.TestNeedOverride(accepted, "compiler evidence unavailable")
-    if isinstance(history, PeakFileUnreadable):
-        return records.TestNeedOverride(accepted, "peak evidence unavailable")
     if isinstance(history, PeakDecayed):
-        if not isinstance(reading.compiler_evidence, records.NoCompilerSeen) or isinstance(reading.anonymous, RunUseUnavailable):
+        if not isinstance(reading.compiler_evidence, records.NoCompilerSeen):
             return records.TestNeedOverride(accepted, "compiler evidence unavailable")
         # Older records used zero to mark a missing sample.
         if (history.sampled or history.bytes > 0) and isinstance(source, (ScopeSource, ProcessSource)):
@@ -2368,16 +2455,42 @@ def test_need_override(row: Reservation, reading: StepMemory, compiling_scopes: 
     return records.NoTestNeedOverride()
 
 
-def reservation_need(row: Reservation, reading: StepMemory, *, compiling_scopes: Collection[Path] = ()) -> int:
-    """Select the need from the accepted need and current memory evidence."""
-    override = test_need_override(row, reading, compiling_scopes)
+def memory_completeness(reading: MeasuredMemory, *, compiler: ReadCompleteness = COMPLETE_READ,
+                        attributed: AnonymousRunUse | RunUseUnavailable | None = None) -> ReadCompleteness:
+    """Check the memory evidence for a lower need or a history sample."""
+    if isinstance(reading.peak_history, PeakFileUnreadable):
+        return IncompleteRead("peak evidence unavailable")
+    source = reading.anonymous_source
+    if isinstance(source, ProcessSource) and source.memory_read_incomplete:
+        return IncompleteRead("process memory reading is incomplete")
+    if (isinstance(compiler, IncompleteRead) or isinstance(reading.compiler_evidence, records.CompilerEvidenceIncomplete)
+            or (isinstance(source, (ScopeSource, ProcessSource))
+                and isinstance(source.compiler_evidence, records.CompilerEvidenceIncomplete))):
+        return IncompleteRead("compiler evidence unavailable")
+    if isinstance(reading.anonymous, RunUseUnavailable) or isinstance(attributed, RunUseUnavailable):
+        return IncompleteRead("swap-backed use unavailable")
+    return COMPLETE_READ
+
+
+def need_with_test_override(row: Reservation, reading: MeasuredMemory,
+                            override: records.TestNeedOverride | records.NoTestNeedOverride) -> int:
     if isinstance(override, records.TestNeedOverride):
         return override.bytes
     if isinstance(reading, ProgressAdjustedMemory):
         return reading.remaining_need
-    if row["step"] == "nextest" and isinstance(reading, MeasuredMemory) and isinstance(reading.peak_history, TestPhaseStarted):
+    if row["step"] == "nextest" and isinstance(reading.peak_history, TestPhaseStarted):
         return test_phase_charge(reading.peak_history)
     return row["need"]
+
+
+def reservation_need(row: Reservation, reading: StepMemory, *, compiling_scopes: Collection[Path] = (),
+                     compiler: ReadCompleteness = COMPLETE_READ,
+                     attributed: AnonymousRunUse | RunUseUnavailable | None = None) -> int:
+    """Select the need from the accepted need and current memory evidence."""
+    if (not isinstance(reading, MeasuredMemory)
+            or isinstance(memory_completeness(reading, compiler=compiler, attributed=attributed), IncompleteRead)):
+        return row["need"]
+    return need_with_test_override(row, reading, test_need_override(row, reading, compiling_scopes))
 
 
 @dataclass(frozen=True)
@@ -2386,14 +2499,23 @@ class AttributedStepUse:
     owns_source: bool
 
 
-def compiler_job_uses(running: Iterable[RunningStep]) -> dict[Path, AnonymousRunUse | RunUseUnavailable]:
-    """Sum the compilers that sccache runs for each step scope."""
+@dataclass(frozen=True)
+class CompilerAttribution:
+    uses: Mapping[Path, AnonymousRunUse | RunUseUnavailable]
+    completeness: ReadCompleteness
+
+
+def compiler_job_uses(running: Iterable[RunningStep]) -> CompilerAttribution:
+    """Sum verified jobs by scope and retain the compiler service read result."""
     uses: dict[Path, AnonymousRunUse | RunUseUnavailable] = {}
+    completeness: ReadCompleteness = COMPLETE_READ
     for step in running:
         if isinstance(step.measured, CompilerServiceMemory):
+            if isinstance(step.measured.compiler_evidence, records.CompilerEvidenceIncomplete):
+                completeness = IncompleteRead(step.measured.compiler_evidence.reason)
             for job in step.measured.jobs:
                 uses[job.scope] = sum_swap_backed_use((uses.get(job.scope, AnonymousRunUse(0)), job.use))
-    return uses
+    return CompilerAttribution(uses, completeness)
 
 
 def attributed_step_uses(inputs: QueueInputs, *,
@@ -2468,10 +2590,11 @@ def run_memories(inputs: QueueInputs) -> tuple[RunMemory, ...]:
     """Group attributed steps and ephemeral handoffs inside the pure pass."""
     groups: dict[str, RunMemory] = {}
     compiled = compiler_job_uses(inputs.running)
-    for row, step, attributed in attributed_step_uses(inputs, compiler_uses=compiled):
+    for row, step, attributed in attributed_step_uses(inputs, compiler_uses=compiled.uses):
         run = reservation_run(row, step)
         owner = reservation_owner(row, step)
-        need = reservation_need(row, step.measured, compiling_scopes=compiled)
+        need = reservation_need(row, step.measured, compiling_scopes=compiled.uses,
+                                compiler=compiled.completeness, attributed=attributed.use)
         use = attributed.use
         previous = groups.get(owner)
         if previous is None:
@@ -2505,16 +2628,20 @@ def reservation_profile_key(row: Reservation, host: str) -> str:
 def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: AttributedStepUse,
                     counter: progress.ProgressCounter | progress.NoCounter,
                     profile: progress.ProgressProfile | progress.NoMatchingProfile,
-                    policy: AdmissionPolicy, *, compiling_scopes: Collection[Path] = ()) -> ProgressAdjustedMemory:
+                    policy: AdmissionPolicy, *, compiling_scopes: Collection[Path] = (),
+                    completeness: ReadCompleteness | None = None) -> ProgressAdjustedMemory:
     """Use a profile only with a current attributed swap-backed reading."""
-    override = test_need_override(row, reading, compiling_scopes)
-    full_need = reservation_need(row, reading, compiling_scopes=compiling_scopes)
-    if isinstance(override, records.TestNeedOverride):
-        window: progress.WindowPeak | progress.NoMatchingProfile = progress.NoMatchingProfile(override.reason)
-    elif isinstance(attributed.use, AnonymousRunUse):
-        window = progress.window_peak(profile, counter, policy.progress_lookahead_percent)
+    if completeness is None:
+        completeness = memory_completeness(reading, attributed=attributed.use)
+    override: records.TestNeedOverride | records.NoTestNeedOverride = records.NoTestNeedOverride()
+    if isinstance(completeness, IncompleteRead):
+        window: progress.WindowPeak | progress.NoMatchingProfile = progress.NoMatchingProfile(completeness.reason)
+        full_need = row["need"]
     else:
-        window = progress.NoMatchingProfile("swap-backed use unavailable")
+        override = test_need_override(row, reading, compiling_scopes)
+        full_need = need_with_test_override(row, reading, override)
+        window = (progress.NoMatchingProfile(override.reason) if isinstance(override, records.TestNeedOverride)
+                  else progress.window_peak(profile, counter, policy.progress_lookahead_percent))
     need = full_need
     if isinstance(window, progress.WindowPeak):
         basis = read_need_basis(row.get("queue_waiter", {}).get("need_basis"))
@@ -3011,17 +3138,18 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
     totals = result.policy.totals
     builds = builds_slice_cgroup()
     explained: list[ExplainedRunningStep] = []
-    reservations = iter(inputs.reservations)
     compiled = compiler_job_uses(inputs.running)
+    reservations = iter(attributed_step_uses(inputs, compiler_uses=compiled.uses))
     for step in inputs.running:
         reading = step.measured
         admitted_at: float | AdmissionTimeNotRecorded = AdmissionTimeNotRecorded()
         need = 0
         owner = reservation_owner(NoReservation(), step)
         if running_has_reservation(step):
-            row = next(reservations)
+            row, _, attributed = next(reservations)
             admitted_at = step_estimator.epoch(row["admitted_at"])
-            need = reservation_need(row, reading, compiling_scopes=compiled)
+            need = reservation_need(row, reading, compiling_scopes=compiled.uses,
+                                    compiler=compiled.completeness, attributed=attributed.use)
             owner = reservation_owner(row, step)
         measured = queue_resident_bytes(reading, builds)
         charge = max(need, measured)
