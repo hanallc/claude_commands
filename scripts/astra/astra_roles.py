@@ -21,14 +21,16 @@ from enum import Enum
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import process_start
 from scripts.agents import worker_lifecycle
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-from scripts.herdr import worker_panes
 from scripts.usage import agents_log
+
+if TYPE_CHECKING:
+    from scripts.herdr.worker_panes import WorkerPane
 
 AstraRole = Literal["designer", "reviewer"]
 RoleState = Literal["busy", "idle", "unknown"]
@@ -280,7 +282,7 @@ def _live_roles(membership: staff.StaffSnapshot, *,
                 selection: frozenset[staff.StaffId] | AllHeldRoles) -> list[LiveRole]:
     roles: list[LiveRole] = []
     parents = [row for row in membership.rows if row.kind in ("unit", "showrunner")]
-    observations: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {}
+    observations: dict[staff.StaffId, list[WorkerPane]] = {}
     scanned = False
     try:
         paths = sorted(path for path in state_root().glob("*.json")
@@ -294,6 +296,8 @@ def _live_roles(membership: staff.StaffSnapshot, *,
             lifetime = record["lifetime"]
             if isinstance(lifetime, HeldDesignRole):
                 from scripts.astra import design_roles
+                # Only a design hold reads panes, so a process hold does not load worker_panes.
+                from scripts.herdr import worker_panes
                 design = design_roles.read_design(lifetime.design_id)
                 instance = next(role for role in design.roles if role.role == lifetime.role_id)
                 if isinstance(instance.lifecycle, design_roles.RoleEnded):

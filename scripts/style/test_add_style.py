@@ -10,7 +10,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import traceback
 import unittest
 from dataclasses import replace
 from contextlib import closing
@@ -118,6 +120,26 @@ with mock.patch.object(add_style, "_run_script", side_effect=run_script), mock.p
 ):
     raise SystemExit(add_style.main(sys.argv[2:]))
 '''
+
+
+STUB_CODE = compile(STUB, "stub.py", "exec")
+
+
+def run_stub_in_process(command: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+    """Run the fixture stub that `_run_script` names in this process, with its exit status."""
+    assert not check and Path(command[1]).name in ("launch.py", "showrunners.py", "style_sync.py"), command
+    status = 0
+    with mock.patch.object(sys, "argv", command[1:]), mock.patch.object(
+        production_doc, "GUARD_REPOSITORY", production_doc.GUARD_REPOSITORY,
+    ):
+        try:
+            exec(STUB_CODE, {"__name__": "__main__"})
+        except SystemExit as exit_status:
+            status = exit_status.code if isinstance(exit_status.code, int) else 0 if exit_status.code is None else 1
+        except Exception:
+            traceback.print_exc()
+            status = 1
+    return subprocess.CompletedProcess(command, status)
 
 
 class ScriptRunner(Protocol):
@@ -286,7 +308,8 @@ class AddStyleTests(unittest.TestCase):
         def run_script(script: Path, *script_arguments: str) -> None:
             if script.name == "style_sync.py":
                 script = Path(self.env["TEST_STYLE_SYNC"])
-            real_run_script(script, *script_arguments)
+            with mock.patch.object(subprocess, "run", run_stub_in_process):
+                real_run_script(script, *script_arguments)
 
         def live_session_open(name: str, ending: object) -> bool:
             del ending

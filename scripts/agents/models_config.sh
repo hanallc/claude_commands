@@ -19,7 +19,15 @@ if [ -n "${ZSH_VERSION:-}" ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-MODELS_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A clean absolute source path is already what cd and pwd give, so it needs no subshell.
+_models_config_source_dir="${BASH_SOURCE[0]%/*}"
+if [[ "${BASH_SOURCE[0]}" == /*/* && "$_models_config_source_dir" != *//* \
+    && "/$_models_config_source_dir/" != */./* && "/$_models_config_source_dir/" != */../* ]]; then
+    MODELS_CONFIG_DIR="$_models_config_source_dir"
+else
+    MODELS_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+unset _models_config_source_dir
 CODEX_CONFIG_FILE="${CODEX_CONFIG_FILE:-$HOME/.codex/config.toml}"
 CODEX_MODELS_CACHE_FILE="${CODEX_MODELS_CACHE_FILE:-$HOME/.codex/models_cache.json}"
 CODEX_CATALOG_SYNC_STATE_FILE="${CODEX_CATALOG_SYNC_STATE_FILE:-$HOME/.local/state/codex-agent-catalog-sync/last_success}"
@@ -179,14 +187,38 @@ _models_registry_get() {
 }
 
 _models_table_get() {
-    local section="$1" key="$2" index
-    for index in "${!_models_table_sections[@]}"; do
-        [[ "${_models_table_sections[index]}" == "$section" ]] || continue
-        [[ "${_models_table_keys[index]}" == "$key" ]] || continue
-        printf '%s' "${_models_table_values[index]}"
+    local value
+    _models_table_get_into value "$@"
+    printf '%s' "$value"
+}
+
+# Set the variable named $1 to the [$2] $3 value, or to empty when the row is absent.
+_models_table_get_into() {
+    local _models_get_index
+    printf -v "$1" '%s' ""
+    for _models_get_index in "${!_models_table_sections[@]}"; do
+        [[ "${_models_table_sections[_models_get_index]}" == "$2" ]] || continue
+        [[ "${_models_table_keys[_models_get_index]}" == "$3" ]] || continue
+        printf -v "$1" '%s' "${_models_table_values[_models_get_index]}"
         return 0
     done
     return 0
+}
+
+# Set the variable named $1 to what "$(_models_registry_get "$2" "$3")" prints.
+# With the table loaded the read stays in this shell; a command substitution costs a fork.
+_models_registry_get_into() {
+    if [[ -n "${_models_table_file:-}" && "$_models_table_file" == "${MODELS_CONFIG_FILE:-}" ]]; then
+        _models_table_get_into "$@"
+        # A command substitution removes trailing newlines.
+        while [[ "${!1}" == *$'\n' ]]; do
+            printf -v "$1" '%s' "${!1%$'\n'}"
+        done
+        return 0
+    fi
+    local _models_get_value
+    _models_get_value="$(_models_registry_get "$2" "$3")"
+    printf -v "$1" '%s' "$_models_get_value"
 }
 
 _models_registry_has_key() {
@@ -394,6 +426,9 @@ _agents_validate_pair_from_table() {
     word="${pair%%:*}"
     if [[ "$family" == "claude" ]]; then
         model="$word"
+    elif ! _models_registry_has_key "$family.families" "$word"; then
+        # A word that names no family is its own slug, as _agents_model_slug prints it.
+        model="$word"
     else
         model="$(_agents_model_slug "$family" "$word")" || return 1
     fi
@@ -412,7 +447,7 @@ _agents_validate_pair_from_table() {
         echo "       Allowed agents in $MODELS_CONFIG_FILE [$family.agents]: $allowed_agents" >&2
         return 1
     fi
-    allowed_efforts="$(_models_registry_get "$family.agents" "$model")"
+    _models_registry_get_into allowed_efforts "$family.agents" "$model"
     if [[ -n "$effort" ]] && ! _agents_effort_allowed "$allowed_efforts" "$effort"; then
         echo "ERROR: [$context] effort '$effort' is not allowed for agent '$model'." >&2
         echo "       Allowed efforts in $MODELS_CONFIG_FILE [$family.agents] $model: $allowed_efforts" >&2
@@ -446,9 +481,9 @@ _agents_resolve_from_table() {
         return 1
     fi
 
-    family="$(_models_registry_get assignments "$task")"
+    _models_registry_get_into family assignments "$task"
     if [[ -z "$family" ]]; then
-        family="$(_models_registry_get assignments "$function")"
+        _models_registry_get_into family assignments "$function"
     fi
     if [[ -z "$family" ]]; then
         configured="$(_agents_section_keys_inline assignments)"
@@ -476,7 +511,7 @@ _agents_resolve_in_family_from_table() {
         echo "       Allowed families with a configured set: $allowed_families" >&2
         return 1
     fi
-    pair="$(_models_registry_get "$section" "$subtask")"
+    _models_registry_get_into pair "$section" "$subtask"
     if [[ -z "$pair" ]]; then
         configured="$(_agents_section_keys_inline "$section")"
         echo "ERROR: [$task] missing sub-task '$subtask' in [$section]." >&2
@@ -504,8 +539,8 @@ _agents_resolve_claude_account_from_table() {
     AGENT_CLAUDE_ACCOUNT=""
     [[ "$family" == "claude" ]] || return 0
     function="${task%%.*}"
-    account="$(_models_registry_get "$function.options" "claude_account.${task#*.}")"
-    [[ -n "$account" ]] || account="$(_models_registry_get "$function.options" claude_account)"
+    _models_registry_get_into account "$function.options" "claude_account.${task#*.}"
+    [[ -n "$account" ]] || _models_registry_get_into account "$function.options" claude_account
     case "$account" in
         '') AGENT_CLAUDE_ACCOUNT="workers" ;;
         workers|caller) AGENT_CLAUDE_ACCOUNT="$account" ;;
@@ -533,10 +568,15 @@ _agents_stored_service_tier() {
 }
 
 _agents_stored_service_tier_from_table() {
-    local function="$1" subtask="$2" tier
-    tier="$(_models_registry_get "$function.options" "codex_service_tier.$subtask")"
-    [[ -n "$tier" ]] || tier="$(_models_registry_get "$function.options" codex_service_tier)"
+    local tier
+    _agents_stored_service_tier_into tier "$@"
     printf '%s' "$tier"
+}
+
+# Set the variable named $1 to the stored tier of function $2, subtask $3; the table is loaded.
+_agents_stored_service_tier_into() {
+    _models_registry_get_into "$1" "$2.options" "codex_service_tier.$3"
+    [[ -n "${!1}" ]] || _models_registry_get_into "$1" "$2.options" codex_service_tier
 }
 
 _agents_resolve_service_tier() {
@@ -550,7 +590,7 @@ _agents_resolve_service_tier_from_table() {
     AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
-    tier="$(_agents_stored_service_tier "$function" "${task#*.}")"
+    _agents_stored_service_tier_into tier "$function" "${task#*.}"
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
         pace)

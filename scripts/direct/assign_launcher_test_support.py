@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +26,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import process_table
 from scripts.production import staff, unit_config, test_worker, worker
 from scripts.production.cli_fixture import invoke_cli
-from scripts.agents import detached_run_process, remote
+from scripts.agents import remote
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSIGN = ROOT / "scripts/direct/assign.sh"
@@ -238,20 +238,6 @@ def assignment_helpers(bytecode_setting: str) -> Generator[None]:
             yield
 
 
-def own_processes(folder: Path) -> Path:
-    """Link the test process and each of its descendants into folder, as a process table."""
-    for link in folder.iterdir():
-        link.unlink()
-    pending = [os.getpid()]
-    while pending:
-        pid = pending.pop()
-        (folder / str(pid)).symlink_to(detached_run_process.PROC_DIR / str(pid), target_is_directory=True)
-        for children in (detached_run_process.PROC_DIR / str(pid) / "task").glob("*/children"):
-            with suppress(OSError):
-                pending.extend(int(child) for child in children.read_text().split())
-    return folder
-
-
 def read_object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], json.loads(path.read_text()))
 
@@ -276,13 +262,6 @@ class AssignLauncherFixture(unittest.TestCase):
         bytecode_setting = os.environ.get("PYTHONDONTWRITEBYTECODE", "")
         _ = set_up_fixture(self.addCleanup, self.native)
         _ = self.enterContext(assignment_helpers(bytecode_setting))
-        if (detached_run_process.PROC_DIR / "self").exists():
-            # The supervisor scan reads only this test's processes, not each process on the host.
-            processes = self.native.fixture.root / "own-processes"
-            processes.mkdir()
-            scan = detached_run_process.supervisor_records
-            _ = self.enterContext(patch.object(detached_run_process, "supervisor_records",
-                                               side_effect=lambda: scan(own_processes(processes))))
         self.home = Path.home().resolve()
         model = model_worktree_environment(self.home, Path(os.environ["CONF_DIR"]))
         _ = cast(object, self.enterContext(patch.dict(os.environ, model)))

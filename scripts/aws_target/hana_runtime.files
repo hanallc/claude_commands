@@ -17,6 +17,7 @@ scripts/build_queue/admission_protocol.py
 scripts/build_queue/admission_records.py
 scripts/build_queue/admission_wire.py
 scripts/build_queue/cloud_progress.py
+scripts/build_queue/copy_owners.py
 scripts/build_queue/execution_identity.py
 scripts/build_queue/first_step.py
 scripts/build_queue/placement.py
@@ -54,6 +55,7 @@ scripts/lib/build_copies.py
 scripts/lib/build_steps.py
 scripts/lib/cancellation.py
 scripts/lib/cargo_output.py
+scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_reads.py
 scripts/lib/copy_record.py

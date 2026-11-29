@@ -35,6 +35,7 @@ from scripts.agents import pane_record, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.environment_test_support import patched_environment
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.message import sessions
 from scripts.whoami import quota_state
@@ -101,7 +102,7 @@ class PaneWorld(herdr.Herdr):
     """A private pane server supplies process facts to the real shared scan."""
 
     def __init__(self) -> None:
-        with patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
+        with patched_environment({"HERDR_BIN": MISSING_HERDR_BIN}):
             super().__init__("agents")
         self.process_directory = TemporaryDirectory(prefix="pane-world-proc-")
         self.process_cleanup = finalize(self, self.process_directory.cleanup)
@@ -155,7 +156,7 @@ class PaneWorld(herdr.Herdr):
         for name in ("detached_runs.conf", "postmaster.conf"):
             _ = write_config_fixture(config / name)
         registry = write_registry(config / "models.conf")
-        _ = cast(object, test.enterContext(patch.dict(os.environ, {
+        _ = cast(object, test.enterContext(patched_environment({
             "XDG_STATE_HOME": str(test.root / "state"), "CONF_DIR": str(config),
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
             "HERDR_PROC": str(test.root / "proc"), "HERDR_PLATFORM": "linux",
@@ -322,7 +323,7 @@ class PaneWorld(herdr.Herdr):
 
     @override
     def pane_agent_process(self, pane: str, terminal: str) -> herdr.AgentProcessIdentity:
-        with patch.dict(os.environ, {"HERDR_PROC": str(self.process_root)}):
+        with patched_environment({"HERDR_PROC": str(self.process_root)}):
             return super().pane_agent_process(pane, terminal)
 
     @override
@@ -659,7 +660,7 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_new_worker_admission_completes_the_started_pane_home(self) -> None:
         self.world.session = "TEST-admission"
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PANE_RECORD_DIR": str(pane_record.record_directory())})))
+        _ = cast(object, self.enterContext(patched_environment({"HERDR_PANE_RECORD_DIR": str(pane_record.record_directory())})))
         for retained_launch in (True, False):
             with self.subTest(retained_launch=retained_launch):
                 homes: list[str] = []
@@ -698,7 +699,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertEqual(saved.get("staff_id"), result.row.id)
 
     def test_recovered_worker_admission_completes_the_started_pane_home(self) -> None:
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PANE_RECORD_DIR": str(pane_record.record_directory())})))
+        _ = cast(object, self.enterContext(patched_environment({"HERDR_PANE_RECORD_DIR": str(pane_record.record_directory())})))
         identity = staff.native_id(fixture_runtime_id("TEST-recovered-worker"))
         row = staff.StaffRow(identity, "worker", "TEST-recovered", staff.ReportsTo(self.parent.id), current_session=identity)
         home = self.root / "codex"
