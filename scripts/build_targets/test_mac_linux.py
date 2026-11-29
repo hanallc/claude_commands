@@ -3352,7 +3352,7 @@ with (patch.object(conf, 'read', read_config),
         _ = configuration.write_text(configuration.read_text().replace(
             '# whole: 1..\nssh.connect_attempts=3\n', ''))
         repository = self.root / 'repository-config/mac_linux.conf'
-        _ = write_config_fixture(repository, 'ssh.connect_attempts=5\n')
+        _ = write_config_fixture(repository, '# whole: 5..5\nssh.connect_attempts=5\n')
         with (patch.dict(os.environ, {'HOME': str(home)}),
               patch.object(conf, '_repository_path', return_value=repository)):
             del os.environ['CONF_DIR']

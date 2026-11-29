@@ -4176,6 +4176,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(box / 'links.json', {
             'production': True, 'step': 'size', 'attempt': 'candidate-rerun-limit',
             'commit': commit, 'tree': tree, 'origin': str(self.repo),
+            'expires': int(time.time()) + 600,
             'mode': gate.SuiteMode.TARGETED.wire, 'module_time_limit_s': 10,
             'log': str(box / 'uploaded.log'), 'result': str(result_file),
         })

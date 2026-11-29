@@ -362,7 +362,9 @@ def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_r
         "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"
         + f"enabled.claude-aws={'on' if enabled else 'off'}\n")
     _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
-    _ = write_config_fixture(fixture.root / "aws_target.conf", "# range: 0..\ndaily_limit_usd=35\n")
+    account = account_fixture_path(fixture.root)
+    install_cost_settings(account)
+    _ = write_config_fixture(account, "# range: 0..\ndaily_limit_usd=35\n")
     book = aws_ledger.CostLedger(fixture.root / "queue-target-state" / "aws")
     now = int(fixture.clock.now())
     with book.transaction() as state:

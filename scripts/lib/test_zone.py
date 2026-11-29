@@ -146,7 +146,6 @@ class SetTests(unittest.TestCase):
         """
         output, errors = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self.env, clear=True), \
-                mock.patch.object(user_zone, "CONF", self.env["USER_ZONE_CONF"]), \
                 redirect_stdout(output), redirect_stderr(errors):
             status = zone.main(list(arguments))
         return subprocess.CompletedProcess([str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())
