@@ -457,6 +457,17 @@ class MergeGateFixture(unittest.TestCase):
         marks.append(("guard", cpu()))
         self.restore_fixture(suites_for_case(self))
         marks.append(("restore_fixture", cpu()))
+        counts = {"all": 0, "tools": 0, "tools/bin": 0}
+        for folder, folders, files in os.walk(self.fixture_root):
+            relative = os.path.relpath(folder, self.fixture_root)
+            entries = len(folders) + len(files)
+            counts["all"] += entries
+            if relative == "tools" or relative.startswith("tools" + os.sep):
+                counts["tools"] += entries
+            if relative == os.path.join("tools", "bin") or relative.startswith(os.path.join("tools", "bin") + os.sep):
+                counts["tools/bin"] += entries
+        marks.append(("counted", cpu()))
+        marks.append((json.dumps(counts), cpu()))
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", self.bin / "send.py"))
         self.admission = caller_admission(self, self.root, self.environment)
         self.admission_started = True
