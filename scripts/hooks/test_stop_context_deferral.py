@@ -16,6 +16,9 @@ from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).with_name("stop-context-deferral.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="stop-context-deferral-bytecode-")
 CONFIG = HOOK.parents[2] / "config" / "context_deferral.conf"
 REASON = "Compaction runs by itself mid-work; do the work now."
 TRUE_HITS = (
@@ -80,7 +83,7 @@ class ContextDeferralTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = copy_config_file_fixture(CONFIG, self.root / "context_deferral.conf")
-        self.environment = {**os.environ, "CONF_DIR": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
+        self.environment = {**os.environ, "CONF_DIR": str(self.root), "PYTHONPYCACHEPREFIX": BYTECODE.name}
 
     def call(self, **payload: object) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True,
@@ -230,6 +233,10 @@ class ContextDeferralTests(unittest.TestCase):
     def test_an_exclusion_outside_the_region_keeps_the_block(self) -> None:
         result = self.call(last_assistant_message="The hook runs. I will finish after compaction.")
         self.assertEqual((result.returncode, result.stderr), (2, REASON + "\n"))
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":
