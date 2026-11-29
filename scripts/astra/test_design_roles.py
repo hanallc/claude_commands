@@ -9,6 +9,7 @@ from scripts.production.staff_test_support import (
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.environment_test_support import patched_environment
 from scripts.lib.test_models_registry import write_registry
 
 import io
@@ -465,7 +466,7 @@ class DurableRolesTests(HeldRolePaneCase):
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
         config = self.root / "models.conf"
         _ = write_registry(config, {'assignments': {'design_roles': 'codex'}, 'design_roles.codex': {'designer': 'gpt-fixture:xhigh', 'reviewer': 'gpt-review-fixture:high'}, 'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'}})
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+        _ = cast(object, self.enterContext(patched_environment({
             "HOME": str(self.root / "home"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"), "DESIGN_ROLES_HOST": "natedev",
             "ASTRA_ROLES_STATE": str(self.root / "holds"), "CODEX_THREAD_ID": self.holder_session,

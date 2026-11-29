@@ -136,7 +136,7 @@ def _retained_choice_texts(words: tuple[Argument, ...]) -> tuple[str, ...]:
 
 @cache
 def _choice_limit() -> int:
-    from scripts.copies.copies import guard_choice_limit
+    from scripts.copies.copies_config import guard_choice_limit
     return guard_choice_limit()
 
 
@@ -1235,7 +1235,7 @@ def scan_scripts(root: Path, *, allow_list: Mapping[str, str]) -> list[TreeCreat
 
 def hook_timeout() -> float:
     """The shared configured budget used by both hook registries."""
-    from scripts.copies.copies import load_config
+    from scripts.copies.copies_config import load_config
     return load_config().guard_timeout_seconds
 
 

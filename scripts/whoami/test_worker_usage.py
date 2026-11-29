@@ -416,10 +416,9 @@ class StoredSwitchTests(OutcomeFixture):
         environment = os.environ.copy()
         _ = environment.pop("PYTHONPATH", None)
         environment.update(HOME=str(self.root), USAGE_STATE_DIR=str(self.state), PYTHONDONTWRITEBYTECODE="1")
-        result = subprocess.run([str(READOUT.parents[1] / "lib/py"), str(READOUT), "--db", str(self.db_path),
-                                 "--before", start, end, "--after", start, end],
-                                env=environment, cwd=self.root, capture_output=True, text=True,
-                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        result = invoke_cli(worker_usage, lambda: worker_usage.main() or 0,
+                            ["--db", str(self.db_path), "--before", start, end, "--after", start, end],
+                            environment, self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         rows = [line for line in result.stdout.splitlines() if line.startswith("| Before |")]
