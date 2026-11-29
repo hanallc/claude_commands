@@ -28,6 +28,15 @@ def climb(used: Sequence[float], *, start: datetime = START) -> list[Reading]:
 
 
 class RunOutTests(unittest.TestCase):
+    def test_zero_credits_have_their_own_state_with_or_without_a_rate(self) -> None:
+        readings = [run_out.CreditReading(START + timedelta(minutes=minute), 120 - minute)
+                    for minute in range(0, 61, 10)]
+        now = START + timedelta(hours=1)
+        rate = run_out.hourly_credit_rate(readings, now, lookback=timedelta(hours=1))
+        self.assertIsInstance(rate, run_out.CreditUsageRate)
+        for available_rate in (rate, run_out.NoUsageRate()):
+            self.assertEqual(run_out.credit_run_out(available_rate, 0, now), run_out.RunOutWithoutTime.CREDITS_EMPTY)
+
     def test_credit_run_out_uses_valid_spans_in_the_last_hour(self) -> None:
         now = START + timedelta(hours=1)
         readings = [run_out.CreditReading(START + timedelta(minutes=minute), balance)

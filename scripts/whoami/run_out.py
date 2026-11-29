@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
-from typing import NotRequired, TypeGuard, TypedDict, cast
+from typing import TypeGuard, cast
 
 
 from scripts.lib import conf
@@ -25,13 +25,6 @@ MAX_GAP = timedelta(minutes=15)
 class Reading:
     at: datetime
     used_percent: float
-
-
-class StoredReading(TypedDict):
-    account: str
-    at: str
-    remaining: NotRequired[float]
-    credits: NotRequired[float]
 
 
 @dataclass(frozen=True, order=True)
@@ -53,17 +46,37 @@ class NoCreditReading:
 
 
 @dataclass(frozen=True)
+class UnlimitedCreditBalance:
+    """The provider reports that the credit balance has no limit."""
+
+
+@dataclass(frozen=True)
+class CreditBalanceUnavailable:
+    """The forecast has no current balance from the provider."""
+
+
+CurrentCreditBalance = CreditReading | UnlimitedCreditBalance | CreditBalanceUnavailable
+
+
+@dataclass(frozen=True)
 class UsageUnknown:
     reason: str
 
 
-def _reading_records(path: Path) -> list[StoredReading]:
-    """Parse the shared observations once for either allowance or credits."""
-    records: list[StoredReading] = []
+@dataclass(frozen=True)
+class AccountReadingHistory:
+    weekly: dict[str, list[Reading]]
+    credits: dict[str, list[CreditReading]]
+
+
+def read_account_history(path: Path) -> AccountReadingHistory:
+    """Read weekly usage and credit balances from one copy of the history."""
+    weekly: dict[str, list[Reading]] = {}
+    credits: dict[str, list[CreditReading]] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
-        return records
+        return AccountReadingHistory(weekly, credits)
     for line in lines:
         try:
             item = cast(object, json.loads(line))
@@ -73,41 +86,32 @@ def _reading_records(path: Path) -> list[StoredReading]:
             if not isinstance(value.get("account"), str) or not isinstance(value.get("at"), str):
                 continue
             at = datetime.fromisoformat(cast(str, value["at"]))
-            if at.tzinfo is not None:
-                record = StoredReading(account=canonical_label(cast(str, value["account"])), at=cast(str, value["at"]))
-                if _numeric(value.get("remaining")):
-                    record["remaining"] = cast(float, value["remaining"])
-                if _numeric(value.get("credits")):
-                    record["credits"] = cast(float, value["credits"])
-                records.append(record)
+            if at.tzinfo is None:
+                continue
+            account = canonical_label(cast(str, value["account"]))
+            remaining = value.get("remaining")
+            balance = value.get("credits")
+            if _numeric(remaining):
+                weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
+            if _numeric(balance) and balance >= 0:
+                credits.setdefault(account, []).append(CreditReading(at, balance))
         except (ValueError, TypeError):
             continue
-    return records
+    return AccountReadingHistory({account: sorted(found) for account, found in weekly.items()},
+                                 {account: sorted(found) for account, found in credits.items()})
 
 
-def _numeric(value: object) -> bool:
+def _numeric(value: object) -> TypeGuard[int | float]:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
 def read_readings(path: Path) -> dict[str, list[Reading]]:
     """Each account's readings in time order; a line that does not parse is skipped."""
-    readings: dict[str, list[Reading]] = {}
-    for record in _reading_records(path):
-        remaining = record.get("remaining")
-        if _numeric(remaining):
-            readings.setdefault(record["account"], []).append(
-                Reading(datetime.fromisoformat(record["at"]), 100 - cast(float, remaining)))
-    return {account: sorted(found) for account, found in readings.items()}
+    return read_account_history(path).weekly
 
 
 def read_credit_readings(path: Path) -> dict[str, list[CreditReading]]:
-    readings: dict[str, list[CreditReading]] = {}
-    for record in _reading_records(path):
-        credits = record.get("credits")
-        if _numeric(credits) and cast(float, credits) >= 0:
-            readings.setdefault(record["account"], []).append(
-                CreditReading(datetime.fromisoformat(record["at"]), cast(float, credits)))
-    return {account: sorted(found) for account, found in readings.items()}
+    return read_account_history(path).credits
 
 
 def credits_used(readings: dict[str, list[CreditReading]], label: str, *,
@@ -381,6 +385,7 @@ class RunOutWithoutTime(Enum):
     ALREADY_EMPTY = auto()
     NO_CREDIT_BALANCE = auto()
     UNLIMITED_CREDITS = auto()
+    CREDITS_EMPTY = auto()
     BEYOND_CALENDAR = auto()
 
 
@@ -414,6 +419,26 @@ def credit_run_out(rate: CreditUsageRate | NoUsageRate, balance: float, now: dat
     """Estimate when the remaining credits reach zero."""
     if not math.isfinite(balance) or balance < 0:
         return RunOutWithoutTime.NO_CREDIT_BALANCE
+    if balance == 0:
+        return RunOutWithoutTime.CREDITS_EMPTY
     if isinstance(rate, NoUsageRate):
         return RunOutWithoutTime.NO_USAGE_RATE
     return _run_out_at(balance, rate.credits_per_hour, now)
+
+
+@dataclass(frozen=True)
+class CreditForecast:
+    rate: CreditUsageRate | NoUsageRate
+    empty: RunOut
+
+
+def credit_forecast(history: list[CreditReading], current: CurrentCreditBalance,
+                    now: datetime, *, lookback: timedelta) -> CreditForecast:
+    """Use the current credit observation and saved history to forecast exhaustion."""
+    if isinstance(current, CreditReading) and math.isfinite(current.credits) and current.credits >= 0:
+        rate = hourly_credit_rate([*history, current], now, lookback=lookback)
+        return CreditForecast(rate, credit_run_out(rate, current.credits, now))
+    rate = hourly_credit_rate(history, now, lookback=lookback)
+    empty = (RunOutWithoutTime.UNLIMITED_CREDITS if isinstance(current, UnlimitedCreditBalance)
+             else RunOutWithoutTime.NO_CREDIT_BALANCE)
+    return CreditForecast(rate, empty)

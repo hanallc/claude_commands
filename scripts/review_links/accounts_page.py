@@ -529,18 +529,18 @@ def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, *, title: str = "") 
         run_out.RunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
         run_out.RunOutWithoutTime.NO_CREDIT_BALANCE: "No current credit balance is available.",
         run_out.RunOutWithoutTime.UNLIMITED_CREDITS: "Credits have no limit.",
+        run_out.RunOutWithoutTime.CREDITS_EMPTY: "The paid credits are used up.",
         run_out.RunOutWithoutTime.BEYOND_CALENDAR: "The forecast is beyond the supported calendar range.",
     }
     return _forecast_dash(reasons[run_out_time])
 
 
-def _credit_empty(rate: run_out.CreditUsageRate | run_out.NoUsageRate, row: accounts.StatusRow,
-                  now: datetime) -> run_out.RunOut:
+def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
     if row.credits == "unlimited":
-        return run_out.RunOutWithoutTime.UNLIMITED_CREDITS
-    if isinstance(row.credits, accounts.StatusUnavailable):
-        return run_out.RunOutWithoutTime.NO_CREDIT_BALANCE
-    return run_out.credit_run_out(rate, row.credits, now)
+        return run_out.UnlimitedCreditBalance()
+    if isinstance(row.credits, (int, float)) and isinstance(row.credit_read_at, datetime):
+        return run_out.CreditReading(row.credit_read_at, row.credits)
+    return run_out.CreditBalanceUnavailable()
 
 
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
@@ -551,8 +551,6 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
-    credit_history = (run_out.read_credit_readings(run_out.READINGS_LOG)
-                      if any(row.use_credits and row.weekly_left_percent == 0 for row in reading.rows) else {})
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []
@@ -573,20 +571,23 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         empty_title = ""
         if (row.use_credits and row.weekly_left_percent == 0
                 and run_out.is_current_weekly_reading(current, now, reset)):
-            forecast = run_out.hourly_credit_rate(credit_history.get(label, []), now, lookback=rate_inputs.lookback)
-            empty = _credit_empty(forecast, row, now)
+            credit = run_out.credit_forecast(rate_inputs.history.credits.get(label, []), _current_credits(row),
+                                           now, lookback=rate_inputs.lookback)
+            forecast, empty = credit.rate, credit.empty
             rate = forecast.credits_per_hour if isinstance(forecast, run_out.CreditUsageRate) else None
             rate_unit = " credits"
+            until_reset = "paid credits last"
         else:
             forecast = accounts.account_usage_rate(label, now, account_config=settings, inputs=rate_inputs)
             empty = run_out.weekly_run_out(forecast, reset, current, now)
             rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
             rate_unit = "%"
-            if isinstance(empty, run_out.RunOutAt):
-                if not isinstance(reset, datetime):
-                    empty_title = "The weekly reset time is unavailable."
-                elif empty.at >= reset:
-                    empty_title = "At this rate, quota lasts until the weekly reset."
+            until_reset = "quota lasts"
+        if isinstance(empty, run_out.RunOutAt):
+            if not isinstance(reset, datetime):
+                empty_title = "The weekly reset time is unavailable."
+            elif empty.at >= reset:
+                empty_title = f"At this rate, {until_reset} until the weekly reset."
         empty_text = _empty_cell(empty, reading.zone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
