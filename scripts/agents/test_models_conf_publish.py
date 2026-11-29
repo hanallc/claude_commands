@@ -514,7 +514,7 @@ land = land_main.land
 def interrupted(*arguments, **keywords):
     _ = land(*arguments, **keywords)
     raise SystemExit(17)
-models_registry.land_main.land = interrupted
+land_main.land = interrupted
 p = models_registry.registry_path()
 text = p.read_text()
 models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gpt-b:max'), 'row edit')

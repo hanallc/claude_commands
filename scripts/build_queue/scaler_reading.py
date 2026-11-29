@@ -1,0 +1,210 @@
+"""Read AWS availability and check AWS spending in child processes of the admission service.
+
+One availability reading or one spending check costs most of a second of Python CPU time. On a thread of the service,
+that time holds the Python lock, and the loop thread then answers status reads late. A child process has its own
+Python lock.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from importlib import import_module
+import os
+from pathlib import Path
+import pickle
+import subprocess
+import sys
+import threading
+from typing import IO, TYPE_CHECKING, Protocol, cast
+
+from scripts.build_queue import placement
+from scripts.production.gate_routes import SuiteMode
+
+if TYPE_CHECKING:
+    from scripts.aws_target.ledger import GateDispatchBinding
+
+PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
+UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
+SPENDING_UNAVAILABLE = "AWS spending evidence is unavailable."
+_PYTHON = Path(__file__).resolve().parents[1] / "lib" / "py"
+
+type Eligibility = placement.AllowedHost | placement.TemporaryExclusion
+
+
+class _Provider(Protocol):
+    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+
+
+@dataclass(frozen=True)
+class _AvailabilityRequest:
+    mode: SuiteMode
+
+
+@dataclass(frozen=True)
+class _SpendingRequest:
+    bindings: tuple[GateDispatchBinding, ...]
+    now: int
+
+
+@dataclass(frozen=True)
+class _Failure:
+    """A fault in the child gives an error in place of an answer."""
+    error: str
+
+
+class ScalerReadingFailed(Exception):
+    """The child process gave no answer."""
+
+
+def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
+    """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book."""
+    from scripts.aws_target import ledger as aws_ledger
+    from scripts.aws_target.config import account_settings_path
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    try:
+        book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
+        evidence = book.read_snapshot()
+        booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
+        values = conf.read_or_repository("cloud_gate")
+        offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
+        for binding in bindings:
+            try:
+                record = aws_ledger.GateDispatchJournal(binding.journal).read()
+            except FileNotFoundError:
+                pass
+            else:
+                if record.binding != binding:
+                    raise ValueError("The AWS journal names a different binding")
+                if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
+                    continue
+            evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
+        reason = book.gate_booking_refusal(evidence, account_settings_path(), offered)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+        return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
+    return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
+
+
+class _Child:
+    """Keep one child process that answers one request at a time."""
+
+    def __init__(self, provider_module: str) -> None:
+        self.provider_module: str = provider_module
+        self.lock: threading.Lock = threading.Lock()
+        self.process: subprocess.Popen[bytes] | None = None
+        self.closed: threading.Event = threading.Event()
+
+    def ask(self, request: _AvailabilityRequest | _SpendingRequest) -> Eligibility:
+        """Send one request and wait for its answer without the Python lock of the service."""
+        with self.lock:
+            if self.closed.is_set():
+                raise ScalerReadingFailed("the admission service is closing")
+            if self.process is None or self.process.poll() is not None:
+                if self.process is not None:
+                    _end(self.process)
+                # close_fds keeps the listening socket of the service out of the child.
+                self.process = subprocess.Popen([str(_PYTHON), "-m", __name__, self.provider_module],
+                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
+                if self.closed.is_set():
+                    # close() ran while this request started the child.
+                    _end(self.process)
+            process = self.process
+            try:
+                pickle.dump(request, cast(IO[bytes], process.stdin))
+                cast(IO[bytes], process.stdin).flush()
+                answer = cast(Eligibility | _Failure, pickle.load(cast(IO[bytes], process.stdout)))
+            except Exception as error:
+                # After any fault the pipe can hold a part of a request, so the child ends.
+                _end(process)
+                raise ScalerReadingFailed(str(error) or "the AWS process ended") from error
+        if isinstance(answer, _Failure):
+            raise ScalerReadingFailed(answer.error)
+        return answer
+
+    def close(self) -> None:
+        self.closed.set()
+        process = self.process
+        if process is not None:
+            _end(process)
+
+
+class ScalerChild:
+    """Read AWS availability in one child process and check AWS spending in a second one."""
+
+    def __init__(self, provider_module: str = PROVIDER_MODULE) -> None:
+        self.availability: _Child = _Child(provider_module)
+        # A spending check never waits for an availability reading of an evidence worker.
+        self.spending_child: _Child = _Child(provider_module)
+        self.spending_thread: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aws-spending")
+
+    def read(self, mode: SuiteMode) -> Eligibility:
+        """Read AWS availability on the calling evidence worker."""
+        return self.availability.ask(_AvailabilityRequest(mode))
+
+    def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
+                 wake: Callable[[], None]) -> Future[Eligibility]:
+        """Start one spending check and return at once; wake runs when the answer is ready."""
+        future = self.spending_thread.submit(self._spending, bindings, now)
+        future.add_done_callback(lambda _done: wake())
+        return future
+
+    def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
+        try:
+            return self.spending_child.ask(_SpendingRequest(bindings, now))
+        except Exception as error:
+            # Each fault refuses the AWS gate, so the loop thread never gets an exception from the answer.
+            return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error or type(error).__name__}")
+
+    def close(self) -> None:
+        """End both children at once; a request that waits on one then fails."""
+        self.availability.close()
+        self.spending_child.close()
+        self.spending_thread.shutdown(wait=True, cancel_futures=True)
+
+
+def _end(process: subprocess.Popen[bytes]) -> None:
+    # The kill comes first, so a request that waits on the pipe returns before the pipe closes.
+    _ = process.kill()
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            stream.close()
+    _ = process.wait()
+
+
+def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingRequest) -> Eligibility | _Failure:
+    try:
+        if isinstance(request, _SpendingRequest):
+            return aws_gate_spending(request.bindings, request.now)
+        try:
+            result = provider.availability(mode=request.mode)
+        except AttributeError:
+            return placement.TemporaryExclusion(UNAVAILABLE_PROVIDER)
+    except Exception as error:
+        return _Failure(str(error) or type(error).__name__)
+    if isinstance(result, placement.Available):
+        return placement.AllowedHost()
+    return placement.TemporaryExclusion(result.reason)
+
+
+def main() -> int:
+    # The answers use a copy of stdout, so text that the provider prints goes to stderr and never into an answer.
+    answers = os.fdopen(os.dup(1), "wb")
+    _ = os.dup2(2, 1)
+    requests = sys.stdin.buffer
+    provider = cast(_Provider, cast(object, import_module(sys.argv[1])))
+    while True:
+        try:
+            request = cast(_AvailabilityRequest | _SpendingRequest, pickle.load(requests))
+        except EOFError:
+            # The service closed the pipe: it stops or reloads.
+            return 0
+        pickle.dump(_answer(provider, request), answers)
+        answers.flush()
+
+
+if __name__ == "__main__":
+    # The requests unpickle as classes of the named module, so the loop runs there and not in __main__.
+    from scripts.build_queue import scaler_reading
+    raise SystemExit(scaler_reading.main())

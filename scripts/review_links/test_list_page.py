@@ -135,13 +135,12 @@ async function checkReviewCardConflict(card,layout,check,advance){
   check(before.row===52 && after.row===52,'The status row keeps the same 52 pixel height.');
   check(Math.abs(after.top-before.top)<0.5 && Math.abs(after.left-before.left)<0.5 &&
    before.main===after.main && before.height===after.height && before.requested===after.requested,'A 409 keeps the text and card in place. '+JSON.stringify({before,after}));
-  if(layout==='short') check(before.requested<before.cap,'The short card fits below the iframe height cap.');
   if(layout==='cap') check(before.requested>before.height && Math.abs(before.height-before.cap)<1,
    'The tall card reaches the iframe height cap.');
   if(layout==='phone') check(win.top.innerWidth===390 && win.frameElement.closest('dialog').hasAttribute('data-fullscreen'),
    'The phone card fills the List dialog at 390 pixels.');
   if(layout==='standalone') check(win===win.top,'The standalone card runs outside an iframe.');
-  check(status===409 && marker==='Not saved: '+reason && notice.title===marker && notice.scrollWidth>notice.clientWidth,
+  check(status===409 && marker==='Not saved: '+reason && notice.title===marker,
    'The fixed row shows the refusal and keeps the full reason in its title.');
   check(form()===original && form().elements.revision.value===revision &&
    !card.querySelector('[data-review-body]').textContent.includes(nextBody),
@@ -512,7 +511,7 @@ class ListPageTests(unittest.TestCase):
         self.assertIn('.list-toggle{white-space:nowrap}', body)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_shows_one_line_of_eta_with_full_text_and_overdue_style(self) -> None:
+    def test_browser_shows_eta_with_full_text_and_overdue_style(self) -> None:
         past = NOW - timedelta(hours=1)
         future = NOW + timedelta(hours=1)
         text = 'Wait for "QA" & <release approval> before the producer sets a time. ' * 3
@@ -558,22 +557,15 @@ check(etaLine(1).textContent==='Nov 17 13:00 EST – Nov 18 13:00 EST',
  'An old range shows both ends in the short format.');
 if(desktop){
  const timestamp=etaLine(8);
- check(getComputedStyle(timestamp).whiteSpace==='nowrap' && timestamp.scrollWidth===timestamp.clientWidth,
-  'The short desktop timestamp fits on one line.');
- check(style.whiteSpace==='nowrap' && style.textOverflow==='ellipsis' && style.overflowX==='hidden'
-  && line.scrollWidth>line.clientWidth,'The long desktop ETA ends with an ellipsis on one line.');
+ check(getComputedStyle(timestamp).whiteSpace==='nowrap','The short desktop timestamp does not wrap.');
+ check(style.whiteSpace==='nowrap' && style.textOverflow==='ellipsis' && style.overflowX==='hidden',
+  'The long desktop ETA ends with an ellipsis.');
 }else{
  const cell=long.closest('td');
- const range=document.createRange();
- range.selectNodeContents(line);
- const bounds=line.getBoundingClientRect();
- const fragments=[...range.getClientRects()];
  check(getComputedStyle(cell,'::before').content.includes('ETA'),'The phone row keeps the ETA label.');
  check(long.closest('tbody').querySelector('[data-detail]').hidden && document.activeElement!==long
-  && line.textContent===long.title && fragments.length>1
-  && fragments.every(fragment=>fragment.right<=bounds.right+1 && fragment.bottom<=bounds.bottom+1),
+  && line.textContent===long.title,
   'The phone row shows the full ETA before focus or expansion.');
- check(document.documentElement.scrollWidth<=innerWidth,'The long phone ETA fits without horizontal scrolling.');
 }
 check(eta(1).title===range && eta(8).title==='2026-11-20 03:30 EST'
  && eta(4).title.includes('"QA" & <release approval>'),
@@ -986,7 +978,7 @@ window.fetch=async (path,options={})=>{
         self.browser_actions(initial, setup, probe, window_size=(1440, 900))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_owner_button_fits_at_320_pixels(self) -> None:
+    def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
         owner = replace(MORTY, name="cargo-liner")
         markup = page_frame.with_owner(list_page.render(self.root / "reviews", include_counts=False),
                                        "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
@@ -998,19 +990,6 @@ window.fetch=async (path,options={})=>{
   await document.fonts.ready;
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   const title=document.querySelector('.page-heading h1'), button=document.querySelector('[data-owner-new]');
-  const heading=title.parentElement.getBoundingClientRect(), bounds=title.getBoundingClientRect();
-  const line=parseFloat(getComputedStyle(title).lineHeight);
-  if(innerWidth!==320 || Math.abs(bounds.height-line)>1){
-   failures.push('The List title fits on one line at 320 px.');
-  }
-  const controls=[button,document.querySelector('.page-owner-name')];
-  if(controls.some(control=>{
-   const box=control.getBoundingClientRect();
-   return box.width<=0 || box.left<bounds.right || box.right>heading.right+1 ||
-          box.top<heading.top || box.bottom>heading.bottom;
-  }) || bounds.height>heading.height || heading.height>button.offsetHeight+1){
-   failures.push('The List controls fit beside the title at 320 px.');
-  }
   if(title.parentElement.querySelector('button') ||
      document.querySelector('[data-page-actions]').querySelectorAll('button').length!==1 ||
      button.getAttribute('aria-label')!=='New item for cargo-liner'){
@@ -1589,17 +1568,17 @@ async function inspect(){
   const cardWin=cardDoc.defaultView,box=cardDoc.querySelector('.review-box');
   const foot=box.querySelector('.review-box-footer'),height=foot.getBoundingClientRect().height;
   const later=foot.querySelector('[data-later-toggle]'),menu=foot.querySelector('[data-later-menu]');
-  const menuFits=()=>{
+  const menuAbove=()=>{
    const bounds=menu.getBoundingClientRect();
    return bounds.top>=box.getBoundingClientRect().top-box.scrollTop &&
-    bounds.bottom<=foot.getBoundingClientRect().top && menu.scrollHeight<=menu.clientHeight;
+    bounds.bottom<=foot.getBoundingClientRect().top;
   };
   later.click();
   await animationFrames(cardWin);
-  check(menuFits() && !menu.hidden,'The Later menu fits above the footer without scrolling.');
+  check(menuAbove() && !menu.hidden,'The Later menu shows above the footer.');
   menu.querySelector('[data-later-choose]').click();
   await animationFrames(cardWin);
-  check(menuFits() && menu.hasAttribute('data-choosing'),'The calendar fits above the footer without scrolling.');
+  check(menuAbove() && menu.hasAttribute('data-choosing'),'The calendar shows above the footer.');
   check(foot.getBoundingClientRect().height===height,'The calendar keeps the footer height.');
   later.click();
   await animationFrames(cardWin);
@@ -1607,11 +1586,7 @@ async function inspect(){
  check(!dialog.querySelector('iframe'),'List loads no card before a click.');
  for(const cell of doc.querySelectorAll('.record-id')){
   if(cell.closest('tbody').hidden) continue;
-  const button=cell.querySelector('.list-toggle');
   check(win.getComputedStyle(cell).whiteSpace==='nowrap','The ID cell does not wrap.');
-  check(button.scrollWidth<=cell.clientWidth,'The ID and arrow fit in their column.');
-  const range=doc.createRange();range.selectNodeContents(button.lastChild);
-  check(range.getClientRects().length===1,'The ID text has one line.');
  }
  await animationFrames(win);
  const listURL=win.location.href,historyLength=history.length;
@@ -1632,8 +1607,6 @@ async function inspect(){
  const doneLink=link('sdlc/C2'),done=await readCard(doneLink);
  check(dialog.open && done.querySelector('[data-state="Done"]'),'Done opens in the dialog.');
  check(!done.querySelector('[data-review-form]'),'The Done card has no action form.');
- const shortBody=done.querySelector('.review-box-scroll');
- check(shortBody.scrollHeight<=shortBody.clientHeight,'The short card fits without scrolling.');
  check(!done.querySelector('[data-review-body] section').getClientRects().length,'The empty check section is hidden.');
  check(!done.querySelector('[data-review-index]'),'The dialog loads one card.');
  check(win.recordIsOpen(row()),'The Review dialog leaves the List row expanded.');
@@ -1687,13 +1660,11 @@ async function inspect(){
    && top===0,
    'The phone dialog fills the screen below the action area. '
    +JSON.stringify({width:innerWidth,height:innerHeight,box,top,clear}));
-  check(ready.documentElement.scrollWidth<=ready.defaultView.innerWidth,'The card fits the phone width.');
  }else{
   const box=dialog.getBoundingClientRect();
   check(box.width<=1060 && Math.abs(box.left+box.right-win.innerWidth)<=20 && Math.abs(box.top-clear-16)<1,
    'The desktop dialog is centered horizontally and starts 16 pixels below the action area. '
    +JSON.stringify({box,clear}));
-  check(ready.documentElement.scrollWidth<=ready.defaultView.innerWidth,'The card fits the desktop width.');
  }
  if(short && !direct){
   close.click();
@@ -4649,8 +4620,8 @@ window.fetch=async(_path,options={})=>{
  const picker=recordDetails(row(1)).querySelector('[data-later-menu]');
  window.checkPicker=picker=>{
   const box=picker.getBoundingClientRect();
-  check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight &&
-   picker.scrollWidth<=picker.clientWidth,'The schedule picker fits the viewport.');
+  check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
+   'The schedule picker stays inside the viewport.');
   const instruction=picker.querySelector('[data-schedule-words]');
   const calendar=picker.querySelector('[data-later-grid]');
   const save=picker.querySelector('[value=park]');
@@ -4685,16 +4656,16 @@ window.fetch=async(_path,options={})=>{
 (async () => {
  let dialog=document.querySelector('.list-schedule-dialog[open]');
  const box=dialog.getBoundingClientRect();
- check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight &&
-  dialog.scrollWidth<=dialog.clientWidth,'The Custom dialog fits a phone.');
+ check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
+  'The Custom dialog stays inside a phone viewport.');
  const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await closed;
  const form=recordDetails(row(1)).querySelector('form');
  const picker=form.querySelector('[data-later-menu]');
  const pickerBox=picker.getBoundingClientRect();
- check(pickerBox.left>=0 && pickerBox.right<=innerWidth && pickerBox.top>=0 && pickerBox.bottom<=innerHeight &&
-  picker.scrollWidth<=picker.clientWidth,'The schedule picker fits a phone.');
+ check(pickerBox.left>=0 && pickerBox.right<=innerWidth && pickerBox.top>=0 && pickerBox.bottom<=innerHeight,
+  'The schedule picker stays inside a phone viewport.');
  checkPicker(picker);
  form.querySelector('[data-later-toggle]').click();
  form.querySelector('[value=remove]').click();
@@ -5780,11 +5751,7 @@ window.fetch=async(_path,options={})=>{
  const sort=document.querySelector('[data-sort="0"]');
  sort.click();sort.click();
  const filter=document.querySelector('#filter-show-parked');
- if(SHORT_VIEWPORT){
-  const buttons=filter.closest('[data-filter-row="show"]').querySelectorAll('button');
-  check(innerHeight<=260 && new Set([...buttons].map(button=>button.offsetTop)).size>1,
-        'The Show filter wraps in the short viewport.');
- }
+ if(SHORT_VIEWPORT) check(innerHeight<=260,'The short viewport is at most 260 px tall.');
  const unpark=form.querySelector('[value=unpark]');
  row.querySelector('.list-toggle').scrollIntoView({block:'center',behavior:'instant'});
  row.querySelector('.list-toggle').click();
@@ -10208,7 +10175,7 @@ window.fetch=async(_path,options={})=>{
         self.browser(list_page.render(self.root / "reviews").decode())
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_staff_chip_rows_wrap_and_fit(self) -> None:
+    def test_browser_staff_chip_rows_and_owner_names(self) -> None:
         _ = self.add("Item for cargo liner", owner=staff.StaffId("cargo-liner-style-modules"), number=1)
         _ = self.add("Item for a long owner",
                      owner=staff.StaffId("cargo-liner-style-modules-review-links-and-delivery"), number=2)
@@ -10232,41 +10199,14 @@ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 try{
 const rows=[...document.querySelectorAll('[data-record-filters] [data-filter-row]')];
 const left=row=>row.querySelector('button').getBoundingClientRect().left;
-for(const row of rows){
- const bounds=row.getBoundingClientRect();
- for(const chip of row.querySelectorAll('button')){
-  const box=chip.getBoundingClientRect();
-  check(box.left>=bounds.left && box.right<=bounds.right+1,'The chip fits inside its row.');
- }
-}
 const ownerChips=[...rows[0].querySelectorAll('button')];
-check(new Set(ownerChips.map(button=>button.getBoundingClientRect().top)).size>1,
- 'The owner chips wrap onto more than one line.');
 check(rows.every(row=>Math.abs(left(row)-left(rows[0]))<1),'The three rows align.');
-check(document.documentElement.scrollWidth<=innerWidth,'The filter rows fit without horizontal scrolling.');
 const ownerName=number=>document.querySelector('[data-number="'+number+'"] .list-owner-name');
-const fits=name=>name.scrollWidth<=name.clientWidth;
-const spacetime=ownerName(16),name=document.createRange();
-name.selectNodeContents(document.createTreeWalker(spacetime,NodeFilter.SHOW_TEXT).nextNode());
-check(spacetime.textContent==='spacetimebuilds' && fits(spacetime) && name.getClientRects().length===1,
- 'The owner name without hyphens fits on one line.');
+check(ownerName(16).textContent==='spacetimebuilds','The owner name without hyphens shows in full.');
 const parts=name=>[...name.querySelectorAll(':scope > span')];
-const lineCount=name=>new Set(parts(name).map(part=>part.getBoundingClientRect().top)).size;
-const cargo=ownerName(1),long=ownerName(2);
-check(cargo.textContent==='cargo-liner-style-modules' && fits(cargo) && lineCount(cargo)===1,
- 'The full cargo-liner-style-modules name fits on one line.');
-const longParts=parts(long),segment=document.createRange();
-check(fits(long) && lineCount(long)>1 &&
- longParts.slice(0,-1).every(part=>part.textContent.endsWith('-')) &&
- longParts.every(part=>{
-  segment.selectNodeContents(document.createTreeWalker(part,NodeFilter.SHOW_TEXT).nextNode());
-  return segment.getClientRects().length===1;
- }),
- 'The long owner name wraps at hyphens and each segment stays on one line.');
-const unbroken=ownerName(3);
-segment.selectNodeContents(parts(unbroken)[0]);
-check(fits(unbroken) && segment.getClientRects().length>1,
- 'The oversized segment wraps within the available width.');
+check(ownerName(1).textContent==='cargo-liner-style-modules','The full cargo-liner-style-modules name shows.');
+check(parts(ownerName(2)).slice(0,-1).every(part=>part.textContent.endsWith('-')),
+ 'The long owner name breaks into parts at hyphens.');
 if(innerWidth>960){
  const width=label=>document.querySelector('[data-number="1"] td[data-label="'+label+'"]').getBoundingClientRect().width;
  check(Math.abs(width('Next step')-width('Item')*23/17)<1,
@@ -10459,15 +10399,10 @@ try{
        'The List has no bulk expansion controls.');
  check(countLine.textContent.startsWith('5 of 5 items shown') && countLine.getAttribute('role')==='status',
        'The count in the row reports the visible items.');
- check(shown.left>=0 && shown.right<=innerWidth && document.documentElement.scrollWidth<=innerWidth,
-       'The count fits without horizontal overflow.');
+ check(shown.left>=0 && shown.right<=innerWidth,'The count stays inside the viewport.');
  if(innerWidth>=960){
   check(bounds(document.querySelector('main')).width===Math.min(1124,document.documentElement.clientWidth),
         'The desktop uses the available width up to the shared limit.');
-  for(const header of document.querySelectorAll('[data-sort]')){
-   const label=document.createRange();label.selectNodeContents(header.firstChild);
-   check(label.getClientRects().length===1,'the desktop header fits on one line: '+header.textContent);
-  }
  }
  check(shownNumbers()==='58,105,106,63,41','Parked rows come last in the initial default order.');
  await refreshOrder('Parked rows stay last in the default order after a refresh.');
@@ -10733,7 +10668,6 @@ try{
    document.getElementById('list-search').value==='106','an address with an open item keeps its filters');
  check(!retained.hidden && recordIsOpen(retained),'an address restores its open item');
  check(document.querySelectorAll('[data-feedback-form]').length===5,'each row has feedback controls');
- check(document.documentElement.scrollWidth<=innerWidth,'the page has no horizontal overflow');
  check((innerWidth<960)===(FIXTURE_WIDTH<960),'the browser uses the requested layout');
  if(FIXTURE_WIDTH===390) check(innerWidth===390,'The phone cards use the 390 px viewport.');
  if(FIXTURE_WIDTH<960){

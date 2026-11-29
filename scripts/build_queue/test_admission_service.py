@@ -1814,6 +1814,22 @@ class ProcessTextTests(unittest.TestCase):
                     self.assertEqual(gate.member_programs([pid], proc),
                                      {pid: "rustc\ufffd" if field == "comm" else "verify"})
 
+    def test_a_process_that_ends_during_its_name_read_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid in (10, 11):
+                (proc / str(pid)).mkdir()
+                _ = (proc / str(pid) / "comm").write_bytes(b"Runner.Worker\n")
+
+            def read(path: Path) -> str:
+                # The kernel gives ESRCH when the process ends after the open of its comm file.
+                if path.parent.name == "10":
+                    raise ProcessLookupError(errno.ESRCH, "No such process")
+                return path.read_text()
+
+            with mock.patch.object(gate, "_read_proc_text", side_effect=read):
+                self.assertEqual(gate.member_programs([10, 11, 12], proc), {11: "Runner.Worker"})
+
 
 class ImportTests(unittest.TestCase):
     def test_clean_import_omits_cli_and_reading_alert_helpers(self) -> None:
@@ -5396,6 +5412,8 @@ class CloudAdmissionTests(unittest.TestCase):
                     evidence.gate_reservations.append(ledger.GateReservation(folder.name, now, now + 60,
                                                                              Decimal(0), Decimal(20)))
                 override_fixture_settings(gate_settings, "attempt_allowance_usd=10\n")
+                # A spending answer lives for one waiting pass, and the next check reads the booking.
+                fixture.clock.advance(fixture.server._waiting_pass_interval())  # pyright: ignore[reportPrivateUsage]
                 _ = read_aws_gate_evidence(fixture, second)
                 self.assertIsInstance(fixture.server.handle_request(second)[0], wire.Assignment)
                 self.assertEqual(len(book.read_snapshot().gate_reservations), 1)

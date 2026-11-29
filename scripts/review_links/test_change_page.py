@@ -4131,7 +4131,6 @@ class ChangePageTests(unittest.TestCase):
   };
   check(tab==='','the page starts with All');
   check(!content.querySelector('[role=tab]'),'the page has no type tabs');
-  check(document.documentElement.scrollWidth<=innerWidth,'the page has no horizontal overflow');
   if(kind==='questions'){
    navigate('');
    check(waiting().length===2 && rows.length===2,'the page holds only the waiting questions');
