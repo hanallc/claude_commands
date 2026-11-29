@@ -466,13 +466,17 @@ The quota pass checks the current time and saved weekly reading under the state 
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
 If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
-It checks each pinned process before SIGSTOP and again before SIGKILL.
-It sends SIGCONT when the final check fails. It skips Claude processes and other users.
-It reports every signal and each process read, signal, or exit check failure.
-One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
+It scans the process table once and skips Claude processes and processes from other users.
+It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
+It sends SIGKILL to each verified process.
+It reports each signal and each signal or exit check failure.
+It reports the number of unverified processes and the first PID for each account.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
