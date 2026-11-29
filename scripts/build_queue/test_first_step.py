@@ -361,6 +361,44 @@ class FirstStepTests(unittest.TestCase):
                         self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD",
                                                      *targets, "--", *command]), 17)
 
+    def test_copies_run_passes_named_targets_to_a_gate_behind_another_program(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            script = source / "scripts/production/gate.py"
+            script.parent.mkdir(parents=True)
+            seen = fixture.root / "seen.txt"
+            # The child records the targets that a gate in it reads.
+            _ = script.write_text("import os, pathlib, sys\n"
+                                  f"pathlib.Path({str(seen)!r}).write_text(os.environ.get('BUILDLOG_GATE_TARGETS', '-'))\n"
+                                  "sys.exit(17)\n")
+            probe = source / "probe.py"
+            _ = probe.write_text(script.read_text())
+            wrapped = ("env", "python3", str(script), *GATE_COMMAND[2:])
+            plain = ("python3", str(probe))
+            first = ("python3", str(script), *MODULE_GATE_COMMAND[2:])
+            parent = client.OuterReservation("parent", os.getpid())
+            cases = ((wrapped, ["--targets", "natedev"], "natedev"), (wrapped, [], "-"),
+                     (plain, ["--targets", "natedev"], "natedev"), (plain, [], "-"),
+                     (first, ["--targets", "natedev"], "-"))
+            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
+                  mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
+                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
+                  mock.patch.object(copies, "commit_at", return_value="fixture-tip"),
+                  mock.patch.object(copies, "standing", return_value=nullcontext(source)),
+                  mock.patch.object(first_step, "admitted_run",
+                                    side_effect=AssertionError("The command requested admission."))):
+                _ = os.environ.pop("BUILDLOG_GATE_TARGETS")
+                self.assertEqual(first_step.gate_targets(GATE_COMMAND, source), ("mac-linux", "natedev"))
+                for command, targets, expected in cases:
+                    with self.subTest(command=command, targets=targets):
+                        seen.unlink(missing_ok=True)
+                        self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD",
+                                                     *targets, "--", *command]), 17)
+                        self.assertEqual(seen.read_text(), expected)
+                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}):
+                    self.assertEqual(first_step.gate_targets(GATE_COMMAND, source), ("natedev",))
+
     def test_direct_nightly_default_excludes_aws_when_cloud_gates_are_enabled(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")

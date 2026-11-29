@@ -2874,6 +2874,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
+            if args.targets and command_program(source_arguments) not in GATE_SCRIPTS:
+                # A program before gate.py hides the gate from placement, so a gate inside reads the named targets.
+                environment["BUILDLOG_GATE_TARGETS"] = args.targets
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
         arguments = [part.replace("{tree}", str(tree)) for part in command]
