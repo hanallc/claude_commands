@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import io
+import itertools
 import json
 import math
 import multiprocessing
@@ -580,6 +581,9 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch.object(remote_test_support, "copies_environment", retirement_copies_environment))
     _ = unittest.enterModuleContext(mock.patch.object(socket_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(PaneWorld, "setup", setup_pinned_panes))
+    NESTED_REPOSITORIES.folder = Path(unittest.enterModuleContext(
+        tempfile.TemporaryDirectory(prefix="shutdown-nested-"))).resolve()
+    unittest.addModuleCleanup(setattr, NESTED_REPOSITORIES, "folder", None)
 
 def git(where: Path, *arguments: str) -> str:
     return subprocess.run(["git", "-C", str(where), *arguments], check=True, capture_output=True,
@@ -657,6 +661,18 @@ class ShutdownStaffFixture(StaffTestCase):
         return self.owner_server
 
 
+@final
+class NestedRepositories:
+    """Repository snapshots for fixtures that a test builds inside another fixture."""
+
+    def __init__(self) -> None:
+        self.folder: Path | None = None
+        self.busy: set[tuple[str, int]] = set()
+
+
+NESTED_REPOSITORIES = NestedRepositories()
+
+
 class ShutdownRepositoryFixture(unittest.TestCase):
     repository_root: ClassVar[Path]
     repository_snapshot: ClassVar[Path]
@@ -696,11 +712,31 @@ class ShutdownRepositoryFixture(unittest.TestCase):
             self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
             _ = shutil.copytree(cls.repository_snapshot, self.root)
             self.bind_repository()
-        else:
+        elif NESTED_REPOSITORIES.folder is None:
             # Nested fixtures need separate roots to preserve the outer repository.
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
             with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
                 self.build_repository()
+        else:
+            self.restore_nested_repository(NESTED_REPOSITORIES.folder)
+
+    def restore_nested_repository(self, folder: Path) -> None:
+        # Each nested slot keeps one root, so the absolute paths in its snapshot stay valid.
+        name = type(self).__name__
+        slot = next(index for index in itertools.count() if (name, index) not in NESTED_REPOSITORIES.busy)
+        NESTED_REPOSITORIES.busy.add((name, slot))
+        self.addCleanup(NESTED_REPOSITORIES.busy.discard, (name, slot))
+        self.root = folder / f"{name}-{slot}"
+        snapshot = folder / f"{name}-{slot}-snapshot"
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        if snapshot.exists():
+            _ = shutil.copytree(snapshot, self.root)
+            self.bind_repository()
+            return
+        self.root.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            self.build_repository()
+        _ = shutil.copytree(self.root, snapshot)
 
     def build_repository(self) -> None:
         raise NotImplementedError
