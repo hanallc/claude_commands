@@ -5846,7 +5846,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             return output
 
         with (patch.object(next_moves, "render_time", return_value=at + timedelta(minutes=22, seconds=1)),
-              patch.object(run_out, "weighted_rate", side_effect=AssertionError("started row read fresh pace"))):
+              patch.object(run_out, "hourly_usage_rate", side_effect=AssertionError("started row read fresh pace"))):
             code, listed, error = self.run_cli("next", "list")
             self.assertEqual((code, listed, error), (0, expected, ""))
             code, added, error = self.run_cli("next", "add", "workers", "1", "claude")
@@ -6028,21 +6028,32 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         for path, per_hour in ((host_history, 1), (mac_history, 6)):
             _ = path.write_text("\n".join(json.dumps({"account": "claude2",
                 "at": (at - timedelta(minutes=180 - index * 10)).isoformat(),
-                "remaining": 10 - index * per_hour / 6}) for index in range(19)))
+                "remaining": 30 - index * per_hour / 6}) for index in range(19)))
+
+        def save_balance(per_hour: int) -> None:
+            store_usage("Claude", "target@example.invalid", usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                left=30 - 3 * per_hour, at=at.isoformat(), resets=(at + timedelta(days=2)).isoformat())))
+
+        save_balance(1)
         with patch.object(run_out, "READINGS_LOG", host_history):
             code, host_output, error = self.run_cli("next", "list")
         self.assertEqual((code, error), (0, ""))
-        self.assertIn("hold half a point (≈", host_output)
+        self.assertIn("hold half a point (≈30 min)", host_output)
+        save_balance(6)
         with patch.object(run_out, "READINGS_LOG", mac_history):
             code, local_estimate, error = self.run_cli("next", "list")
         self.assertEqual((code, error), (0, ""))
-        self.assertNotEqual(local_estimate, host_output)
+        self.assertIn("hold half a point (≈5 min)", local_estimate)
 
         def remote(arguments: tuple[str, ...]) -> str:
             self.assertEqual(arguments, ("next", "list"))
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  patch.object(run_out, "READINGS_LOG", host_history)):
-                code, output, error = self.run_cli(*arguments)
+            save_balance(1)
+            try:
+                with (patch.object(role_map, "is_role_map_host", return_value=True),
+                      patch.object(run_out, "READINGS_LOG", host_history)):
+                    code, output, error = self.run_cli(*arguments)
+            finally:
+                save_balance(6)
             self.assertEqual((code, error), (0, ""))
             return output
 
@@ -6935,6 +6946,22 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(cast(accounts.StatusDocument, json.loads(output))["accounts"][0]["credits"], 9)
         self.codex_reads.assert_awaited_once_with(home)
+
+    def test_status_keeps_the_credit_time_when_the_weekly_reading_advances(self) -> None:
+        self.write_note("codex1", "credits@example.invalid")
+        self.codex_login("credits@example.invalid", self.home / ".codex1")
+        weekly_at = datetime.now(timezone.utc).replace(microsecond=0)
+        credit_at = weekly_at - timedelta(minutes=5)
+        reset = weekly_at + timedelta(days=1)
+        report = agent_accounts.Report("Codex", email="credits@example.invalid",
+            quotas=[agent_accounts.Quota("Weekly", 100, reset)], credit_balance="1100")
+        usage_store.save([report], credit_at)
+        usage_store.save([replace(report, credit_balance=None)], weekly_at)
+
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        row = next(row for row in reading.rows if row.label == "codex1")
+        self.assertEqual((row.read_at, row.credit_read_at, row.credits), (weekly_at, credit_at, 1100))
+        self.codex_reads.assert_not_awaited()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_detail_prints_codex_check_problems_below_the_table(self) -> None:
@@ -10737,16 +10764,18 @@ class SharedStatusDocumentTests(unittest.TestCase):
     def test_usage_and_credit_readings_just_after_status_time_are_fresh(self) -> None:
         read_at = self.at + timedelta(seconds=0.1)
         credit_reading = cast(Callable[[usage_store.StoredUsage, datetime],
-                                      tuple[str, float | Literal["unlimited"] | accounts.StatusUnavailable]],
+                                      accounts.StoredCreditStatus],
                               getattr(accounts, "_credit_reading"))
         read_problem = cast(Callable[..., list[accounts.StatusProblem]], getattr(accounts, "_read_failure_problem"))
         usage = usage_store.StoredUsage(credits={"at": read_at.isoformat(), "balance": "13446"})
-        on_credits, credits = credit_reading(usage, self.at)
-        self.assertEqual(credits, 13446)
-        self.assertNotEqual(on_credits, "stale")
+        credits = credit_reading(usage, self.at)
+        self.assertEqual(credits.balance, 13446)
+        self.assertNotEqual(credits.in_use, "stale")
+        self.assertEqual(credits.observed_at, read_at)
         for outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
             with self.subTest(outcome=outcome):
-                row = replace(self.row(), read_outcome=outcome, read_at=read_at, on_credits=on_credits, credits=credits)
+                row = replace(self.row(), read_outcome=outcome, read_at=read_at, on_credits=credits.in_use,
+                              credits=credits.balance, credit_read_at=credits.observed_at)
                 problems = read_problem(row, timezone.utc, now=self.at)
                 self.assertEqual(problems, [])
                 reading = replace(self.reading(row), notes=tuple(accounts.render_status_problem(problem) for problem in problems))

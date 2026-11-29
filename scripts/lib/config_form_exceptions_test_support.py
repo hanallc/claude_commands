@@ -298,6 +298,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/review_links/new_item_dialog.py", "MAX_LIVE_CAPTURE_BYTES",
+        "Limit the size of compressed data for a live page capture.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/new_item_dialog.py", "MAX_LIVE_CAPTURE_DOCUMENT_BYTES",
+        "Limit the size of the live page document after decompression.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),

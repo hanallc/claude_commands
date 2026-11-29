@@ -1081,6 +1081,21 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual([phase.phase for phase in result.by_phase], ["1"])
         self.assertEqual(override.read_text(), str(self.second) + "\n")
 
+    def test_attribution_translates_a_saved_worktree_override(self) -> None:
+        _ = self.phases({"1": self.first, "2": self.second})
+        override = phase_reservation.phase_directory(self.session, "2") / phase_reservation.WORKTREE_FILE
+        destination = self.second.with_name("moved")
+        _ = self.second.rename(destination)
+        with mock.patch.object(worktree_records, "resolve_saved_path", side_effect={
+                self.first: self.first, self.second: destination}.__getitem__):
+            phases = phase_reservation.open_phases(self.session)
+        result = phase_reservation.attribute(phases, ["scripts/direct/verify.sh"], destination)
+        self.assertIsInstance(result, phase_reservation.Attribution)
+        assert isinstance(result, phase_reservation.Attribution)
+        self.assertEqual(result.refused, [])
+        self.assertEqual([phase.phase for phase in result.by_phase], ["2"])
+        self.assertEqual(override.read_text(), str(self.second) + "\n")
+
     def test_claim_from_a_subfolder_keeps_the_root_after_the_subfolder_is_removed(self) -> None:
         start = self.first / "temporary-start"
         start.mkdir()

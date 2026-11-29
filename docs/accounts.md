@@ -79,6 +79,16 @@ The text table puts counts in the Role cell, such as `units ✓ 21 (busy 5, idle
 A role appears on each account where its members run.
 `✓` marks its selected account, including when it has zero members.
 An account with one role or no role keeps its existing row.
+
+Hover over **used / hour** to see where the rate comes from.
+The tooltip shows **Whole last hour**, **Partial data**, or **Last known good**.
+After a role changes accounts, the page can use the last known rate from the previous account.
+As readings arrive, the page gives more weight to the measured rate.
+The **empty at** cell uses the displayed rate and a current weekly balance.
+When paid credits are enabled and Codex has a current weekly balance of 0%, both forecast columns use credits.
+If the forecast reaches or passes the weekly reset, the date stays visible.
+The tooltip says which balance lasts until the reset.
+
 In a terminal:
 
 ```sh
@@ -696,7 +706,21 @@ It holds them again when claude4 reads low, then moves them to claude2.
 Both groups can use the same account.
 The table shows `units` and `showrunners` on separate rows for that account.
 
-`--hold-minutes N` is finite and nonnegative; omitted or zero moves immediately. `--hold half-point` instead estimates the time to use another 0.5 percentage point from the selected account’s weighted pace history, including usage by other groups sharing that account. One point per hour gives 30 minutes, rounded up to whole minutes; missing, zero or negative pace uses 40 minutes. The list shows, for example, “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”. The Mac prints natedev’s rendered list using natedev’s selection and readings; `next-read` remains machine JSON.
+`--hold-minutes N` accepts a finite, nonnegative duration.
+An omitted duration or zero moves the group immediately.
+`--hold half-point` estimates the time to use another 0.5 percentage point on the selected account.
+The hold uses the rate shown on the Accounts page. The rate includes usage from all groups on the account.
+The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
+The window ends at the current time.
+After a weekly reset or an account move, the rate can use the readings since that event.
+For a role that moved recently, the rate can use the last known rate from its prior account.
+The Accounts page can combine these two rates.
+The Claude expiry push still uses the whole-window rate.
+The hold uses the 40-minute default when no positive rate is available.
+One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
+The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.
+The Mac uses the list that natedev renders from its selection and readings.
+`next-read` returns JSON.
 
 The first fresh low reading starts an aware clock and stores its resolved duration and source with `account`, `at`, `move_id` and `percent` in `refusal_watch.json`’s `auto_move_holds`. Restarts and later pace readings leave that duration fixed. A fresh high reading clears it, while stale or missing readings leave it alone. A selection change (including away and back) or percent change clears the clock. Legacy holds without a duration resolve from their entry’s fixed minutes and retain their original start time. Legacy reset progress is ignored and dropped on the next state write.
 
