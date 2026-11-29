@@ -123,7 +123,7 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--resume`, `--cwd`, and `--plan`. The showrunner first uses `--check`, then closes the old session and runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--attach`, `--cwd`, and `--plan`. add_unit stops the old session, then runs the launch.
 
 ### Shared runtime configuration
 
@@ -249,7 +249,7 @@ Each local Promote checkout must exist before the command pushes.
 For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the main checkout from `Repository`.
 The serving merge unit publishes from the integration worktree on `Merge branch`.
-Run the enrolled production's merge checks in item 143 test copies.
+Run the enrolled production's merge tests in item 143 test copies.
 Resolve the live LOG relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
@@ -292,7 +292,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Publication records survive promotion failure.
   A style notice becomes complete only after successful delivery.
   A completed child handoff retry changes nothing and sends no second notice.
-  Local and Mac promotion use the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-scriptsproductionmerge_gatepy).
+  Local and Mac promotion use the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-script).
 - **Review numbers.** The unit obtains `--review-trial` from `progress_history.py review-trial`.
   The checkpoint command passes `--phase-id <phase id>` for the phase it checkpoints.
   [Review regime records](review-regime-trial.md) define the counts, times, types, and checkpoint parser.
@@ -532,7 +532,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 - **Unit targeted tests.** A `claude_commands` unit runs `gate.py --affected` through `copies.py run`.
   Use the command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
   The gate uses the shared runner with affected-module selection.
-- **The `~/.claude` repo's own gate.** `scripts/production/merge_gate.py` checks ancestry and checkout changes before it merges a checkpoint with `--no-ff`.
+- **The `~/.claude` repo's own gate.** `scripts/production/gate.py` checks ancestry and checkout changes before it merges a checkpoint with `--no-ff`.
   The gate runs all test modules under a memory governor.
   Basedpyright runs only with `--nightly`.
   Recursive discovery sorts module paths and uses the first folder under `scripts/` as the suite.
@@ -704,17 +704,22 @@ Herdr upkeep checks the List on natedev after it restores the shared server.
 The job uses its existing lock and interval.
 It reads the next check time from each item header.
 It loads the item when a run, notice, or confirmation deadline is due.
-If the scan reaches its time limit, the next check starts after the last item it inspected.
+The next scan gives a deferred item an earlier turn.
+If no deferred item has priority, a scan that reaches its time limit resumes after the last item it inspected.
 Delivery has separate time limits for a notice, an item, and the whole check.
+The first send attempt for each item can use less than the notice time limit.
+The List checks the time left for a later notice before preparation and before launch.
+If the time is shorter than the notice time limit, the notice stays ready for the next pass.
 The watchdog keeps the sender group's deadline after upkeep or the sender exits.
 It stays active until the sender group exits or the deadline expires.
 The List reports a group timeout separately from the sender's result.
 
 On the first check at or after the start, the List saves the run and sets the item to Working.
-The owner receives the instruction. The producer receives a copy.
+The owner receives the instruction. The producer receives a copy in the same pass or a later pass.
 The List opens the capture files before it saves the notice as sending.
 If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
+If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
 The List calls `send.py` at most once per notice.
 The List starts runs due within two upkeep intervals in order of their saved start times.
@@ -906,7 +911,14 @@ A missing folder uses its nearest existing parent until the folder appears.
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
   The fast check tests text patterns before the existing model reviewer reads the draft.
-  The model approves a draft only with a `send` verdict.
+  The model checks how the parts of a structured question relate and returns a draft verdict.
+  The cache reuses an approval when the title, exact draft text, rules, date, time zone, and caption layout match.
+  The model reviews a held split draft again.
+  Changes to the draft, including spaces between parts, require a new draft verdict.
+  The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
+  It keeps the latest valid verdicts and removes drafts inactive for seven days.
+  If a cache lock stays busy until the deadline, the filing command holds the draft.
+  The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   A quote that differs from the draft keeps the draft on hold.
   If the model is unavailable, `ask` records the reason.
@@ -1414,7 +1426,7 @@ Copied pane marks do not select rows.
 
 - Git and the unit records supply merged state. Unit renames do not require a commit subject reader. The checkpoint command still writes merge subjects for people.
 
-- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session; `--check` writes and starts nothing. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
+- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
 
 - `merge_checkpoint.py` restores the tip before the checkpoint merge on red when origin still has its old tip.
   Rollback includes main merges from this run and preserves earlier unpublished work.

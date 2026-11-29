@@ -31,7 +31,6 @@ import re
 import signal
 import socket
 import shlex
-import shutil
 import stat
 import subprocess
 import math
@@ -54,7 +53,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib import conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
@@ -1360,10 +1359,12 @@ def require_success(result: subprocess.CompletedProcess[str], context: str) -> N
 
 
 def herdr_binary() -> str:
-    binary = os.environ.get("HERDR_BIN") or shutil.which("herdr")
-    if not binary:
+    if configured := os.environ.get("HERDR_BIN"):
+        return configured
+    # A system unit, such as the build admission alert, has no profile folder in its PATH.
+    if (found := installed_tools.installed_tool("herdr")) is None:
         raise HerdrMissing("herdr is not installed")
-    return binary
+    return str(found)
 
 
 def own_pane_columns(timeout: float) -> int | None:
@@ -7069,6 +7070,9 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
         launch_environment = {key: value for key, value in loaded.env.items()
                               if key not in unset_environment
                               and key not in {"STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}}
+    berth_key = pane_launch.BERTH_SESSION_ENV
+    if berth_key in environment and berth_key not in unset_environment:
+        launch_environment[berth_key] = environment[berth_key]
     return PreparedAgentEnvironment(Path(cwd).resolve(), launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 

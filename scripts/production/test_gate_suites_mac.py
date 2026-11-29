@@ -9,7 +9,6 @@ import io
 import os
 from pathlib import Path
 import runpy
-import select
 import signal
 import subprocess
 import sys
@@ -21,7 +20,7 @@ from scripts.aws_target import cloud_gate, gate_box, ledger
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
-from scripts.build_queue import test_placement as placement_fixture
+from scripts.build_queue import placement_test_support as placement_fixture
 from scripts.build_queue.admission_test_support import Exchange, FakeClock, ScriptedTransport, reply_bytes
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_targets import mac_linux, target_config
@@ -35,59 +34,20 @@ from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, MAC_LINUX_PRELAUNCH_RE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state, mac_gate
-from scripts.production import mac_gate_process, gate, targeted_test
+from scripts.production import gate, mac_gate_process
 from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import MacGateCancellation, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ModuleCoverage, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.gate_test_support import gate_suites
 
 
-MAC_MODULE = "scripts.production.test_gate_suites_mac"
+MAC_MODULE = "scripts.production.mac_route_test_support"
 HOOKS = "scripts/hooks/test_first.py"
 LIB_FIRST = "scripts/lib/test_first.py"
 LIB_SECOND = "scripts/lib/test_second.py"
 MESSAGE = "scripts/message/test_first.py"
 LIVE_PLACEMENT_STATUS = admission_client.placement_status
-
-
-def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-          selected: TreeSelection, cancellation: MacGateCancellation) -> gate.GateRun | str:
-    """Run a fake Mac route in the real child."""
-    state = Path(os.environ["GATE_TEST_STATE"])
-    plan = cloud_gate.read(state / "mac-plan.json")
-    cloud_gate.save(state / "mac-call.json", {
-        "arguments": {"repo": str(repo), "mode": mode.value, "full": full, "limit": module_time_limit_s,
-                      "paths": list(selected.paths), "tree": selected.tree},
-        "pid": os.getpid(), "sid": os.getsid(0),
-    })
-    match plan["action"]:
-        case "return":
-            pass
-        case "await-result":
-            wait_for_file(state / "read-mac-result")
-            readable, _, _ = select.select([cancellation.caller_fd], [], [], 0)
-            assert not readable
-        case "check-recovery":
-            wait_for_file(state / "linux-registered")
-            assert isinstance(gate.ACTIVE_GATE_RECOVERY.get(), gate.NoGateRecovery)
-            _ = gate.checked_git(repo, "rev-parse", "HEAD")
-        case "cancel" | "hold":
-            assert os.read(cancellation.caller_fd, 1) == b""
-            (state / "cancelled").touch()
-            if plan["action"] == "hold":
-                _ = threading.Event().wait(TEST_HANG_GUARD_SECS)
-        case "crash":
-            os._exit(17)
-        case "empty":
-            os._exit(0)
-        case "invalid":
-            # The route command passes the result writer as its third argument.
-            _ = os.write(int(sys.argv[3]), b"invalid JSON")
-            os._exit(0)
-        case _:
-            raise ValueError("unknown Mac fixture action")
-    return gate_box.decode_run(plan["gate"]) if "gate" in plan else ledger.text(plan, "miss")
 
 
 TERM_PROBE = """
@@ -626,7 +586,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                                      assignment=assignment)
         output = self.output.getvalue()
         self.assertEqual(output.count("affected: "), 1, output)
-        self.assertIn("affected: 1 of 2 modules (base ", output)
+        self.assertRegex(output, r"affected: 1 of 2 modules \(base [^\n]+\(cache \d+ hits, \d+ misses;")
         self.cloud_route.assert_not_called()
         local.assert_not_called()
 
@@ -1040,7 +1000,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(mac_linux, "route") as guest):
-            status = targeted_test.main(["--repo", str(self.checkout)])
+            status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
         self.assert_modules_started(LIB_FIRST)
         guest.assert_not_called()
@@ -1082,7 +1042,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(gate, "run_suites") as local):
-            status = targeted_test.main(["--repo", str(self.checkout)])
+            status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
         self.assert_targeted_cloud_selection(LIB_FIRST, LIB_SECOND, gate_job=StepJob("test-affected"))
         local.assert_not_called()
@@ -1384,7 +1344,7 @@ class MacGateSuitesTests(GateSuitesFixture):
             run = gate.run_gate_suites(self.checkout, ("scripts",), mode=SuiteMode.TARGETED,
                                        target=self.aws_assignment())
         self.assertTrue(run.passed, self.output.getvalue())
-        self.assertIn("affected: 2 of 3 modules", self.output.getvalue())
+        self.assertRegex(self.output.getvalue(), r"affected: 2 of 3 modules[^\n]+\(cache \d+ hits, \d+ misses;")
         self.assert_targeted_cloud_selection(HOOKS, MESSAGE)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(run.jobs[:2], jobs)

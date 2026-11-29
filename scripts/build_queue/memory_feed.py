@@ -51,6 +51,7 @@ ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.co
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
+from scripts.build_queue import remote_use
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import targets
@@ -62,7 +63,8 @@ from scripts.build_queue.queue_lines import age, blocking_step_name, plain, step
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
-from scripts.lib.build_steps import (GATE_PROGRAMS, RECORDED_STEP_NAMES,
+from scripts.lib.build_steps import GATE_STEPS as GATE_STEPS
+from scripts.lib.build_steps import (RECORDED_STEP_NAMES,
                                      CopiesRunCommand, OtherCommand, StepNames, build_call_arguments, command_script,
                                      copies_run_command, live_process_arguments,
                                      gate_job_from_process, process_arguments, read_step_names)
@@ -80,7 +82,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import staff, staff_sources
-from scripts.lib import conf, process_start
+from scripts.lib import conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -357,6 +359,22 @@ def gib(value: object) -> float:
     return float(value) / GIB if isinstance(value, (int, float)) else 0.0
 
 
+def remote_pid(step: admission_records.RunningStep) -> int | admission_records.PidNotRecorded:
+    """Return the queue pid, else the pid that the remote run reported."""
+    use = step.remote_use
+    if isinstance(step.pid, int) or not isinstance(use, remote_use.RemoteUse) or not isinstance(use.pid, int):
+        return step.pid
+    return use.pid
+
+
+def remote_used(step: admission_records.RunningStep, unavailable: str) -> float | admission_records.RunUseUnavailable:
+    """Return the memory use in GiB that the remote run reported, else the reason it is unavailable."""
+    use = step.remote_use
+    if isinstance(use, remote_use.RemoteUse) and isinstance(use.used, int):
+        return gib(use.used)
+    return admission_records.RunUseUnavailable(unavailable)
+
+
 class GroupPart(TypedDict):
     who_parts: NotRequired[list[staff_names.NamePart]]
     started_at: float
@@ -531,6 +549,11 @@ class ConfirmedGuestRun(TypedDict):
     attempt: str
 
 
+class ScalerRun(TypedDict):
+    """The queue assigned the run to this scaler target."""
+    target: str
+
+
 class LastMove(TypedDict):
     kind: Literal["bump"]
     who: str
@@ -562,12 +585,15 @@ class RowQueueNotes(CallNotes, MoveFields):
     priority_lines: NotRequired[list[str]]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
+    # The AWS region of a run on an AWS machine, as the box reported it.
+    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
     guest_run: NotRequired[ConfirmedGuestRun]
     # The gate consumed its permission and the queue has no matching start report.
     guest_unconfirmed: NotRequired[Literal["starting", "not confirmed"]]
+    scaler_run: NotRequired[ScalerRun]
     mac_state: NotRequired[str]
     runner: NotRequired[unit_labels.Runner]
     worker: NotRequired[str]
@@ -715,6 +741,17 @@ def confirmed_guest_run(step: admission_records.RunningStep) -> ConfirmedGuestRu
     attempt = fields.get("attempt")
     if fields.get("target") == MAC_LINUX_TARGET and isinstance(attempt, str) and attempt:
         return {"target": MAC_LINUX_TARGET, "attempt": attempt}
+    return None
+
+
+def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
+    """Name the scaler target that holds the started step."""
+    if step.started_at <= 0 or not step.assignment_host:
+        return None
+    for candidate in step.placement_candidates:
+        destination = candidate.destination
+        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
+            return {"target": destination.target}
     return None
 
 
@@ -910,7 +947,6 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     program_memory: NotRequired[program_memory_feed.ProgramMemoryView]
 
 
-GATE_STEPS = frozenset(GATE_PROGRAMS)
 
 
 @dataclass(frozen=True)
@@ -1899,15 +1935,17 @@ class TokenPoolUnavailable(TypedDict):
 
 # stevie prints one line for each option, in argument order: the memory floor in MiB, free tokens, total tokens.
 STEVIE_POOL_OPTIONS = ("-a", "-t", "-j")
-STEVIE_TIMEOUT_SECONDS = 0.5
 
 
 def stevie_output(program: Path) -> str:
     """Read the natedev jobserver pool; an error returns its reason."""
+    limit = waits.read(waits.OwnWait.STEVIE_POOL)
     try:
         result = subprocess.run((str(program), *STEVIE_POOL_OPTIONS), capture_output=True, text=True,
-                                timeout=STEVIE_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
+                                timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(limit.limit_message("the Stevie token pool")) from error
+    except OSError as error:
         raise ValueError(f"stevie did not answer: {error}") from error
     if result.returncode != 0:
         raise ValueError(f"stevie exited {result.returncode}: {result.stderr.strip()}")
@@ -1943,7 +1981,6 @@ NO_TOKEN_DUMP_YET = TokenHoldersUnknown("waiting for a steve token dump")
 STEVE_UNIT = "steve.service"
 # systemctl must never ask for a password: the polkit rule allows this reload alone.
 STEVE_DUMP_COMMAND = ("systemctl", "--no-ask-password", "reload", STEVE_UNIT)
-STEVE_DUMP_TIMEOUT_SECONDS = 5
 STEVE_DUMP_DENIED = "Access denied"
 STEVE_DUMP_DENIED_REASON = "no permission to request a steve token dump"
 STEVE_DUMP_HEADER = re.compile(r"steve: currently (\d+) tokens available out of (\d+)")
@@ -1953,9 +1990,10 @@ STEVE_DUMP_DETAIL = re.compile(r"\s+(job 0x[0-9a-f]+ running for .*|\d+ processe
 
 def request_token_dump() -> str:
     """Ask steve to write its state to the journal; return the reason when it cannot."""
+    limit = waits.read(waits.WaitSize.FAST)
     try:
         result = subprocess.run(STEVE_DUMP_COMMAND, capture_output=True, text=True,
-                                timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                                timeout=limit.seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"systemctl reload steve did not finish: {error}"
     if result.returncode == 0:
@@ -1968,9 +2006,10 @@ def request_token_dump() -> str:
 
 def steve_journal(since_seconds: int) -> str:
     """Read steve's journal lines of the last since_seconds, each with its time."""
+    limit = waits.read(waits.WaitSize.FAST)
     result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
                              "--since", f"-{since_seconds}s"), capture_output=True, text=True,
-                            timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                            timeout=limit.seconds, check=False)
     if result.returncode != 0:
         raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
     return result.stdout
@@ -2824,6 +2863,9 @@ class OutsideQueueScan:
         waiters = (row for _, row in inputs.ordered) if for_table else ()
         pending = [row["pid"] for row in (*inputs.reservations, *waiters)
                    if (owner := processes.get(row["pid"])) is not None and owner.start == row["start_time"]]
+        pending.extend(run.pid for step in inputs.running if isinstance(run := step.run, LiveBuildRun)
+                       and (process := processes.get(run.pid)) is not None and not process.zombie
+                       and process.start == run.start_time)
         self.queue_ancestors: set[int] = set()
         if for_table:
             scope_pids = {pid for source in sources for pid in source.members if pid in processes
@@ -3724,6 +3766,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             guest = confirmed_guest_run(step)
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
+            scaler = None if guest_gate else assigned_scaler_run(step)
             key = f"{MAC_LINUX_TARGET}:{guest['attempt']}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -3745,19 +3788,23 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
-                "state": "running" if guest_gate or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain",
-                "pid": step.pid, "detail": owner.labels.unit, "used": admission_records.RunUseUnavailable(memory.reason),
+                "state": ("running" if guest_gate or scaler is not None
+                          or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
+                "pid": remote_pid(step), "detail": owner.labels.unit, "used": remote_used(step, memory.reason),
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
-                "vcpus": queue_view.UnknownCpuCount(),
+                "vcpus": step.remote_use.vcpus if isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.vcpus, int) else queue_view.UnknownCpuCount(),
                 **call_notes(step.verify, step.step),
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
             if step.step != HAND_MADE.step or step.assignment_target != MAC_LINUX_TARGET:
                 remote_row["run_folder"] = folder
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
+                remote_row["aws_region"] = step.remote_use.region
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
@@ -3768,6 +3815,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["guest_run"] = guest
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
+            elif scaler is not None:
+                remote_row["scaler_run"] = scaler
+                if placed is None:
+                    scaler_only = RunsOn((scaler["target"],))
+                    remote_row["runs_on"] = scaler_only.text()
+                    remote_row["targets"] = list(scaler_only.targets)
             elif unconfirmed:
                 if guest_start_limit_seconds is None:
                     report_timeout = conf.read("build_admission").number("query_timeout_seconds")
@@ -3972,8 +4025,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         rows = queue_view.cloud_rows(model)
         with staff.supplied_snapshot(staff_display.members):
             cloud_labels = model.cloud_labels
-        cloud_slots_used = sum(isinstance(row.wait, admission_records.ReadyForAdmission)
-            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows)
+        # The service count also holds runs on a scaler target, which have no cloud row.
+        cloud_slots_used = max(parsed.cloud_slots_used, sum(isinstance(row.wait, admission_records.ReadyForAdmission)
+            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows))
         interval = queue_view.cloud_push_interval()
         for cloud in rows:
             information = queue_view.cloud_work(cloud, explanation.now, parsed.cloud_gate_stale_pushes, interval)

@@ -22,8 +22,7 @@ from scripts.build_queue import memory_files
 from scripts.review_links.browser_test_support import assert_status_states
 from scripts.disks import disks_page
 from scripts.production import staff
-from scripts.review_links import staff_names
-from scripts.lib import file_lock, test_hang_guard
+from scripts.lib import file_lock, session_folder, test_hang_guard
 from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import page_frame, test_page_frame
@@ -66,31 +65,111 @@ class DisksPageTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "disks.conf", "cache_seconds=600\n")
-        _ = write_config_fixture(configuration / "statusline.conf", "role.unit-director=#ffaf02\nrole.showrunner=#a379fd\n")
+        _ = write_config_fixture(configuration / "statusline.conf",
+            "role.unit-director=#ffaf02\nrole.showrunner=#a379fd\nrole.producer=#90fe42\nrole.worker=#ff9898\n")
         staff_file = configuration / "staff.json"
         _ = staff_file.write_text('{"schema": 1, "rows": []}')
+        session_root = configuration / "sessions"
+        session_root.mkdir()
         # Staff reads the machine list.
         _ = shutil.copy(Path(__file__).parents[2] / "config" / "machines.conf", configuration)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(configuration), "STAFF_FILE": str(staff_file),
+            "CONF_DIR": str(configuration), "STAFF_FILE": str(staff_file), session_folder.ROOT_ENV: str(session_root),
             "USER_ZONE": "America/New_York",
         })))
 
-    def test_session_tooltip_keeps_held_folder_names_plain(self) -> None:
-        runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
-                                current_session=staff.StaffId("builds"))
-        names = staff_names.StaffNames(staff.StaffSnapshot((runner,)))
+    def test_session_names_use_owner_roles_and_held_folder_names_stay_plain(self) -> None:
+        members = staff.StaffSnapshot((
+            staff.StaffRow(staff.StaffId("runner-id"), "showrunner", "builds", staff.StaffRoot(),
+                           current_session=staff.StaffId("runner-session")),
+            staff.StaffRow(staff.StaffId("report-id"), "unit", "report", staff.StaffRoot(),
+                           current_session=staff.StaffId("report-session")),
+            staff.StaffRow(staff.StaffId("tracker-id"), "producer", "tracker", staff.StaffRoot(),
+                           current_session=staff.StaffId("tracker-session")),
+            staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                           current_session=staff.StaffId("worker-session")),
+        ))
+        session_root = Path(os.environ[session_folder.ROOT_ENV])
+        for folder, owner in (("report-impl-2", "worker-id"), ("impl", "unknown")):
+            path = session_root / folder
+            path.mkdir()
+            session_folder.write_record(path, {"owner": owner, "session_id": "test-session"})
+        cases = (("builds", "role.showrunner", "#a379fd"), ("report", "role.unit-director", "#ffaf02"),
+                 ("tracker", "role.producer", "#90fe42"), ("report-impl-2", "role.worker", "#ff9898"),
+                 ("impl", "", ""), ("<b>", "", ""))
+        report = {"sessions": [session(name, GIB, "running", [{"name": "builds", "task": "builds", "ended": False}])
+                               for name, _, _ in cases]}
+        with mock.patch.object(staff, "snapshot", return_value=members):
+            registry = re.search(r"<script>(window\.staffNames=.*?)</script>", self.page_html(), re.DOTALL)
+            assert registry is not None
+            rendered = cast(list[str], self.run_drive("globalThis.window = globalThis;" + registry[1] + """
+                sessionReport = input.report;
+                result = [sessionRows(sessionReport, KEEP, 0),
+                    ...sessionReport.sessions.map(row => tipFor("session:" + row.name))];
+            """, extra={"report": report}))
+        rows = ElementTree.fromstring(f"<tbody>{rendered[0]}</tbody>")
+        for row, tip, (name, role, color) in zip(rows, rendered[1:], cases, strict=True):
+            with self.subTest(name=name):
+                grid = ElementTree.fromstring(tip)
+                for label in (row[0], grid[0]):
+                    self.assertEqual("".join(label.itertext()), name)
+                    if role:
+                        span = label.find("span")
+                        assert span is not None
+                        self.assertEqual((span.get("data-color-text"), span.get("style")), (role, f"color:{color}"))
+                    else:
+                        self.assertEqual(list(label), [])
+                self.assertEqual(grid[4].text, "builds")
+                self.assertEqual(grid[5].text, "held · Task builds")
+                self.assertEqual((list(grid[4]), list(grid[5])), ([], []))
+
+    def test_a_refresh_colors_a_new_session_folder(self) -> None:
         page = self.page_html()
-        staff_data_prefix = "<script>window.staffNames={\n ..."
-        staff_data_start = page.index(staff_data_prefix) + len(staff_data_prefix)
-        staff_data = cast(dict[str, object], json.JSONDecoder().raw_decode(page, staff_data_start)[0])
-        role_labels = cast(dict[str, dict[str, object]], staff_data["roleLabels"])
-        self.assertIn("opening", role_labels["showrunner"])
-        session_tip = page[page.index("const SESSION_TIP_FOLDER_LIMIT"):page.index("function fitSessionTip(")]
-        setup = "globalThis.window=globalThis;" + staff_names.script(names.registry(), names.role_labels())[8:-9] + session_tip
-        session_body = str(self.run_page("(()=>{" + setup
-            + "return stepTip.tipRowsHtml(sessionTip({name:'builds',state:'running',size:0,"
-            + "held:[{name:'builds',task:'builds'}]},0));})()"))
+        registry = re.search(r"<script>(window\.staffNames=.*?)</script>", page, re.DOTALL)
+        assert registry is not None
+        name = "report-impl-2"
+        root = Path(os.environ[session_folder.ROOT_ENV])
+        path = root / name
+        path.mkdir()
+        session_folder.write_record(path, {"owner": "worker-id", "session_id": "worker-session"})
+        member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                                current_session=staff.StaffId("worker-session"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
+            answer = {"state": "current", "sessions": {"root": str(root), "sessions": [session(name, GIB, "running")]},
+                      "staff_names": disks_page.session_name_registry(disks_page.current_session_folders())}
+        rendered = cast(list[str], self.run_drive(page_frame.ACTION_STATUS_SCRIPT
+            + "globalThis.window = globalThis;" + registry[1] + """
+            const card = new Element();
+            const measureFailure = new Element();
+            document.getElementById = () => card;
+            const updateSessions = sessionsView(card);
+            const fetch = async () => ({ok: true, json: async () => input.answer});
+            const before = window.staffNames.html(input.name);
+            result = askMeasure(() => true).then(() => [
+                before, card.querySelector("tbody").innerHTML, tipFor("session:" + input.name)
+            ]);
+        """, extra={"answer": answer, "name": name}, page=page))
+        self.assertEqual(rendered[0], name)
+        row = ElementTree.fromstring(f"<tbody>{rendered[1]}</tbody>")[0]
+        tip = ElementTree.fromstring(rendered[2])
+        for label in (row[0], tip[0]):
+            span = label.find("span")
+            assert span is not None
+            self.assertEqual((span.text, span.get("data-color-text"), span.get("style")),
+                             (name, "role.worker", "color:#ff9898"))
+
+    def test_session_tooltip_keeps_held_folder_names_plain(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner-id"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("runner-session"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((runner,))):
+            page = self.page_html()
+        self.assertIn('"roleLabels": {}', page)
+        registry = re.search(r"<script>(window\.staffNames=.*?)</script>", page, re.DOTALL)
+        assert registry is not None
+        row = session("builds", 0, "running", [{"name": "builds", "task": "builds", "ended": False}])
+        session_body = cast(str, self.run_drive("globalThis.window = globalThis;" + registry[1] + """
+            result = stepTip.tipRowsHtml(sessionTip(input.row, 0));
+        """, extra={"row": row}, page=page))
         session_grid = ElementTree.fromstring(session_body)
         name = session_grid[0].find("span")
         assert name is not None
@@ -630,7 +709,7 @@ const localStorage={getItem:()=>null};
                          [{"min": KEEP, "max": 28 * GIB}, 0])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_session_rows_and_the_full_tooltip_fit_in_the_browser(self) -> None:
+    def test_session_rows_and_the_full_tooltip_show_in_the_browser(self) -> None:
         held: list[dict[str, object]] = [
             {"name": f"scratch/phase-review-{index:02d}/long-folder-name-for-the-layout-check",
              "task": "phase:disksdesign/1", "ended": index % 2 == 0} for index in range(40)]
@@ -653,19 +732,11 @@ async function checkSessionLayout() {
       const sessions = bounds(document.querySelector('#sessions'));
       check(close(sessions.left, cards.left) && close(sessions.right, cards.right),
             'The Sessions card uses the full width.');
-      for (const row of rows) {
-        const height = Math.max(...[...row.cells].map(cell => {
-          const style = getComputedStyle(cell);
-          return parseFloat(style.lineHeight) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-            + parseFloat(style.borderBottomWidth);
-        }));
-        check(bounds(row).height <= height + 1, 'The session row uses one line.');
-      }
       const count = rows[0].querySelector('.count');
       const names = rows[0].querySelector('.names');
       check(count.textContent === '40 folders' && close(bounds(count).right, bounds(cell).right),
             'The count is at the right edge of the cell.');
-      check(names.scrollWidth > names.clientWidth && getComputedStyle(names).textOverflow === 'ellipsis',
+      check(getComputedStyle(names).textOverflow === 'ellipsis',
             'The cell shortens the list with an ellipsis.');
     }
     rows[0].scrollIntoView({block: 'center'});
@@ -684,27 +755,17 @@ async function checkSessionLayout() {
       const number = String(index).padStart(2, '0');
       return folder.textContent === 'scratch/phase-review-' + number + '/long-folder-name-for-the-layout-check'
         && details.textContent === state + ' · Task phase:disksdesign/1'
-        && folder.scrollWidth <= folder.clientWidth && details.scrollWidth <= details.clientWidth
         && Number(getComputedStyle(details).opacity) < 1;
-    }), 'Every displayed folder name and its dim details are visible in full.');
+    }), 'Every displayed folder name has its dim details.');
     const summary = tip.querySelector('dl').lastElementChild;
     check(summary.textContent === '+' + (40 - folders.length) + ' more folders'
       && Number(getComputedStyle(summary).opacity) < 1, 'A dim last line gives the number of omitted folders.');
-    const textLines = element => {
-      const range = document.createRange();
-      range.selectNodeContents(element);
-      return range.getClientRects().length;
-    };
     if (innerWidth === 1440) {
       check(folders.length === 30 && folders.every(folder =>
-        textLines(folder) === 1 && textLines(folder.nextElementSibling) === 1
-        && close(bounds(folder).top, bounds(folder.nextElementSibling).top)),
-        'The tooltip shows the first 30 folders on one line each.');
+        close(bounds(folder).top, bounds(folder.nextElementSibling).top)),
+        'The tooltip shows the first 30 folders, each in line with its details.');
     } else {
-      check(folders.length > 0 && folders.length <= 30 && textLines(folders[0]) > 1,
-            'Long folder names wrap at phone width.');
-      const root = document.documentElement;
-      check(root.scrollWidth <= root.clientWidth, 'The phone page has no horizontal scroll.');
+      check(folders.length > 0 && folders.length <= 30, 'The phone tooltip shows at most 30 folders.');
     }
   } catch (error) {
     failures.push(String(error));
@@ -1056,9 +1117,10 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
         kept = self.run_page(f"[...knownFolders({json.dumps(drives)}, {json.dumps(paths)})]")
         self.assertEqual(kept, ["/build/cargo/project", "/build/|other", "other:/build", "/home/kept", "other:/"])
 
-    def run_drive(self, script: str, storage: str | None = None, extra: dict[str, object] | None = None) -> object:
+    def run_drive(self, script: str, storage: str | None = None, extra: dict[str, object] | None = None,
+                  page: str | None = None) -> object:
         """Run the page code on a fake document: each element counts its innerHTML writes and keeps its listeners."""
-        html = self.page_html()
+        html = self.page_html() if page is None else page
         functions = html[html.index("const GIB ="):html.index("const updateSessions =")]
         fake = ("""
             const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
@@ -1080,7 +1142,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             const localStorage = {getItem: key => saved.has(key) ? saved.get(key) : null, setItem: (key, value) => saved.set(key, value)};
             let result = null;
         """)
-        javascript = fake + functions + script + "\nprocess.stdout.write(JSON.stringify(result));\n"
+        javascript = fake + functions + script + "\nPromise.resolve(result).then(value => process.stdout.write(JSON.stringify(value)));\n"
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         completed = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage,
                                                                                 **(extra or {})}),

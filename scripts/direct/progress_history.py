@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
@@ -45,6 +46,7 @@ from scripts.lib import file_lock, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
+from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
@@ -2407,6 +2409,8 @@ def stop_dispatch(run: Path, slot: str, instance_id: str, worker: staff.StaffRow
                 or state.get(unit_runs.OWNER_FIELD) != director
                 or isinstance(hook_completion(passed), HookCompletion)):
             return StopDispatchRefused.CHANGED
+        if status_file := pass_recorder.assignment_status_file(passed):
+            _write_run_artifact(Path(status_file), "error\n")
         notice = _stage_stopped_pass(state, passed, worker, director, run_id=run_id, reason=reason)
         _ = _close_slot_pass(run, state, slot, "canceled", pass_recorder.now_epoch())
         return notice
@@ -2457,6 +2461,8 @@ def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId) -> int:
         for slot, passed in pass_recorder.open_passes(state).items():
             if passed.get("worker_id") != worker_id or isinstance(hook_completion(passed), HookCompletion):
                 continue
+            if status_file := pass_recorder.assignment_status_file(passed):
+                _write_run_artifact(Path(status_file), "error\n")
             _ = _stage_stopped_pass(state, passed, worker, owner.id, run_id="", reason="The worker was canceled.")
             ended += _close_slot_pass(session_dir, state, slot, "canceled", pass_recorder.now_epoch())
         return ended
@@ -6688,20 +6694,12 @@ def _turn_waits_for_marker(marker: dict[str, object], waits: dict[str, dict[str,
 
 def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) -> bool:
     """Start a director's declared user/supplier wait once, before the stop."""
-    if os.environ.get(PROBE_ENV) == "1":
+    declared = declared_turn_wait(final_message)
+    if isinstance(declared, NoTurnWait):
         return False
-    lines = final_message.strip().splitlines()
-    if not lines:
-        return False
-    reason = lines[-1].strip().removeprefix("— ")
+    kind: TurnWaitKind = declared
+    reason = turn_wait_reason(final_message)
     line = reason.lower()
-    if line.startswith(("decision:", "gate:")):
-        kind = "WaitingForUser"
-    elif line.startswith("blocked: waiting on ") or (line.startswith("blocked:") and re.search(r"\bpause[ds]?\b", line)):
-        # A block names its supplier or a pause; any other block is the director's own work and wakes it.
-        kind = "WaitingForSupplier"
-    else:
-        return False
     with _recorder_lock(session_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = _read_state(session_dir)
@@ -7529,6 +7527,8 @@ def _aggregate(args: argparse.Namespace) -> None:
     print(json.dumps(output, indent=2, sort_keys=True))
 
 
+# main is the one caller and only reads the parser: an in-process test builds it one time, not at each call.
+@cache
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Record and aggregate durable unit progress events."

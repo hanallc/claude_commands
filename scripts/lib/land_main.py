@@ -15,7 +15,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -229,8 +229,9 @@ def _advertised_branch_tip(checkout: Path, remote: str, branch: str | RemoteDefa
 
 def land(checkout: Path, commit: str, branch: str = "main", *,
          time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
-         retry_source: Path | None = None, git_config: Sequence[str] = ()) -> Landed:
-    """Push only a fast-forward and run any pending default-branch hook."""
+         retry_source: Path | None = None, git_config: Sequence[str] = (),
+         install_checkout: Callable[[], None] | None = None) -> Landed:
+    """Check the land, install the checkout if requested, and publish a fast-forward."""
     environment = _git_config_environment(git_config)
 
     def git(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -246,13 +247,14 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
         origin = _advertised_branch_tip(checkout, "origin", branch, ref, advertisement,
                                         time_limit=time_limit, environment=environment).commit
         remote_default = default_branch(advertisement)
-        pushed: Pushed | AlreadyLanded
-        if origin == sha:
-            pushed = AlreadyLanded()
-        elif not git("merge-base", "--is-ancestor", sha, origin).returncode:
-            return Landed(sha, branch, AlreadyLanded(), HookSkipped())
-        else:
-            if git("merge-base", "--is-ancestor", origin, sha).returncode:
+        # One merge-base call answers both ancestry questions: it names sha when origin contains sha,
+        # and origin when sha fast-forwards origin.
+        base = git("merge-base", sha, origin) if origin != sha else None
+        base_commit = base.stdout.strip() if base is not None and base.returncode == 0 else ""
+        contained = origin != sha and base_commit == sha
+        needs_push = origin != sha and not contained
+        if needs_push:
+            if base_commit != origin:
                 raise NotFastForward(f"origin/{branch} does not fast-forward to {sha}")
             if branch == remote_default:
                 git_timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
@@ -260,15 +262,22 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
                     behavior_check.require_review(behavior_check.GitRange(checkout, origin, sha), timeout=git_timeout)
                 except (behavior_check.BehaviorCheckError, OSError) as error:
                     raise LandError(str(error)) from error
+        if install_checkout is not None:
+            install_checkout()
+        if contained:
+            return Landed(sha, branch, AlreadyLanded(), HookSkipped())
+        pushed: Pushed | AlreadyLanded = AlreadyLanded()
+        if needs_push:
             _ = checked("push", "origin", f"{sha}:{ref}")
             pushed = Pushed()
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
-        root = Path(checked("rev-parse", "--show-toplevel"))
+        top, common = checked("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()
+        root = Path(top)
         hook = root / HOOK_PATH
         if not hook.is_file():
             return Landed(sha, branch, pushed, HookAbsent())
-        record = Path(checked("rev-parse", "--path-format=absolute", "--git-common-dir")) / "post-push-completed"
+        record = Path(common) / "post-push-completed"
         return Landed(sha, branch, pushed, run_hook(root, hook, record, sha, branch, retry_source or root,
                                                     git_config=git_config))
 

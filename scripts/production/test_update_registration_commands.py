@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import sys
 import unittest
-from typing import ClassVar, cast
+from typing import ClassVar, cast, override
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.update_registration_test_support import RegistrationFixture, SCRIPT
 
 from scripts.production.update_registration_test_support import setUpModule as setUpModule
@@ -18,6 +19,16 @@ from scripts.production.update_registration_test_support import setUpModule as s
 
 class RegistrationTests(RegistrationFixture):
     needs_command_copy: ClassVar[bool] = True
+
+    @override
+    def build_command_copy(self, tree: Path) -> None:
+        super().build_command_copy(tree)
+        # Each test runs a fresh copy of this tree. Bytecode of the command's imports, made once
+        # here, saves a compile of each module in every run of a copy.
+        environment = {key: value for key, value in self.env.items() if key != "PYTHONDONTWRITEBYTECODE"}
+        _ = subprocess.run([sys.executable, "-c", "import scripts.production.update_registration"],
+                           cwd=tree, env={**environment, "PYTHONPATH": str(tree)}, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
 
     def test_register_reports_unexpected_usage_write_failure_and_completes(self) -> None:
         harness = """

@@ -41,11 +41,14 @@ if "--manifest-path" in arguments:
 
 
 def snapshot(identity: str, root: Path, branch: str, *paths: str) -> dict[str, object]:
+    scopes = [{"kind": "file", "path": path} for path in paths]
     return {
         "reservation_id": identity,
         "target": {"ref": "refs/heads/main"},
         "holder": {"worktree_root": str(root), "branch": {"kind": "attached", "reference": branch}},
-        "scopes": [{"kind": "file", "path": path} for path in paths],
+        "source": {"kind": "explicit"},
+        "scopes": scopes,
+        "merge_extent": {"status": "not_derived", "protection": scopes},
         "lifecycle": {"stage": "active"}, "edit_blocking_status": "blocking",
     }
 
@@ -79,7 +82,8 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         self.run_git("-c", "user.name=Lint fixture", "-c", "user.email=lint@example.invalid",
                      "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "neighbors")
         self.write_executable(self.root / "bin" / "cargo-berth", BERTH_STUB)
-        cargo = self.root / "bin" / "cargo"
+        # The copy hook goes into the Python stub; the shell front sends each copy call to it.
+        cargo = self.root / "bin" / "cargo-stub"
         _ = cargo.write_text(cargo.read_text(encoding="utf-8").replace("arguments = sys.argv[1:]\n", COPY_HOOK, 1),
                              encoding="utf-8")
         metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))

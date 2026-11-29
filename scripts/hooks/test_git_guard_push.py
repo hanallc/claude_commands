@@ -1,4 +1,4 @@
-"""The push-alone guard denies a Bash call that holds git push with any other command."""
+"""The git guard denies a Bash call that holds git push with any other command."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import TypedDict, cast
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-HOOK = Path(__file__).with_name("pre-tool-use-push-alone.py")
+HOOK = Path(__file__).with_name("pre-tool-use-git-guard.py")
 REASON = "run git push alone in its own Bash call"
 # rca 261114-1: the ask rule Bash(git push * -f *) matched this command through 'rm -f'.
 NATEST_COMMAND = ("git push -q origin --delete natest-trial-267-branch && "

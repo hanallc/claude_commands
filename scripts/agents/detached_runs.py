@@ -23,6 +23,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import math
@@ -32,6 +33,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -44,9 +46,15 @@ from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import CodeType, ModuleType
-from typing import IO, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeGuard, cast, override
+from typing import IO, TYPE_CHECKING, Literal, Protocol, cast, override
 
 from scripts.agents import detached_run_process, worker_lifecycle
+from scripts.agents.detached_run_record import (
+    CONFIRMED_STOP_SUFFIX, RunRecord as RunRecord,
+    is_detached_run_record as _is_run_record, read_detached_record as _read_record,
+    read_detached_record_if_present as _read_record_if_present, read_detached_stop_fields as _read_stop_fields,
+    with_confirmed_detached_stop as _with_confirmed_stop,
+)
 from scripts.buildlog import treekey
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
@@ -97,71 +105,14 @@ COMMAND_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2;
                 + '(read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
                 + '"$UNIT_DETACHED_RECORD") <&0 & exec 0</dev/null; exec "$@"')
 SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
-CONFIRMED_STOP_SUFFIX = ".stop-confirmed"
+
 STAGED_STOP_SUFFIX = ".stop-staged"
-
-
-class PaneDispatchUnavailable(TypedDict):
-    unavailable: str
-
-
-class StopFields(TypedDict, total=False):
-    stop_reason: str
-    scope_error: str
-    hold_stop_requests: list[str]
-    stop_pass_requested: Literal[True]
-    self_stop: Literal[True]
 
 
 class DetachedRunKind(StrEnum):
     DETECT = "detect"
     PYTHON_TESTS = "python-tests"
     OTHER = "other"
-
-
-class RunRecord(StopFields):
-    pending_hold_stop_requests: NotRequired[list[str]]
-    run_id: str
-    status: Literal["running", "finished"]
-    session_dir: str
-    worker: str
-    staff_id: str
-    label: str
-    command: list[str]
-    # Older records have no kind.
-    kind: NotRequired[Literal["detect", "python-tests", "other"]]
-    log: str
-    started_at: float
-    pid: int
-    supervisor_started: NotRequired[str]
-    command_pid: NotRequired[int]
-    # The command leads its own session, so this group is the command's process group.
-    command_group: NotRequired[int]
-    command_started: NotRequired[str]
-    command_slice: NotRequired[process_stop.RunSliceIdentity]
-    stop_notice_id: NotRequired[str]
-    completion_after_slice_cleanup: NotRequired[Literal[True]]
-    slice_cleanup_pending: NotRequired[Literal[True]]
-    slice_leftovers: NotRequired[Literal[True]]
-    director_dir: str
-    done_message_file: str
-    # The tree key of cwd at start, "" when unknown; records before 2026-10-21 have none.
-    tree_key: NotRequired[str]
-    exit_code: NotRequired[int]
-    finished_at: NotRequired[str]
-    delivery: NotRequired[str]
-    delivered_at: NotRequired[float]
-    ended_pass_result_released: NotRequired[Literal[True]]
-    worker_result_receipt: NotRequired[object]
-    blocked_notice_accepted: NotRequired[Literal[True]]
-    push_retries: NotRequired[int]
-    push_alert_attempted: NotRequired[Literal[True]]
-    # Set when the run ended without its supervisor: "supervisor gone".
-    completion_pending: NotRequired[bool]
-    ended: NotRequired[str]
-    # An empty id records a worker run outside a pass. Older records omit the field.
-    pane_dispatch_id: NotRequired[str | PaneDispatchUnavailable]
-    orphan_result_superseded: NotRequired[Literal[True]]
 
 
 @dataclass(frozen=True)
@@ -281,107 +232,20 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
             path.with_suffix(PENDING_STOP_SUFFIX).unlink(missing_ok=True)
         if _has_saved_cgroup(current):
             path.with_suffix(process_stop.RUN_SLICE_RECORD_SUFFIX).unlink(missing_ok=True)
+            if current["status"] == "running":
+                _release_run_slice(current)
     return fields
 
 
-def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
-    return isinstance(value, list) and all(
-        isinstance(item, str) and re.fullmatch(r"[0-9a-f]{32}", item) is not None
-        for item in cast(list[object], value)
-    )
-
-
-def _is_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
-    pane_dispatch = raw.get("pane_dispatch_id")
-    match raw:
-        case {
-            "run_id": str(run_id), "status": "running" | "finished", "session_dir": str(),
-            "worker": str(), "staff_id": str(), "label": str(), "command": list(),
-            "log": str(), "started_at": int() | float(), "pid": int(),
-            "director_dir": str(), "done_message_file": str(),
-        }:
-            return (bool(run_id) and not isinstance(raw["started_at"], bool)
-                    and not isinstance(raw["pid"], bool)
-                    and all(isinstance(arg, str) for arg in cast(list[object], raw["command"]))
-                    and all(key not in raw or type(raw[key]) is int
-                            for key in ("command_pid", "command_group", "exit_code", "push_retries"))
-                    and all(key not in raw or isinstance(raw[key], str)
-                            for key in ("supervisor_started", "command_started", "tree_key", "finished_at",
-                                        "delivery", "ended", "stop_reason", "scope_error", "stop_notice_id"))
-                    and ("hold_stop_requests" not in raw or _is_hold_stop_requests(raw["hold_stop_requests"]))
-                    and ("pending_hold_stop_requests" not in raw or (
-                        raw.get("stop_pass_requested") is True and "command_slice" in raw
-                        and _is_hold_stop_requests(raw["pending_hold_stop_requests"])))
-                    and ("delivered_at" not in raw or type(raw["delivered_at"]) in (int, float))
-                    and ("completion_pending" not in raw or isinstance(raw["completion_pending"], bool))
-                    and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
-                    and all(key not in raw or raw[key] is True
-                            for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
-                                        "blocked_notice_accepted", "push_alert_attempted",
-                                        "slice_cleanup_pending", "slice_leftovers",
-                                        "completion_after_slice_cleanup", "ended_pass_result_released"))
-                    and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)
-                         or (isinstance(pane_dispatch, dict)
-                             and isinstance(cast(dict[str, object], pane_dispatch).get("unavailable"), str))))
-        case _:
-            return False
-
-
-def _read_stop_fields(path: Path, run_id: object) -> StopFields:
-    saved = worker_lifecycle.read_json_object(path)
-    if not saved:
-        return {}
-    reason = saved.get("stop_reason")
-    requests = saved.get("hold_stop_requests", [])
-    if (not isinstance(run_id, str) or saved.get("run_id") != run_id or not isinstance(reason, str)
-            or not _is_hold_stop_requests(requests)
-            or any(key in saved and saved[key] is not True for key in ("stop_pass_requested", "self_stop"))):
-        raise worker_lifecycle.WorkerStateUnreadable(path, "invalid stop fields")
-    fields: StopFields = {"stop_reason": reason}
-    if isinstance(error := saved.get("scope_error"), str):
-        fields["scope_error"] = error
-    if requests:
-        fields["hold_stop_requests"] = requests
-    if saved.get("stop_pass_requested") is True:
-        fields["stop_pass_requested"] = True
-    if saved.get("self_stop") is True:
-        fields["self_stop"] = True
-    return fields
-
-
-def _read_record_if_present(path: Path) -> RunRecord | None:
-    raw = worker_lifecycle.read_json_object(path)
-    if not raw and not path.exists():
-        return None
-    if not _is_run_record(raw):
-        raise SystemExit(f"detached_runs: {path} is not a run record")
-    if path.name != f"{raw['run_id']}.json":
-        raise SystemExit(f"detached_runs: {path} does not match run ID {raw['run_id']}")
-    return _with_confirmed_stop(path, raw)
-
-
-def _with_confirmed_stop(path: Path, record: RunRecord) -> RunRecord:
-    confirmed = _read_stop_fields(path.with_suffix(CONFIRMED_STOP_SUFFIX), record["run_id"])
-    requests = confirmed.get("hold_stop_requests")
-    if requests:
-        confirmed["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *requests]))
-    return {**record, **confirmed} if confirmed else record
-
-
-def confirms_hold_stop(path: Path, run_id: str, request_id: str) -> bool:
-    """Check the published confirmation of this hold request."""
+def _release_run_slice(record: RunRecord) -> None:
+    """Stop the unit of the ended run slice. Every end path finishes its record in the writer."""
+    run_slice = record.get("command_slice")
+    if not process_stop.is_slice_identity(run_slice):
+        return
     try:
-        record = _read_record(path)
-    except (SystemExit, worker_lifecycle.WorkerStateUnreadable):
-        return False
-    return record["run_id"] == run_id and request_id in record.get("hold_stop_requests", [])
-
-
-def _read_record(path: Path) -> RunRecord:
-    record = _read_record_if_present(path)
-    if record is None:
-        raise SystemExit(f"detached_runs: {path} is not a run record")
-    return record
+        process_stop.release_slice(run_slice)
+    except OSError as error:
+        print(f"detached_runs: {record['run_id']}: the run slice unit did not stop: {error}", file=sys.stderr)
 
 
 def _recover_staged_pane_stop(path: Path, record: RunRecord) -> RunRecord:
@@ -1252,7 +1116,10 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
-    membership = staff.local_snapshot()
+    try:
+        membership = staff.local_snapshot()
+    except staff.StaffAbsent:
+        membership = None
     records = [(path, raw) for path in sorted(runs.glob("*.json"))
                if (raw := worker_lifecycle.read_json_object(path)).get("run_id")]
     newest: dict[str, float] = {}
@@ -1270,7 +1137,9 @@ def _prune_finished_locked(runs: Path) -> list[str]:
             continue
         started = _number(raw.get("started_at"), 0.0)
         staff_id = str(raw.get("staff_id", ""))
-        member = membership.by_id(staff.StaffId(staff_id)) if staff_id else None
+        if staff_id and membership is None:
+            continue
+        member = membership.by_id(staff.StaffId(staff_id)) if staff_id and membership is not None else None
         if member is not None and member.kind == "worker":
             if member.id not in passes:
                 passes[member.id] = worker_panes.worker_pass(member, runs.parent, record=membership)
@@ -1339,16 +1208,19 @@ def _user_run_slice_directory() -> Path:
             / "builds.slice" / "builds-detached.slice")
 
 
-def _run_candidates(runs: Path, *, scan_records: bool, slice_units: Collection[str] = ()) -> set[Path]:
-    """Find records that the reader must check."""
+def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = None) -> set[Path]:
+    """Find records that the reader must check.
+
+    `slices` is the run slice folder; a record without an index is read when its slice unit is there.
+    """
     paths: set[Path] = set()
     try:
         with os.scandir(runs) as entries:
             for entry in entries:
                 if entry.name.endswith(_RUN_INDEX_SUFFIXES):
                     paths.add(Path(entry.path).with_suffix(".json"))
-                elif entry.name.endswith(".json") and (scan_records or
-                        (slice_units and _command_slice_unit(entry.name.removesuffix(".json")) in slice_units)):
+                elif entry.name.endswith(".json") and (scan_records or (slices is not None and os.path.lexists(
+                        slices / _command_slice_unit(entry.name.removesuffix(".json"))))):
                     paths.add(Path(entry.path))
     except FileNotFoundError:
         pass
@@ -1967,17 +1839,19 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
     named: dict[Path, set[Path]] = {}
     found: list[RunRecord] = []
     errors: list[LiveRunReadError] = []
-    slice_units: set[str] = set()
+    slices: Path | None = None
     if not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         for path in supervisors:
             if path.parent.name == DETACHED_RUNS_DIR and path.parent.parent in folders:
                 named.setdefault(path.parent.parent, set()).add(path)
     if sys.platform == "linux" and not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         # Older launchers saved the slice identity before they wrote an index.
+        # A check of each unindexed record's unit costs less than a list of the folder: it can hold thousands.
         directory = _user_run_slice_directory()
         try:
-            with os.scandir(directory) as entries:
-                slice_units = {entry.name for entry in entries if entry.name.endswith(".slice")}
+            if not stat.S_ISDIR(os.stat(directory).st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(directory))
+            slices = directory
         except FileNotFoundError:
             pass
         except OSError as error:
@@ -1988,7 +1862,7 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
         try:
             paths = named.get(folder, set()) | _run_candidates(
                 directory, scan_records=isinstance(supervisors, detached_run_process.ProcessTableUnavailable),
-                slice_units=slice_units)
+                slices=slices)
             evidence = _read_live_runs(
                 sorted(paths), lambda raw: isinstance(identity := raw.get("staff_id"), str) and identity in identities,
                 detached_run_process.supervises if isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
@@ -2108,7 +1982,7 @@ def _start_refusal(run: Path) -> str:
     return ""
 
 
-SCOPE_REFUSAL = ("detached_runs: Start with systemd-run --scope or systemd-run --user --scope. "
+SCOPE_REFUSAL = ("detached_runs: Start with systemd-run --scope --collect or systemd-run --user --scope --collect. "
                  + "Use the exact option names in that order.")
 
 
@@ -2277,9 +2151,12 @@ def command_start(args: argparse.Namespace) -> int:
             _ = _write_record(record_path, record)
     finally:
         reaped.complete()
-    _ = prune_finished(runs)
     print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
-          + "its result arrives as your next message")
+          + "its result arrives as your next message", flush=True)
+    try:
+        _ = prune_finished(runs)
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
     return 0
 
 
@@ -2618,7 +2495,6 @@ def _deliver(record: RunRecord, result: CommandResult, *,
 
         def read_pass(selected: staff.StaffRow, selected_membership: staff.StaffSnapshot
                       ) -> tuple[ResultPassOwnership, dict[str, object]]:
-            from scripts.direct import recorder_state
             from scripts.herdr import worker_panes
 
             if record.get("pane_dispatch_id") == "":

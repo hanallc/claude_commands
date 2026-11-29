@@ -52,15 +52,18 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
 import inspect
 from importlib import import_module
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
+import py_compile
 import re
 from secrets import token_hex
 import select
@@ -74,24 +77,23 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, land_main, main_push_lock, session_folder, unit_runs, waiting_rows
+from scripts.lib import build_folders, cancellation, conf, main_push_lock, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
-from scripts.lint import memory_admit, sweep
+from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import (  # noqa: E402
-    affected_modules, change_review, land_runs, nightly_schedule, promotion, session_staff,
-    showrunners, staff, unit_config, unit_lookup, unit_names,
+    affected_modules, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
@@ -102,19 +104,18 @@ from scripts.production.gate_routes import (
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
 )
 from scripts.production.affected_modules import (  # noqa: E402
-    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, select_affected,
+    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, SelectionRun, select_affected,
 )
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
-from scripts.build_hold import build_hold  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lib.testing_folders import test_run_folder
+from scripts.lib.testing_folders import private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
 from scripts.test_times import gate_record
-from scripts.build_queue import admission_client, admission_records, admission_wire, first_step, placement  # noqa: E402
+from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
 from scripts.build_queue.admission_client import (  # noqa: E402
@@ -124,6 +125,10 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.queue_place import (  # noqa: E402
     HeldReservation, QueuePlace, QueuePlaceRefused, no_hold_wait, queue_place, release_place, suite_scope_prefix,
 )
+
+if TYPE_CHECKING:
+    # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
+    from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
 GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
@@ -510,7 +515,8 @@ def gate_reservation(repo: Path, temporary: Path, hold: BuildHoldWait | NoBuildH
         program: str | Sequence[str] = (mode.value, "--type-dirs", *type_dirs) if type_dirs else mode.value
         before_check = (no_hold_wait if isinstance(hold, NoBuildHoldCheck)
                         else AdmissionHoldCheck(hold.wait_until_free, hold.admits))
-        with queue_place(program, repo, before_check=before_check) as place:
+        with queue_place(program, repo, before_check=before_check,
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             yield place
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
@@ -524,6 +530,7 @@ class BuildHoldWait:
     started: float = field(default=0.0, init=False)
 
     def admits(self) -> bool:
+        from scripts.build_hold import build_hold
         try:
             directory = build_hold.holder_directory()
             holds = build_hold.natedev_holds(directory)
@@ -550,6 +557,7 @@ class BuildHoldWait:
         return self.seconds + (time.monotonic() - self.started if self.waiting else 0.0)
 
     def wait_until_free(self) -> None:
+        from scripts.build_hold import build_hold
         if self.admits():
             return
         with local_release_waiter(build_hold.holder_directory(), build_hold.release_directory()) as events:
@@ -609,6 +617,7 @@ class ReleaseLockState(Enum):
 
 
 def release_lock_state() -> ReleaseLockState:
+    from scripts.build_hold import build_hold
     try:
         with (build_hold.release_directory() / "release.lock").open("r") as lock:
             try:
@@ -642,33 +651,94 @@ def swapped_kib(pid: int) -> int:
     return 0
 
 
+def _children_by_scan() -> dict[int, set[int]]:
+    """Map each process to its children from the parent field of every process on the host."""
+    children: dict[int, set[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            parent = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, set()).add(int(entry.name))
+    return children
+
+
+@cache
+def _children_files_exist() -> bool:
+    """Return true when the kernel has /proc/<pid>/task/<tid>/children files."""
+    return Path(f"/proc/self/task/{threading.get_native_id()}/children").exists()
+
+
+def _children_by_walk(roots: set[int]) -> dict[int, set[int]]:
+    """Map each process under the roots to its children from the children file of each of its threads.
+
+    The walk reads only the tree of the roots, not every process on the host.
+    A process or thread that exits during the walk has no children.
+    """
+    children: dict[int, set[int]] = {}
+    frontier = list(roots)
+    while frontier:
+        pid = frontier.pop()
+        if pid in children:
+            continue
+        found: set[int] = set()
+        try:
+            tasks = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            tasks = []
+        for task in tasks:
+            try:
+                found.update(int(child) for child in Path(f"/proc/{pid}/task/{task}/children").read_text().split())
+            except (OSError, ValueError):
+                continue
+        children[pid] = found
+        frontier.extend(found)
+    return children
+
+
+def process_tree(roots: set[int]) -> dict[int, set[int]]:
+    """Return each root with all of its descendants.
+
+    The tree comes from the children files; without them, from the parent field of every process.
+    """
+    children = _children_by_walk(roots) if _children_files_exist() else _children_by_scan()
+    trees: dict[int, set[int]] = {}
+    for root in roots:
+        owned = {root}
+        frontier = [root]
+        while frontier:
+            for child in children.get(frontier.pop(), ()):
+                if child not in owned:
+                    owned.add(child)
+                    frontier.append(child)
+        trees[root] = owned
+    return trees
+
+
+def resident_pages(pid: int) -> int:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[21])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def process_memory_mib(roots: set[int]) -> dict[int, float]:
     """Sum resident and swapped memory of our child roots and descendants, never other jobs.
 
     Swap counts: a job that leaks under memory pressure keeps its old pages swapped out, so its
     RSS alone stays low while it grows (2026-10-18: 10 GiB resident of 28 GiB held).
     """
-    parents: dict[int, int] = {}
-    resident: dict[int, int] = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            pid = int(entry.name)
-            parents[pid] = int(fields[1])
-            resident[pid] = int(fields[21])
-        except (OSError, ValueError, IndexError):
-            continue
+    page_kib = os.sysconf("SC_PAGE_SIZE") / 1024
+    pages: dict[int, int] = {}
+    swapped: dict[int, int] = {}
     totals: dict[int, float] = {}
-    for root in roots:
-        owned = {root}
-        frontier = {root}
-        while frontier:
-            frontier = {pid for pid, parent in parents.items() if parent in frontier and pid not in owned}
-            owned.update(frontier)
-        pages = sum(resident.get(pid, 0) for pid in owned)
-        totals[root] = (pages * os.sysconf("SC_PAGE_SIZE") / 1024 + sum(swapped_kib(pid) for pid in owned)) / 1024
+    for root, owned in process_tree(roots).items():
+        for pid in owned - pages.keys():
+            pages[pid] = resident_pages(pid)
+            swapped[pid] = swapped_kib(pid)
+        totals[root] = sum(pages[pid] * page_kib + swapped[pid] for pid in owned) / 1024
     return totals
 
 
@@ -677,6 +747,7 @@ def slower_than_recorded(seconds: float, recorded: float) -> bool:
 
 
 def gate_state_dir() -> Path:
+    from scripts.production import land_runs
     return land_runs.state_dir()
 
 
@@ -815,7 +886,7 @@ class GateRecovery:
                                    recorded_merge=self.rollback_head, recovery=self)
                     self.rollback = ""
                     self.save()
-            except (GateRefused, copies.CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
+            except (GateRefused, admission_records.CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
                 if self.groups or self.tokens:
                     raise
                 raise RollbackRecoveryRefused(f"gate recovery kept {self.path} for {repo}: {error}") from error
@@ -1235,7 +1306,7 @@ def _gate_program_source() -> BinaryIO:
 
 
 # The placement belongs to this gate. A test child can run gate code, so it must not read the placement.
-_GATE_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
+_GATE_PLACEMENT_VARIABLES = copies.CALLER_PLACEMENT_VARIABLES
 
 
 def _gate_job_environment(environment: Mapping[str, str], leases: tuple[int, ...]) -> dict[str, str]:
@@ -1290,10 +1361,67 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+# One process imports each test module, so its bytecode file gives no gain.
+_TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
+# Flags 3 mark a bytecode file that checks the hash of its source at each import.
+_CHECKED_HASH_FLAGS = 3
+
+
+def _bytecode_is_current(source: str) -> bool:
+    """Return true when the bytecode file of a source checks the hash of that source and the hash matches."""
+    try:
+        with open(importlib.util.cache_from_source(source), "rb") as compiled:
+            header = compiled.read(16)
+        source_hash = importlib.util.source_hash(Path(source).read_bytes())
+    except OSError:
+        return False
+    return header == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little") + source_hash
+
+
+class _SkipTestsAndCurrent:
+    """Tell compileall to skip a test module and a source whose bytecode file is current.
+
+    Without force, compileall skips only a source whose file has the timestamp form.
+    A hash-checked file never has that form, so without this check each call compiles each source again.
+    The gate passes force, so this check is the only skip, and a timestamp file is compiled again.
+    """
+
+    def search(self, path: str) -> bool:
+        return _TEST_MODULE_PATH.search(path) is not None or (path.endswith(".py") and _bytecode_is_current(path))
+
+
+def compile_bytecode(repo: Path) -> None:
+    """Compile the modules of the checkout one time into the __pycache__ folders beside them.
+
+    Test processes write no bytecode. Without these files, each process compiles each module that it imports.
+    The files are in place, so isolated (-I) children and paths through '..' also read them.
+    No bytecode prefix is set, so children read the compiled standard library of the interpreter.
+    The gate interpreter runs each module, so the files match its cache tag.
+    Each file checks the hash of its source at import, so a changed source compiles again.
+    A source whose file is current keeps that file, so a second call compiles only the changed sources.
+    A file that does not compile stays out, and its import reports the error.
+    A Git checkout that does not ignore __pycache__ gets no files, so the gate sees no change to its tree.
+    Without a git command, the folder gets no files, because no check can prove that Git ignores them.
+    """
+    probe = f"scripts/__pycache__/probe.{sys.implementation.cache_tag}.pyc"
+    try:
+        ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe],
+                                 stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    except FileNotFoundError:
+        return
+    if ignored.returncode == 1:
+        return
+    previous = sys.pycache_prefix
+    sys.pycache_prefix = None
+    try:
+        _ = compileall.compile_dir(repo / "scripts", force=True, quiet=2, rx=_SkipTestsAndCurrent(),
+                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    finally:
+        sys.pycache_prefix = previous
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
-    """Give a module a private build log and tripwires for tools and live memory."""
+    """Give a module a private build log, private roots, and tripwires for tools and live memory."""
     root = root.absolute()
     buildlog = root / "buildlog"
     buildlog.mkdir()
@@ -1314,7 +1442,9 @@ raise SystemExit(99)
     cargo = str(root / "target")
     # A module that a gate box or a timer runs inherits no owner; its queue requests still name one.
     owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
-    return {**environment, **owner, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+    # A module can run gate code, so it gets none of the caller's gate targets or placement.
+    inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
+    return {**inherited, **owner, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
             "MERGE_GATE_MODULE_DIR": str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,
@@ -1322,7 +1452,7 @@ raise SystemExit(99)
             GATE_MODULE_TEMP_DIR: str(root),
             "HERDR_PANE_RECORD_DIR": str(root / "herdr-panes"),
             "BUILDLOG_DIR": str(buildlog),
-            session_folder.ROOT_ENV: str(root / "session"),
+            **private_roots(root),
             "TEST_TIMES_OUT": str(root / "test-times.json"),
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(root / "live-memory-reads.jsonl"),
             "PATH": str(tools) + os.pathsep + environment.get("PATH", os.defpath)}
@@ -1471,6 +1601,7 @@ class PassedTreeLedger:
 
     @property
     def path(self) -> Path:
+        from scripts.production import land_runs
         selected = os.environ.get("GATE_PASSED_DIR")
         directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
         return directory / "passed-trees.jsonl"
@@ -1638,8 +1769,15 @@ def report_selection(selection: AffectedSelection | FullSuite, total: int) -> No
         print(f"full suite: {selection.reason}", flush=True)
         return
     when = datetime.fromisoformat(selection.base.at).astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    details = ""
+    selection_s = 0.0
+    if isinstance(run := selection.run, SelectionRun):
+        selection_s = run.total_s
+        details = (f" (cache {run.cache_hits} hits, {run.cache_misses} misses; read {run.cache_read_s:.1f} s, "
+                   + f"extract {run.extracted_files} files {run.extraction_s:.1f} s, graph {run.graph_s:.1f} s, "
+                   + f"other {run.other_s:.1f} s; lock {run.lock.value})")
     print(f"affected: {len(selection.modules)} of {total} modules (base {selection.base.commit[:12]}, {when}), "
-          + f"{len(selection.changed_files)} changed files", flush=True)
+          + f"{len(selection.changed_files)} changed files, selected in {selection_s:.1f} s{details}", flush=True)
     if len(selection.modules) <= 10:
         print(", ".join(f"{path.parent.name}/{path.name}" for path in selection.modules) or "(none)", flush=True)
 
@@ -1653,8 +1791,10 @@ def select_targeted_modules(repo: Path, tested_tree: CleanTestTree | Unrecordabl
         raise GateRefused("the test list is empty")
     ledger = PassedTreeLedger(repo, source, tested_tree, sorted({suite for suite, _ in modules}))
     dirty = set(tested_tree.dirty_paths) if isinstance(tested_tree, UnrecordableTestTree) else set[str]()
-    selection = select_affected(repo, ledger.certified_base(), [path for _, path in modules], dirty,
-                                state_dir=gate_state_dir())
+    base = ledger.certified_base()
+    paths = [path for _, path in modules]
+    state_dir = gate_state_dir()
+    selection = select_affected(repo, base, paths, dirty, state_dir=state_dir)
     report_selection(selection, len(modules))
     return selection, ledger
 
@@ -1952,8 +2092,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     selection = FullSuite(f"{read_step_names().prose(mode.value)} runs all modules")
                 else:
                     selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
-                if mode is SuiteMode.GATE or full:
-                    report_selection(selection, len(modules))
+                if isinstance(selection, FullSuite) and (mode is SuiteMode.GATE or full):
+                    print(f"full suite: {selection.reason}", flush=True)
                 if isinstance(selection, AffectedSelection):
                     selected_paths = set(selection.modules)
                     modules = [(suite, path) for suite, path in modules if path in selected_paths]
@@ -2091,6 +2231,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
+        compile_bytecode(repo)
+        # A prefix hides the bytecode beside each source and the compiled standard library.
+        _ = environment.pop("PYTHONPYCACHEPREFIX", None)
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
@@ -2417,7 +2560,6 @@ def live_state_refusal(repo: Path, target: str) -> str:
         except (OSError, subprocess.SubprocessError) as error:
             return f"promotion refused: live state check could not export {target}: {error}"
         settings = tree / "config" / "gate.conf"
-        # Chunk 6 removes the old config path.
         if not settings.exists():
             settings = tree / "config" / "merge_gate.conf"
         if not settings.exists():
@@ -2470,6 +2612,7 @@ class NoRecordedPush:
 
 
 def push_record_path(repo: Path, operation: str, source: str) -> Path:
+    from scripts.production import land_runs
     selected = os.environ.get("GATE_PASSED_DIR")
     directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
     identity = json.dumps([str(repo.resolve()), operation, source]).encode()
@@ -2520,25 +2663,24 @@ def write_push_record(path: Path, record: RecordedPush) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def checkpoint_retry_origin(repo: Path, origin: str, checkpoint: str, *, legacy: Path | None = None) -> str:
+def checkpoint_retry_record(repo: Path, origin: str, checkpoint: str, head: str, *,
+                            legacy: Path | None = None) -> RecordedPush | NoRecordedPush:
     """Trust only this checkpoint's recorded merge, with its original parents."""
     record = read_push_record(push_record_path(repo, "checkpoint", origin + ":" + checkpoint))
     if isinstance(record, NoRecordedPush) and legacy is not None:
         record = read_push_record(push_record_path(legacy, "checkpoint", origin + ":" + checkpoint))
-    if isinstance(record, NoRecordedPush):
-        return origin
-    head = checked_git(repo, "rev-parse", "HEAD")
-    if head != record.commit or record.source_commit != checkpoint:
-        return origin
+    if isinstance(record, NoRecordedPush) or head != record.commit or record.source_commit != checkpoint:
+        return NoRecordedPush()
+    if checked_git(repo, "rev-parse", origin) == head:
+        return NoRecordedPush()
     parents = checked_git(repo, "rev-list", "--parents", "-n", "1", head).split()
-    if (parents != [record.commit, record.base, checkpoint]
-            or checked_git(repo, "rev-parse", origin) != record.base):
-        return origin
-    return record.commit
+    return record if parents == [record.commit, record.base, checkpoint] else NoRecordedPush()
 
 
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
+    from scripts.lib import land_main
+    from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
 
     main_repo = Path(str(args.main_repo)).expanduser().resolve()
@@ -2570,17 +2712,19 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
             raise GateRefused(refusal)
 
         def install(approved: promotion.ApprovedPromotion) -> None:
-            # Save the receipt before the ref update. A retry can verify the local tip.
-            path = promotion_record_path(source, args.merge_branch, approved.sha)
-            if not create_text_atomic(path, json.dumps({"base": origin, "commit": approved.sha, "source_commit": approved.sha})):
-                existing = read_push_record(path)
-                if not isinstance(existing, RecordedPush) or existing.commit != approved.sha or existing.source_commit != approved.sha:
-                    raise GateRefused(f"promotion receipt changed: {path}")
-            try:
-                approved.install(main_repo, head)
-            except (OSError, UnicodeError) as error:
-                raise GateRefused(f"promotion refused: {' '.join(str(error).split())}") from error
-            landed = approved.land(source)
+            def advance() -> None:
+                # Save the receipt before the ref update. A retry can verify the local tip.
+                path = promotion_record_path(source, args.merge_branch, approved.sha)
+                if not create_text_atomic(path, json.dumps({"base": origin, "commit": approved.sha, "source_commit": approved.sha})):
+                    existing = read_push_record(path)
+                    if not isinstance(existing, RecordedPush) or existing.commit != approved.sha or existing.source_commit != approved.sha:
+                        raise GateRefused(f"promotion receipt changed: {path}")
+                try:
+                    approved.install(main_repo, head)
+                except (OSError, UnicodeError) as error:
+                    raise GateRefused(f"promotion refused: {' '.join(str(error).split())}") from error
+
+            landed = approved.land(source, installation=promotion.MainInstallation(main_repo, advance))
             print(land_main.hook_report(landed.hook), flush=True)
 
         try:
@@ -2734,11 +2878,11 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
 DOC_COMMIT_HEAD = "production("
 
 
-def check_local_doc_commits(repo: Path, origin: str) -> None:
-    """The merge HEAD is origin's merge branch plus only production doc commits, which go out with the merge."""
-    if git(repo, "merge-base", "--is-ancestor", origin, "HEAD").returncode:
+def check_local_doc_commits(repo: Path, origin: str, merge_base: str) -> None:
+    """Permit only production doc commits between the remote branch and the pre-merge tip."""
+    if git(repo, "merge-base", "--is-ancestor", origin, merge_base).returncode:
         raise GateRefused("merge HEAD differs from origin merge branch")
-    ahead = checked_git(repo, "log", "--format=%H %P%x09%s", f"{origin}..HEAD")
+    ahead = checked_git(repo, "log", "--format=%H %P%x09%s", f"{origin}..{merge_base}")
     for line in ahead.splitlines():
         hashes, _, subject = line.partition("\t")
         if len(hashes.split()) != 2 or not subject.startswith(DOC_COMMIT_HEAD):
@@ -2755,6 +2899,7 @@ def merge_for_gate(repo: Path, checkpoint: str, message: str) -> str:
 
 
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
+    from scripts.production import behavior_check, change_review, promotion
     hold = BuildHoldWait()
     hold.wait_until_free()
     repo = Path(args.repo).expanduser().resolve()
@@ -2767,7 +2912,9 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
     origin = f"origin/{args.merge_branch}"
     legacy = Path(args.main_repo).expanduser() if args.enrolled else None
-    check_local_doc_commits(repo, checkpoint_retry_origin(repo, origin, checkpoint, legacy=legacy))
+    retry = checkpoint_retry_record(repo, origin, checkpoint, baseline, legacy=legacy)
+    pre_merge = retry.base if isinstance(retry, RecordedPush) else baseline
+    check_local_doc_commits(repo, origin, pre_merge)
     previous = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.previous_checkpoint}^{{commit}}")
     if git(repo, "merge-base", "--is-ancestor", checkpoint, f"origin/{args.unit_branch}").returncode:
         raise GateRefused("checkpoint is not on origin unit branch")
@@ -2792,6 +2939,12 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(f"cannot preview checkpoint merge: {failure_detail(preview)}")
     if refusal := live_file_refusal(repo, preview.stdout.splitlines()[0]):
         raise GateRefused(refusal)
+    if args.legacy_direct_main:
+        try:
+            change = behavior_check.GitRange(repo, pre_merge, checkpoint).comparison_range()
+            behavior_check.require_review(change)
+        except (behavior_check.BehaviorCheckError, OSError) as error:
+            raise GateRefused(str(error)) from error
     subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
     recovery = ACTIVE_GATE_RECOVERY.get()
     merged = ""
@@ -2877,6 +3030,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
 
 def gate_production(args: GateArguments) -> Path:
     """Resolve the publication checkout from the exact staff document."""
+    from scripts.production import change_review, promotion
     from scripts.production.production_doc import EnrolledPaths, LegacyProduction, Refusal, production_field, resolve_production_paths
 
     try:
@@ -2905,6 +3059,7 @@ def change_review_list(args: GateArguments, document: Path | None = None) -> tup
     The production is --production, else the calling showrunner's. Rows always name their
     production, so --change-review needs --production too.
     """
+    from scripts.production import change_review
     if args.change_review and not args.production:
         raise GateRefused("--change-review needs --production: every row's list names its production")
     try:
@@ -2923,8 +3078,11 @@ def change_review_list(args: GateArguments, document: Path | None = None) -> tup
 
 
 def record_changes(repo: Path, review_list: Path, production: Path, merge_branch: str, *,
-                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
+                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer | None = None) -> None:
     """Scan published merges after every promotion step succeeds."""
+    from scripts.production import change_review
+    if known_producer is None:
+        known_producer = change_review.UNKNOWN_PRODUCER
     try:
         rows = change_review.list_ready(repo, production, merge_branch, review_list=review_list,
                                         known_producer=known_producer)
@@ -2939,6 +3097,7 @@ def record_changes(repo: Path, review_list: Path, production: Path, merge_branch
 
 
 def nightly_owner(args: GateArguments) -> str:
+    from scripts.production import change_review
     try:
         doc = change_review.production_doc(args.production)
     except change_review.ChangeReviewError:
@@ -2987,6 +3146,7 @@ def nightly_check_values(result: GateRun) -> dict[str, str]:
 
 
 def push_nightly_result(args: GateArguments, result: GateRun | Exception) -> None:
+    from scripts.production import nightly_schedule
     try:
         from scripts.message import send_budget
         from scripts.notify import push_texts, review
@@ -3293,6 +3453,7 @@ def _nightly_plan_author(issue: str, production: staff.StaffId,
 
 def _nightly_author(repo: Path, tip: str, blamed: str, receipts: Sequence[NightlyMergeReceipt],
                     members: staff.StaffSnapshot, production: staff.StaffId) -> staff.StaffRow | NoNightlyAuthor:
+    from scripts.production import change_review
     subject = checked_git(repo, "show", "-s", "--format=%s", blamed)
     match = re.fullmatch(rf"fast-track\(({unit_names.NAME.pattern})\):\s+.+", subject)
     if match:
@@ -3408,6 +3569,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, result_id: str, type_fail
 def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
                      type_failures: Sequence[GateJobResult] = (), result_id: str = "",
                      author_notices: Sequence[str] = ()) -> NightlyNoticeReceived | NightlyNoticeUnreceived:
+    from scripts.production import change_review
     requires_full = bool(failed) or not type_failures
     try:
         names = read_step_names()
@@ -3458,7 +3620,7 @@ def nightly_git(repo: Path, *arguments: str) -> str:
 def _nightly_unit(args: GateArguments) -> str:
     """Use the production's merge unit or the nightly role."""
     if args.unit:
-        return copies.checked_owner(args.unit)
+        return admission_records.checked_owner(args.unit)
     if not args.production:
         raise GateRefused("nightly needs --unit or --production")
     record = staff.snapshot()
@@ -3474,10 +3636,11 @@ def _nightly_unit(args: GateArguments) -> str:
         return "nightly"
     if len(units) > 1:
         raise GateRefused(f"{owner.name}: the production record has multiple merge units. Pass --unit.")
-    return copies.checked_owner(str(units[0].id))
+    return admission_records.checked_owner(str(units[0].id))
 
 
 def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
+    from scripts.build_queue import first_step
     unit = _nightly_unit(args)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
@@ -3601,6 +3764,7 @@ class GateAssignmentRefused(GateRefused):
 
 def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]:
     """Limit direct gates to natedev and Mac Linux."""
+    from scripts.build_queue import first_step
     requested = first_step.gate_targets(args.command, source)
     if not requested:
         return ()
@@ -3618,6 +3782,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]
 @contextmanager
 def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
     """Keep the placement for the test checkout until the suites end."""
+    from scripts.build_queue import first_step
     if not isinstance(target, NoGateAssignment):
         yield target
         return
@@ -3703,6 +3868,8 @@ def release_local_gate(assignment: LocalGateAssignment, status: int) -> None:
 def current_gate_placement(mode: SuiteMode, gate_job: StepJob | GateJobNotRecorded, *, source: Path | None = None
                            ) -> admission_wire.Assignment | admission_wire.LocalPlacementGranted | NoGateAssignment:
     """Return the queue assignment for this gate after the queue confirms it. This changes no queue state."""
+    from scripts.build_hold import build_hold
+    from scripts.build_queue import first_step
     path = os.environ.get("BUILDLOG_PLACEMENT_FILE")
     if path is None:
         return NO_GATE_ASSIGNMENT
@@ -4075,13 +4242,14 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise
-    except (copies.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 
 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
+    from scripts.lint import sweep
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":
@@ -4127,6 +4295,7 @@ def parse_nightly_arguments(arguments: Sequence[str], parser: argparse.ArgumentP
 
 def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentParser, *,
                          repo_default: str) -> GateArguments:
+    from scripts.build_queue import first_step
     parser.description = __doc__
     add_suite_arguments(parser, repo_default=repo_default)
     for name in ("merge-branch", "unit-branch", "checkpoint", "previous-checkpoint", "unit", "phase"):
@@ -4193,7 +4362,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
     if args.nightly and args.unit:
         try:
             _ = _nightly_unit(args)
-        except copies.CopyError as error:
+        except admission_records.CopyError as error:
             print(f"REFUSED: {error}", file=sys.stderr, flush=True)
             raise SystemExit(1) from None
     if not args.modules:
@@ -4208,6 +4377,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = copies.take_prepared_gate_handoff()
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -4292,7 +4462,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
             return 0
     except GatePlacementIncomplete:
         raise
-    except (copies.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 

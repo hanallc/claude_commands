@@ -83,25 +83,37 @@ class TemporaryHoldTest(unittest.TestCase):
 
 
 class HoldAppliesTest(TemporaryHoldTest):
-    def assert_cli(self, status: int, refusal: str = "") -> None:
-        done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, status, done.stderr)
-        self.assertEqual(done.stdout, refusal + "\n" if refusal else "")
-        if status == 2:
-            self.assertIn("natedev hold state cannot be read:", done.stderr)
+    def assert_cli(self, status: int, refusal: str = "", *, in_process: bool = False) -> None:
+        """Check the exit, output and errors of the command.
+
+        One test for each exit status starts the script as a new process; it proves the entry.
+        The other tests call the same main in the test process.
+        """
+        if in_process:
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                returncode = hold_applies.main()
+            stdout, stderr = output.getvalue(), errors.getvalue()
         else:
-            self.assertEqual(done.stderr, "")
+            done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, check=False)
+            returncode, stdout, stderr = done.returncode, done.stdout, done.stderr
+        self.assertEqual(returncode, status, stderr)
+        self.assertEqual(stdout, refusal + "\n" if refusal else "")
+        if status == 2:
+            self.assertIn("natedev hold state cannot be read:", stderr)
+        else:
+            self.assertEqual(stderr, "")
 
     def test_no_hold(self) -> None:
         self.assertEqual(hold_applies.hold_applies(), "")
         self.assert_cli(1)
         self.holders.mkdir()
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_caller_is_the_only_holder(self) -> None:
         self.hold("caller")
         self.assertEqual(hold_applies.hold_applies(), "")
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_another_session_holds(self) -> None:
         self.hold()
@@ -133,14 +145,14 @@ class HoldAppliesTest(TemporaryHoldTest):
         refusal = hold_applies.hold_applies()
         self.assertIn("caller builder (for app test, release eta unknown)", refusal)
         self.assertIn("builder (for app test, release eta unknown)", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_release_record_never_admits_while_holder_file_exists(self) -> None:
         self.hold()
         self.releasing("other")
         self.assertTrue((self.holders / "other").is_file())
         self.assertEqual(hold_applies.hold_applies(), REFUSAL)
-        self.assert_cli(0, REFUSAL)
+        self.assert_cli(0, REFUSAL, in_process=True)
 
     def test_refusal_names_every_present_holder_despite_release_record(self) -> None:
         self.hold()
@@ -149,7 +161,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         refusal = hold_applies.hold_applies()
         self.assertIn("released builder", refusal)
         self.assertIn("builder (for app test", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_another_present_holder_blocks_the_caller_despite_release_record(self) -> None:
         self.hold("caller")
@@ -157,7 +169,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         self.releasing("released")
         refusal = hold_applies.hold_applies()
         self.assertIn("released builder", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_unreadable_state(self) -> None:
         self.unreadable()
@@ -170,7 +182,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         release = self.root / "release"
         release.mkdir()
         _ = (release / "current").write_text("missing-cycle\n")
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_uses_wait_local_decision(self) -> None:
         self.hold()

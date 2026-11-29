@@ -29,6 +29,7 @@ from scripts.build_queue import queue_place as queue, admission_client as client
 from scripts.build_queue.admission_test_support import AdmissionFixture, FakeClock
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib import release_waiter
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue import admission_records as records, program_start, queue_snapshot, step_estimator
@@ -265,14 +266,15 @@ class QueuePlaceFixture(ExitStack):
         # A short stop grace and sample interval: a test waits seconds on each with the live values.
         write_memory_config(self.config, program_stop_seconds="0.2", program_sample_seconds="0.1",
                             **{"program_first_peak_gib.rust-analyzer": "18"})
-        self.enter_context(mock.patch.dict(os.environ, {
+        # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
+        self.enter_context(mock.patch.dict(os.environ, startup_environment({
             **gate_isolation_environment(self.root), **fake_memory_readings(self.root),
             "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "BUILDLOG_DIR": str(self.log),
             "BUILDLOG_PROC": str(self.proc),
             "BUILDLOG_SCOPE": "0", "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "UNIT_SESSION_DIR": "", "UNIT_RUN_DIR": "", "CLAUDE_CODE_SESSION_ID": "queue-place-test",
             "QUEUE_TEST_LIFELINE": str(self.lifeline_read),
-        }))
+        })))
         self.admission: AdmissionFixture = self.enter_context(AdmissionFixture(root=self.root, skip_idle_spacing=True))
         self.admission.clock.epoch = time.time()
         _ = self.enter_context(self.admission.serving())
@@ -421,7 +423,7 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertFalse(place.exists())
 
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             fixture.configure(waiting_pass_seconds=1)
@@ -485,9 +487,12 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertEqual(sample.anon_bytes(builds), 8192 + step_anon)
 
     def test_fixture_removes_child_folders_after_exit_term_int_and_kill(self) -> None:
+        # A holder still alive at half the hang guard writes the stacks of all its threads to stderr.
         source = """
+import faulthandler
 from pathlib import Path
 import sys
+faulthandler.dump_traceback_later(float(sys.argv[2]))
 from scripts.build_queue.queue_place import queue_place
 with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     print(place.sidecar.parent, flush=True)
@@ -498,7 +503,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 caller = Path(directory)
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     with QueuePlaceFixture() as fixture:
-                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root)],
+                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root),
+                                                  str(TEST_HANG_GUARD_SECS / 2)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                         assert child.stdout is not None
                         self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -905,7 +911,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         with mock.patch.object(subprocess, "Popen", side_effect=start):
                             child = place.popen([sys.executable, "-c", CHILD, str(status)],
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                        output, _ = child.communicate(b"queued protocol\x00\xff", timeout=3)
+                        output, _ = child.communicate(b"queued protocol\x00\xff", timeout=TEST_HANG_GUARD_SECS)
                         self.assertEqual(output, b"queued protocol\x00\xff")
                         _, row = fixture.reservation()
                         place.observe(GIB, GIB)
@@ -921,7 +927,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 with queue.queue_place("rust-analyzer", fixture.root) as place:
                     places.append(place)
                     child = place.popen([sys.executable, "-c", "pass"])
-                    self.assertEqual(child.wait(timeout=3), 0)
+                    try:
+                        status = child.wait(timeout=TEST_HANG_GUARD_SECS)
+                    except subprocess.TimeoutExpired:
+                        self.fail("The queued program did not exit before the holder raised an error.")
+                    self.assertEqual(status, 0)
                     _, row = fixture.reservation()
                     reservation_id = str(row.get("reservation_id", ""))
                     place.observe(GIB, GIB)
@@ -1062,7 +1072,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         with QueuePlaceFixture() as fixture:
             with queue.queue_place("rust-analyzer", fixture.root) as place:
                 child = place.popen([sys.executable, "-c", "pass"])
-                _ = child.wait(timeout=3)
+                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 with self.assertRaises(queue.QueuePlaceRefused):
                     _ = place.popen([sys.executable, "-c", "raise SystemExit(99)"])
                 self.assertEqual(len(fixture.children), 1)
@@ -1156,7 +1166,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     with queue.queue_place("rust-analyzer", fixture.root) as place:
                         child = place.popen([sys.executable, "-c", CHILD, "0"],
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                        echoed, _ = child.communicate(b"Content-Length: 4\r\n\r\n{}\x00\xff", timeout=3)
+                        echoed, _ = child.communicate(b"Content-Length: 4\r\n\r\n{}\x00\xff", timeout=TEST_HANG_GUARD_SECS)
                         self.assertEqual(echoed, b"Content-Length: 4\r\n\r\n{}\x00\xff")
             self.assertIn("estimate_refresh_seconds='abc'", diagnostics.getvalue())
             self.assertIn(str(fixture.config), diagnostics.getvalue())
@@ -1739,7 +1749,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                       "print(int(signal.SIGTERM in mask),int(signal.SIGINT in mask),flush=True)")
             with queue.queue_place("rust-analyzer", fixture.root) as place:
                 process = place.popen([sys.executable, "-c", source], stdout=subprocess.PIPE)
-                output, _ = process.communicate(timeout=3)
+                output, _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(process.returncode, 0)
                 self.assertEqual(output, b"0 0\n")
 

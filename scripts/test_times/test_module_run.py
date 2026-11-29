@@ -9,7 +9,6 @@ from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from dataclasses import dataclass
 import errno
-from itertools import product
 import json
 import math
 import os
@@ -317,6 +316,53 @@ def run_fixture(root: Path, name: str, source: str) -> FixtureRun:
 
 
 class LiveConfigGuardTests(unittest.TestCase):
+    def test_shift_log_covers_the_module_and_keeps_setup_and_test_logs(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = """
+import os
+import unittest
+from pathlib import Path
+from scripts.lib import conf_reads
+
+def record(phase):
+    name = Path(os.environ.get("CONF_SHIFT_READ_LOG", "")).name
+    print(phase, conf_reads.shift_reads_enabled(), name)
+
+record("import")
+unittest.addModuleCleanup(record, "module cleanup")
+
+def setUpModule():
+    record("module setup")
+
+def tearDownModule():
+    record("module teardown")
+
+class Reads(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        record("class setup")
+        cls.addClassCleanup(record, "class cleanup")
+
+    def test_reads(self):
+        record("test")
+
+    @classmethod
+    def tearDownClass(cls):
+        record("class teardown")
+"""
+        fixture = run_fixture(root, "shift_lifecycle", source)
+        self.assertEqual(fixture.timed.returncode, 0, fixture.timed.stderr)
+        self.assertEqual(fixture.timed.stdout.splitlines(), [
+            "import True shift-module",
+            "module setup True shift-fixture-0",
+            "class setup True shift-fixture-1",
+            "test True shift-1",
+            "class teardown True shift-module",
+            "class cleanup True shift-module",
+            "module teardown True shift-module",
+            "module cleanup True shift-module",
+        ])
+
     def test_child_guard_allows_private_cleanup_and_relative_open(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         protected, private, alias = (root / name for name in ("config", "private", "alias"))
@@ -854,7 +900,6 @@ class Reads(unittest.TestCase):
         from pathlib import Path
         module = Path(os.environ['TMPDIR'])
         self.assertNotIn('GATE_PARENT_PID', os.environ)
-        self.assertNotIn('MERGE_GATE_PARENT_PID', os.environ)
         self.assertNotIn('MERGE_GATE_MODULE_DIR', os.environ)
         paths = [Path(os.environ[name]) for name in ('SCRATCH_ROOT', 'ASTRA_REVIEW_DIR', 'CONF_READ_LOG')]
         scratch, review, config_log = paths
@@ -1331,9 +1376,8 @@ class ModuleProcessCleanupTests(unittest.TestCase):
         from scripts.lib import build_folders
 
         cases = ("standalone", "unleased TMPDIR", "gate")
-        parent_names = ("GATE_PARENT_PID", "MERGE_GATE_PARENT_PID")
-        for runner_case, parent_name in product(cases, parent_names):
-            with self.subTest(runner=runner_case, parent_name=parent_name), ExitStack() as cleanup:
+        for runner_case in cases:
+            with self.subTest(runner=runner_case), ExitStack() as cleanup:
                 root = Path(cleanup.enter_context(tempfile.TemporaryDirectory())).resolve()
                 processes = OwnedTestProcesses()
                 environment = processes.environment(direct_test_fixture_environment(root))
@@ -1366,10 +1410,7 @@ class ParentDeath(unittest.TestCase):
                 repository = RUNNER.parents[2]
                 log = root / "runner.log"
                 shim = repository / "scripts/lib/py"
-                entry = ("import os, sys; "
-                         + "name = sys.argv.pop(1); os.environ[name] = os.environ.pop('GATE_PARENT_PID'); "
-                         + "os.execv(sys.argv[1], sys.argv[1:])")
-                arguments = [str(shim), "-c", entry, parent_name, str(shim), str(RUNNER), str(root), case.name]
+                arguments = [str(shim), str(RUNNER), str(root), case.name]
                 source = f"""import os, sys
 from pathlib import Path
 from scripts.production import gate

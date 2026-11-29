@@ -34,7 +34,6 @@ from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
 from scripts.production.production_admission import require_admission
-from scripts.production.checkpoint_gate import report
 
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
@@ -53,6 +52,7 @@ from scripts.usage import agents_log
 
 from scripts.lib import conf, names
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.step_report import report
 from scripts.agents.remote import local_machine
 
 if TYPE_CHECKING:
@@ -1172,12 +1172,20 @@ def find_review_question_in_folder(folder: QuestionFolder,
     return None
 
 
-def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
-    """Read one sent question at its native path."""
+def read_question_record(path: Path, owner: str = "") -> QuestionRecord:
+    """Read one question at its native path."""
     records = _question_records([Issue(path, record_store.read_header(path, strict=True))], legacy_owner=owner)
-    if len(records) != 1 or "review_submission" not in records[0].item:
+    if len(records) != 1:
         raise OSError(f"Cannot read a saved question at {path}.")
     return records[0]
+
+
+def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
+    """Read one sent question at its native path."""
+    record = read_question_record(path, owner)
+    if "review_submission" not in record.item:
+        raise OSError(f"Cannot read a saved question at {path}.")
+    return record
 
 
 def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owner_ids: set[staff.StaffId] | None,
@@ -2461,13 +2469,13 @@ def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKe
     current = read_review_question(path, owner)
     details = new_item_dialog.read_submission(current.item.get("review_submission"))
     if current.owner != owner or current.item.get("review_id") != key.item_id or details.request_id != key.request_id:
-        raise new_item_dialog.SubmissionError("The selected Question changed.")
+        raise record_store.SubmissionError("The selected Question changed.")
     new_item_dialog.require_reply_token(details, token)
     exchanges = current.item.get("followups", [])
     repeated = current.status == "open" and "followup" not in current.item and bool(
         exchanges and exchanges[-1]["reply"] == words)
     if not repeated and not pending_review_reply(current):
-        raise new_item_dialog.SubmissionError("This item no longer accepts this reply.")
+        raise record_store.SubmissionError("This item no longer accepts this reply.")
     return current, repeated
 
 
@@ -2490,7 +2498,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
             if same_answer:
                 return False
             if current != selected:
-                raise new_item_dialog.SubmissionError("The selected Question changed.")
+                raise record_store.SubmissionError("The selected Question changed.")
             record_followup_reply(current.item, words, current.owner, review_unavailable=unavailable)
             write_question_record(current)
             return True
@@ -2697,8 +2705,10 @@ def review_open_question(name: str, item: QuestionForReview, *,
     from scripts.console_text import check as console_text
     from scripts.notify import review
 
-    identity = f"{item.text} [{outgoing.request_key}]" if isinstance(outgoing, KeyedStaffQuestion) else item.text
-    key = review.QuestionKey(name, identity)
+    if isinstance(outgoing, KeyedStaffQuestion):
+        key = review.QuestionKey(name, f"{item.text} [{outgoing.request_key}]", request_key=outgoing.request_key)
+    else:
+        key = review.QuestionKey(name, item.text)
     outcome = console_text.check(item.question, "question", key=key, title=item.text)
     if isinstance(outcome, review.QuestionAccepted):
         return ReviewedQuestion(item.text, outcome.question)

@@ -219,10 +219,10 @@ __PAGE_FRAME_STYLE__
 .program-times { display: flex; justify-content: space-between; width: 69%; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 .seg-remote { background: var(--remote-memory); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
 /* The icon fits the 20px text line. CSS draws its badge. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
   margin-block: -2px; vertical-align: top; border-radius: 6px; }
@@ -345,6 +345,9 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
+   fitWaitNotes sets the room. */
+.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -361,6 +364,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
+.queue-feedback.cancelled { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
+  z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
 .queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
   background: none; border: 0; padding: 0; cursor: pointer; }
@@ -385,6 +390,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
+/* A row that keeps the place of a failed run is dim. */
+.wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
@@ -842,6 +849,7 @@ function machineName(name) {
 }
 const MACHINE_ICONS = new Map([["natedev", {emoji: "🐧"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badge: "🐧"}], ["aws", {symbol: "cloud", badge: "🐧"}],
+  ["claude-aws", {symbol: "cloud", badge: "🐧"}],
   ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
@@ -1978,9 +1986,9 @@ function macRow(row) {
   return row.kind === "mac-build" || row.kind === "mac-unavailable";
 }
 function ciRow(row) { return row.ci || !!row.ci_label; }
-// A guest row is the queue row of a gate run on mac-linux. Its gate consumed the launch permission.
-// An unconfirmed row has no confirmed guest attempt yet.
-function guestRow(row) { return !!row.guest_run || !!row.guest_unconfirmed; }
+// A placed row is the queue row of a run that the queue placed on mac-linux or on a scaler machine.
+// A mac-linux gate consumed the launch permission. An unconfirmed row has no confirmed guest attempt yet.
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run; }
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
 function ownerText(text) {
   const shown = publicText(text || '');
@@ -1990,7 +1998,7 @@ function ownerText(text) {
 function stageText(row) {
   if (row.kind === "cloud" && row.stage !== undefined) return row.stage || "—";
   if (macRow(row)) return ["MacTesting", "MacTestingCounter"].includes(row.stage?.kind) ? "testing" : row.stage?.kind === "MacBuilding" ? "building" : "—";
-  return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (guestRow(row) ? "testing" : "—")
+  return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
 function doneText(row) {
@@ -2065,19 +2073,21 @@ function stepTooltip(key, data) {
   const callFields = call ? [field('Call', call, 'call', true)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
-  const guest = guestRow(row);
+  const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
-  const runningLocation = [machineField('Runs on', machine), ...folderFields];
-  const guestFields = guest ? [...runningLocation, ...progressRows(row, data)] : [];
-  const unavailableLocation = guest ? guestFields : folderFields;
+  // A run on an AWS machine names its region below Runs on.
+  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
+  const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
+  const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
-  const namedTargets = !waiting && (guest || namesGuest)
+  const namedTargets = !waiting && (placed || namesGuest)
     ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || ''),
       ...detailRows('Because', row.because, row.because_parts)] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
-    : stepTitle(row, unavailable && !guestRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
+    : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
@@ -2126,7 +2136,7 @@ function stepTooltip(key, data) {
       rows.push(...groupRows(need));
     }
   } else {
-    rows.push(...(guest ? guestFields : runningLocation), ...namedTargets);
+    rows.push(...(placed ? placedFields : runningLocation), ...namedTargets);
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
@@ -2140,7 +2150,7 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
-    if (!guest) rows.push(...progressRows(row, data));
+    if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);
   return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.value || rows[index+1]?.kind === 'long');
@@ -2556,6 +2566,10 @@ function showQueueError(message) {
   hideTip();
 }
 
+const textFieldTypes = new Set(["textarea", "text", "search", "tel", "url", "email", "password", "number"]);
+function isTextField(element) {
+  return (element?.matches?.("input, textarea") && textFieldTypes.has(element.type)) || element?.isContentEditable;
+}
 function captureReportView() {
   const active = document.activeElement;
   const focus = active?.closest('[data-move-id], [data-tip], [data-owner-key], [id]');
@@ -2578,14 +2592,16 @@ function captureReportView() {
   const focusSelector = day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
     : active?.matches?.('.row-add') ? selector(focus) + ' .row-add' : active !== document.body ? selector(focus) : '';
   return {anchor: selector(anchor), top: anchor?.getBoundingClientRect().top,
-    focus: focusSelector,
+    active, focus: focusSelector,
     details: [...document.querySelectorAll('details')].map(element => [selector(element), element.open])};
 }
 function restoreReportView(view) {
   for (const [selector, open] of view.details) {
     if (selector) document.querySelector(selector)?.toggleAttribute('open', open);
   }
-  if (view.focus) document.querySelector(view.focus)?.focus({preventScroll: true});
+  if (view.focus && !view.active?.isConnected) {
+    document.querySelector(view.focus)?.focus({preventScroll: true});
+  }
   const anchor = view.anchor && document.querySelector(view.anchor);
   if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - view.top);
   const tipKey = tips.key();
@@ -3161,8 +3177,15 @@ function renderReport(report) {
 
 const LABEL_GAP = 6;
 function placeBarLabels(container, limit) {
+  setBarLabels(container, barLabelSizes(container), limit);
+}
+
+function barLabelSizes(container) {
+  return [...container.children].map(label => label.getBoundingClientRect().width);
+}
+
+function setBarLabels(container, sizes, limit) {
   const labels = [...container.children];
-  const sizes = labels.map(label => label.getBoundingClientRect().width);
   let previousEnd = 0;
   labels.forEach((label, index) => {
     const remaining = sizes.slice(index).reduce((sum, size) => sum + size, 0) + LABEL_GAP * (sizes.length - index - 1);
@@ -3237,21 +3260,28 @@ function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   return {evidence, clippedTip};
 }
 const queueMovePath = "/console/builds/queue-move";
+const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
 let queueDrag = null;
 let queueSending = false;
 let queueReply = null;
 let queueHighlight = "";
 let queueHighlightTimer;
+let queueMessageTimer;
 let queueAction = null;
 
 function queueMessage(text, action = null) {
-  $("queue-feedback").hidden = !text;
+  clearTimeout(queueMessageTimer);
+  const feedback = $("queue-feedback");
+  const cancelled = text === queueOutsideMessage;
+  feedback.hidden = !text;
+  feedback.classList.toggle("cancelled", cancelled);
   $("queue-status").textContent = text;
   const button = $("queue-action");
   button.hidden = !action;
   if (action) button.textContent = action.label;
   queueAction = action;
+  if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
 function queueReading(d) {
@@ -3323,16 +3353,21 @@ function previewQueueMove(neighbor) {
   showWalk(preview);
 }
 
-function finishQueueDrag(commit) {
+function finishQueueDrag(commit, message = "") {
   const drag = queueDrag;
   if (!drag) return;
   queueDrag = null;
+  if (drag.scrollFrame != null) cancelAnimationFrame(drag.scrollFrame);
   const walk = $("walk");
   if (drag.pointer !== null && walk.hasPointerCapture(drag.pointer)) walk.releasePointerCapture(drag.pointer);
-  if (commit && drag.destination && drag.rows.indexOf(drag.row) !== drag.reading.waiters.indexOf(drag.row)) {
+  const moved = drag.pointer === null
+    ? drag.rows.indexOf(drag.row) !== drag.reading.waiters.indexOf(drag.row)
+    : queuePlace(displayedQueue, drag.row.move.row_id, drag.reading.move_revision)
+      !== queuePlace(drag.reading, drag.row.move.row_id, drag.reading.move_revision);
+  if (commit && drag.destination && moved) {
     void sendQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination});
   } else {
-    queueMessage("");
+    queueMessage(message);
     if (latest) showQueue(latest);
   }
 }
@@ -3404,22 +3439,49 @@ $("walk").addEventListener("pointerdown", event => {
   const button = event.target.closest(".queue-grip");
   if (event.button !== 0 || !button || queueDrag || !beginQueueDrag(button.dataset.moveId, event.pointerId)) return;
   event.preventDefault();
+  queueDrag.rowHeight = button.closest(".wrow").getBoundingClientRect().height;
+  queueDrag.point = {clientX:event.clientX, clientY:event.clientY};
   button.focus({preventScroll:true});
   $("walk").setPointerCapture(event.pointerId);
   showWalk(queueDrag.reading);
+  queueDrag.scrollFrame = requestAnimationFrame(scrollQueueDrag);
 });
-function queueRowAt(event) {
-  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest(".wait[data-tip]");
+function queueRowAt({clientX, clientY}) {
+  const row = document.elementFromPoint(clientX, clientY)?.closest(".wait[data-tip]");
   return queueDrag.rows.find(item => item.move && row?.dataset.tip === `wait:${item.key}`);
+}
+
+function queuePointBelowHeader({clientX, clientY}, headerBottom =
+  parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0) {
+  return {clientX, clientY:Math.max(clientY, Math.ceil(headerBottom))};
+}
+
+function scrollQueueDrag() {
+  const drag = queueDrag;
+  drag.scrollFrame = null;
+  const {rowHeight, point} = drag;
+  const headerBottom = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+  const step = point.clientY < headerBottom + rowHeight ? -rowHeight
+    : point.clientY >= document.documentElement.clientHeight - rowHeight ? rowHeight : 0;
+  if (!step) return;
+  const before = window.scrollY;
+  window.scrollBy({top:step, behavior:"instant"});
+  if (window.scrollY === before) return;
+  previewQueueMove(queueRowAt(queuePointBelowHeader(point, headerBottom)));
+  drag.scrollFrame = requestAnimationFrame(scrollQueueDrag);
 }
 
 $("walk").addEventListener("pointermove", event => {
   if (queueDrag?.pointer !== event.pointerId) return;
-  previewQueueMove(queueRowAt(event));
+  queueDrag.point = {clientX:event.clientX, clientY:event.clientY};
+  previewQueueMove(queueRowAt(queueDrag.point));
+  queueDrag.scrollFrame ??= requestAnimationFrame(scrollQueueDrag);
 });
 $("walk").addEventListener("pointerup", event => {
   if (queueDrag?.pointer !== event.pointerId) return;
-  finishQueueDrag(Boolean(queueRowAt(event)));
+  const {clientX, clientY} = queuePointBelowHeader(event);
+  const inside = $("walk").contains(document.elementFromPoint(clientX, clientY));
+  finishQueueDrag(inside, inside ? "" : queueOutsideMessage);
 });
 $("walk").addEventListener("lostpointercapture", event => {
   if (queueDrag?.pointer === event.pointerId) finishQueueDrag(false);
@@ -3444,42 +3506,63 @@ $("walk").addEventListener("keydown", event => {
 
 const KILL_PATH = "/console/build-kill";
 const KILL_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg>';
-let killInfo = {token: "", offers: {}, results: []};
+let killInfo = null;
 let killRequest = 0;
 let nextKillRead = 0;
 let killRead = false;
 let killRefreshSeconds = SECONDS;
 let killConfirmation = null;
-const pendingKills = new Map();
-const outsideKillFailures = new Map();
+const killItems = new Map();
+
+function killStatusCell(cell) {
+  return cell.closest(".outside-queue-row")?.querySelector(".outside-command") ?? cell;
+}
+
+function showKillLabel(cell, text) {
+  const label = document.createElement("span");
+  label.className = "kill-state";
+  label.textContent = text;
+  const previous = cell.querySelector(".kill-state");
+  if (previous) previous.replaceWith(label);
+  else cell.append(label);
+}
+
+function killView(row, item, outside) {
+  const unavailable = "Kill is not available for this run yet";
+  const offer = row?.offer, status = row?.status;
+  if (row && item && (status?.kill_number ?? 0) <= item.number) {
+    if (!item.error) return {text: "Stopping", button: false, title: ""};
+    return {text: `Not stopped: ${item.error}`, button: Boolean(offer), title: offer || status ? "" : unavailable};
+  }
+  if (!status) return {text: "", button: Boolean(offer), title: offer ? "" : unavailable};
+  if (status.stop === "Stop unconfirmed") {
+    const reason = status.reason || status.stop;
+    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
+  }
+  if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
+  const delivery = status.delivery === "Message sent" ? `${status.recipient_role} ${status.recipient_name} informed`
+    : status.delivery === "Message queued" ? `Message queued for ${status.recipient_role} ${status.recipient_name}`
+    : status.delivery === "Message failed" ? `Message failed for ${status.recipient_role} ${status.recipient_name}`
+    : "Message pending";
+  return {text: `Killed by you at ${status.time} · ${delivery}`, button: false, title: ""};
+}
 
 function showKillResults() {
   const visible = new Set();
-  const statuses = new Map(killInfo.results.map(result => [result.reference, result]));
-  for (const [reference, result] of pendingKills) {
-    if (!statuses.has(reference)) statuses.set(reference, result);
+  const rows = new Map(killInfo?.listed.map(reference => [reference, {offer: killInfo.offers[reference]}]));
+  for (const status of killInfo?.results ?? []) {
+    const row = rows.get(status.reference);
+    rows.set(status.reference, {offer: row?.offer, status});
   }
-  const statusText = result => {
-    if (result.stop === "Stop unconfirmed" && result.reason) return result.reason;
-    if (result.stop !== "Stopped") return result.stop;
-    const delivery = result.delivery === "Message sent" ? `${result.recipient_role} ${result.recipient_name} informed`
-      : result.delivery === "Message queued" ? `Message queued for ${result.recipient_role} ${result.recipient_name}`
-      : result.delivery === "Message failed" ? `Message failed for ${result.recipient_role} ${result.recipient_name}`
-      : "Message pending";
-    return `Killed by you at ${result.time} · ${delivery}`;
-  };
   for (const cell of document.querySelectorAll("td[data-kill-ref]")) {
     const reference = cell.dataset.killRef;
-    const offer = killInfo.offers[reference], status = statuses.get(reference);
-    const outside = cell.closest(".outside-queue-row");
-    const failure = outside && (status?.stop === "Stop unconfirmed" ? status.reason || status.stop
-      : !status ? outsideKillFailures.get(reference) : "");
+    const view = killView(rows.get(reference), killItems.get(reference), cell.closest(".outside-queue-row"));
     visible.add(reference);
     const oldControl = cell.querySelector("button");
-    const available = offer && (!status || failure);
-    const statusCell = outside ? outside.querySelector(".outside-command") : cell;
-    statusCell.querySelector(".kill-state")?.remove();
-    if (!available) {
+    const statusCell = killStatusCell(cell);
+    if (view.text) showKillLabel(statusCell, view.text);
+    else statusCell.querySelector(".kill-state")?.remove();
+    if (!view.button) {
       oldControl?.remove();
     } else if (!oldControl) {
       const control = document.createElement("button");
@@ -3491,21 +3574,17 @@ function showKillResults() {
       control.innerHTML = KILL_ICON;
       cell.append(control);
     }
-    if (status || failure) {
-      const label = document.createElement("span");
-      label.className = "kill-state";
-      label.textContent = failure ? `Not stopped: ${failure}` : statusText(status);
-      statusCell.append(label);
-    }
-    cell.title = offer || status ? "" : "Kill is not available for this run yet";
-  }
-  const outsideRefs = new Set(latest?.outside_queue?.map(row => row.kill_ref));
-  for (const reference of outsideKillFailures.keys()) {
-    if (!outsideRefs.has(reference)) outsideKillFailures.delete(reference);
+    cell.title = view.title;
   }
   const strip = $("kill-results");
-  const text = [...statuses.values()].filter(result => !visible.has(result.reference))
-    .map(result => `${result.step} (pid ${result.pid}) · ${statusText(result)}`).join("\n");
+  const outside = new Set(killInfo?.outside);
+  const text = [...rows].flatMap(([reference, row]) => {
+    if (visible.has(reference)) return [];
+    const details = row.status ?? row.offer;
+    const view = killView(row, killItems.get(reference), outside.has(reference));
+    if (!view.text) return [];
+    return [details ? `${details.step} (pid ${details.pid}) · ${view.text}` : view.text];
+  }).join("\n");
   if (strip && strip.textContent !== text) strip.textContent = text;
 }
 
@@ -3522,12 +3601,16 @@ async function refreshKill() {
       nextKillRead = started + killRefreshSeconds * 1000;
     }
     killRead = response.status === 403 || response.ok;
-    if (info?.offers && Array.isArray(info.results)) killInfo = info;
-    else killInfo = {...killInfo, token: "", offers: {}};
-    if (response.status === 403) killInfo.results = [];
+    killInfo = info?.offers && Array.isArray(info.results) && Array.isArray(info.listed) ? info : null;
+    if (killInfo) {
+      const listed = new Set(killInfo.listed);
+      for (const reference of killItems.keys()) {
+        if (!listed.has(reference)) killItems.delete(reference);
+      }
+    }
   } catch {
     if (request !== killRequest) return;
-    killInfo = {...killInfo, token: "", offers: {}};
+    killInfo = null;
   }
   showKillResults();
   fitLabels();
@@ -3560,7 +3643,7 @@ document.addEventListener("click", event => {
   const control = event.target.closest?.(".kill-run");
   if (!control) return;
   const reference = control.closest("td").dataset.killRef;
-  const offer = killInfo.offers[reference];
+  const offer = killInfo?.offers[reference];
   const running = latest?.walk.find(row => row.kill_ref === reference);
   const outside = latest?.outside_queue?.find(row => row.kill_ref === reference);
   if (!offer || (!running && !outside) || killConfirmation) return;
@@ -3582,8 +3665,7 @@ document.addEventListener("click", event => {
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
   $("kill-words").value = "";
-  killConfirmation = {reference, offer, token: killInfo.token, step: running?.name ?? outside.command,
-    outside: Boolean(outside)};
+  killConfirmation = {reference, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
   const dialog = $("kill-dialog");
@@ -3596,51 +3678,51 @@ document.addEventListener("click", event => {
     placeKillDialog(control);
   }
 });
-$("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
-$("kill-dialog").addEventListener("close", () => {
+function endKillConfirmation() {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
   $("outside-queue").style.removeProperty("--kill-space");
   const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
   button?.focus({preventScroll: true});
+}
+
+// The close event comes later than the close. The confirmation ends at the close, so a Kill click at once opens a new one.
+function closeKillDialog() {
+  $("kill-dialog").close();
+  endKillConfirmation();
+}
+$("kill-cancel").addEventListener("click", closeKillDialog);
+// This event ends a close that the browser makes, such as Escape. A late event after a new open changes nothing.
+$("kill-dialog").addEventListener("close", () => {
+  if (killConfirmation && !$("kill-dialog").open) endKillConfirmation();
 });
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!killConfirmation || pendingKills.has(killConfirmation.reference)) return;
-  const {reference, offer, token, step, outside} = killConfirmation;
-  const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value});
-  const stopping = {reference, pid: offer.pid, step, stop: "Stopping", delivery: ""};
-  pendingKills.set(reference, stopping);
-  outsideKillFailures.delete(reference);
-  if (outside) killInfo.results = killInfo.results.filter(row => row.reference !== reference);
-  $("kill-dialog").close();
+  if (!killConfirmation) return;
+  const {reference, offer, token} = killConfirmation;
+  const item = {number: offer.kill_number, error: ""};
+  const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
+    kill_number: String(item.number)});
+  killItems.set(reference, item);
+  closeKillDialog();
   showKillResults();
-  const failed = reason => {
-    if (outside) outsideKillFailures.set(reference, reason);
-    else killInfo.results = [...killInfo.results.filter(row => row.reference !== reference),
-      {...stopping, stop: "Stop unconfirmed"}];
-  };
+  let reason = "";
   try {
-    const response = await fetch(KILL_PATH, {method: "POST", body});
+    const reply = fetch(KILL_PATH, {method: "POST", body});
+    void refreshKill();
+    const response = await reply;
     const payload = await response.json();
-    if (response.ok && payload.result) {
-      killInfo.results = [...killInfo.results.filter(row => row.reference !== reference), payload.result];
-    } else {
-      failed(payload.reason || "The request failed.");
-    }
+    if (!response.ok) reason = payload.reason || "The request failed.";
   } catch {
-    failed("The request failed.");
-  } finally {
-    ++killRequest;
-    delete killInfo.offers[reference];
-    pendingKills.delete(reference);
-    showKillResults();
-    if (outside && (outsideKillFailures.has(reference)
-        || killInfo.results.some(row => row.reference === reference && row.stop === "Stop unconfirmed"))) {
-      void refreshKill();
-    }
+    reason = "The request failed.";
   }
+  if (killItems.get(reference) !== item) return;
+  if (reason) {
+    item.error = reason;
+    showKillResults();
+  }
+  await refreshKill();
 });
 
 function renderWalk(d) {
@@ -3680,17 +3762,17 @@ function renderWalk(d) {
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
       `<td class="moved">${moved}</td><td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
-  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || guestRow(row) || row.queued && !row.ci);
+  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const guest = guestRow(r);
+    const placed = placedRow(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, guest ? `on ${r.machine}` : "")) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, placed ? `on ${r.machine}` : "")) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
   const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
@@ -3838,10 +3920,12 @@ function fitAxisLabels() {
     for (const label of labels) {
       label.hidden = false;
       label.style.marginLeft = "0px";
-      const rect = label.getBoundingClientRect();
-      const shift = Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
-      label.style.marginLeft = `${shift}px`;
     }
+    const shifts = labels.map(label => {
+      const rect = label.getBoundingClientRect();
+      return Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
+    });
+    labels.forEach((label, index) => label.style.marginLeft = `${shifts[index]}px`);
     const kept = [];
     for (const label of labels) {
       const rect = label.getBoundingClientRect();
@@ -3857,6 +3941,12 @@ function canvasFont(element) {
   return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
 }
 
+// Write a custom property on :root only when it changes, since each change recalculates the style of the whole page.
+function setRootProperty(name, value) {
+  const root = document.documentElement;
+  if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
+}
+
 const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
@@ -3867,6 +3957,9 @@ function fitWalkDetails() {
   const track = walk.querySelector(".track");
   if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
+  // A custom property inherits, so a write on :root recalculates the style of the whole page.
+  // The measure passes write on the chart and the table; :root gets each final value once.
+  const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
   walk.classList.remove("beside", "tight");
   walk.style.minWidth = "";
@@ -3879,7 +3972,7 @@ function fitWalkDetails() {
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
     const neededWidth = tableWidth() + 0.5 + tableCapGap;
-    root.style.setProperty("--amt", labelWidth);
+    chart.style.setProperty("--amt", labelWidth);
     const fullTrackWidth = walk.getBoundingClientRect().right - track.getBoundingClientRect().left;
     const reservedWidth = capFraction > 0
       ? Math.max(0, (neededWidth - fullTrackWidth * (1 - capFraction)) / capFraction)
@@ -3894,15 +3987,24 @@ function fitWalkDetails() {
     context.font = canvasFont(cell);
     return context.measureText(text).width + parseFloat(getComputedStyle(cell).paddingRight);
   }
-  function measureColumn(name, preferred = 0) {
+  function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
       .map(cell => textWidthWithPadding(cell, cell.textContent));
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
+    return widths;
+  }
+  // The text widths change only with the tight spacing, so each spacing reads its cells once, before any column write.
+  const columnTexts = new Map();
+  function measureColumns(tight) {
+    if (!columnTexts.has(tight)) columnTexts.set(tight, {duration: textWidths("duration"), step: textWidths("step")});
+    return columnTexts.get(tight);
+  }
+  function setColumn(name, widths, preferred = 0) {
     const width = Math.ceil(Math.max(preferred, ...widths));
-    root.style.setProperty(`--${name}`, `${width}px`);
+    table.style.setProperty(`--${name}`, `${width}px`);
     return width;
   }
   context.font = canvasFont(walk.querySelector(".amounts"));
@@ -3939,8 +4041,9 @@ function fitWalkDetails() {
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
     walk.classList.toggle("tight", tight);
-    measureColumn("duration");
-    const minimum = measureColumn("step");
+    const texts = measureColumns(tight);
+    setColumn("duration", texts.duration);
+    const minimum = setColumn("step", texts.step);
     const fit = measure(label);
     const width = Math.max(minimum, Math.min(preferredStepWidth, minimum + Math.floor(fit.tableSpare)));
     return {tight, label, width, fits: fit.remainingWidth >= minimumTrackWidth};
@@ -3951,8 +4054,9 @@ function fitWalkDetails() {
     if (choice.fits && choice.width >= chosen.width) chosen = choice;
   }
   walk.classList.toggle("tight", chosen.tight);
-  measureColumn("duration");
-  measureColumn("step", chosen.width);
+  const chosenTexts = measureColumns(chosen.tight);
+  setColumn("duration", chosenTexts.duration);
+  setColumn("step", chosenTexts.step, chosen.width);
   let fit = measure(chosen.label);
   // Use the available space for the cap gap before widening the walk.
   if (capFraction > 0 && fit.tableSpare < 0) {
@@ -3968,9 +4072,10 @@ function fitWalkDetails() {
     fit = measure(chosen.label);
   }
   const naturalWidth = tableWidth();
-  root.style.setProperty("--details", `${fit.reservedWidth}px`);
+  setRootProperty("--amt", chosen.label);
+  setRootProperty("--details", `${fit.reservedWidth}px`);
   // The top bar shares the chart scale; in a pane where the chart scrolls sideways it uses the card width.
-  root.style.setProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
+  setRootProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
   walk.classList.add("beside");
   walk.classList.remove("measuring");
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
@@ -3987,26 +4092,34 @@ function fitWalkDetails() {
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
   const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
-  for (const row of walk.querySelectorAll(".wrow[data-tip], .wrow.room")) {
-    const metadata = table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room");
-    if (!metadata) continue;
+  // Each pass reads or writes all rows, so the rows share one style and layout pass.
+  const pairs = [...walk.querySelectorAll(".wrow[data-tip], .wrow.room")].map(row =>
+    [row, table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room")]).filter(([, metadata]) => metadata);
+  const tableBoxLeft = table.getBoundingClientRect().left;
+  const detailWidths = pairs.filter(([row]) => row.classList.contains("cloud-work")).map(([row]) => {
     const detail = row.querySelector(".amounts");
-    if (row.classList.contains("cloud-work"))
-      detail.style.maxWidth = `${Math.max(0, table.getBoundingClientRect().left - detail.getBoundingClientRect().left - tableCapGap)}px`;
+    return [detail, Math.max(0, tableBoxLeft - detail.getBoundingClientRect().left - tableCapGap)];
+  });
+  for (const [detail, width] of detailWidths) detail.style.maxWidth = `${width}px`;
+  for (const [row, metadata] of pairs) {
     row.style.minHeight = "44px";
     metadata.style.height = "";
-    const height = Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height));
-    row.style.minHeight = `${height}px`;
-    metadata.style.height = `${height}px`;
   }
+  const heights = pairs.map(([row, metadata]) =>
+    Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height)));
+  pairs.forEach(([row, metadata], index) => {
+    row.style.minHeight = `${heights[index]}px`;
+    metadata.style.height = `${heights[index]}px`;
+  });
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
-  for (const row of walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")) {
+  const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
     field.className = row.classList.contains("queue-lift") ? "queue-emphasis lift" : "queue-emphasis";
     field.style.top = `${row.offsetTop}px`;
     field.style.height = `${row.offsetHeight}px`;
-    walk.append(field);
-  }
+    return field;
+  });
+  walk.append(...fields);
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
@@ -4039,17 +4152,18 @@ function placeMemoryBars(d) {
     const drawn = Math.min(size, chartEdge - left);
     return box(left, drawn, drawn < size ? `${className} over-cap` : className);
   };
+  // The rows write their labels first and read the label widths together, so all rows share one style and layout pass.
+  const amountContainers = [];
   function placeAmounts(row, amounts) {
     const container = row.querySelector(".amounts");
     container.innerHTML = amounts.map(amount => `<span class="bar-amount ${amount.kind}" data-start="${amount.left}" style="left:${amount.left}px">${esc(amount.text)}</span>`).join("");
-    const limit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
-    placeBarLabels(container, limit);
+    amountContainers.push(container);
   }
   let usedAt = tools, reservedAt = reserveAt;
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
     const run = d.walk.find(run => run.key === row.dataset.run);
-    if (guestRow(run)) continue;
+    if (placedRow(run)) continue;
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
@@ -4104,6 +4218,9 @@ function placeMemoryBars(d) {
     row.querySelector(".track").innerHTML = box(waitAt, drawnWidth, "waitb");
     placeAmounts(row, drawnWidth > 0 ? [{kind: "need-amount", left: waitAt, text: shown.waitReadings.get(waiter).need.text}] : []);
   }
+  const amountLimit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
+  const amountSizes = amountContainers.map(barLabelSizes);
+  amountContainers.forEach((container, index) => setBarLabels(container, amountSizes[index], amountLimit));
   const roomRow = roomTrack.closest(".wrow");
   const placeDivider = (row, top) => row.style.setProperty("--divider-top", `${top - row.getBoundingClientRect().top}px`);
   let dividerTop = Math.round(roomRow.getBoundingClientRect().top);
@@ -4163,9 +4280,30 @@ function cutCapLine() {
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
+// A waiting row's note runs past the label column into free row space. It stops before the first mark on its
+// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+function fitWaitNotes() {
+  const walk = $("walk");
+  const table = walk.querySelector(".walk-table");
+  const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
+  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  for (const note of notes) note.style.removeProperty("--note-room");
+  const rooms = notes.map(note => {
+    const line = note.getBoundingClientRect();
+    const labelRight = note.closest(".row-label").getBoundingClientRect().right;
+    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+      .map(mark => mark.getBoundingClientRect())
+      .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+    const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
+    return `${Math.floor(Math.max(labelRight, end) - line.left)}px`;
+  });
+  notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
+}
+
 function fitLabels() {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitWaitNotes();
   cutCapLine();
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.
@@ -4200,10 +4338,13 @@ function setPaused(on) {
   pageRefresh.restart();
   if (!on) { void pageRefresh.refresh(true); void reloadWhenPageChanges(); }
 }
+function acceptsSpace(element) {
+  return isTextField(element) || element?.closest?.("input, textarea, select, button, summary, [contenteditable]");
+}
 addEventListener("keydown", event => {
-  if (event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented || event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   // Space activates a focused control.
-  if (event.target.closest?.("input, textarea, select, button, summary, [contenteditable]")) return;
+  if (acceptsSpace(document.activeElement) || acceptsSpace(event.target)) return;
   event.preventDefault();
   setPaused(!paused);
 });
@@ -4216,7 +4357,7 @@ async function tick(supersede=false,current=()=>true) {
   if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
   render(d);
   if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
-      || killInfo.results.length || pendingKills.size)) void refreshKill();
+      || killInfo?.results.length || killItems.size)) void refreshKill();
   if (d.report_version !== reportVersion) await loadReport(d.report_version,current);
   if (!current() || paused) return;
   const lv=level(latest);
@@ -4264,7 +4405,8 @@ addEventListener("message", event => {
   if (event.source === parent && event.origin === location.origin && event.data === "console-shown") {
     reloadWhenPageChanges();
   }
-  if (event.source === parent && event.origin === location.origin && event.data === "console-space") setPaused(!paused);
+  if (event.source === parent && event.origin === location.origin && event.data === "console-space" &&
+      !(document.hasFocus() && acceptsSpace(document.activeElement))) setPaused(!paused);
 });
 </script>
 </body>

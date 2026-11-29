@@ -32,8 +32,9 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, ledger, s3_presign
+from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable
+from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import read_settings
 from scripts.aws_target.ledger_test_support import (
     CostFixture, account_reply, install_aws_fixture_settings, instant, numeric_settings,
@@ -43,7 +44,7 @@ from scripts.build_queue import admission_client, admission_wire, admission_prot
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.admission_wire import CloudGroup, Owner, ReservedCloudSlot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.build_queue.test_placement import PlacementFixture, assignment_for, aws_gate_request, read_aws_gate_evidence
+from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, aws_gate_request, read_aws_gate_evidence
 from scripts.buildlog import index, store
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
@@ -56,12 +57,13 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Gone, Started, Unreadable, process_start
 from scripts.build_hold.build_hold_test_support import IsolatedBuildHoldTest, invoke_hold, write_holder
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
-from scripts.build_queue import admission_records, queue_evidence
+from scripts.build_queue import admission_records, queue_evidence, remote_use
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.message.unit_labels import OwnerRole, UnitLabels
 
@@ -195,6 +197,35 @@ class CloudGateFixtureWatchdog:
             return subprocess.CompletedProcess(command, status, output.decode(errors='replace'), diagnostics.read())
 
 
+def killed_worker_main() -> int:
+    """Run a gate worker that a signal stops at one AWS call; the test reads the state it leaves."""
+    folder, state, configuration = map(Path, sys.argv[1:4])
+    at, number, during_launch = float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+    fake = FakeGateAws()
+    fake.has_result = False
+    handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def execute(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert handlers == {name: signal.getsignal(name) for name in handlers}
+        reply = fake(arguments, **options)
+        raise_now = ('put-object' in arguments if during_launch < 0
+                     else 'run-instances' in arguments if during_launch else 'list-objects-v2' in arguments)
+        if raise_now:
+            signal.raise_signal(number)
+        return reply
+
+    api = AwsCli('build-scaler', 'fixture-region', 1, execute=execute)
+    worker = cloud_gate.GateWorker(api, ledger.CostLedger(state), configuration, folder / 'reservation.cgroup',
+                                   clock=lambda: at)
+    with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
+          mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
+          mock.patch.object(signal, 'signal', side_effect=AssertionError('handler')),
+          mock.patch.object(sys, 'argv', ['cloud-gate', '--worker', str(folder), '--directory', str(state),
+                                          '--sidecar', str(folder / 'reservation.cgroup'),
+                                          '--settings', str(configuration)])):
+        return cloud_gate.main()
+
+
 class CloudGateHangGuard(unittest.TestCase):
     @cached_property
     def watchdog(self) -> CloudGateFixtureWatchdog:
@@ -233,109 +264,6 @@ class CloudWorkerHoldTests(CloudGateHangGuard, IsolatedBuildHoldTest):
                 path.unlink()
 
 
-class FakeGateAws:
-    """Implement only the operations that a gate scaler can request."""
-    def __init__(self) -> None:
-        self.log: str = 'fixture cloud output\n'
-        self.commands: list[list[str]] = []
-        self.launches: list[dict[str, object]] = []
-        self.refusals: list[str] = []
-        self.result: dict[str, object] = {}
-        self.has_result: bool = True
-        self.boot_error: str = ''
-        self.has_log: bool = True
-        self.state: str = 'running'
-        self.state_reason: dict[str, str] = {}
-        self.has_instance: bool = True
-        self.terminated: bool = False
-        self.terminated_instances: set[str] = set()
-        self.confirm_termination: bool = True
-        self.upload_error: str = ''
-        self.upload_timeout: bool = False
-        self.launch_timeouts: int = 0
-        self.launch_errors: list[subprocess.SubprocessError] = []
-        self.launch_reply: dict[str, object] = {'Instances': [{'InstanceId': 'i-fixture'}]}
-        self.describe_errors: list[AwsUnavailable | subprocess.TimeoutExpired] = []
-        self.read_timeouts: list[str] = []
-        self.billing_pages: list[dict[str, object]] = []
-        self.spot_history: dict[str, list[dict[str, object]]] = {}
-
-    def artifact_bodies(self) -> dict[str, str]:
-        objects: dict[str, str] = {}
-        if self.has_log:
-            objects['gate.log'] = self.log
-        if self.boot_error:
-            objects['boot-error.json'] = json.dumps({'error': self.boot_error}, sort_keys=True) + '\n'
-        if self.has_result:
-            objects['result.json'] = json.dumps(self.result, sort_keys=True) + '\n'
-        return objects
-
-    def __call__(self, arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        args = list(arguments)
-        self.commands.append(args)
-        index = args.index('--region') + 2
-        service, operation = args[index:index + 2]
-        if self.read_timeouts and operation == self.read_timeouts[0]:
-            _ = self.read_timeouts.pop(0)
-            raise subprocess.TimeoutExpired(f'aws s3api {operation}', 30)
-        reply: dict[str, object] = {}
-        error = ''
-        if operation == 'get-cost-and-usage':
-            reply = self.billing_pages.pop(0) if self.billing_pages else account_reply(arguments)
-        elif operation == 'describe-spot-price-history':
-            reply = {'SpotPriceHistory': self.spot_history.get(args[args.index('--region') + 1], [])}
-        elif operation == 'export-credentials':
-            assert service == 'configure'
-            reply = {'AccessKeyId': 'fixture-access', 'SecretAccessKey': 'fixture-secret', 'SessionToken': 'fixture-token'}
-        elif operation == 'put-object':
-            if self.upload_timeout:
-                raise subprocess.TimeoutExpired('aws s3api put-object', 30)
-            error = self.upload_error
-        elif operation == 'run-instances':
-            self.launches.append(ledger.mapping(cast(object, json.loads(args[args.index('--cli-input-json') + 1]))))
-            if self.launch_timeouts:
-                self.launch_timeouts -= 1
-                raise subprocess.TimeoutExpired('aws run-instances', 1)
-            if self.launch_errors:
-                raise self.launch_errors.pop(0)
-            error = self.refusals.pop(0) if self.refusals else ''
-            reply = self.launch_reply
-        elif operation == 'list-objects-v2':
-            prefix = args[args.index('--prefix') + 1]
-            contents = [{'Key': prefix + name, 'ETag': '"' + sha256(body.encode()).hexdigest() + '"'}
-                        for name, body in self.artifact_bodies().items()]
-            if contents:
-                reply['Contents'] = contents
-        elif operation == 'get-object':
-            key_at = args.index('--key') + 1
-            key, destination = args[key_at], Path(args[key_at + 1])
-            objects = self.artifact_bodies()
-            name = key.rsplit('/', 1)[-1]
-            if name in objects:
-                _ = destination.write_text(objects[name])
-            else:
-                error = 'NoSuchKey'
-        elif operation == 'terminate-instances':
-            self.terminated = True
-            self.terminated_instances.update(args[args.index('--instance-ids') + 1:args.index('--output')])
-        elif operation == 'describe-instances':
-            if self.describe_errors:
-                raise self.describe_errors.pop(0)
-            instance_ids = args[args.index('--instance-ids') + 1:args.index('--output')] if '--instance-ids' in args else ['i-fixture']
-            instances: list[dict[str, object]] = []
-            for instance_id in instance_ids:
-                state = 'terminated' if instance_id in self.terminated_instances and self.confirm_termination else self.state
-                instance: dict[str, object] = {'InstanceId': instance_id, 'State': {'Name': state},
-                                              'LaunchTime': '2026-01-15T00:00:00+00:00'}
-                if self.state_reason:
-                    instance['StateReason'] = self.state_reason
-                instances.append(instance)
-            reply = {'Reservations': [{'Instances': instances}] if self.has_instance else []}
-        else:
-            raise AssertionError((service, operation))
-        return subprocess.CompletedProcess(args, int(bool(error)), json.dumps(reply), error)
-
-
 def aws_gate_assignment(attempt: str = 'attempt') -> gate.AwsGateAssignment:
     return gate.AwsGateAssignment(placement.PlacementAssignment('episode', attempt,
         placement.PlacementDestination('scaler', 'aws', 'fixture', WHOLE_MAC),
@@ -344,7 +272,7 @@ def aws_gate_assignment(attempt: str = 'attempt') -> gate.AwsGateAssignment:
 
 
 def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger,
-                           command: Sequence[str]) -> tuple[placement.PlacementAssignment, ledger.GateDispatchBinding, Path]:
+                           command: Sequence[str]) -> tuple[placement.PlacementAssignment, gate_dispatch.GateDispatchBinding, Path]:
     """Grant a real queue assignment with private AWS evidence."""
     start = process_start(os.getpid())
     assert isinstance(start, Started)
@@ -358,7 +286,7 @@ def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger,
     assignment = assignment_for(fixture, request)
     assert isinstance(request.local, wire.LocalAdmissionContext)
     sidecar = Path(request.local.sidecar)
-    binding = ledger.GateDispatchBinding.read(ledger.gate_dispatch_binding_path(sidecar))
+    binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(sidecar))
     assert binding.directory == book.directory
     return assignment, binding, sidecar
 
@@ -371,12 +299,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     request: dict[str, object] = {}
     deployment: dict[str, object] = {}
 
-    def write_scaler_binding(self, assignment: placement.PlacementAssignment) -> tuple[ledger.GateDispatchBinding, Path]:
+    def write_scaler_binding(self, assignment: placement.PlacementAssignment) -> tuple[gate_dispatch.GateDispatchBinding, Path]:
         claim = placement.assigned_claim_reference(assignment)
         sidecar = self.root / 'gate-progress'
-        binding = ledger.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
             self.state, conf.path('build_targets'), self.settings)
-        binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+        binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
         return binding, sidecar
 
     def test_scaler_assignment_consumes_once_and_retains_pending_launch(self) -> None:
@@ -392,7 +320,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
             def consume(message: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
                 self.assertEqual(message.claim, claim)
-                saved = ledger.GateDispatchJournal(binding.journal).read()
+                saved = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual((saved.binding, saved.holder), (binding, message.holder))
                 reply, = fixture.server.handle_request(message)
                 assert isinstance(reply, (wire.FirstAuthorization, wire.DispatchStatus)), reply
@@ -431,7 +359,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual((sent.assignment, sent.claim), (assignment, claim))
             self.assertIsInstance(sent.path, placement.DispatchPathPending)
             self.assertEqual(sent.outcome, placement.AttemptDeclined('The launch reply is unavailable'))
-            journal = ledger.GateDispatchJournal(binding.journal)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
             holder = consume_request.holder
             assert isinstance(holder, placement.ClaimHolderIdentity)
             self.assertIsInstance(journal.settle(claim, holder), placement.DispatchPathPending)
@@ -511,7 +439,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                  assignment=assignment)
         booked, = self.book.gate_claim_reservations(binding.claim.claim_id)
         self.assertIsInstance(booked.state, ledger.GateAbsent)
-        self.assertEqual(ledger.GateDispatchJournal(binding.journal).read().state, 'no launch')
+        self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
 
     def test_scaler_permission_refusal_does_not_launch_and_closes_the_booking(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -524,7 +452,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             _ = cloud_gate.route(self.root, mode=gate.SuiteMode.GATE, full=False, module_time_limit_s=30,
                                  assignment=assignment)
         start_launch.assert_not_called()
-        self.assertEqual(ledger.GateDispatchJournal(binding.journal).read().state, 'no launch')
+        self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
         self.assertEqual(self.book.gate_claim_reservations(binding.claim.claim_id), ())
 
     def test_stop_cleanup_terminates_an_instance_found_by_client_token(self) -> None:
@@ -1014,11 +942,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def advance(self, seconds: float) -> None:
         self.now += seconds
 
-    def result(self, status: int = 0) -> dict[str, object]:
+    def result(self, status: int = 0, *, commit: str = 'commit', tree: str = 'tree') -> dict[str, object]:
         run = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', status, 1, 'OK'),), 1, 2)
-        record = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest', self.now,
+        record = gate_box.completion_record(run, 'attempt', commit, tree, 'fixture-guest', self.now,
                                             self.now + 1, 'gate')
-        return {'attempt': 'attempt', 'commit': 'commit', 'tree': 'tree', 'host': 'fixture-guest',
+        return {'attempt': 'attempt', 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
                 'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record, 'gate_s': 1.0}
 
     def execute(self) -> dict[str, object]:
@@ -1173,14 +1101,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_resumed_launch_keeps_live_price_evidence_and_does_not_read_again(self) -> None:
         worker, _ = self.live_price_fixture()
-        save = cloud_gate.save
-        def stop_before_request(path: Path, row: dict[str, object]) -> None:
-            save(path, row)
-            if 'arguments' in row:
-                raise OSError('The fixture stopped before the launch request')
-        with mock.patch.object(cloud_gate, 'save', side_effect=stop_before_request):
-            with self.assertRaisesRegex(OSError, 'before the launch request'):
-                _ = worker.launch(self.folder, self.request, self.deployment)
+        self.fake.launch_timeouts = 1
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _ = worker.launch(self.folder, self.request, self.deployment)
         saved = cloud_gate.read(self.folder / 'launch.json')
         with mock.patch.object(worker, 'live_spot_prices', side_effect=AssertionError('The resume must not read prices')):
             self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
@@ -1543,7 +1466,148 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['region'], 'us-west-2')
         self.assertTrue(all(row['region'] in ('us-east-2', 'us-west-2') for row in self.book.launches()))
 
-    def test_saved_west_launch_replays_its_region_and_token_after_type_change(self) -> None:
+    def current_files_fixture(self) -> None:
+        repo = self.root / 'current-files-repo'
+        repo.mkdir()
+        _ = gate_source.git(repo, 'init', '-q')
+        _ = gate_source.git(repo, 'config', 'user.name', 'Fixture')
+        _ = gate_source.git(repo, 'config', 'user.email', 'fixture@example.invalid')
+        _ = gate_source.git(repo, 'commit', '--allow-empty', '-qm', 'Fixture main')
+        main = gate_source.git(repo, 'rev-parse', 'HEAD')
+        _ = (repo / 'candidate').write_text('Current file')
+        _ = gate_source.git(repo, 'add', 'candidate')
+        _ = gate_source.git(repo, 'commit', '-qm', 'Fixture candidate')
+        commit = gate_source.git(repo, 'rev-parse', 'HEAD')
+        tree = gate_source.git(repo, 'rev-parse', 'HEAD^{tree}')
+        gate_source.archive(repo, self.folder, (commit, main))
+        self.request.update(commit=commit, tree=tree, origin_main=main,
+                            origin_main_tree=gate_source.git(repo, 'rev-parse', main + '^{tree}'),
+                            source_form=gate_source.SOURCE_FORM, source_key='')
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        self.deployment['source_tool_paths'] = ['/nix/store/' + 'a' * 32 + '-fixture']
+        regional = ledger.rows(self.deployment, 'regions')[0]
+        self.deployment['regions'] = [{**regional, 'region': region}
+                                      for region in ('us-east-2', 'us-west-2')]
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        self.fake.result = self.result(commit=commit, tree=tree)
+
+    def test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region(self) -> None:
+        from datetime import UTC, datetime
+        from scripts.aws_target.controller_lock import account_stack_lock
+        from scripts.lib.file_lock import LockResult
+
+        self.current_files_fixture()
+        archive = self.folder / gate_source.SOURCE_ARCHIVE
+        contents = archive.read_bytes()
+        uploads: dict[str, bytes] = {}
+        self.fake.refusals = ['InsufficientInstanceCapacity'] * 4
+        started = int(self.now)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments or 'run-instances' in arguments:
+                with account_stack_lock(self.state) as access:
+                    self.assertIs(access, LockResult.BUSY)
+            if 'put-object' in arguments:
+                key = arguments[arguments.index('--key') + 1]
+                self.assertNotIn(key, uploads)
+                self.assertEqual(arguments[arguments.index('--region') + 1], 'us-east-2')
+                self.assertEqual(arguments[arguments.index('--bucket') + 1], 'fixture-bucket')
+                uploads[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(worker.box_region, 'us-west-2')
+        key = 'source/attempt.pack'
+        self.assertEqual(uploads, {key: contents, 'requests/attempt.json': (self.folder / 'request.json').read_bytes(),
+                                   'requests/attempt.guest.py': gate_box.GUEST.encode()})
+        expected = s3_presign.presign('GET', 'fixture-bucket.s3.us-east-2.amazonaws.com', key, 'us-east-2',
+            s3_presign.SigningKey('fixture-access', 'fixture-secret', 'fixture-token'),
+            datetime.fromtimestamp(started, UTC), ledger.instant(self.request, 'expires') - started)
+        for launch in self.fake.launches:
+            data = ledger.text(launch, 'UserData')
+            self.assertIn(expected, data)
+            self.assertIn(sha256(contents).hexdigest(), data)
+            self.assertLess(len(data.encode()), 16 * 1024)
+        saved = (self.folder / 'launch.json').read_text()
+        self.assertNotIn('X-Amz-Signature=', saved)
+        self.assertNotIn('UserData', saved)
+
+    def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
+        from scripts.aws_target.controller_lock import account_stack_lock
+        from scripts.lib.file_lock import LockResult
+
+        self.current_files_fixture()
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with account_stack_lock(self.state) as access:
+            self.assertIs(access, LockResult.ACQUIRED)
+            result = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(result['status'], 'fallback')
+        self.assertIn('account stack is busy', ledger.text(result, 'reason'))
+        self.assertFalse(any('put-object' in args or 'run-instances' in args for args in self.fake.commands))
+
+    def test_launch_timeout_hides_signed_links_and_keeps_the_booking_open(self) -> None:
+        self.current_files_fixture()
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'run-instances' in arguments:
+                self.assertIn('X-Amz-Signature=', arguments[arguments.index('--cli-input-json') + 1])
+                raise subprocess.TimeoutExpired(arguments, 1.5)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        result = worker.execute(self.folder, self.request, self.deployment)
+        reason = "Command 'ec2 run-instances' timed out after 1.5 seconds"
+        self.assertEqual(result, {'status': 'fallback', 'reason': reason})
+        history = self.book.launch_history_path.read_text()
+        self.assertIn('TimeoutExpired: ' + reason, history)
+        self.assertNotIn('X-Amz-Signature=', history)
+        self.assertTrue(ledger.gate_is_open(self.book.read_snapshot().gate_reservations[0]))
+        self.assertTrue((self.folder / gate_source.SOURCE_ARCHIVE).is_file())
+
+    def test_launch_error_redacts_a_signed_url_and_its_query(self) -> None:
+        self.current_files_fixture()
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'run-instances' in arguments:
+                payload = arguments[arguments.index('--cli-input-json') + 1]
+                row = ledger.mapping(cast(object, json.loads(payload)))
+                url = next(word.strip('"') for word in ledger.text(row, 'UserData').split()
+                           if word.startswith('"https://') and '/source/attempt.pack?' in word)
+                self.assertIn('X-Amz-Signature=', url)
+                return subprocess.CompletedProcess(arguments, 1, '', 'Launch reply: ' + url + ' ' + url.partition('?')[2])
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        result = worker.execute(self.folder, self.request, self.deployment)
+        reason = 'Launch reply: [URL removed] [URL removed]'
+        self.assertEqual(result, {'status': 'fallback', 'reason': reason})
+        history = self.book.launch_history_path.read_text()
+        self.assertIn(reason, history)
+        self.assertNotIn('X-Amz-Signature=', history)
+        self.assertTrue(ledger.gate_is_open(self.book.read_snapshot().gate_reservations[0]))
+
+    def test_current_files_archive_remains_until_an_uncertain_launch_settles(self) -> None:
+        self.current_files_fixture()
+        self.fake.launch_timeouts = 1
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        archive = self.folder / gate_source.SOURCE_ARCHIVE
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'fallback')
+        self.assertTrue(archive.is_file())
+        self.assertTrue(ledger.gate_is_open(self.book.read_snapshot().gate_reservations[0]))
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertFalse(ledger.gate_is_open(self.book.read_snapshot().gate_reservations[0]))
+        self.assertFalse(archive.exists())
+        self.assertEqual(sum('put-object' in args and 'source/attempt.pack' in args for args in self.fake.commands), 1)
+        self.assertEqual(len(self.fake.launches), 1)
+        self.assertTrue(any('Name=client-token,Values=attempt-0' in args for args in self.fake.commands))
+
+    def test_saved_west_launch_uses_its_region_and_token_after_type_change(self) -> None:
         regional = ledger.rows(self.deployment, 'regions')[0]
         self.deployment['regions'] = [{**regional, 'region': region} for region in ('us-east-2', 'us-west-2')]
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 4
@@ -1561,14 +1625,41 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual(saved['region'], 'us-west-2')
         self.assertNotIn('instance', saved)
+        self.assertEqual(saved['arguments'], {'ClientToken': 'attempt-4', 'InstanceType': 'm7a.8xlarge'})
         path = self.root / 'cloud_gate.conf'
         _ = path.write_text(re.sub(r'(?m)^instance_types=.*$', 'instance_types=m7a.4xlarge', path.read_text()))
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
-        calls = [args for args in self.fake.commands if 'run-instances' in args]
-        self.assertEqual(calls[-1][calls[-1].index('--region') + 1], 'us-west-2')
-        self.assertEqual(self.fake.launches[-1], saved['arguments'])
-        self.assertEqual(self.fake.launches[-1]['ClientToken'], self.fake.launches[-2]['ClientToken'])
-        self.assertEqual(self.fake.launches[-1]['InstanceType'], 'm7a.8xlarge')
+        query, = (args for args in self.fake.commands if 'Name=client-token,Values=attempt-4' in args)
+        self.assertEqual(query[query.index('--region') + 1], 'us-west-2')
+        self.assertEqual(len(self.fake.launches), 5)
+        self.assertEqual(cloud_gate.read(self.folder / 'launch.json'), {**saved, 'instance': 'i-fixture'})
+
+    def test_launch_journal_keeps_only_metadata_and_recovers_a_legacy_token(self) -> None:
+        self.current_files_fixture()
+        self.fake.launch_timeouts = 1
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        path = self.folder / 'launch.json'
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'fallback')
+        journal = cloud_gate.read(path)
+        arguments, = self.fake.launches
+        self.assertIn('X-Amz-Signature=', ledger.text(arguments, 'UserData'))
+        self.assertEqual(journal['arguments'], {'ClientToken': 'attempt-0', 'InstanceType': 'm7a.8xlarge'})
+        self.assertNotIn('X-Amz-Signature=', path.read_text())
+
+        cloud_gate.save(path, {**journal, 'arguments': arguments})
+        self.fake.has_instance = False
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
+                         {'status': 'fallback', 'reason': 'The launch remains unconfirmed'})
+        self.assertEqual(cloud_gate.read(path), journal)
+        self.assertTrue(ledger.gate_is_open(self.book.read_snapshot().gate_reservations[0]))
+
+        self.fake.has_instance = True
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(cloud_gate.read(path), {**journal, 'instance': 'i-fixture'})
+        queries = [row for row in self.fake.commands if 'Name=client-token,Values=attempt-0' in row]
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(self.fake.launches, [arguments])
 
     def test_regional_reservations_share_one_daily_cap(self) -> None:
         numeric_settings(self.settings, {'daily_limit_usd': '3.5'})
@@ -1791,17 +1882,20 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute()['status'], 'fallback')
         first = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual(first['region'], 'us-east-2')
-        self.assertEqual(self.fake.launches, [first['arguments']] * 2)
+        self.assertEqual(len(self.fake.launches), 2)
+        self.assertEqual(self.fake.launches[0], self.fake.launches[1])
+        self.assertEqual(self.fake.launches[0]['ClientToken'], ledger.mapping(first['arguments'])['ClientToken'])
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
 
-        self.fake.refusals = ['InsufficientInstanceCapacity']
-        self.assertEqual(self.execute()['status'], 'fallback')
+        self.fake.has_instance = False
+        self.assertEqual(self.execute(), {'status': 'fallback', 'reason': 'The launch remains unconfirmed'})
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json'), first)
-        self.assertEqual(self.fake.launches, [first['arguments']] * 3)
+        self.assertEqual(len(self.fake.launches), 2)
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
 
+        self.fake.has_instance = True
         self.assertEqual(self.execute()['status'], 'complete')
-        self.assertEqual(self.fake.launches, [first['arguments']] * 4)
+        self.assertEqual(len(self.fake.launches), 2)
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateTerminated)
 
     def test_worker_checks_both_switches_at_the_launch_boundary(self) -> None:
@@ -1809,8 +1903,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = write_config_fixture(registry, 'targets=claude-aws\nkind.claude-aws=scaler\n'
             + 'settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n')
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        binding = ledger.GateDispatchBinding(claim, self.root / 'journal.json', self.book.directory, registry, self.settings)
-        dispatch = ledger.GateDispatchRecord(binding, placement.ClaimHolderIdentity('host', 1, '1'))
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'journal.json', self.book.directory, registry, self.settings)
+        dispatch = gate_dispatch.GateDispatchRecord(binding, placement.ClaimHolderIdentity('host', 1, '1'))
         for switch in ('enabled', 'enabled.claude-aws'):
             with self.subTest(switch=switch):
                 folder = self.root / switch
@@ -1842,8 +1936,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             + 'settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n')
         self.configure_gate('enabled=on\n')
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        journal = ledger.GateDispatchJournal(self.root / 'journal.json')
-        binding = ledger.GateDispatchBinding(claim, journal.path, self.book.directory, registry, self.settings)
+        journal = gate_dispatch.GateDispatchJournal(self.root / 'journal.json')
+        binding = gate_dispatch.GateDispatchBinding(claim, journal.path, self.book.directory, registry, self.settings)
         holder = placement.ClaimHolderIdentity('host', 1, '1')
         journal.begin(binding, holder)
         journal.register(claim, holder, self.folder)
@@ -1885,35 +1979,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 request = {**self.request, 'attempt': attempt}
                 cloud_gate.save(folder / 'request.json', request)
                 cloud_gate.save(folder / 'deployment.json', self.deployment)
-                script = r'''import json, signal, sys
-from pathlib import Path
-from unittest import mock
-from scripts.aws_target import cloud_gate, ledger
-from scripts.aws_target.aws_target import AwsCli
-from scripts.aws_target.test_cloud_gate import FakeGateAws
-folder, state, configuration = map(Path, sys.argv[1:4])
-at, number, during_launch = float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
-fake = FakeGateAws()
-fake.has_result = False
-handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-def execute(arguments, **options):
-    assert handlers == {number: signal.getsignal(number) for number in handlers}
-    reply = fake(arguments, **options)
-    raise_now = 'put-object' in arguments if during_launch < 0 else 'run-instances' in arguments if during_launch else 'list-objects-v2' in arguments
-    if raise_now:
-        signal.raise_signal(number)
-    return reply
-api = AwsCli('build-scaler', 'fixture-region', 1, execute=execute)
-worker = cloud_gate.GateWorker(api, ledger.CostLedger(state), configuration, folder / 'reservation.cgroup', clock=lambda: at)
-with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
-      mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
-      mock.patch.object(signal, 'signal', side_effect=AssertionError('handler')),
-      mock.patch.object(sys, 'argv', ['cloud-gate', '--worker', str(folder), '--directory', str(state),
-                                   '--sidecar', str(folder / 'reservation.cgroup'), '--settings', str(configuration)])):
-    raise SystemExit(cloud_gate.main())
-'''
-                reply = subprocess.run([sys.executable, '-c', script, str(folder), str(self.state), str(self.settings),
-                    str(self.now), str(number), str(int(during_launch))], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                # The hang guard timer is the only other thread; it takes this lock before it stops trials.
+                reply = forked_main(killed_worker_main, ['cloud-gate-worker', str(folder), str(self.state),
+                    str(self.settings), str(self.now), str(number), str(int(during_launch))], dict(os.environ),
+                    Path.cwd(), timeout=TEST_HANG_GUARD_SECS, fork_guard=self.watchdog.trials_lock)
                 self.assertEqual(reply.returncode, -number, reply.stderr)
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertIsInstance(reservation.owner, ledger.GateWorkerOwner)
@@ -2408,6 +2477,11 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
             self.fake.has_log = elapsed >= 2
             if elapsed == 6:
                 self.fake.log += 'fixture/test_ok.py exit=0 seconds=1.00\n'
+                # The box log push: the guest gate pid, then two timeline lines; the newest memory use counts.
+                self.fake.log += 'gate_pid=4321\n' + ''.join(
+                    f'2026-11-29T05:00:0{index}Z loadavg=1.00 1.00 1.00 1/200 300 MemAvailable:    1024 kB '
+                    + f'processes=200 cpu_busy_percent=50.00 memory_used_bytes={used}\n'
+                    for index, used in enumerate((1 << 30, 2 << 30)))
             self.fake.has_result = elapsed >= 10
 
         sidecar = self.folder / 'reservation.cgroup'
@@ -2429,6 +2503,29 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
         self.assertEqual(progress_profile.read_counter(sidecar), finished_counter)
         self.assertEqual(publish.call_args_list, [mock.call(sidecar, counter)
             for counter in (started_counter, finished_counter, finished_counter)])
+        use = remote_use.read(sidecar)
+        assert isinstance(use, remote_use.RemoteUse)
+        self.assertEqual((use.vcpus, use.used, use.pid, use.at, use.region),
+                         (worker.size_vcpus, 2 << 30, 4321, self.now, worker.box_region))
+        self.assertGreater(worker.size_vcpus, 0)
+        self.assertTrue(worker.box_region)
+
+    def test_box_use_reads_the_newest_memory_line_and_the_gate_pid_or_reports_them_unknown(self) -> None:
+        self.assertEqual(cloud_gate.log_box_use(''), (remote_use.UnknownUse(), remote_use.PidNotReported()))
+        text = ('2026-11-29T05:00:00Z stage=tests start\ngate_pid=77\n'
+                + '2026-11-29T05:00:05Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=100\n'
+                + '2026-11-29T05:00:10Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=300\n'
+                + ' 12  0.1  900 python3 gate_pid=5 memory_used_bytes=9\n')
+        self.assertEqual(cloud_gate.log_box_use(text), (300, 77))
+
+    def test_request_publishes_module_count_before_the_box_starts(self) -> None:
+        sidecar = self.root / 'first-counter.cgroup'
+        cloud_gate.publish_first_counter(sidecar, {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']})
+        self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 2))
+        retry = progress_profile.ProgressCounter('modules', 1, 2)
+        progress_profile.publish_counter(sidecar, retry)
+        cloud_gate.publish_first_counter(sidecar, {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']})
+        self.assertEqual(progress_profile.read_counter(sidecar), retry)
 
     def test_module_progress_counts_each_module_once(self) -> None:
         text = ('Runner: 2 modules, whole machine, 16 CPUs\n'
@@ -2756,7 +2853,8 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
         self.assertEqual(self.execute()['status'], 'fallback')
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
         self.assertEqual(self.execute()['status'], 'complete')
-        self.assertEqual(self.fake.launches[0], self.fake.launches[-1])
+        self.assertEqual(len(self.fake.launches), 1)
+        self.assertTrue(any('Name=client-token,Values=attempt-0' in args for args in self.fake.commands))
         self.assertEqual(len(self.book.read_snapshot().gate_reservations), 1)
 
     def test_uncertain_launch_subprocess_error_keeps_reservation(self) -> None:
@@ -2771,23 +2869,35 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
         reasons.extend((f'An error occurred ({code}) when calling the RunInstances operation: fixture',
                         cloud_gate.settings().whole('launch_reply_tries'))
                        for code in ('InternalFailure', 'ServerInternal', 'Unavailable'))
-        for reason, tries in reasons:
+        for index, (reason, tries) in enumerate(reasons):
             with self.subTest(reason=reason):
+                folder = self.root / f'cli-error-{index}'
+                folder.mkdir()
+                request = {**self.request, 'attempt': folder.name}
+                cloud_gate.save(folder / 'request.json', request)
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 self.fake.refusals = [reason] * tries
                 self.fake.launches.clear()
-                self.assertEqual(self.execute(), {'status': 'fallback', 'reason': reason})
+                self.assertEqual(worker.execute(folder, request, self.deployment), {'status': 'fallback', 'reason': reason})
                 self.assertEqual(len(self.fake.launches), tries)
-                self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+                self.assertIsInstance(self.book.read_snapshot().gate_reservations[-1].state, ledger.GateLaunchPending)
                 self.assertFalse(self.fake.terminated)
 
     def test_uncertain_launch_reply_keeps_reservation(self) -> None:
         replies: tuple[dict[str, object], ...] = (
             {}, {'Instances': []}, {'Instances': [{'InstanceId': 'i-first'}, {'InstanceId': 'i-second'}]})
-        for reply in replies:
+        for index, reply in enumerate(replies):
             with self.subTest(reply=reply):
+                folder = self.root / f'launch-reply-{index}'
+                folder.mkdir()
+                request = {**self.request, 'attempt': folder.name}
+                cloud_gate.save(folder / 'request.json', request)
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 self.fake.launch_reply = reply
-                self.assertEqual(self.execute()['status'], 'fallback')
-                self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+                self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'fallback')
+                self.assertIsInstance(self.book.read_snapshot().gate_reservations[-1].state, ledger.GateLaunchPending)
                 self.assertFalse(self.fake.terminated)
         self.assertEqual(len(self.fake.launches), len(replies))
 
@@ -3689,7 +3799,7 @@ from pathlib import Path
 from unittest import mock
 from scripts.aws_target import aws_trial, cloud_gate, ledger
 from scripts.aws_target.aws_target import AwsCli
-from scripts.aws_target.test_cloud_gate import FakeGateAws
+from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 folder, directory, settings = map(Path, sys.argv[1:4])
 at, number, before_launch = float(sys.argv[4]), int(sys.argv[5]), bool(int(sys.argv[6]))
@@ -3828,14 +3938,14 @@ class GateDispatchJournalTests(unittest.TestCase):
         assignment = aws_gate_assignment().assignment
         claim = placement.assigned_claim_reference(assignment)
         root = Path('/fixture')
-        binding = ledger.GateDispatchBinding(claim, root / 'journal.json', root / 'aws',
+        binding = gate_dispatch.GateDispatchBinding(claim, root / 'journal.json', root / 'aws',
                                              root / 'build_targets.conf', root / 'aws_target.conf')
         dispatch = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('fixture', 1, '1'))
         pending = placement.DispatchPathPending('The worker\n\tstill holds the lock')
         declined = cloud_gate.CloudDeclined('No worker verdict')
 
         with (mock.patch.object(cloud_gate, 'begin_assigned_gate', return_value=dispatch),
-              mock.patch.object(ledger.GateDispatchJournal, 'settle', return_value=pending) as settle,
+              mock.patch.object(gate_dispatch.GateDispatchJournal, 'settle', return_value=pending) as settle,
               mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(assignment, claim)),
               mock.patch.object(admission_client, 'report_execution') as report,
               mock.patch.object(cloud_gate, 'run') as run):
@@ -3875,8 +3985,8 @@ class GateDispatchJournalTests(unittest.TestCase):
                     execution_identity.SourceKeyKnown('tree'), placement.SubmittingOwner('host', 1, '1'),
                     NoOwningSession(), 1)
                 claim = placement.assigned_claim_reference(assignment)
-                binding = ledger.GateDispatchBinding(claim, root / 'journal.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
-                binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+                binding = gate_dispatch.GateDispatchBinding(claim, root / 'journal.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
+                binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
                 reports: list[wire.ExecutionReport] = []
 
                 def no_result(_repo: Path, *, dispatch: cloud_gate.AssignedCloudGate, **_options: object
@@ -3911,7 +4021,7 @@ class GateDispatchJournalTests(unittest.TestCase):
 
     def dispatch_fixture(self, root: Path) -> cloud_gate.AssignedCloudGate:
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        binding = ledger.GateDispatchBinding(claim, root / 'queue' / 'claim.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
+        binding = gate_dispatch.GateDispatchBinding(claim, root / 'queue' / 'claim.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
         dispatch = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('host', 1, '1'))
         dispatch.journal.begin(binding, dispatch.holder)
         return dispatch
@@ -3985,7 +4095,7 @@ class GateDispatchJournalTests(unittest.TestCase):
             self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
             self.assertEqual(dispatch.journal.read().state, 'prelaunch')
 
-            with mock.patch.object(ledger, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
                 self.assertIsInstance(dispatch.journal.settle(dispatch.binding.claim, dispatch.holder),
                                       placement.DispatchPathPending)
                 sync.assert_called_once_with(book.directory)
@@ -4000,7 +4110,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 self.assertIsInstance(journal.settle(dispatch.binding.claim, dispatch.holder), placement.DispatchPathPending)
             self.assertEqual(journal.read().state, 'no launch')
 
-            with mock.patch.object(ledger, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
                 self.assertEqual(journal.settle(dispatch.binding.claim, dispatch.holder), 'no launch')
                 sync.assert_called_once_with(journal.path.parent)
 
@@ -4008,10 +4118,10 @@ class GateDispatchJournalTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             book = ledger.CostLedger(root / 'aws')
-            journal = ledger.GateDispatchJournal(root / 'queue' / 'claim.json')
+            journal = gate_dispatch.GateDispatchJournal(root / 'queue' / 'claim.json')
             claim = placement.ProviderClaimReference('scaler', 'aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
             holder = placement.ClaimHolderIdentity('host', 1, '1')
-            journal.begin(ledger.GateDispatchBinding(claim, journal.path, book.directory, root / 'build_targets.conf', root / 'aws_target.conf'), holder)
+            journal.begin(gate_dispatch.GateDispatchBinding(claim, journal.path, book.directory, root / 'build_targets.conf', root / 'aws_target.conf'), holder)
             folder = root / 'worker'
             journal.register(claim, holder, folder)
             self.assertEqual(journal.read().state, 'prelaunch')
@@ -4121,7 +4231,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                     else:
                         notice.assert_not_called()
                     self.assertEqual(gate.checked_git(repo, 'rev-parse', 'HEAD'), base)
-                    journal = ledger.GateDispatchJournal(binding.journal).read()
+                    journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                     booked, = book.gate_claim_reservations(binding.claim.claim_id)
                     assert isinstance(booked.owner, ledger.GateWorkerOwner)
                     self.assertEqual(journal.folders, (Path(booked.owner.folder),))
@@ -4190,7 +4300,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
 
         def dispatch_for(attempt: str) -> cloud_gate.AssignedCloudGate:
             claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
-            binding = ledger.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state, self.root / 'build_targets.conf', self.settings)
+            binding = gate_dispatch.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state, self.root / 'build_targets.conf', self.settings)
             dispatch = cloud_gate.AssignedCloudGate(binding, holder)
             dispatch.journal.begin(binding, holder)
             return dispatch
@@ -4234,7 +4344,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
 
         def begin(attempt: str) -> cloud_gate.AssignedCloudGate:
             claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
-            binding = ledger.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state,
+            binding = gate_dispatch.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state,
                                                 self.root / 'build_targets.conf', self.settings)
             dispatch = cloud_gate.AssignedCloudGate(binding, holder)
             dispatch.journal.begin(binding, holder)
@@ -4328,6 +4438,65 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(len(rows), before + 1)
                 self.assertEqual((rows[-1]['mode'], rows[-1]['reason']), (mode.value, reason))
                 self.assertTrue(self.admission.callers_released())
+
+    def test_private_archive_requires_a_supported_mode_and_is_removed_if_the_service_does_not_start(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template',
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
+        service = mock.Mock(side_effect=AssertionError('The service must not start for an unsupported mode'))
+        with (mock.patch.object(cloud_gate, 'accepts_suite_mode', return_value=False),
+              mock.patch.object(gate_source, 'archive', wraps=gate_source.archive) as archive):
+            result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=service)
+        self.assertIsInstance(result, cloud_gate.CloudDeclined)
+        archive.assert_not_called()
+        service.assert_not_called()
+
+        archive_paths: list[Path] = []
+
+        def refuse(command: Sequence[str]) -> int:
+            folder = Path(command[command.index('--worker') + 1])
+            path = folder / gate_source.SOURCE_ARCHIVE
+            self.assertTrue(path.is_file())
+            archive_paths.append(path)
+            return 1
+
+        result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=refuse)
+        self.assertEqual(result, cloud_gate.CloudDeclined('The scaler service has no final result'))
+        path, = archive_paths
+        self.assertFalse(path.exists())
+
+    def test_private_archive_is_removed_on_interrupt_before_worker_submission(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template',
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
+        create = gate_source.archive
+        folders: list[Path] = []
+
+        def interrupt(repo: Path, folder: Path, commits: Sequence[str]) -> None:
+            create(repo, folder, commits)
+            folders.append(folder)
+            raise KeyboardInterrupt
+
+        service = mock.Mock(side_effect=AssertionError('The service must not start'))
+        with (mock.patch.object(gate_source, 'archive', side_effect=interrupt), self.assertRaises(KeyboardInterrupt)):
+            _ = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=service)
+        service.assert_not_called()
+        folder, = folders
+        self.assertFalse((folder / gate_source.SOURCE_ARCHIVE).exists())
+
+        def interrupt_submission(command: Sequence[str]) -> int:
+            archive_folder = Path(command[command.index('--worker') + 1])
+            self.assertTrue((archive_folder / gate_source.SOURCE_ARCHIVE).is_file())
+            folders.append(archive_folder)
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            _ = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800,
+                               service=interrupt_submission)
+        folder = folders[-1]
+        self.assertFalse((folder / gate_source.SOURCE_ARCHIVE).exists())
+        worker = mock.Mock(side_effect=AssertionError('A worker without source must not make AWS calls'))
+        self.assertEqual(cloud_gate.execute_gate_worker(folder, worker), 0)
+        worker.assert_not_called()
+        self.assertEqual(cloud_gate.read(folder / 'outcome.json')['status'], 'fallback')
 
     def retry_fixture(self) -> CloudRouteTests:
         fixture = CloudRouteTests()
@@ -5769,12 +5938,12 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(request.owner.pid, os.getpid())
                 self.assertEqual(request.run, wire.RunIdentity(request.owner.pid, request.owner.start_time))
 
-    def route_binding(self, assignment: placement.PlacementAssignment) -> tuple[ledger.GateDispatchBinding, Path]:
+    def route_binding(self, assignment: placement.PlacementAssignment) -> tuple[gate_dispatch.GateDispatchBinding, Path]:
         claim = placement.assigned_claim_reference(assignment)
         sidecar = self.root / f'progress-{claim.claim_id}'
-        binding = ledger.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
             self.state, conf.path('build_targets'), self.settings)
-        binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+        binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
         return binding, sidecar
 
     def test_cloud_refusal_uses_the_assigned_slot_and_closes_the_booking(self) -> None:
@@ -5788,7 +5957,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
             'targets=aws\nkind.aws=scaler\nenabled.aws=on\nsettings.aws=cloud_gate.conf\n')
         binding, sidecar = self.route_binding(assignment)
         claim = binding.claim
-        journal = ledger.GateDispatchJournal(binding.journal)
+        journal = gate_dispatch.GateDispatchJournal(binding.journal)
         book = ledger.CostLedger(binding.directory)
         book.record_inventory(ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
         fake = FakeGateAws()
@@ -5873,7 +6042,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                 self.assertIsInstance(sent.path, placement.DispatchPathSettled)
                 self.assertIsInstance(sent.evidence, execution_identity.ExecutionNotStarted)
                 self.assertEqual(sent.outcome, placement.PrelaunchRefused(f'AWS gate took no run. {reason}'))
-                journal = ledger.GateDispatchJournal(binding.journal).read()
+                journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual(journal.state, 'no launch')
                 self.assertEqual(journal.folders, ())
                 book = ledger.CostLedger(binding.directory)

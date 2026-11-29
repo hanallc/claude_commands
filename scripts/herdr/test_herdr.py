@@ -22,14 +22,15 @@ import shlex
 import math
 import sys
 import tempfile
+import unittest
 import time
-import unittest.mock
 from pathlib import Path
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import herdr_types
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, NamedTuple, TextIO, cast, final, override
+from unittest import mock
 from unittest.mock import Mock, call, patch
 
 
@@ -40,7 +41,7 @@ from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import operation_deadline, session_folder
+from scripts.lib import installed_tools, operation_deadline, session_folder
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
@@ -1396,7 +1397,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     if registry == "target unknown once" and events.count("target") == 1:
                         return False
                     self.assertEqual(events.count("native"), 2 if registry == "target unknown once" else 3)
-                    return cast(object, unittest.mock.DEFAULT)
+                    return cast(object, mock.DEFAULT)
 
                 with (patch.object(self.client, "native_session", side_effect=native_session) as native,
                       patch.object(herdr, "check_target", side_effect=check_target, wraps=original_check_target) as target,
@@ -1709,7 +1710,7 @@ class PromptSubmissionTests(unittest.TestCase):
         def check_target(*_args: object, **_kwargs: object) -> object:
             if 5 <= self.elapsed < 6:
                 return False
-            return cast(object, unittest.mock.DEFAULT)
+            return cast(object, mock.DEFAULT)
 
         with patch.object(herdr, "check_target", side_effect=check_target, wraps=original_check_target):
             outcome = self.submit()
@@ -1863,7 +1864,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     if self.elapsed == 0:
                         self.screen = screen
                         return False
-                    return cast(object, unittest.mock.DEFAULT)
+                    return cast(object, mock.DEFAULT)
 
                 with patch.object(herdr, "check_target", side_effect=check, wraps=original_check):
                     outcome = self.submit(timeout_ms=1000, text=text)
@@ -2105,7 +2106,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     return [{"pane_id": "destination:p1", "terminal_id": terminal}]
 
                 def check(*_args: object, **_kwargs: object) -> object:
-                    return False if self.elapsed == 0 else cast(object, unittest.mock.DEFAULT)
+                    return False if self.elapsed == 0 else cast(object, mock.DEFAULT)
 
                 with (patch.object(self.client, "panes", side_effect=panes),
                       patch.object(herdr.TranscriptCursor, "read_turns", read),
@@ -2122,7 +2123,7 @@ class PromptSubmissionTests(unittest.TestCase):
             if self.typed and self.working_until == 0:
                 self.working_until = 30
                 return False
-            return cast(object, unittest.mock.DEFAULT)
+            return cast(object, mock.DEFAULT)
 
         with patch.object(herdr, "check_target", side_effect=check, wraps=original_check):
             self.assertIsInstance(self.submit(timeout_ms=16_000), herdr.PromptNotSubmitted)
@@ -2347,7 +2348,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     timeouts.append(timeout)
                     return "", ""
 
-                process = unittest.mock.MagicMock(returncode=0, communicate=communicate)
+                process = mock.MagicMock(returncode=0, communicate=communicate)
 
                 def spawn(*_args: object, **_kwargs: object) -> object:
                     self.elapsed = started_at
@@ -5835,11 +5836,21 @@ class HerdrTests(unittest.TestCase):
 
     def test_binary_missing_and_override(self) -> None:
         self.assertEqual(herdr.herdr_binary(), str(self.fake))
-        with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None):
+        absent = self.root / "no-profile" / "herdr"
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent,))):
             with self.assertRaisesRegex(herdr_types.HerdrMissing, "herdr is not installed"):
                 _ = herdr.herdr_binary()
         with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value="/fixture/herdr"):
             self.assertEqual(herdr.herdr_binary(), "/fixture/herdr")
+        # A system unit PATH has no profile folder; the profile place still finds herdr.
+        profile = self.root / "profile" / "herdr"
+        profile.parent.mkdir()
+        _ = profile.write_text("#!/bin/sh\n")
+        profile.chmod(0o755)
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent, profile))):
+            self.assertEqual(herdr.herdr_binary(), str(profile))
 
     def test_argv_and_refusal_preserve_code_and_message(self) -> None:
         self.assertEqual(self.herdr.argv("pane", "list"), [str(self.fake), "--session", "fixture", "pane", "list"])
@@ -8294,6 +8305,7 @@ class LayoutHerdr(herdr.Herdr):
         self.commands: list[tuple[str, ...]] = []
         self.focused_pane: str = ""
         self.focused_workspace: str = ""
+        self.processes: set[tuple[Path, int]] = set()
 
     @override
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
@@ -8357,7 +8369,11 @@ class LayoutHerdr(herdr.Herdr):
                 pane = next(tab for tab in self.tabs if tab["pane_id"] == arguments[-1])
                 if "session_id" in pane and "HERDR_PROC" in os.environ:
                     pid = 992000 + self.tabs.index(pane)
-                    fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                    # The facts of this pid never change, and each write rescans every fixture process.
+                    proc = Path(os.environ["HERDR_PROC"])
+                    if (proc, pid) not in self.processes or not (proc / str(pid) / "stat").exists():
+                        fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                        self.processes.add((proc, pid))
                     registry = sessions.sessions_dir() / f"{pid}.json"
                     registry.parent.mkdir(parents=True, exist_ok=True)
                     _ = registry.write_text(json.dumps({"pid": pid, "procStart": "1", "name": pane["label"],

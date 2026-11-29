@@ -12,6 +12,7 @@ from typing import Literal, cast
 
 from scripts.lib import conf
 from scripts.production import staff
+from scripts.production.record_store import SubmissionConflict, SubmissionError
 from scripts.review_links import page_frame, reply_tokens
 
 
@@ -93,16 +94,6 @@ def read_stored_image_byte_limit() -> int:
     if bound <= 0:
         raise conf.Unusable(f"{settings.source}: {key}: expected a positive upper bound")
     return bound
-
-
-class SubmissionError(ValueError):
-    """The request cannot be saved or applied to this item."""
-
-
-class SubmissionConflict(SubmissionError):
-    """The request ID already names different item data."""
-
-    status: Literal[409] = 409
 
 
 class SubmissionScreenshotExpired(SubmissionConflict):
@@ -1102,7 +1093,9 @@ def render() -> str:
     <button type="button" data-later-draft hidden>Edit a separate draft</button>
     <button type="button" data-cancel>Cancel</button><button type="submit" disabled>Send</button>
    </div>
-   <div data-saved-controls hidden><button type="button" data-done aria-describedby="new-item-saved">Done</button></div>
+   <div data-saved-controls hidden>
+    <button type="button" data-done aria-describedby="new-item-saved">Done</button>
+   </div>
   </footer>
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
