@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import MISSING, fields, is_dataclass
 from enum import Enum, auto
 from functools import lru_cache
+from operator import attrgetter
 import math
 import re
 from pathlib import Path
@@ -67,6 +68,7 @@ def snapshot_fields(schema: type) -> dict[str, object]:
     return cast(dict[str, object], get_type_hints(schema, include_extras=True))
 
 
+@lru_cache(maxsize=None)
 @lru_cache(maxsize=None)
 def record_field_names(schema: type) -> tuple[str, ...]:
     return tuple(member.name for member in fields(schema))
@@ -358,24 +360,47 @@ def _mac_outage_enum(schema: object) -> TypeGuard[type[Enum]]:
             and schema.__module__ == "scripts.build_queue.placement" and issubclass(schema, Enum))
 
 
+@lru_cache(maxsize=None)
+def _field_values(schema: type) -> Callable[[object], tuple[object, ...]]:
+    """Read all field values of a record of the schema in one call."""
+    names = record_field_names(schema)
+    if len(names) > 1:
+        return cast(Callable[[object], tuple[object, ...]], attrgetter(*names))
+    if names:
+        read = cast(Callable[[object], object], attrgetter(names[0]))
+        return lambda item: (read(item),)
+    return lambda _item: ()
+
+
+# A value of one of these exact types is its own snapshot.
+_PLAIN_TYPES: frozenset[type] = frozenset({str, int, float, bool, type(None)})
+
+
 def snapshot_value(value: object) -> object:
     """Convert each shared record once within this encoding."""
     converted: dict[int, object] = {}
 
     def convert(item: object) -> object:
-        if type(item) in (str, int, float, bool, type(None)):
+        kind = type(item)
+        if kind in _PLAIN_TYPES:
             return item
         identity = id(item)
         if identity in converted:
             return converted[identity]
-        if isinstance(item, Path):
-            result: object = str(item)
-        elif isinstance(item, Enum) and _mac_outage_enum(type(item)):
+        # A plain dict or list takes the Mapping or list branch below; these exact type checks come first.
+        if kind is dict:
+            result: object = {key: convert(value) for key, value in cast(dict[str, object], item).items()}
+        elif kind is list:
+            result = [convert(value) for value in cast(list[object], item)]
+        elif isinstance(item, Path):
+            result = str(item)
+        elif isinstance(item, Enum) and _mac_outage_enum(kind):
             result = item.name
-        elif is_dataclass(item) and not isinstance(item, type):
-            result = legacy_wait_shape(type(item), legacy_pressure_shape(wire_record(type(item),
-                {"kind": type(item).__name__, **{name: convert(cast(object, getattr(item, name)))
-                 for name in record_field_names(type(item))}}, writing=True)))
+        # The same test as is_dataclass on an instance, with no call.
+        elif hasattr(kind, "__dataclass_fields__"):
+            result = legacy_wait_shape(kind, legacy_pressure_shape(wire_record(kind,
+                {"kind": kind.__name__, **{name: convert(field) for name, field
+                 in zip(record_field_names(kind), _field_values(kind)(item))}}, writing=True)))
         elif isinstance(item, Mapping):
             result = {key: convert(value) for key, value in cast(Mapping[str, object], item).items()}
         elif isinstance(item, frozenset):
