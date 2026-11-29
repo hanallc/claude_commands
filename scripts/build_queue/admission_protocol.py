@@ -1,15 +1,16 @@
-"""Admission wire types with the queue records used by view replies."""
+"""Admission wire types with the queue records used by view replies.
+
+The view replies live in admission_view, which loads the admission records.
+This module loads that module on first use, so admission and release callers start without the records.
+"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.build_queue.admission_code import (
     ADMISSION_CODE_PATHS as ADMISSION_CODE_PATHS,
     admission_code_version as admission_code_version,
 )
-from scripts.build_queue import admission_records as records
-from scripts.build_queue import cloud_progress, progress_profile
 from scripts.build_queue.placement import (
     ClaimHolderIdentity as ClaimHolderIdentity,
     ClaimHolderUnconfirmed as ClaimHolderUnconfirmed,
@@ -121,66 +122,52 @@ from scripts.build_queue.admission_wire import (
     REPLY_TYPES,
 )
 
-Profile = records.StepProfile | records.ProgramProfile
+if TYPE_CHECKING:
+    from scripts.build_queue.admission_view import (
+        CloudRow as CloudRow,
+        CloudQueueRead as CloudQueueRead,
+        ViewReply as ViewReply,
+        ExplainReply as ExplainReply,
+        MineReply as MineReply,
+        Profile as Profile,
+    )
+
+    Reply = WireReply | ViewReply | ExplainReply | MineReply
+
+_VIEW_NAMES = frozenset(("CloudRow", "CloudQueueRead", "ViewReply", "ExplainReply", "MineReply", "Profile"))
 
 
-@dataclass(frozen=True)
-class CloudRow:
-    """The cloud queue row holds caller identity, placement, progress, and wait state."""
-    owner: Owner
-    identity: Identity
-    place: CloudPlace
-    since: float
-    started_at: float
-    progress: cloud_progress.CloudProgress | cloud_progress.NoCloudProgress
-    counter: progress_profile.ProgressCounter | progress_profile.NoCounter
-    wait: CloudSlotWait | records.ReadyForAdmission
+def __getattr__(name: str) -> object:
+    """Load the view replies on first use."""
+    from scripts.build_queue import admission_view as view
 
-
-@dataclass(frozen=True)
-class CloudQueueRead(records.QueueRead):
-    """The queue reading includes cloud rows, slot capacity, used slots, and stale push counts."""
-    cloud: tuple[CloudRow, ...] = ()
-    cloud_slots: int = 0
-    cloud_gate_stale_pushes: int = field(kw_only=True)
-    # Used slots count cloud places and current scaler assignments, as admission counts them.
-    cloud_slots_used: int = field(default=0, kw_only=True)
-
-
-@dataclass(frozen=True)
-class ViewReply:
-    """The reply holds the local or cloud queue reading."""
-    reading: records.QueueRead | CloudQueueRead
-
-
-@dataclass(frozen=True)
-class ExplainReply:
-    """The reply holds the queue explanation and configuration diagnostics."""
-    explanation: records.QueueExplanation
-    diagnostics: tuple[records.ConfigurationDiagnostic, ...] = ()
-
-
-@dataclass(frozen=True)
-class MineReply:
-    """The reply holds the queue reading requested by a session."""
-    reading: records.QueueRead | CloudQueueRead
-
-
-Reply = WireReply | ViewReply | ExplainReply | MineReply
-
-_REPLIES: dict[str, type] = {**REPLY_TYPES, "view": ViewReply, "explain": ExplainReply, "mine": MineReply}
+    if name in _VIEW_NAMES:
+        return cast(object, getattr(view, name))
+    if name == "Reply":
+        return WireReply | view.ViewReply | view.ExplainReply | view.MineReply
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def encode_reply(reply: Reply, *, version: int = VERSION) -> str:
-    if version == 1 and isinstance(reply, (ViewReply, MineReply)) and isinstance(reply.reading, CloudQueueRead):
+    if type(reply) in REPLY_TYPES.values():
+        return encode_envelope(reply, REPLY_TYPES, version)
+    from scripts.build_queue import admission_records as records, admission_view as view
+
+    if version == 1 and isinstance(reply, (view.ViewReply, view.MineReply)) and isinstance(reply.reading, view.CloudQueueRead):
         reading = reply.reading
         local = records.QueueRead(reading.view, reading.explanation, reading.ordered, reading.diagnostics)
         reply = type(reply)(local)
-    return encode_envelope(reply, _REPLIES, version)
+    return encode_envelope(reply, view.ALL_REPLIES, version)
 
 
 def parse_reply(line: str | bytes, request: Request | None = None) -> Reply:
-    reply = cast(Reply, parse_envelope(line, _REPLIES)[1])
+    try:
+        parsed = parse_envelope(line, REPLY_TYPES)[1]
+    except ValueError:
+        from scripts.build_queue import admission_view as view
+
+        parsed = parse_envelope(line, view.ALL_REPLIES)[1]
+    reply = cast("Reply", parsed)
     if (isinstance(request, LaunchRequest) and isinstance(reply, Admitted)
             or isinstance(request, (AdmitRequest, ServiceEstimateRequest)) and isinstance(reply, LaunchAdmitted)):
         raise ValueError("admission outcome does not match request")

@@ -20,15 +20,16 @@ import subprocess
 import sys
 import threading
 import time
-from typing import BinaryIO, TypedDict, Unpack
+from typing import TYPE_CHECKING, BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
 from scripts.buildlog import store
-from scripts.build_queue import admission_records
 from scripts.build_queue import program_start as startup
-from scripts.build_queue import step_estimator
-from scripts.lint import memory_admit
 from scripts.build_queue import admission_client, admission_protocol as wire
+
+if TYPE_CHECKING:
+    # Functions load these when they run, so a release or a program start skips the admission records.
+    from scripts.build_queue import admission_records
 import uuid
 
 
@@ -158,6 +159,8 @@ class ProgramTree:
 
     def live_members(self, scope_members: set[int]) -> dict[int, str]:
         """Retain observed descendants after a session change or reparenting."""
+        from scripts.lint import memory_admit
+
         with self.lock:
             processes = memory_admit.process_table(Path("/proc"))
             roots = dict(self.observed)
@@ -207,6 +210,8 @@ def queue_place_folder() -> Generator[Path]:
 
 def cleanup_queue_place_folders() -> None:
     """Remove this account's temporary folders after their exact holders end."""
+    from scripts.build_queue import admission_records
+
     prefix = build_folders.FOLDER_PREFIXES["queue-place"]
     for path in build_folders.inherited_temporary_parent().glob(prefix + "*"):
         fields = path.name[len(prefix):].split("-", 2)
@@ -223,6 +228,8 @@ def cleanup_queue_place_folders() -> None:
 
 def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming) -> None:
     """Stop recorded programs whose exact holders have ended."""
+    from scripts.build_queue import admission_records
+
     directory = program_starts()
     if not directory.exists():
         return
@@ -259,6 +266,8 @@ def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.
 
 def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
     """Stop scope members until the scope is empty."""
+    from scripts.lint import memory_admit
+
     while members := memory_admit.scope_members(scope):
         number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
         killed_scope = False
@@ -280,6 +289,8 @@ def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
 
 def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
     """Find observed tree members and scope members, including nested scopes."""
+    from scripts.lint import memory_admit
+
     members: set[int] = set()
     try:
         scope = sidecar.read_text().strip()
@@ -337,6 +348,8 @@ class QueuePlace:
         return child
 
     def popen(self, argv: Sequence[str], **popen_arguments: Unpack[PopenArguments]) -> subprocess.Popen[bytes]:
+        from scripts.build_queue import admission_records
+
         if sys.platform != "linux":
             raise QueuePlaceRefused("a queued program requires Linux")
         if isinstance(self.program, StartedProgram):
@@ -394,6 +407,9 @@ class QueuePlace:
         return process
 
     def _sample(self, tracking: ScopedProgram | ProgramTree, stopped: threading.Event) -> None:
+        from scripts.build_queue import admission_records
+        from scripts.lint import memory_admit
+
         while True:
             try:
                 scope = self.sidecar.read_text().strip()
@@ -421,6 +437,8 @@ class QueuePlace:
                 return
 
     def finish(self, *, failed: bool = False) -> None:
+        from scripts.build_queue import admission_records
+
         if not isinstance(self.program, StartedProgram):
             return
         program = self.program
@@ -496,6 +514,8 @@ PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatu
 
 def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissionContext) -> wire.PlacementRequest:
     """The request with a new estimate for its local part. A program profile stays; a step profile comes from argv."""
+    from scripts.build_queue import admission_records
+
     profile = (request.profile if isinstance(request.profile, admission_records.ProgramProfile)
                else admission_records.INFER_FROM_ARGV)
     refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
@@ -510,6 +530,8 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
     gives no machine, and an error, cancel the episode with cancel_reason.
     """
+    from scripts.build_queue import admission_records
+
     output = admission_client.WaitOutput()
     try:
         with admission_client.placement_acquisition():
@@ -621,6 +643,9 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 
     A complete Cargo command sizes from its step history, as each Cargo step does.
     """
+    from scripts.build_queue import admission_records
+    from scripts.build_queue import step_estimator
+
     # A name requests a batch place. A complete command permits purpose selection.
     try:
         if isinstance(program, str):
@@ -721,6 +746,8 @@ def shell_wait(args: ShellArguments) -> int:
 
     The step's shell releases the reservation later with the release action.
     """
+    from scripts.build_queue import admission_records
+
     output = admission_client.WaitOutput(on_event=(lambda event: print(event, flush=True))
                                          if args.wait_events else lambda _event: None)
     launching = args.command == "launch"
