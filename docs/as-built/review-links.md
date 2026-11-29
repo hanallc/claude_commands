@@ -2033,7 +2033,6 @@ Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURC
 Remove sits at the left edge of the open row above the four-line text box.
 Studio cancels native submission of its feedback forms before the script binds.
 The script blocks clicks in hidden rows and collapsed details.
-The server refuses navigation POSTs before it starts a save or an Undo hold.
 Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
 A blank box uses the short Studio notice and the default closing words.
 Remove accepts a retry if trimming its reason gives the reason in an older receipt.

@@ -1994,10 +1994,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path.startswith(send_hold.HOLD_PATH + "/"):
             self.undo_post(route)
             return
-        if route.path in LIST_ACTION_PATHS and self.headers.get("Sec-Fetch-Mode") == "navigate":
-            self.html_response(403, change_page.document(
-                "<p>Open the item in Studio to use its actions.</p>", "Studio action refused"))
-            return
         if self.headers.get(send_hold.HOLD_HEADER) == "1" and self.held_send_path(route.path):
             request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
             if request_ids and (len(request_ids) != 1 or not send_hold.valid_hold_id(request_ids[0])):
