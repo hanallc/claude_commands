@@ -51,15 +51,20 @@ from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
 from scripts.lib import conf, file_lock, unit_runs, resume_message
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import fixture_member
 from scripts.herdr.fake_herdr import herdr_listener
 from scripts.direct import pass_record, progress_history
-from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
+from scripts.agents.test_support import ShutdownTestCase, registry_confirmation, write_committed_config_fixtures
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(fsync_skipped())
+
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
 STOP_SESSION = stop_resume.stop
@@ -625,8 +630,7 @@ class RecordedResumeTests(RestartTestCase):
     def setUp(self) -> None:
         super().setUp()
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     folder: Path = Path("/tmp/recorded-resume")
@@ -783,8 +787,7 @@ class MixedRestartTests(ShutdownTestCase):
             "MODELS_CONFIG_FILE": str(root / "conf/models.conf"), "MODELS_CONFIG_PUBLISH": "0",
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
         _ = cast(object, fixture.enter_context(patch.dict(os.environ, environment)))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(root / 'conf' / source.name)
+        write_committed_config_fixtures(root / 'conf')
         registry = root / "conf/models.conf"
         invalid_role = role_case in ("selected", "owner", "owner-lock")
         if invalid_role:
@@ -1298,8 +1301,7 @@ class RestartTests(RestartTestCase):
     def setUp(self) -> None:
         super().setUp()
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
         _ = write_registry(configuration / "models.conf", {"producers": {
@@ -5683,8 +5685,7 @@ class RetainedSplitRestartTests(RestartTestCase):
         fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         root = fixture.root
         config = root / "conf"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(config / source.name)
+        write_committed_config_fixtures(config)
         write_text_atomic(config / "models.conf", registry_text())
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config),
             "MODELS_CONFIG_FILE": str(config / "models.conf"), "MODELS_CONFIG_PUBLISH": "0",
