@@ -7,8 +7,11 @@ from contextlib import contextmanager
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 import functools
+import os
+from pathlib import Path
 import signal
 import socket
+import sys
 import threading
 from time import monotonic
 from types import FrameType
@@ -17,6 +20,44 @@ from types import FrameType
 # A real hang must fail well before the gate's 1800-second module limit.
 # Lifecycle deadlines use the test clock; this is only a wall-clock escape hatch.
 TEST_HANG_GUARD_SECS = 600
+
+
+def write_process_tree(name: str) -> None:
+    """Write the process tree of this test process to stderr before a hang fails the test.
+
+    Each line gives pid, parent, state, age in seconds and command. The scan reads /proc and starts no process.
+    """
+    proc = Path("/proc")
+    if not (proc / "uptime").is_file():
+        print(f"{name}: no /proc on this machine, so no process tree", file=sys.stderr, flush=True)
+        return
+    ticks = os.sysconf("SC_CLK_TCK")
+    uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
+    rows: dict[int, tuple[int, str, float, str]] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue  # The process ended during the scan.
+        fields = stat[stat.rindex(")") + 2:].split()
+        text = command.replace(b"\0", b" ").decode(errors="replace").strip() or stat[stat.index("(") + 1:stat.rindex(")")]
+        rows[int(entry.name)] = (int(fields[1]), fields[0], uptime - int(fields[19]) / ticks, text)
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _, _, _) in rows.items():
+        children.setdefault(parent, []).append(pid)
+    lines = [f"{name}: process tree before the hang fails the test (pid parent state age_s command)"]
+    pending = [(os.getpid(), 0)]
+    while pending:
+        pid, depth = pending.pop()
+        if (row := rows.get(pid)) is None:
+            continue
+        parent, state, age, text = row
+        lines.append(f"{'  ' * depth}{pid} {parent} {state} {age:.0f} {text[:300]}")
+        pending.extend((child, depth + 1) for child in sorted(children.get(pid, []), reverse=True))
+    print("\n".join(lines), file=sys.stderr, flush=True)
 
 
 class FixtureHang(BaseException):
