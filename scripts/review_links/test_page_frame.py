@@ -21,8 +21,8 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
-from scripts.review_links.browser_test_support import (STATUS_PAGES, firefox_probe_results, firefox_until_complete,
-                                                       shared_firefox, status_configuration)
+from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
+                                                       firefox_until_complete, shared_firefox, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -1233,8 +1233,7 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory(prefix='page-window-') as temporary, \
-            ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
         url = f'http://127.0.0.1:{server.server_port}/'
@@ -1244,14 +1243,10 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
                     raise AssertionError('firefox did not report the window probe')
             else:
-                # Chrome takes its screenshot after the load event, and /complete holds that event for the results.
-                profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
-                profile.mkdir()
-                command = ['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',
-                           f'--user-data-dir={profile}', '--window-size=1440,900', f'--screenshot={shot}', url]
-                done = subprocess.run(command, capture_output=True, text=True, timeout=60)
-                if done.returncode or not complete.is_set():
-                    raise AssertionError(f'{browser} did not report the window probe: {done.stderr}')
+                # The module's Chrome returns after the load event, and /complete holds that event for the results.
+                _ = chrome_page_dom('google-chrome', url, (1440, 900))
+                if not complete.is_set():
+                    raise AssertionError(f'{browser} did not report the window probe')
         finally:
             complete.set()
             server.shutdown()

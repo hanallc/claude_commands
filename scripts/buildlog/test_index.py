@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sqlite3
@@ -237,6 +238,10 @@ from scripts.buildlog import store
 
 for module in json.loads(sys.argv[1]):
     importlib.import_module(module)
+# A preload must not set the log, so each fork still proves its own module sets it.
+loaded = sorted(name for name in sys.modules if name.startswith("scripts.buildlog.test_"))
+if loaded or "BUILDLOG_DIR" in os.environ:
+    raise SystemExit(f"a preload set the log: {loaded}")
 
 results = []
 for module in sys.argv[2:]:
@@ -267,7 +272,8 @@ print(json.dumps(results))
             and module.name != "__init__.py"
         )
         parent = subprocess.run(
-            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap, json.dumps(production_modules),
+            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
+             json.dumps([*production_modules, *shared_support_modules(modules)]),
              *("scripts.buildlog." + module.stem for module in modules)],
             cwd=Path(__file__).resolve().parents[2], env=environment,
             capture_output=True, text=True, check=True,
@@ -278,6 +284,31 @@ print(json.dumps(results))
                 result = subprocess.CompletedProcess([module.name], status, output, errors)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotEqual(Path(result.stdout.strip()), real_root, module.name)
+
+
+def shared_support_modules(modules: list[Path]) -> list[str]:
+    """Return the modules the test modules import that load no buildlog test module.
+
+    The isolation test imports them once before its forks, so each fork imports only its own module.
+    """
+    names: set[str] = set()
+    for module in modules:
+        for node in ast.walk(ast.parse(module.read_text())):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names.add(node.module)
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    checkout = Path(__file__).resolve().parents[2]
+    shared: list[str] = []
+    for name in sorted(names):
+        path = checkout / (name.replace(".", "/") + ".py")
+        if not name.startswith("scripts.") or path.name.startswith("test_") or not path.is_file():
+            continue
+        source = path.read_text()
+        if "scripts.buildlog.test_" not in source and "from scripts.buildlog import test_" not in source:
+            shared.append(name)
+    return shared
 
 
 def encode(record: Record) -> bytes:

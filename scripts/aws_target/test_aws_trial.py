@@ -1032,10 +1032,13 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
             git.chmod(0o755)
         _ = (box / 'guest.py').write_text(gate_box.GUEST)
         trace = self.root / 'trace.jsonl'
+        # Each module run of a checkout reads the bytecode of the first run; only the first run compiles.
+        environment = {name: value for name, value in os.environ.items() if name != 'PYTHONDONTWRITEBYTECODE'}
         # The guest selects the candidate checkout after it clones the source.
         result = subprocess.run([sys.executable, '-E', str(box / 'guest.py')], capture_output=True, text=True,
             timeout=guest_deadline_s + guest_delivery_margin_s,
-            env={**os.environ, 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
+            env={**environment, 'PYTHONPYCACHEPREFIX': str(self.root / 'bytecode'),
+                 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
                  'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': str(box)})
         self.assertEqual(result.returncode, 0, result.stderr)
         if missing_package:

@@ -42,7 +42,7 @@ from scripts.lib import inotify
 from scripts.lib.release_waiter import RELEASE_CHANGES, LocalReleaseEvents, local_release_waiter
 from scripts.lib.build_folders_test_support import tool_folders
 from scripts.lib.fixture_test_support import clean_up_fixture, register_fixture_class_cleanup, set_up_fixture
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, write_process_tree
 from scripts.lib.shell_test_support import shell_functions
 
 
@@ -401,6 +401,7 @@ exit "$status"
                 remaining = deadline - time.monotonic()
                 ready = events.select(max(0, remaining))
                 if remaining <= 0 or not ready:
+                    write_process_tree("verify hold wait announcement")
                     self.fail("Verification never announced its registered hold wait")
                 for key, _ in ready:
                     chunk = os.read(key.fd, 65536)
@@ -417,7 +418,11 @@ exit "$status"
                         self.wait_output[process.pid] = output
 
     def finish(self, process: subprocess.Popen[str]) -> tuple[int, str]:
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        try:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            write_process_tree("verify hold wait finish")
+            raise
         return process.returncode, self.wait_output.pop(process.pid, "") + output + self.wait_diagnostics.pop(process.pid, "") + errors
 
     def set_hold_routing(self, runs_on: Literal["natedev_only", "any_target"]) -> None:

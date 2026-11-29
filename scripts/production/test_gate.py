@@ -13,8 +13,10 @@ import unittest
 import fcntl
 
 import io
+import importlib.util
 import json
 import os
+import py_compile
 from pathlib import Path
 import re
 import shlex
@@ -63,6 +65,16 @@ class GateModuleOwnerTests(unittest.TestCase):
                 self.assertEqual({name: environment[name] for name in admission_records.OWNER_VARIABLES
                                   if environment.get(name)}, owner)
 
+    def test_a_module_gets_private_roots_over_inherited_live_roots(self) -> None:
+        live = {"SHOWRUNNER_STATE_DIR": str(Path.home() / ".local/state/showrunner"),
+                "SESSION_TEMP_ROOT": "/session"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).absolute()
+            environment = gate.test_module_environment(root, {"PATH": os.defpath, **live})
+            self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
+            self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
+            self.assertFalse((root / "showrunner-state").exists())
+
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -98,6 +110,34 @@ class GateBytecodeTests(unittest.TestCase):
             # Flags 3 mark a file that checks the hash of its source at each import.
             self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
             self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
+
+    def test_a_second_compile_keeps_current_files_and_compiles_changed_and_stale_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / "scripts/lib").mkdir(parents=True)
+            sources = {name: repo / f"scripts/lib/{name}.py" for name in ("unchanged", "changed", "timestamp", "magic")}
+            for name, source in sources.items():
+                _ = source.write_text(f"NAME = {name!r}\n")
+            gate.compile_bytecode(repo)
+            compiled = {name: Path(importlib.util.cache_from_source(str(source))) for name, source in sources.items()}
+            _ = sources["changed"].write_text("NAME = 'changed again'\n")
+            _ = py_compile.compile(str(sources["timestamp"]), str(compiled["timestamp"]), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            magic = compiled["magic"].read_bytes()
+            _ = compiled["magic"].write_bytes(bytes(4) + magic[4:])
+            before = {name: compiled[name].stat() for name in sources}
+            gate.compile_bytecode(repo)
+            after = {name: compiled[name].stat() for name in sources}
+            self.assertEqual((after["unchanged"].st_ino, after["unchanged"].st_ctime_ns),
+                             (before["unchanged"].st_ino, before["unchanged"].st_ctime_ns))
+            for name in ("changed", "timestamp", "magic"):
+                with self.subTest(source=name):
+                    self.assertNotEqual(after[name].st_ino, before[name].st_ino)
+                    header = compiled[name].read_bytes()[:16]
+                    self.assertEqual(header[:4], importlib.util.MAGIC_NUMBER)
+                    # Flags 3 mark a file that checks the hash of its source at each import.
+                    self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
+                    self.assertEqual(header[8:], importlib.util.source_hash(sources[name].read_bytes()))
 
     def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

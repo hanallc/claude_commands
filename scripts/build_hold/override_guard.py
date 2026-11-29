@@ -16,7 +16,6 @@ import sys
 
 from scripts.build_hold import shared_state_defaults
 from scripts.buildlog import store
-from scripts.lib.path_within import path_within
 
 
 OVERRIDE_VARIABLES: tuple[str, ...] = (
@@ -84,8 +83,9 @@ class SharedStateWriteRefused(RuntimeError):
 
 
 @cache
-def _shared_state_roots(home: Path) -> tuple[Path, ...]:
-    return tuple(path.resolve() for path in (
+def _shared_state_roots(home: Path) -> tuple[str, ...]:
+    # Each root ends in one slash, so a prefix test matches whole path parts.
+    return tuple(os.path.join(path.resolve(), "") for path in (
         home / Path(store.DEFAULT_ROOT_DISPLAY).relative_to("~"),
         home / shared_state_defaults.DEFAULT_HOLDER_DIRECTORY, home / shared_state_defaults.DEFAULT_RELEASE_DIRECTORY,
         home / shared_state_defaults.DEFAULT_ENFORCER_DIRECTORY, shared_state_defaults.DEFAULT_PROC_ROOT,
@@ -101,7 +101,7 @@ def shared_state_access(
     shared = _shared_state_roots(home)
     for directory in directories:
         actual = directory.resolve()
-        if any(path_within(actual, root) for root in shared):
+        if os.path.join(actual, "").startswith(shared):
             if not is_installed_file(script, relative, home):
                 installed = home / ".claude/scripts" / relative
                 return SharedStateRefused(f"{script.name}: shared build state at {actual} requires {installed}")

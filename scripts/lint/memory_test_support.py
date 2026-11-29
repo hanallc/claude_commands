@@ -4,6 +4,7 @@ from __future__ import annotations
 from enum import Enum
 import os
 import shutil
+import time
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,10 +78,52 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config with shifted numbers and pinned words."""
-    text = source.read_text(encoding="utf-8") if source.exists() else ""
-    _ = destination.write_text(_copied_config_text(source.name, text, source == ADMISSION_CONFIG_FIXTURE),
-                               encoding="utf-8")
+    text = _copied_config_text(source.name, _template_text(source), source == ADMISSION_CONFIG_FIXTURE)
+    _ = destination.write_text(text, encoding="utf-8")
     return destination
+
+
+# A file timestamp moves in coarse ticks, so a file changed this recently can change again with the same state.
+# Such a template is read each time; only a settled template keeps its text in the process.
+_SETTLED_TEMPLATE_NS = 2_000_000_000
+_TEMPLATE_TEXTS: dict[tuple[str, int, int, int, int], str] = {}
+_TEMPLATE_NAMES: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
+
+
+def _settled_state(path: Path) -> tuple[str, int, int, int, int] | None:
+    """Name a settled file by its state. A new or a recently changed file has no name and is read again."""
+    try:
+        state = path.stat()
+    except OSError:
+        return None
+    if time.clock_gettime_ns(time.CLOCK_REALTIME) - max(state.st_mtime_ns, state.st_ctime_ns) < _SETTLED_TEMPLATE_NS:
+        return None
+    return str(path), state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
+def _template_text(source: Path) -> str:
+    """Read a template once for each of its settled states: every fixture copies the same templates."""
+    key = _settled_state(source)
+    if key is not None and (text := _TEMPLATE_TEXTS.get(key)) is not None:
+        return text
+    try:
+        text = source.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    if key is not None:
+        _TEMPLATE_TEXTS[key] = text
+    return text
+
+
+def _template_names(folder: Path) -> tuple[str, ...]:
+    """List the config templates of a folder once for each of its settled states."""
+    key = _settled_state(folder)
+    if key is not None and (names := _TEMPLATE_NAMES.get(key)) is not None:
+        return names
+    names = tuple(sorted({source.name for source in folder.glob("*.conf")} | {ADMISSION_CONFIG_FIXTURE.name}))
+    if key is not None:
+        _TEMPLATE_NAMES[key] = names
+    return names
 
 
 @lru_cache(maxsize=256)
@@ -162,12 +205,14 @@ class FixtureConfigValues(Enum):
 def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfigValues.SHIFTED) -> dict[str, str]:
     """Give subprocess fixtures a configuration folder with the requested values."""
     folder = root
-    names = {source.name for source in _template("build_targets.conf").parent.glob("*.conf")}
-    names.add(ADMISSION_CONFIG_FIXTURE.name)
-    for name in sorted(names):
-        destination = folder / name
-        if not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
+    made = False
+    for name in _template_names(_template("build_targets.conf").parent):
+        # Each fixture call checks every template, so the check uses plain strings.
+        if not os.path.exists(path := os.path.join(folder, name)):
+            destination = Path(path)
+            if not made:
+                folder.mkdir(parents=True, exist_ok=True)
+                made = True
             if values is FixtureConfigValues.EXACT:
                 _ = shutil.copyfile(_template(name), destination)
             else:

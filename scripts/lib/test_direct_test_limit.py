@@ -48,6 +48,14 @@ class Example(unittest.TestCase):
         print('fixture started', flush=True)
         print('fixture finished', flush=True)
 
+    def test_child_environment(self):
+        import subprocess
+        child = subprocess.run([sys.executable, '-c', 'import os; from scripts.lib import conf; '
+                                'print("child PYTHONPATH=" + os.environ.get("PYTHONPATH", "")); '
+                                'print("child conf=" + os.path.realpath(conf.__file__))'],
+                               capture_output=True, text=True, check=True)
+        print(child.stdout, end='', flush=True)
+
     def test_hang(self):
         import time
         print('fixture started', flush=True)
@@ -258,6 +266,19 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("fixture failure", result.stderr)
         self.assertNotIn(LIMIT_LINE, result.stderr)
+
+    def test_direct_test_child_keeps_no_session_hook_of_another_checkout(self) -> None:
+        """A test child outside every checkout gets this checkout's hook and imports this checkout."""
+        other = str(self.root / "other/scripts/lib/session_python_startup")
+        self.environment["PYTHONPATH"] = os.pathsep.join((other, self.environment["PYTHONPATH"]))
+        result = self.run_case("test_child_environment")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        paths = next(line for line in lines if line.startswith("child PYTHONPATH=")).removeprefix("child PYTHONPATH=")
+        self.assertNotIn(other, paths.split(os.pathsep))
+        self.assertEqual(os.path.realpath(paths.split(os.pathsep)[0]),
+                         os.path.realpath(REPO / "scripts/lib/session_python_startup"))
+        self.assertIn("child conf=" + os.path.realpath(REPO / "scripts/lib/conf.py"), lines)
 
     def test_live_gate_starts_its_module_without_the_direct_limit(self) -> None:
         case = self.root / "gate_case.py"

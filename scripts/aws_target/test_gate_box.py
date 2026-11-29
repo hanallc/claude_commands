@@ -589,21 +589,8 @@ def fail(stage, url=''):
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
-if name == 'nix' and 'path-info' in args:
-    assert args[args.index('path-info') + 1:], args
-    (root / 'font-package' / 'share' / 'fonts').mkdir(parents=True, exist_ok=True)
-    print(root / 'font-package')
-    print(root / 'tool-package')
-    sys.exit(0)
 event(name)
-if name == 'nix':
-    import subprocess
-    command = args[args.index('--command') + 1:]
-    event('tools shell')
-    if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
-    fail('tools shell')
-    sys.exit(subprocess.call(command))
-elif name == 'curl':
+if name == 'curl':
     import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
@@ -661,49 +648,66 @@ elif name == 'runuser':
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
-elif name == 'bwrap':
-    assert args == ['--ro-bind', '/', '/', 'true'], args
-    fail('bwrap unavailable')
-elif name == 'ps':
-    if 'etimes,pcpu,rss,args' in args:
-        print('1 0.0 0 fixture-process')
-        print('1 0.0 0 transfer-wrapper ' + os.environ['FIXTURE_SIGNED_LINK'])
-elif name == 'id':
-    if not (root / 'user').exists(): sys.exit(1)
-    print('1000')
-elif name == 'useradd':
-    (root / 'user').touch()
-elif name == 'git' and args[0] == 'clone':
-    fail('source ready')
-    print('Cloning the fixture repository.')
-    import shutil
-    shutil.copytree(root / 'repo', args[-1])
-elif name == 'git' and 'fetch' in args:
-    event('fetch ' + args[-1])
-elif name == 'git' and 'rev-parse' in args:
-    print('c' * 40)
-elif name == 'loginctl':
-    fail('boot')
-    fail('boot error record')
-    fail('boot error write')
-elif name == 'shutdown':
-    assert args == ['-h', 'now'], args
-    event('shutdown -h now')
-elif name == 'git':
-    pass
-else:
-    print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'loginctl', 'useradd', 'curl', 'ps', 'id', 'git', 'shutdown', 'cargo',
-                             'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
+                for name in ('runuser', 'curl'):
                     command = tools / name
                     _ = command.write_text(stub)
                     command.chmod(0o700)
-                # The boot links each tool of each Nix store folder on PATH. On the AWS box PATH holds hundreds,
-                # and a Python stub for each call took about 25 s for each boot. These stubs only note the call.
-                for name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'):
+                # The other stubs are shell scripts: the boot calls them often, and a shell start costs
+                # about 2 ms, a Python start about 18 ms. Each one writes the same trace line first.
+                def fail_at(stage: str) -> str:
+                    return (f'if [ "$FAIL_STAGE" = {shlex.quote(stage)} ] && [ ! -e "$FIXTURE/failed" ]; then\n'
+                            + '    : > "$FIXTURE/failed"\n    exit 7\nfi\n')
+                def expect(*words: str) -> str:
+                    return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
+                            + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
+                shell_stubs = {
+                    'nix': ('path_info=0\nafter=0\nfor word in "$@"; do\n'
+                            + '    if [ "$path_info" = 1 ]; then after=1; fi\n'
+                            + '    if [ "$word" = path-info ]; then path_info=1; fi\ndone\n'
+                            + 'if [ "$path_info" = 1 ]; then\n'
+                            + '    if [ "$after" = 0 ]; then\n'
+                            + '        printf "unexpected arguments: %s\\n" "$*" >&2\n        exit 1\n    fi\n'
+                            + '    mkdir -p "$FIXTURE/font-package/share/fonts"\n'
+                            + '    echo "$FIXTURE/font-package"\n    echo "$FIXTURE/tool-package"\n    exit 0\nfi\n'
+                            + 'echo nix >> "$FIXTURE/trace"\n'
+                            + 'while [ "$#" -gt 0 ] && [ "$1" != --command ]; do shift; done\n'
+                            + 'if [ "$#" = 0 ]; then\n    echo "nix: no --command word" >&2\n    exit 1\nfi\nshift\n'
+                            + 'echo "tools shell" >> "$FIXTURE/trace"\n'
+                            + 'if [ "$FAIL_STAGE" = nix ]; then\n    exit 7\nfi\n'
+                            + fail_at('tools shell') + 'exec "$@"\n'),
+                    'git': ('for last in "$@"; do :; done\n'
+                            + 'if [ "$1" = clone ]; then\n'
+                            + ''.join('    ' + line + '\n' for line in fail_at('source ready').splitlines())
+                            + '    echo "Cloning the fixture repository."\n'
+                            # The cp on the fixture PATH is a stub, so the clone names the host cp.
+                            + f'    {shlex.quote(shutil.which("cp") or "cp")} -RL "$FIXTURE/repo" "$last"\n    exit\nfi\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = fetch ]; then\n'
+                            + '        echo "fetch $last" >> "$FIXTURE/trace"\n        exit\n    fi\ndone\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = rev-parse ]; then\n'
+                            + '        echo cccccccccccccccccccccccccccccccccccccccc\n        exit\n    fi\ndone\n'),
+                    'bwrap': expect('--ro-bind', '/', '/', 'true') + fail_at('bwrap unavailable'),
+                    'ps': ('for word in "$@"; do\n    if [ "$word" = etimes,pcpu,rss,args ]; then\n'
+                           + "        printf '1 0.0 0 fixture-process\\n1 0.0 0 transfer-wrapper %s\\n' \"$FIXTURE_SIGNED_LINK\"\n"
+                           + '        break\n    fi\ndone\n'),
+                    'id': '[ -e "$FIXTURE/user" ] || exit 1\necho 1000\n',
+                    'useradd': ': > "$FIXTURE/user"\n',
+                    'loginctl': fail_at('boot') + fail_at('boot error record') + fail_at('boot error write'),
+                    'shutdown': expect('-h', 'now') + 'echo "shutdown -h now" >> "$FIXTURE/trace"\n',
+                    # The boot links each tool of each Nix store folder on PATH.
+                    **dict.fromkeys(('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'), ''),
+                    **dict.fromkeys(('cargo', 'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3'),
+                                    'echo fixture-version\n'),
+                }
+                for name, body in shell_stubs.items():
                     command = tools / name
-                    _ = command.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} >> "$FIXTURE/trace"\n')
+                    # The nix stub notes its call itself: a path-info call writes no trace line.
+                    # The ln line keeps its words, so the test can see each tool that the loop links.
+                    note = {'nix': '', 'ln': 'echo "ln $*" >> "$FIXTURE/trace"\n'}.get(
+                        name, f'echo {name} >> "$FIXTURE/trace"\n')
+                    _ = command.write_text('#!/bin/sh\n' + note + body)
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -743,12 +747,28 @@ else:
                 environment = dict(os.environ)
                 _ = environment.pop('PYTHONPATH', None)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
-                coreutils = Path(os.path.realpath(shutil.which('ls') or '/')).parent
-                store_tools = [coreutils] if coreutils.is_relative_to('/nix/store') else []
+                # The bash folder holds few tools, so the loop runs with few links.
+                bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
+                store_tools = [bash_tools] if bash_tools.is_relative_to('/nix/store') else []
+                # The host store folders on PATH become one folder of links outside the store. The boot
+                # still finds each host tool, and the link loop sees the same one store folder on each machine.
+                host_tools = root / 'host-tools'
+                host_tools.mkdir()
+                inherited_path: list[str] = []
+                for entry in os.environ['PATH'].split(os.pathsep):
+                    if not entry.startswith('/nix/store/'):
+                        inherited_path.append(entry)
+                        continue
+                    if str(host_tools) not in inherited_path:
+                        inherited_path.append(str(host_tools))
+                    for tool in Path(entry).iterdir() if Path(entry).is_dir() else ():
+                        link = host_tools / tool.name
+                        if not link.is_symlink():
+                            link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': os.pathsep.join([str(tools), os.environ['PATH'], *map(str, store_tools[:1])])})
+                    'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -760,7 +780,8 @@ else:
                 trace = (root / 'trace').read_text().splitlines()
                 if failure == '' and not candidate_change:
                     linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
-                    self.assertGreaterEqual(trace.count('ln'), len(linked))
+                    made = {line.split()[2] for line in trace if line.startswith('ln -sf ')}
+                    self.assertLessEqual({str(path) for path in linked}, made)
                     fonts = (box / 'fonts.conf').read_text()
                     self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
                     self.assertNotIn('tool-package', fonts)
@@ -1030,6 +1051,36 @@ else:
         self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
+
+    def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
+        # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
+        # It wrote into the box folder later, and a late log PUT could replace the final log.
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
+                            + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
+                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
+        curl.chmod(0o700)
+        _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
+        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
+                  + gate_box.boot_trap('boot-error', 'boot-error', production=False)
+                  + gate_box.log_push_loop({}, 0.01)
+                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
+        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
+                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
+        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+        puts = (box / 'puts').read_text().split()
+        self.assertEqual(puts[0], 'pusher')
+        self.assertEqual(set(puts[1:]), {'final'})
+        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
+        # An ended upload can stay a zombie until its new parent reaps it.
+        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
+        self.assertIn(state, ('gone', 'Z'))
 
 
 class GateResourcesTests(unittest.TestCase):

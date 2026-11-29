@@ -22,10 +22,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from typing import Callable, ClassVar, NamedTuple, TypedDict, cast, override
 import unittest
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -33,6 +34,7 @@ from uuid import uuid4
 
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog.store import host_name
@@ -166,18 +168,6 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
         print(error)
 """
 
-MAKE_LEGACY_FIXTURE = """
-from pathlib import Path
-import sys
-from scripts.lib.build_folders import NewWorktreeBranch
-from scripts.worktree import worktree_records, worktrees
-
-source = Path.cwd()
-owner, branch = worktrees.caller_branch(source, source, worktrees.staff_record())
-worktrees.create_checkout(Path(sys.argv[1]), source, NewWorktreeBranch(sys.argv[2], "HEAD"),
-                          worktree_records.UnassignedOutput(), owner=owner, merge_branch=branch)
-"""
-
 END_LANDED = """
 import json
 from pathlib import Path
@@ -227,6 +217,20 @@ def remove_fixture_tree(root: Path) -> None:
         _ = function(path)
     if root.exists():
         shutil.rmtree(root, onexc=writable)
+
+
+def forked_migration(arguments: list[str], folder: Path, environment: dict[str, str],
+                     timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run MIGRATE_WORKTREES in a forked child instead of a new interpreter.
+
+    The child gets the argv and process folder that MIGRATE_WORKTREES gives.
+    """
+    proc, tail = arguments[4], arguments[5:]
+
+    def prepare() -> None:
+        tmp_sweep.PROC_DIR = proc
+
+    return forked_main(worktrees.main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
 
 
 class WorktreeLifecycleTests(unittest.TestCase):
@@ -343,6 +347,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}))
 
     def command(self, folder: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        if arguments[:3] == [sys.executable, "-c", MIGRATE_WORKTREES]:
+            return forked_migration(arguments, folder, self.environment, timeout=20)
         return subprocess.run(arguments, cwd=folder, env=self.environment,
                               capture_output=True, text=True, check=False, timeout=20)
 
@@ -465,7 +471,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def legacy_fixture(self, tree: Path, branch: str) -> subprocess.CompletedProcess[str]:
-        return self.command(self.repository, [sys.executable, "-c", MAKE_LEGACY_FIXTURE, str(tree), branch])
+        """Make a checkout with no output assignment in this process, with the fixture environment and folder."""
+        output, errors = StringIO(), StringIO()
+        code = 0
+        with (patch.dict(os.environ, self.environment, clear=True), chdir(self.repository),
+              redirect_stdout(output), redirect_stderr(errors)):
+            try:
+                source = Path.cwd()
+                owner, merge_branch = worktrees.caller_branch(source, source, worktrees.staff_record())
+                _ = worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                              worktree_records.UnassignedOutput(), owner=owner, merge_branch=merge_branch)
+            except Exception:
+                traceback.print_exc()
+                code = 1
+        return subprocess.CompletedProcess(["create_checkout", str(tree), branch], code,
+                                           output.getvalue(), errors.getvalue())
 
     def layout_fixture(self, mode: str = "enforce") -> None:
         config = Path(self.environment["CONF_DIR"])

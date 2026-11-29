@@ -137,8 +137,16 @@ def copy_test_runner(checkout: Path) -> None:
 def python_tool_source(source: str) -> str:
     """Use the shared checkout rule before a generated tool imports scripts."""
     startup = SOURCE / "scripts/lib/python_startup/sitecustomize.py"
-    bootstrap = ("import runpy, sys\n"
-                 + f"runpy.run_path({str(startup)!r})['select_checkout'](sys.argv)\n")
+    # The import loader reads the cached bytecode; runpy.run_path compiles the whole startup source each run.
+    bootstrap = ("import importlib.util, sys\n"
+                 + f"_startup_spec = importlib.util.spec_from_file_location('<run_path>', {str(startup)!r})\n"
+                 + "_startup = importlib.util.module_from_spec(_startup_spec)\n"
+                 + "sys.modules['<run_path>'] = _startup\n"
+                 + "try:\n"
+                 + "    _startup_spec.loader.exec_module(_startup)\n"
+                 + "finally:\n"
+                 + "    del sys.modules['<run_path>']\n"
+                 + "_startup.select_checkout(sys.argv)\n")
     syntax = ast.parse(source)
     position = 0
     for statement in syntax.body:

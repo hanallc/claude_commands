@@ -44,7 +44,7 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/production/production_names.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",
                      "scripts/lib/conf.py", "scripts/lib/git_files.py", "scripts/lib/testing_folders.py",
-                     "scripts/lib/session_folder.py", "scripts/lib/unit_runs.py",
+                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
 _DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -541,6 +541,11 @@ def _begin_direct_test() -> None:
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
         return
+    # The session hook of another checkout selects that checkout in a test child whose folder
+    # is outside every checkout. Children keep this checkout's hook, and so import this checkout.
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast

@@ -68,16 +68,6 @@ host, command = sys.argv[-2:]
 connect_timeout = next(arg for arg in sys.argv if arg.startswith('ConnectTimeout='))
 if os.environ.get('FIXTURE_CHECK_SIDECAR'):
     assert 'BUILDLOG_PLACEMENT_SIDECAR' not in os.environ
-if host == 'fixture-mac':
-    environment = dict(os.environ, TMPDIR=str(Path(os.environ['FIXTURE_SSH_TRACE']).parent),
-                       FIXTURE_MAC_CONNECT_TIMEOUT=connect_timeout)
-    if 'bundle unbundle -' in command:
-        time.sleep(float(os.environ.get('FIXTURE_MAC_STREAM_DELAY', '0')))
-    mac_shell = os.environ.get('FIXTURE_MAC_SHELL', 'bash')
-    status = subprocess.call([mac_shell, '-c', command], env=environment)
-    if status == 254 and 'bundle unbundle -' in command and os.environ.get('FIXTURE_MASK_STREAM_STATUS'):
-        status = 0
-    sys.exit(status)
 assert host == 'fixture-guest'
 assert sys.argv[-4:-2] == ['-l', os.environ['FIXTURE_GUEST_USER']]
 shell = shlex.split(command)[-1]
@@ -201,12 +191,9 @@ guest = subprocess.Popen(['bash', '-c', shell], stdin=guest_input,
 os.close(guest_input)
 os.close(link)
 if before_copy or lost_reply:
-    import selectors
-
-    with selectors.DefaultSelector() as ready:
-        ready.register(guest.stderr, selectors.EVENT_READ)
-        assert ready.select(3), 'The guest gave no start diagnostic.'
+    # A wait with a time limit here fails on a slow machine; the guest time limit ends a guest that writes nothing.
     first_line = guest.stderr.readline()
+    assert first_line, 'The guest gave no start diagnostic.'
     accepted = first_line.startswith(b'mac-linux command accepted ')
     if accepted:
         sys.stderr.buffer.write(first_line)
@@ -238,6 +225,47 @@ if status == 0 and fault == 'reset-after-start':
     print(reset, file=sys.stderr)
     sys.exit(255)
 sys.exit(status)
+'''
+
+
+# The natedev-to-Mac hop of the SSH fixture runs the command in the Mac shell. A shell starts in a few
+# milliseconds; each guest hop goes on to SSH_FIXTURE.
+SSH_MAC_HOP = '''#!/usr/bin/env bash
+host=${@: -2:1}
+command=${@: -1}
+if [[ $host != fixture-mac ]]; then
+    exec __PYTHON__ -B __GUEST_HOP__ "$@"
+fi
+connect_timeout=
+for argument; do
+    if [[ $argument == ConnectTimeout=* ]]; then
+        connect_timeout=$argument
+        break
+    fi
+done
+if [[ -z $connect_timeout ]]; then
+    echo 'fixture SSH: no ConnectTimeout option' >&2
+    exit 1
+fi
+if [[ -n ${FIXTURE_CHECK_SIDECAR:-} && -n ${BUILDLOG_PLACEMENT_SIDECAR+set} ]]; then
+    echo 'fixture SSH: BUILDLOG_PLACEMENT_SIDECAR reached the Mac hop' >&2
+    exit 1
+fi
+export TMPDIR="${FIXTURE_SSH_TRACE%/*}" FIXTURE_MAC_CONNECT_TIMEOUT="$connect_timeout"
+stream=
+if [[ $command == *'bundle unbundle -'* ]]; then
+    stream=1
+    if [[ -n ${FIXTURE_MAC_STREAM_DELAY:-} ]]; then
+        sleep "$FIXTURE_MAC_STREAM_DELAY"
+    fi
+fi
+# The Mac shell stays a child, as on a real link, so a kill of this hop does not end the Mac command.
+"${FIXTURE_MAC_SHELL:-bash}" -c "$command"
+status=$?
+if [[ -n $stream && -n ${FIXTURE_MASK_STREAM_STATUS:-} && $status == 254 ]]; then
+    status=0
+fi
+exit "$status"
 '''
 
 
@@ -1061,11 +1089,17 @@ class MacLinuxRouteTests(unittest.TestCase):
         account = pwd.getpwuid(os.getuid()).pw_name
         binaries = self.root / 'bin'
         binaries.mkdir()
-        self.executable(binaries / 'ssh', f'#!{sys.executable} -B\n' + SSH_FIXTURE)
+        guest_hop = self.root / 'ssh-guest-hop.py'
+        _ = guest_hop.write_text(SSH_FIXTURE, encoding='utf-8')
+        self.executable(binaries / 'ssh', SSH_MAC_HOP.replace('__PYTHON__', shlex.quote(sys.executable))
+                        .replace('__GUEST_HOP__', shlex.quote(str(guest_hop))))
         self.executable(binaries / 'bwrap', f'#!{sys.executable} -B\n' + BWRAP_FIXTURE)
         (binaries / 'chromium').symlink_to(sys.executable)
         self.executable(binaries / 'basedpyright', f'#!{sys.executable} -B\n' + TYPE_CHECK_FIXTURE)
         (binaries / 'uv').symlink_to(sys.executable)
+        # The real dbus-run-session starts a bus daemon for each gate; test_valid_guest_reply_uses_completed_run_once
+        # keeps the real one.
+        self.executable(binaries / 'dbus-run-session', '#!/bin/sh\n[ "$1" = -- ] && shift\nexec "$@"\n')
         config = self.root / 'config'
         config.mkdir()
         self.registry = config / 'build_targets.conf'
@@ -1417,6 +1451,7 @@ fi
         self.assertEqual(errors.getvalue(), 'Mac Linux guest completion report failed: no answer in 1 s\n')
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
+        (self.root / 'bin/dbus-run-session').unlink()
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result

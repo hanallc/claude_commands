@@ -451,8 +451,11 @@ async function sendSaved() {
    check(fallbackSend.page === 'builds', 'Send includes the page identity.');
 
    pngAvailable = true;
+   const beforeRestart = ownerPosts.length;
    await openOwner();
    await whenShown(shot);
+   // The kind change posts the discard of the Bug capture after its reply; the index checks below start after it.
+   await waitForDiscards(beforeRestart, 1);
    const oldKey = captureKey, oldImage = shot.href, at = ownerPosts.length;
    const previousCapture = ownerPosts.findLast(post => post.page_capture).page_capture;
    const expired = dialog.querySelector('[data-capture-expired]');

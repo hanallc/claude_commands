@@ -1,7 +1,12 @@
 """Test the shared wall-clock escape hatch without sleeping."""
 
 from concurrent.futures import Future
+from contextlib import redirect_stderr
+import io
+import os
 import signal
+import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -41,3 +46,17 @@ class HangGuardTests(unittest.TestCase):
         with self.assertRaises(TimeoutError) as failure:
             _ = test_hang_guard.LauncherHangGuard("future").result(result)
         self.assertIs(failure.exception, error)
+
+    @unittest.skipUnless(sys.platform == "linux", "the process tree reads /proc")
+    def test_process_tree_names_each_child_of_the_test_process(self) -> None:
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        written = io.StringIO()
+        with redirect_stderr(written):
+            test_hang_guard.write_process_tree("hung fixture")
+        lines = written.getvalue().splitlines()
+        self.assertIn("hung fixture: process tree", lines[0])
+        self.assertEqual(lines[1].split()[:2], [str(os.getpid()), str(os.getppid())])
+        self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
+        self.assertTrue(any(line.endswith("sleep 60") for line in lines))
