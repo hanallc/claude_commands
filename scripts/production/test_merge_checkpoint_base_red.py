@@ -56,7 +56,7 @@ class BaseRedTests(MergeCheckpointFixture):
         self.assertIn("red: held", output)
         self.assertIn("send alpha: your checkpoint adds no red", output)
         self.assertNotIn("send alpha: repair", output)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
         self.assertEqual(self.events("verify.sh"),
                          [["test", "cargo-tile"], ["test", "cargo-tile"], ["test", "cargo-tile", "--filter", "main_red"]])
@@ -72,7 +72,7 @@ class BaseRedTests(MergeCheckpointFixture):
         self.assertIn("merge director: merge test 1 (main_red) red on base ", output)
         self.assertIn("red: failed", output)
         self.assertIn("send alpha: repair merge test 1 (unit_red) and send a new checkpoint", output)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.events("verify.sh")[-1],
                          ["test", "cargo-tile", "--filter", "main_red", "--filter", "unit_red"])
 

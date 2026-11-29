@@ -34,6 +34,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.write(self.checkout, "src/alpha.txt", "main side\n")
         _ = self.git("add", "src/alpha.txt")
         _ = self.git("commit", "-m", "other change")
+        _ = self.git("push", "origin", "production")
         sha = self.checkpoint(content="unit side\n")
         result = self.run_checkpoint(sha)
         self.assert_stopped_before_merge(result, "held", "conflict")
@@ -64,21 +65,21 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(calls[1][0], "example")
         self.assertIn("alpha", calls[1])
         self.assertIn("demo", calls[1])
-    def test_default_validate_and_push_failure_undoes_unpushed_merge(self) -> None:
+    def test_default_validation_failure_keeps_the_candidate(self) -> None:
         self.push = ""
         self.production_doc()
         sha = self.checkpoint()
         _ = (self.state / "fail-validate_and_push.sh").touch()
         result = self.run_checkpoint(sha)
         self.assertIn("failed", result.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
         self.assertEqual(self.events("validate_and_push.sh"), [[
-            "--quick", "--to", "production", "--fix-commit",
+            "--quick", "--validate-only", "--fix-commit",
             "ci(example): format fixes after alpha phase 2",
         ]])
         self.assertEqual(self.events("review_regime.py"), [])
-    def test_cancel_prior_reaches_validate_and_push_only_when_requested(self) -> None:
+    def test_cancel_prior_reaches_publication_only_when_requested(self) -> None:
         self.push = "validate_and_push"
         self.production_doc()
         self.executable(self.bin / "validate_and_push.sh", STUB + '''
@@ -94,8 +95,8 @@ with (state / "validation-locks").open("a") as output:
                          second_result.process.stderr + second_result.process.stdout)
         calls = self.events("validate_and_push.sh")
         self.assertEqual(len(calls), 2)
-        self.assertNotIn("--cancel-prior", calls[0])
-        self.assertIn("--cancel-prior", calls[1])
+        self.assertTrue(all("--validate-only" in call and "--cancel-prior" not in call for call in calls))
+        self.assertEqual((self.state / "cancel-prior").read_text().splitlines(), ["false", "true"])
         common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
         self.assertEqual((self.state / "validation-locks").read_text().splitlines(),
                          [str(common / "main-push.lock")] * len(calls))
@@ -199,14 +200,14 @@ with (state / "validation-locks").open("a") as output:
                 self.assertEqual(result.process.returncode, 1)
                 self.assertIn("input: failed", result.process.stdout)
                 self.assertIn("--delivers", result.process.stdout)
-                self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+                self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.events("checkpoint-test"), [])
-    def test_git_push_rejection_restores_merge_branch(self) -> None:
+    def test_git_push_rejection_preserves_merge_branch(self) -> None:
         sha = self.checkpoint()
         self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nexit 1\n")
         result = self.run_checkpoint(sha)
         self.assertIn("push: failed", result.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
         self.assertEqual(self.events("review_regime.py"), [])
         self.assertEqual(self.events("style_sync.py"), [])
@@ -257,7 +258,7 @@ with (state / "refreshed-test-locks").open("a") as output:
             _ = self.git("push", "origin", "main", cwd=writer)
             with mock.patch.dict(os.environ, self.env), self.assertRaises(tomllib.TOMLDecodeError):
                 _ = merge_checkpoint.refresh_pushed_tip(production, before_refresh)
-            self.assertEqual(self.git("rev-parse", "HEAD"), before_refresh)
+            self.assertEqual(self.git("rev-parse", "production"), before_refresh)
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before_refresh)
             self.assertEqual(self.git("status", "--porcelain"), "")
     def test_notification_value_error_leaves_the_completed_checkpoint_successful(self) -> None:
@@ -279,7 +280,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         self.assertEqual(code, 0, output.getvalue())
         self.assertIn("style sync: invalid production", output.getvalue())
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "production", cwd=self.origin))
-    def test_diverged_main_conflict_restores_clean_merge_branch(self) -> None:
+    def test_diverged_main_conflict_preserves_clean_merge_branch(self) -> None:
         sha = self.checkpoint(content="unit side\n")
         main_writer = self.root / "main-writer"
         _ = self.git("clone", "-b", "main", str(self.origin), str(main_writer), cwd=self.root)
@@ -292,54 +293,34 @@ with (state / "refreshed-test-locks").open("a") as output:
         result = self.run_checkpoint(sha)
         self.assertIn("push: held", result.process.stdout)
         self.assertIn("src/alpha.txt", result.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertNotEqual(merge_checkpoint.git(self.checkout, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode, 0)
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
 
-    def test_push_main_conflict_preserves_checkout_for_both_rollback_policies(self) -> None:
+    def test_a_refresh_with_main_conflicts_preserves_the_published_tip(self) -> None:
         _ = self.checkpoint(content="unit alpha\n")
         sha = self.checkpoint("src/beta.txt", "unit beta\n")
-        before_checkpoint_merge = self.git("rev-parse", "HEAD")
-        original_files = {path: (self.checkout / path).read_bytes() for path in ("src/alpha.txt", "src/beta.txt")}
-        _ = self.git("merge", "--no-ff", "-m", "merge checkpoint", sha)
-        _ = self.git("push", "origin", "production")
+        landed = self.run_checkpoint(sha)
+        self.assertEqual(landed.process.returncode, 0, landed.process.stdout)
+        tip = self.git("rev-parse", "production")
         for path in ("src/alpha.txt", "src/beta.txt"):
             self.write(self.promote, path, "main side\n")
         _ = self.git("add", "src", cwd=self.promote)
-        _ = self.git("commit", "-m", "conflicting main edits", cwd=self.promote)
+        _ = self.git("commit", "-m", "Conflicting main edits", cwd=self.promote)
         _ = self.git("push", "origin", "main", cwd=self.promote)
         production = read_new_production(self.doc, "example")
-        before = self.git("rev-parse", "HEAD")
-        before_files = {path: (self.checkout / path).read_bytes() for path in ("src/alpha.txt", "src/beta.txt")}
-        for may_undo in (False, True):
-            with self.subTest(may_undo=may_undo):
-                with self.assertRaises(checkpoint_gate.Stop) as stopped:
-                    if may_undo:
-                        _ = merge_checkpoint.prepare_checkpoint(production, before)
-                        _ = merge_checkpoint.push_git(production, True)
-                    else:
-                        _ = merge_checkpoint.refresh_pushed_tip(production, before)
-                error = stopped.exception
-                output = StringIO()
-                with redirect_stdout(output):
-                    checkpoint_gate.report(error.step, error.state, error.detail)
-                self.assertIn("push: held", output.getvalue())
-                self.assertIn("src/alpha.txt, src/beta.txt", output.getvalue())
-                self.assertIn("merge origin/main into the merge branch", error.message)
-                self.assertIn("run the push again", error.message)
-                self.assertNotEqual(merge_checkpoint.git(self.checkout, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode, 0)
-                self.assertEqual(self.git("rev-parse", "HEAD"), before_checkpoint_merge if may_undo else before)
-                self.assertEqual(self.git("status", "--porcelain"), "")
-                if may_undo:
-                    for path, content in original_files.items():
-                        self.assertEqual((self.checkout / path).read_bytes(), content)
-                else:
-                    for path, content in before_files.items():
-                        self.assertEqual((self.checkout / path).read_bytes(), content)
 
+        with mock.patch.dict(os.environ, self.env), self.assertRaises(checkpoint_gate.Stop) as stopped:
+            _ = merge_checkpoint.refresh_pushed_tip(production, tip)
 
-    def test_red_package_resets_merge_and_known_flake_continues(self) -> None:
+        self.assertEqual((stopped.exception.step, stopped.exception.state), ("push", "held"))
+        self.assertIn("src/alpha.txt, src/beta.txt", stopped.exception.detail)
+        self.assertEqual(self.git("rev-parse", "production"), tip)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_red_package_keeps_candidate_and_known_flake_continues(self) -> None:
         self.write(self.unit, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n')
         self.write(self.unit, "crates/alpha/src/lib.rs", "pub fn value() -> i32 { 1 }\n")
         _ = self.git("add", "crates/alpha", cwd=self.unit)
@@ -350,7 +331,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         failed = self.run_checkpoint(sha)
         self.assertIn("test: ", failed.process.stdout)
         self.assertIn("red: failed", failed.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), failed.before)
+        self.assertEqual(self.git("rev-parse", "production"), failed.before)
         self.assertEqual(len(self.events("verify.sh")), 2)
         (self.state / "fail-always-test").unlink()
         _ = (self.state / "fail-once-test").touch()
@@ -401,7 +382,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test cargo-tile`")
         failed = self.run_checkpoint(sha)
         self.assertIn("red: failed", failed.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), failed.before)
+        self.assertEqual(self.git("rev-parse", "production"), failed.before)
         # The base check runs the red tests alone on the tip before the merge; they pass there.
         self.assertEqual(self.events("verify.sh"), [["test", "cargo-tile"], ["test", "cargo-tile"],
                                                     ["test", "cargo-tile", "--filter", locale, "--filter", reader]])

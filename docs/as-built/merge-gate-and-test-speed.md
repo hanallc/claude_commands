@@ -476,19 +476,15 @@ The session runs `change_review.py live --merged <hash> --step <step> --repo <ch
 A refusal prints `REFUSED: <reason>` to stderr and exits 1.
 `GateArguments(argparse.Namespace)` defines the arguments; each refusal raises `GateRefused`.
 
-**Refusals before merging** (`merge_checkpoint`):
-- tracked uncommitted changes. Untracked files never block (`--untracked-files=no`), because each showrunner keeps a LOG there; a merge that would overwrite an untracked file fails and is aborted.
-- checkout not on the merge branch.
-- HEAD not `origin/<merge branch>` plus only local production doc commits after the fetch. `check_local_doc_commits` accepts a non-merge commit whose subject starts `production(` (`add_unit.commit_paths` makes them for add_unit and promote_showrunner, and leaves their push to the gate). Each one is printed, rolled back to on red, and pushed with the merge. Fetches use explicit `+refs/heads/X:refs/remotes/origin/X` refspecs.
-- checkpoint not an ancestor of `origin/<unit branch>`.
-- previous checkpoint not an ancestor of the checkpoint.
+The gate starts a numbered local candidate under the production merge lock.
+It holds an unpublished, dirty, or open merge branch.
+It also holds a checkpoint that is absent from the origin unit branch or does not follow the previous checkpoint.
 
-**Merge.** `git merge --no-ff` with subject `Merge <unit> <phase> (<checkpoint>) into <merge branch>` and `--body`. On a conflict the gate runs `merge --abort` and names the conflicting files.
-
-**Run, then check before push.** `run_suites` runs. Then `settings.json` at HEAD must match the approved blob prefix (`--settings-blob`, an 8–40 hex hash), and `origin/main` must be an ancestor of HEAD. Only then does the gate push the merge branch and print `Pushed <branch>: <short hash>`.
-A checkpoint rerun accepts its own recorded merge only for the same checkpoint, exact merge commit and original parents, with the remote branch still an ancestor of its base; it reruns the gate checks and pushes that commit, using a separate push recovery record rather than the test pass ledger.
-
-**Red, errors and signals.** Any exception after the merge, including red suites and `KeyboardInterrupt`, goes to `rollback_merge(repo, baseline)`. It aborts an in-progress merge and runs `git reset --keep <merge HEAD before the merge>`. If tracked files changed during the gate block that reset, it restores them to the merge tree and retries once; if the retry also fails, it reports `merge NOT undone; merge commit <hash>; blocking files: ...`. `rollback_signals()` turns SIGTERM and SIGHUP into `GateRefused`, so they roll back the same way; SIGINT arrives as `KeyboardInterrupt`.
+The gate merges the checkpoint on the candidate.
+It checks the approved `settings.json` blob and requires `origin/main` to be an ancestor of the tested tip.
+On green, the gate switches to the merge branch, fast-forwards it, and pushes.
+On red or interruption, the candidate keeps the merge commit.
+A retry creates a new candidate from origin.
 
 **Build holds.** SharedMachine waits before jobs, merging, and promotion while another session's natedev hold applies.
 The gate uses `build_targets.caller_holds_only_own`, so the sole holder runs at once.
@@ -894,83 +890,54 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 The runner takes each item with `next` under the line lock, so an item lands once and an edit never loses an item.
 The units board reads the line to show `<Nth> in line` for a checkpoint that waits to land.
 
+### Checkpoint candidates
+
+Each standalone checkpoint, batch, and child handoff starts from `origin/<merge branch>` under the production merge lock.
+The command names the local branch `candidate/<production>-<n>`.
+The number is one greater than the highest number for that production.
+The command aborts an open merge and discards tracked changes only in a candidate checkout.
+It holds the run if the merge branch has tracked changes, staged paths, or an open merge.
+It also holds the run if the local merge branch has unpublished commits.
+
+The checkpoint merge, main integration, and tests use the candidate checkout.
+A base red check uses a second candidate so that the first candidate keeps the tested merge.
+A red result or interruption before publication keeps the candidate commits and leaves the production branch at its prior tip.
+A user-requested `--bump` still runs its gate after publication.
+Validation fixes go on the candidate before publication.
+After green checks, the command switches to the production branch, fast-forwards it to the candidate, and pushes.
+A non-fast-forward push stops as held.
+The command keeps candidate branches local.
+
 ### Queued checkpoint batches
 
 `merge_checkpoint.py --production <name> --batch <file>` lands queued checkpoints in file order.
-Each nonempty line holds the single command's item arguments as shell words.
-The shared parser requires each item's unit, phase, hash, start time, and applicable flags.
-Batch lines refuse `--bump`, `--from-child`, and `--checkpoint` before any merge.
-The outer command refuses positional item arguments.
-A batch can contain one item.
+Each nonempty line holds one checkpoint's arguments as shell words.
+Batch lines refuse `--bump`, `--from-child`, and `--checkpoint`.
 
-1. Take the production merge lock once. While it holds the lock, `land_runs.landing` records every item's commit, so the units board says `waiting on running checkpoint`; a single land records its one commit the same way.
-   Each item that lands or stops adds a row to `land_results.jsonl` (`land_runs.record_result`); the board shows the newest row of a checkpoint that has not landed.
-2. Fetch the merge branch and the unit branches from origin.
-   If the merge branch fetch fails, ask each current requester to send the checkpoint again when origin is available.
-   Leave existing results unchanged when this fetch fails.
-   Fetch all origin heads only if an item still needs a commit or a fresh tracking ref.
-   Resolve every item to a commit before writing the record or starting a merge.
-   Refuse the batch and name the item if it cannot resolve to a commit.
-   Record each item's argument line and resolved commit in Git's internal directory, in batch order.
-   Normalize shell quoting and keep the argument order.
-   Resume checkpoint merges only when the arguments and commits match the record and an unpushed checkpoint belongs to the batch.
-   Identify checkpoint merges by their subjects and second parents.
-   If the record is missing or differs, refuse the batch and tell the requester how to start again.
-   Remove the record after the push or when the batch ends without unpushed merges.
-   If record removal fails, report a warning and continue.
-   Resume each item that the merge branch already contains through the single command's route, in file order.
-3. Retain the starting tip and whether a merge is unfinished.
-4. Check each remaining item and make its own merge commit.
-5. Test all code paths changed from the published merge branch tip through HEAD once.
-6. Use one `tested_main_push` hold, one push, and one local promotion.
-7. Complete each item's branch cleanup, receipt, review record, scratch cleanup, and director result.
+1. Take the production merge lock.
+2. Create a candidate from the published tip.
+3. Fetch unit branches and resolve each checkpoint.
+4. Record the ordered arguments, resolved commits, and candidate name in Git's internal directory.
+5. Resume pending promotion for checkpoints already on origin.
+6. Merge each remaining checkpoint on the candidate.
+7. Test the combined code paths from the published tip.
+8. Fast-forward the production branch and push once.
+9. Complete each row's receipt, review record, scratch cleanup, and director result.
 
-A resumed item tests an unpushed merge or resumes promotion of a pushed merge.
-A stop during test preparation, a red test, or a main conflict returns every pending item in the resumed batch.
-A published merge with a promotion marker keeps its completed result.
-For other stops, the existing resume rules apply.
+A retry begins on a fresh candidate from origin.
+It skips checkpoints already on origin that have a promotion marker.
+The record stays available if the candidate stops before publication.
+After a push, the command removes the record and reports a warning if removal fails.
+The old candidate stays available for inspection.
 
-Shrink and as-built items add no test paths of their own.
-A batch skips tests only when its unpublished paths belong entirely to its shrink and as-built items.
-The published tip is `origin/<merge branch>`.
-Main integration retains the existing retest rule before publication.
-Any item's `--cancel-prior` applies to the shared push.
-Review-list publication, style notification, checkout announcement, and Mac promotion run once for the batch.
-Each merge retains its own review ownership and completion record.
-
-A hold, failure, or cancellation ends a fresh batch and returns each row to its requester.
-Before each gate run, record the tested tip and each row's selected commands in memory.
-For attribution, compare a merged row with its merge's first parent.
-Compare an unmerged row with the destination tip before preparation.
-A red report names the failed test step and says whether the row selects it.
-If command selection failed for a row, report unknown changed paths and include the error.
-The batch stops at the first failed test command.
+Shrink and as-built checkpoints add no test paths.
+Main changes use the existing retest rules.
+Each row receives a stop notice that identifies the failed test and says whether the row selected it.
+The batch ends on the first failed test command.
 The next queued item can proceed after the batch exits.
-Before publication, the shared stop attempts to restore the starting tip.
-The batch record lists each row tip.
-The batch adds each main target to the record before Git starts the merge.
-The stop accepts HEAD at the expected tip or at a merge with that first parent and a recorded second parent.
-The batch reads MERGE_HEAD after every merge command.
-A successful command with an open merge stops the batch.
-The stop aborts a merge with a recorded target or an empty or unreadable MERGE_HEAD.
-The stop preserves an open merge to an unrelated target and reports the refusal.
-The stop aborts the merge before it queries origin.
-If abort restores the starting tip, the stop skips the query and reset.
-Without an open merge, the stop runs the reset even at the starting tip to clear merge state.
-A reset that moves HEAD requires origin to match the recorded published tip or the starting tip.
-The stop sends every notice before it writes result records.
-Rollback and result-record errors appear after the notices.
-Each run starts a fresh shared test log. Tests after main moves append to the same log.
-Publication rollback checks the live origin before it restores the tip.
-It also removes unpublished formatter commits.
 
-Shrink and as-built items use their commit subject's plan slug within the configured plan folder.
-Subjects without the closing-item format retain the configured plan.
-An ancestry hold names the first unmerged commit by its short hash and subject.
-A row that repeats a checkpoint in the batch receives instructions to resume it alone.
-
-`test_merge_checkpoint_batch.py` checks fresh and resumed red batches, formatter rollback, and the next queued item.
-`test_merge_checkpoint_rerun.py` covers shared publication and recovery after interruption.
+`test_merge_checkpoint_candidates.py` checks candidate isolation, retention, and publication.
+`test_merge_checkpoint_batch.py` checks queued and resumed batches.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.
 

@@ -296,7 +296,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         self.assertEqual(self.bump_gate_record(original.head)["result"], "green")
         self.assertEqual(record["production_doc"], str(self.doc))
 
-    def test_bump_resumes_an_unpushed_merge_without_running_tests_first(self) -> None:
+    def test_bump_retries_on_a_fresh_candidate_without_running_tests_first(self) -> None:
         self.prepare_bump_gate()
         checkpoint = self.checkpoint()
         before = self.git("rev-parse", "production", cwd=self.origin)
@@ -310,7 +310,9 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         with LauncherHangGuard("resume bumped merge without pre-push tests").protect():
             resumed = self.run_checkpoint(checkpoint, "--bump")
         self.assertEqual(resumed.process.returncode, 0, resumed.process.stdout + resumed.process.stderr)
-        self.assertEqual(self.assert_pushed(checkpoint), merge)
+        retained = f"{merge_checkpoint.CANDIDATE_PREFIX}example-1"
+        self.assertEqual(self.git("rev-parse", retained), merge)
+        self.assertEqual(self.assert_pushed(checkpoint), self.git("rev-parse", f"{merge_checkpoint.CANDIDATE_PREFIX}example-2"))
         self.finish_gate(self.wait_bump_gate_runs(1)[0])
         self.assertEqual(len(self.bump_gate_runs()), 1)
 
@@ -420,7 +422,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         checkpoint = self.checkpoint()
         result = self.run_checkpoint(checkpoint)
         self.assertNotEqual(result.process.returncode, 0)
-        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production"), result.before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
         self.assertIn("merge test 1", result.process.stdout)
         self.assertEqual(self.bump_notices(), [])

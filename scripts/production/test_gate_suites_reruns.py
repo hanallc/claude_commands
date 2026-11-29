@@ -6,12 +6,10 @@ from scripts.build_queue import queue_place
 import unittest
 import io
 import os
-import subprocess
 from typing import final
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
-from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -148,13 +146,16 @@ class MergeGateRerunsTests(GateSuitesFixture):
                 self.assertIn("fixture message failed", output.getvalue())
 
     @gate_suites("lib", "hooks")
-    def test_red_modules_fail_again_print_both_outputs_and_reset(self) -> None:
+    def test_red_modules_fail_again_print_both_outputs_and_keep_the_candidate(self) -> None:
         self.write(self.state / "red-lib", "red")
         self.write(self.state / "red-hooks", "red")
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assert_not_pushed()
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
+        head = self.git(self.checkout, "rev-parse", "candidate/quiet-1")
+        self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", head).split(),
+                         [head, self.base, self.checkpoint])
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
         for suite, module in (("lib", "test_first.py"), ("lib", "test_second.py"), ("hooks", "test_first.py")):
             self.assertIn(f"fixture failure in {suite}/{module}", result.stdout + result.stderr)
@@ -247,20 +248,23 @@ class MergeGateRerunsTests(GateSuitesFixture):
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(len(starts), self.module_count)
 
-    def test_red_gate_restores_tracked_debris_before_rollback(self) -> None:
+    def test_next_gate_discards_tracked_changes_on_the_red_candidate(self) -> None:
         self.write(self.state / "modify-tracked", "modify")
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
-        self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
-        self.assertIn("merge undone", result.stderr)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
+        first = self.git(self.checkout, "rev-parse", "candidate/quiet-1")
+        self.assertEqual((self.checkout / "unit.txt").read_text(), "gate debris\n")
+        self.assertIn("Kept candidate/quiet-1 locally.", result.stderr)
         self.assert_not_pushed()
-
-    def test_failed_rollback_names_merge_commit_and_blocking_files(self) -> None:
-        with mock.patch.object(gate, "git", return_value=subprocess.CompletedProcess([], 1, " M unit.txt", "blocked")), mock.patch.object(
-                gate, "checked_git", side_effect=["merge-commit", "unit.txt\0"]):
-            with self.assertRaisesRegex(GateRefused, "merge NOT undone; merge commit merge-commit; blocking files: M unit.txt"):
-                gate.rollback_merge(self.checkout, self.base)
+        (self.state / "modify-tracked").unlink()
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-1"), first)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-2"),
+                         self.git(self.origin, "rev-parse", "integration"))
+        self.assertEqual((self.checkout / "unit.txt").read_text(), "checkpoint\n")
+        self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
 
 
 if __name__ == "__main__":

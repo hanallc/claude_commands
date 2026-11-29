@@ -124,9 +124,11 @@ class CancelledHandoffResumeTests(unittest.TestCase):
                     (fixture.state / "events.jsonl").read_text().splitlines()]
         self.assertEqual([name for name in commands if name in ("verify.sh", "push")],
                          ["verify.sh", "verify.sh", "push"])
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
-        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), merge)
+        retained = f"{merge_checkpoint.CANDIDATE_PREFIX}example-1"
+        self.assertEqual(fixture.git("rev-parse", retained), merge)
+        tip = fixture.git("rev-parse", "HEAD")
+        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), tip)
+        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), tip)
         self.assertEqual(len(fixture.events("send.py")), 1)
 
     def test_resubmitted_cancelled_handoff_with_failing_tests_never_pushes_or_promotes(self) -> None:
@@ -145,7 +147,7 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), promotion_before)
 
 
-    def test_passed_handoff_tests_are_not_repeated_when_resuming_a_rejected_push(self) -> None:
+    def test_handoff_repeats_tests_on_a_fresh_candidate_after_a_rejected_push(self) -> None:
         fixture = self.handoff_fixture(0)
         before = fixture.git("rev-parse", "HEAD")
         checkpoint = fixture.checkpoint("crates/widget/src/lib.rs", "fn checked() {}\n")
@@ -154,12 +156,14 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         rejected = fixture.run_handoff(checkpoint)
         self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
         self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
+        retained = f"{merge_checkpoint.CANDIDATE_PREFIX}example-1"
+        self.assertEqual(fixture.git("rev-parse", retained), merge)
+        self.assertEqual(fixture.git("rev-parse", "production"), before)
         accepted = fixture.run_handoff(checkpoint)
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
-        self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
+        self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 3)
         self.assertEqual(len(fixture.events("push")), 2)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
+        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), fixture.git("rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":

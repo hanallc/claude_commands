@@ -119,7 +119,8 @@ def required(result: subprocess.CompletedProcess[str], step: str) -> str:
 
 
 def branch_tip(production: Production) -> str:
-    return required(git(production.checkout, "rev-parse", production.merge_branch), "ci collect")
+    """Read the merge branch even when the checkout is on a candidate."""
+    return required(git(production.checkout, "rev-parse", f"refs/heads/{production.merge_branch}"), "ci collect")
 
 
 def ci_push_remote(checkout: Path) -> CiPushRemote:

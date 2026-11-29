@@ -225,6 +225,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 _ = self.git("merge", "--no-ff", "-m", "Integrate production", "production")
                 _ = self.git("branch", "-f", "production", "HEAD")
                 _ = self.git("checkout", "production")
+                _ = self.git("push", "origin", "production")
                 self.assertNotIn(code_merge, self.git("rev-list", "--first-parent", "HEAD").splitlines())
                 self.assertEqual(self.git("merge-base", "--is-ancestor", code_merge, "production"), "")
                 closing = self.as_built_commit()
@@ -333,6 +334,7 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                     if outcome == "moving-red":
                         _ = (self.state / "second-red").touch()
                     if outcome == "resume":
+                        _ = self.git("switch", "-c", f"{merge_checkpoint.CANDIDATE_PREFIX}example-2")
                         _ = self.git("merge", "--no-ff", "-m", "Merge interrupted checkpoint", checkpoint)
                     result = self.run_checkpoint(checkpoint, phase="3")
                     tips: list[str] = []
@@ -355,16 +357,16 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                             # The moved main is red without the checkpoint too, so the checkpoint waits.
                             self.assertIn("red: held", result.process.stdout)
                             self.assertIn("merge director: package later-main, merge test 1 red on base ", result.process.stdout)
-                            self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                            self.assertEqual(self.git("rev-parse", "production"), before)
                         else:
                             self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
                             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tips[-1])
                     elif outcome == "conflict":
                         self.assertIn("push: held — origin/main conflicts: src/alpha.txt", result.process.stdout)
-                        self.assertIn("merge origin/main into the merge branch, resolve the conflict, and run the push again",
+                        self.assertIn("resolve the conflict on the source branch or on origin/main, then rerun the checkpoint",
                                       result.process.stdout)
                         self.assertEqual(self.events("checkpoint-test"), [])
-                        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                        self.assertEqual(self.git("rev-parse", "production"), before)
                     else:
                         self.assertEqual(len(set(tips)), 1)
                         self.assertEqual(self.git("merge-base", "--is-ancestor", main, tips[0]), "")
@@ -374,7 +376,7 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                             # The fixture is red on every tree, so the base check holds the checkpoint.
                             self.assertIn("red: held", result.process.stdout)
                             self.assertIn("send alpha: your checkpoint adds no red", result.process.stdout)
-                            self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                            self.assertEqual(self.git("rev-parse", "production"), before)
                         else:
                             self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
                             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tips[0])
@@ -486,7 +488,7 @@ if "-E" not in args:
                     continue
                 result = self.run_checkpoint(checkpoint, "--production", "sdlc")
                 if outcome == "wrong branch":
-                    self.assert_stopped_before_merge(result, "failed", f"on wrong-branch, expected {repo_branch}")
+                    self.assert_stopped_before_merge(result, "held", f"on wrong-branch, expected {repo_branch}")
                     self.assertEqual(self.git("rev-parse", "HEAD", cwd=destination), destination_before)
                     continue
                 self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
@@ -517,7 +519,7 @@ if "-E" not in args:
                     self.assertNotIn("beta:", result.process.stdout)
                     self.assertIn("other units: ok — same-repo: src/alpha.txt", result.process.stdout)
 
-    def test_failed_push_preserves_the_merge_branches_unpublished_tip(self) -> None:
+    def test_failed_push_preserves_the_merge_branch_and_candidate(self) -> None:
         rust_file = "src/alpha.rs"
         validation_failures = {
             "validation": ("rustfmt", f"error: expected a closing delimiter\n --> {rust_file}:2:5"),
@@ -530,7 +532,7 @@ if "-E" not in args:
             "git fatal": ("direct push to production", "fatal: the remote end hung up unexpectedly"),
             "branch moved": ("direct push to production", "merge branch moved during validation"),
         }
-        for failure in ("push", "final-fetch", "rollback-fetch", "rollback-ref", *validation_failures):
+        for failure in ("push", "final-fetch", *validation_failures):
             with self.subTest(failure=failure):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -542,10 +544,10 @@ if "-E" not in args:
                     _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
                 self.write(self.checkout, "local-only.txt", "local commit must survive\n")
                 _ = self.git("add", "local-only.txt")
-                _ = self.git("commit", "-m", "local merge branch work not on origin")
-                before = self.git("rev-parse", "HEAD")
+                _ = self.git("commit", "-m", "published merge branch work")
+                _ = self.git("push", "origin", "production")
+                before = self.git("rev-parse", "production")
                 remote = self.git("rev-parse", "origin/production")
-                self.assertNotEqual(before, remote)
                 main = self.push_main_change("main-only.txt", "independent main work\n")
                 step, diagnostic = validation_failures.get(failure, ("", ""))
                 validation = f"!!! VALIDATION FAILED at step: {step} !!!" if step and not step.startswith("direct push") else ""
@@ -557,34 +559,6 @@ if "-E" not in args:
                     _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 else:
                     checkpoint = self.checkpoint(rust_file if step else "src/alpha.txt")
-                if failure in ("rollback-fetch", "rollback-ref"):
-                    _ = self.git("merge", "--no-ff", "-m", "Merge checkpoint", checkpoint)
-                    self.assertNotEqual(self.git("rev-parse", "HEAD"), before)
-                    production = production_doc.ProductionDocument(
-                        self.doc, "example", "production", self.checkout, self.log, ZoneInfo("UTC"))
-                    arguments = (("fetch", "origin", "+refs/heads/production:refs/remotes/origin/production")
-                                 if failure == "rollback-fetch" else ("rev-parse", "refs/remotes/origin/production"))
-                    original_git = merge_checkpoint.git
-
-                    def fail_preparation(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-                        if args == arguments:
-                            return subprocess.CompletedProcess(["git", *args], 1, "", "fixture rollback preparation failed")
-                        return original_git(checkout, *args)
-
-                    with mock.patch.dict(os.environ, self.env), mock.patch.object(
-                            merge_checkpoint, "git", side_effect=fail_preparation) as commands:
-                        with self.assertRaises(checkpoint_gate.Stop) as stopped:
-                            with merge_checkpoint.push_rollback(production, before):
-                                self.fail("push preparation must stop before yield")
-                    self.assertEqual((stopped.exception.step, stopped.exception.state), ("push", "failed"))
-                    self.assertIn("fixture rollback preparation failed", stopped.exception.detail)
-                    self.assertFalse(any(call.args[1] in ("push", "ls-remote") for call in commands.call_args_list))
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
-                    self.assertEqual(self.git("status", "--porcelain"), "")
-                    self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
-                    self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
-                    self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
-                    continue
                 if failure == "push":
                     hook = self.origin / "hooks/pre-receive"
                     _ = hook.write_text("#!/bin/sh\nexit 1\n")
@@ -636,7 +610,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                                       result.process.stdout)
                     self.assertNotIn(progress, result.process.stdout)
                     notices = [line for line in result.process.stdout.splitlines() if line.startswith("send ")]
-                    if failure in ("validation rollback", "git fatal", "branch moved"):
+                    if failure in ("git fatal", "branch moved"):
                         self.assertEqual(notices, ["send alpha: the showrunner will inspect the failed command"])
                     else:
                         self.assertEqual(notices, [f"send alpha: repair the push failure in {rust_file} "
@@ -644,8 +618,6 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                     self.assertIn(f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n",
                                   push_log.read_text())
                     if failure == "validation rollback":
-                        self.assertIn("rollback failed", result.process.stdout)
-                        self.assertIn("not uptodate", result.process.stdout)
                         self.assertEqual((self.checkout / rust_file).read_text(), "partial formatter edit\n")
                         self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "HEAD"), "")
                 if failure == "final-fetch":
@@ -654,8 +626,8 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                     tested_tip = (self.state / "tested-tip").read_text()
                     self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, tested_tip), "")
                     self.assertEqual(self.git("merge-base", "--is-ancestor", main, tested_tip), "")
-                if failure != "validation rollback":
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                self.assertEqual(self.git("rev-parse", "production"), before)
+                self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "HEAD"), "")
                 self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
                 self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
@@ -736,7 +708,7 @@ raise SystemExit(1)
         with mock.patch.object(showrunners, "timer_docs", return_value={}):
             accepted = self.run_checkpoint(sha)
         self.assertEqual(accepted.process.returncode, 0, accepted.process.stdout + accepted.process.stderr)
-        self.assertIn("scope: ok — 1 changed paths; 1 came from origin merge branches", accepted.process.stdout)
+        self.assertIn("scope: ok — 1 changed paths", accepted.process.stdout)
         self.assertEqual((self.checkout / "outside/own-production.txt").read_text(), "already on own origin branch\n")
 
     def test_scope_leaves_out_paths_after_production_review_rows_are_added(self) -> None:
@@ -941,12 +913,12 @@ raise SystemExit(1)
         self.assertIn("is on origin/alpha-branch", result.process.stdout)
         self.assertFalse(any(call.args[1:3] == ("fetch", "--prune") for call in commands.call_args_list))
 
-    def test_unreachable_origin_still_fails_at_ancestry(self) -> None:
+    def test_unreachable_origin_holds_before_creating_a_candidate(self) -> None:
         sha = self.checkpoint()
         _ = self.git("remote", "set-url", "origin", str(self.root / "absent.git"))
         result = self.run_checkpoint(sha)
-        self.assert_stopped_before_merge(result, "failed", "ancestry: failed")
-        self.assertIn("send alpha: the showrunner will inspect the failed command", result.process.stdout)
+        self.assert_stopped_before_merge(result, "failed", "merge: failed")
+        self.assertIn("send alpha: send this checkpoint again when origin is available", result.process.stdout)
     def test_a_code_checkpoint_keeps_its_phases_scratch_folders(self) -> None:
         plan = self.root / "scratch-plan.md"
         _ = plan.write_text("### Phase 2 — Checkpoint\n\n### Phase 3 — Later work\n")

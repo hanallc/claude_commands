@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Merge a checkpoint, run the complete gate, then push (and optionally promote).
+"""Test a checkpoint on a candidate branch before advancing the merge branch.
 
 The queue reservation and the test runner governor use separate configuration keys.
 The governor starts a job when its expected memory fits and a CPU slot is free.
@@ -45,7 +45,7 @@ except FileNotFoundError:
 import argparse
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -86,7 +86,8 @@ from scripts.lib.build_steps import (CLAIM_FAILURE_SUFFIX, MAC_LINUX_PRELAUNCH_R
 from scripts.lint import memory_admit, sweep
 from scripts.message import send_budget, session_send
 from scripts.production import (  # noqa: E402
-    affected_modules, change_review, land_runs, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
+    affected_modules, change_review, checkpoint_gate, land_runs, session_staff, showrunners, staff, unit_config, unit_lookup,
+    unit_names,
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.production.gate_routes import (
@@ -642,7 +643,7 @@ class HeldGateToken:
 
 @dataclass
 class GateRecovery:
-    """Own the resources and merge baseline of one gate process."""
+    """Own the resources of one gate process."""
     path: Path
     repo: str
     pid: int
@@ -650,17 +651,15 @@ class GateRecovery:
     groups: dict[int, str] = field(default_factory=dict)
     folders: list[str] = field(default_factory=list)
     tokens: list[HeldGateToken] = field(default_factory=list)
-    rollback: str = ""
-    rollback_head: str = ""
-    rollback_source: str = ""
     finished: bool = False
 
     def save(self) -> None:
+        # Older gate processes also read these records.
         write_text_atomic(self.path, json.dumps({
             "repo": self.repo, "pid": self.pid, "start": self.start,
             "groups": self.groups, "folders": self.folders,
-            "tokens": [asdict(token) for token in self.tokens], "rollback": self.rollback,
-            "rollback_head": self.rollback_head, "rollback_source": self.rollback_source,
+            "tokens": [asdict(token) for token in self.tokens],
+            "rollback": "", "rollback_head": "", "rollback_source": "",
             "finished": self.finished}) + "\n")
 
     def add_group(self, pid: int) -> None:
@@ -680,7 +679,7 @@ class GateRecovery:
                              status.st_dev, status.st_ino, value.hex())
 
     def recover(self) -> None:
-        """Stop recorded groups, return tokens, and undo the merge."""
+        """Stop recorded groups and return tokens."""
         if self.finished:
             return
         stopping: set[int] = set()
@@ -749,24 +748,6 @@ class GateRecovery:
                         os.close(descriptor)
         for folder in self.folders:
             report_retained_gate_folder(folder, "the gate owner ended")
-        if self.rollback:
-            repo = Path(self.repo)
-            with gate_operation_lock(repo) as descriptor, ExitStack() as cleanup:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    print(f"Recovered gate {self.pid}: rollback waits for the live gate in {repo}", flush=True)
-                    return
-                _ = cleanup.enter_context(scratch.copy_lock(repo))
-                head = checked_git(repo, "rev-parse", "HEAD")
-                if head not in (self.rollback, self.rollback_head):
-                    parents = checked_git(repo, "rev-list", "--parents", "-n", "1", head).split()[1:]
-                    if parents != [self.rollback, self.rollback_source]:
-                        raise GateRefused(f"gate recovery kept {self.path}: HEAD {head} differs from the recorded merge")
-                rollback_merge(repo, self.rollback)
-                self.rollback = ""
-                self.save()
-            print(f"Recovered gate {self.pid}: merge undone, not pushed", flush=True)
         self.finish()
 
     def finish(self) -> None:
@@ -860,8 +841,7 @@ def recover_gate_record(path: Path) -> None:
                for entry in cast(list[object], data["folders"])]
     recovery = GateRecovery(path, cast(str, data["repo"]), pid, start,
                             {int(group): identity for group, identity in groups.items()},
-                            folders, tokens, cast(str, data["rollback"]),
-                            cast(str, data["rollback_head"]), cast(str, data["rollback_source"]))
+                            folders, tokens)
     active = ACTIVE_GATE_RECOVERY.set(recovery)
     try:
         recovery.recover()
@@ -904,7 +884,7 @@ def gate_recovery(repo: Path) -> Generator[GateRecovery]:
         finally:
             with cancellation.defer_cleanup_signals():
                 ACTIVE_GATE_RECOVERY.reset(token)
-                if not (recovery.groups or recovery.tokens or recovery.rollback):
+                if not (recovery.groups or recovery.tokens):
                     recovery.finish()
 
 
@@ -931,7 +911,7 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
                 ACTIVE_GATE_RECOVERY.reset(token)
     finally:
         if recovery.folders:
-            if not (recovery.groups or recovery.tokens or recovery.rollback):
+            if not (recovery.groups or recovery.tokens):
                 recovery.finish()
         else:
             shutil.rmtree(directory)
@@ -2231,21 +2211,6 @@ def write_push_record(path: Path, record: RecordedPush) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def checkpoint_retry_origin(repo: Path, origin: str, checkpoint: str) -> str:
-    """Trust only this checkpoint's recorded merge, with its original parents."""
-    record = read_push_record(push_record_path(repo, "checkpoint", origin + ":" + checkpoint))
-    if isinstance(record, NoRecordedPush):
-        return origin
-    head = checked_git(repo, "rev-parse", "HEAD")
-    if head != record.commit or record.source_commit != checkpoint:
-        return origin
-    parents = checked_git(repo, "rev-list", "--parents", "-n", "1", head).split()
-    if (parents != [record.commit, record.base, checkpoint]
-            or checked_git(repo, "rev-parse", origin) != record.base):
-        return origin
-    return record.commit
-
-
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
     main_repo = Path(str(args.main_repo)).expanduser().resolve()
@@ -2310,25 +2275,6 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
         raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: ssh exit={result.returncode}, ff_rc={statuses}; {detail}; the claude-sync job on the Mac retries within 15 minutes")
 
 
-def rollback_merge(repo: Path, baseline: str) -> None:
-    if git(repo, "rev-parse", "--verify", "MERGE_HEAD").returncode == 0:
-        _ = git(repo, "merge", "--abort")
-    merged = checked_git(repo, "rev-parse", "HEAD")
-    result = git(repo, "reset", "--keep", baseline)
-    if result.returncode == 0:
-        return
-    # The checkout started clean. Tracked edits created during the gate belong
-    # to this run; restore them to the merge tree before retrying once.
-    changed = checked_git(repo, "diff", "HEAD", "--name-only", "-z").split("\0")
-    tracked = [path for path in changed if path]
-    if tracked:
-        _ = git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked)
-    result = git(repo, "reset", "--keep", baseline)
-    if result.returncode:
-        blocking = git(repo, "status", "--porcelain", "--untracked-files=all").stdout.strip()
-        raise GateRefused(f"merge NOT undone; merge commit {merged}; blocking files: {blocking or result.stderr.strip()}; {result.stderr.strip()}")
-
-
 def notify_style(repo: Path, branch: str, tip: str) -> None:
     try:
         script = (os.environ.get("GATE_STYLE_SYNC") or shutil.which("style_sync.py")
@@ -2346,44 +2292,68 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         print("style sync: " + str(error).replace("\n", "; "), flush=True)
 
 
-# add_unit.commit_paths commits a production doc change on the merge branch and leaves its push to
-# this gate (user, 2026-10-08: a push of its own starts CI). Its subjects start with this.
-DOC_COMMIT_HEAD = "production("
+class CheckpointMergeSupport(Protocol):
+    CANDIDATE_PREFIX: str
+
+    def merge_lock(self, checkout: Path, name: str) -> AbstractContextManager[None]: ...
+
+    def start_candidate(self, checkout: Path, production: str, merge_branch: str) -> str: ...
 
 
-def check_local_doc_commits(repo: Path, origin: str) -> None:
-    """The merge HEAD is origin's merge branch plus only production doc commits, which go out with the merge."""
-    if git(repo, "merge-base", "--is-ancestor", origin, "HEAD").returncode:
-        raise GateRefused("merge HEAD differs from origin merge branch")
-    ahead = checked_git(repo, "log", "--format=%H %P%x09%s", f"{origin}..HEAD")
-    for line in ahead.splitlines():
-        hashes, _, subject = line.partition("\t")
-        if len(hashes.split()) != 2 or not subject.startswith(DOC_COMMIT_HEAD):
-            raise GateRefused(f"merge HEAD differs from origin merge branch: {hashes.split()[0][:12]} {subject}")
-        print(f"Local doc commit goes out with this merge: {hashes.split()[0][:12]} {subject}", flush=True)
+def push_gate_candidate(repo: Path, branch: str, candidate: str, merged: str) -> None:
+    merge_ref = f"refs/heads/{branch}"
+    before = checked_git(repo, "rev-parse", merge_ref)
+    with cancellation.defer_cleanup_signals():
+        _ = checked_git(repo, "switch", "--no-guess", branch)
+        _ = checked_git(repo, "merge", "--ff-only", f"refs/heads/{candidate}")
+        pushed = git(repo, "push", "origin", f"{merge_ref}:{merge_ref}")
+        if pushed.returncode == 0:
+            return
+        failure = f"merge held: push to origin/{branch} failed: {failure_detail(pushed)}"
+        try:
+            fetch_branches(repo, branch)
+            published = f"refs/remotes/origin/{branch}"
+            # The candidate keeps the tested commit if origin did not receive it.
+            if before != merged and git(repo, "merge-base", "--is-ancestor", merged, published).returncode == 1:
+                _ = checked_git(repo, "switch", "--no-guess", candidate)
+                _ = checked_git(repo, "update-ref", merge_ref, before, merged)
+        except (GateRefused, OSError, subprocess.SubprocessError) as error:
+            raise GateRefused(f"{failure}. Could not confirm or restore the local merge branch: {error}") from error
+        raise GateRefused(failure)
 
 
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     hold = BuildHoldWait()
     hold.wait_until_free()
     repo = Path(str(args.repo)).resolve()
-    # Untracked files (each showrunner's LOG) never block; a merge that would
-    # overwrite one fails on its own and is aborted.
-    if checked_git(repo, "status", "--porcelain", "--untracked-files=no"):
-        raise GateRefused("merge checkout has uncommitted tracked changes")
-    if checked_git(repo, "branch", "--show-current") != args.merge_branch:
-        raise GateRefused("checkout is not on the merge branch")
-    fetch_branches(repo, args.merge_branch, args.unit_branch)
+    production, review_list = change_review_list(args)
+    try:
+        owner = (showrunners.owner_for(args.production) if args.production
+                 else unit_lookup.doc_owner(production, staff.snapshot()))
+    except (ValueError, staff.StaffUnreadable) as error:
+        raise GateRefused(str(error)) from error
+    # merge_checkpoint imports gate. Load its shared lock and prefix when the gate runs.
+    support = cast(CheckpointMergeSupport, cast(object, import_module("scripts.production.merge_checkpoint")))
+    with support.merge_lock(repo, owner.name):
+        try:
+            candidate = support.start_candidate(repo, owner.name, args.merge_branch)
+        except checkpoint_gate.Stop as error:
+            raise GateRefused(f"{error.step} {error.state}: {error.detail}") from error
+        if not candidate.startswith(support.CANDIDATE_PREFIX):
+            raise GateRefused(f"{candidate} is outside the candidate branch namespace")
+        return run_gate_candidate(args, target, repo, hold, production, review_list, candidate)
+
+
+def run_gate_candidate(args: GateArguments, target: GateTarget, repo: Path, hold: BuildHoldWait,
+                       production: Path, review_list: Path | None, candidate: str) -> int:
     baseline = checked_git(repo, "rev-parse", "HEAD")
+    fetch_branches(repo, args.unit_branch)
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
-    origin = f"origin/{args.merge_branch}"
-    check_local_doc_commits(repo, checkpoint_retry_origin(repo, origin, checkpoint))
     previous = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.previous_checkpoint}^{{commit}}")
     if git(repo, "merge-base", "--is-ancestor", checkpoint, f"origin/{args.unit_branch}").returncode:
         raise GateRefused("checkpoint is not on origin unit branch")
     if git(repo, "merge-base", "--is-ancestor", previous, checkpoint).returncode:
         raise GateRefused("previous checkpoint is not an ancestor of checkpoint")
-    production, review_list = change_review_list(args)
     try:
         commits = change_review.unit_commits(repo, checkpoint, previous, str(args.merge_branch))
     except change_review.ChangeReviewError as error:
@@ -2398,29 +2368,18 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         except (change_review.ChangeReviewError, OSError) as error:
             raise GateRefused(f"{error}: the staff record is read before the merge") from error
     subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
-    recovery = ACTIVE_GATE_RECOVERY.get()
-    if isinstance(recovery, GateRecovery):
-        recovery.rollback = baseline
-        recovery.rollback_head = baseline
-        recovery.rollback_source = checkpoint
-        recovery.save()
     try:
         hold.wait_until_free()
         result = git(repo, "merge", "--no-ff", "-m", f"{subject}\n\n{args.body}", checkpoint)
         if result.returncode:
             conflicts = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip()
-            abort = git(repo, "merge", "--abort")
+            abort = (git(repo, "merge", "--abort") if
+                     git(repo, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0 else None)
             raise GateRefused(f"merge failed; conflicts: {conflicts or '(none)'}; {result.stderr.strip()}"
-                              + (f"; abort failed: {abort.stderr.strip()}" if abort.returncode else ""))
+                              + (f"; abort failed: {abort.stderr.strip()}" if abort is not None and abort.returncode else ""))
         merged = checked_git(repo, "rev-parse", "HEAD")
-        if isinstance(recovery, GateRecovery):
-            recovery.rollback_head = merged
-            recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
-        if merged != baseline:
-            write_push_record(push_record_path(repo, "checkpoint", origin + ":" + checkpoint),
-                              RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
@@ -2436,23 +2395,23 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             if suites.time_limit_report:
                 tell_time_limit(args.unit, repo, suites)
             raise GateRefused("RED: " + (suites.time_limit_report or "types or suites failed"))
-        fetch_branches(repo, "main")
-        if git(repo, "merge-base", "--is-ancestor", "origin/main", "HEAD").returncode:
-            raise GateRefused("origin/main is not an ancestor of the merge branch")
         hold.wait_until_free()
+        fetch_branches(repo, "main", args.merge_branch)
+        if git(repo, "merge-base", "--is-ancestor", "origin/main", merged).returncode:
+            raise GateRefused("origin/main is not an ancestor of the candidate")
+        if checked_git(repo, "rev-parse", f"refs/remotes/origin/{args.merge_branch}") != baseline:
+            raise GateRefused(f"merge held: origin/{args.merge_branch} moved during the gate")
+        if (checked_git(repo, "branch", "--show-current") != candidate
+                or checked_git(repo, "rev-parse", "HEAD") != merged
+                or checked_git(repo, "status", "--porcelain", "--untracked-files=no")
+                or git(repo, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0):
+            raise GateRefused(f"merge held: {candidate} changed during the gate")
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as error:
-        rollback_merge(repo, baseline)
-        if isinstance(recovery, GateRecovery):
-            recovery.rollback = ""
-            recovery.save()
         refused = MacLinuxTookNoRun if isinstance(error, MacLinuxTookNoRun) else GateRefused
-        raise refused(f"{error or type(error).__name__}; merge undone, not pushed") from error
-    if isinstance(recovery, GateRecovery):
-        recovery.rollback = ""
-        recovery.save()
-    _ = checked_git(repo, "push", "origin", str(args.merge_branch))
+        raise refused(f"{error or type(error).__name__}. Kept {candidate} locally.") from error
+    push_gate_candidate(repo, args.merge_branch, candidate, merged)
     notify_style(repo, str(args.merge_branch), checked_git(repo, "rev-parse", "HEAD"))
     print(f"Pushed {args.merge_branch}: {checked_git(repo, 'rev-parse', '--short', 'HEAD')}", flush=True)
     if args.promote:

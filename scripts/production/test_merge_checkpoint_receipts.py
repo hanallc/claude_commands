@@ -52,7 +52,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         _ = (self.state / "fail-checkpoint-test").touch()
         failed = self.run_checkpoint(checkpoint)
         self.assertNotEqual(failed.process.returncode, 0)
-        self.assertEqual(self.git("rev-parse", "HEAD"), failed.before)
+        self.assertEqual(self.git("rev-parse", "production"), failed.before)
         self.assertEqual(self.receipts(), [])
     def test_abbreviated_checkpoint_keeps_full_hash_wait_attribution_and_receipt(self) -> None:
         checkpoint = self.checkpoint()

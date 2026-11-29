@@ -162,7 +162,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertIn("Gate hold wait: 37.00s (excluded from Gate tests)", output.getvalue())
         self.assertIn("Gate tests: 0.00s;", output.getvalue())
 
-    def test_final_hold_read_error_undoes_the_merge_without_pushing(self) -> None:
+    def test_final_hold_read_error_keeps_the_merge_on_the_candidate(self) -> None:
         wait_until_free = gate.BuildHoldWait.wait_until_free
         reads = 0
 
@@ -185,10 +185,10 @@ class MergeGateHoldTests(TemporaryHoldTest):
             ])
         self.assertNotEqual(code, 0, output.getvalue())
         self.assertIn("natedev hold state cannot be read", output.getvalue())
-        self.assertIn("merge undone, not pushed", output.getvalue())
-        self.assertEqual(self.gate.git(self.gate.checkout, "rev-parse", "HEAD"), self.gate.base)
+        self.assertIn("Kept candidate/quiet-1 locally.", output.getvalue())
+        self.assertEqual(self.gate.git(self.gate.checkout, "rev-parse", "integration"), self.gate.base)
         self.gate.assert_not_pushed()
-        self.assertFalse((self.gate.checkout / "unit.txt").exists())
+        self.assertTrue((self.gate.checkout / "unit.txt").exists())
 
     def test_signalled_module_and_types_jobs_resume_after_hold_release(self) -> None:
         for suite in ("hooks", "types"):

@@ -674,9 +674,9 @@ with lock.open("a") as held:
             self.assert_main_push_lock_available()
             return original_tests(request, paths, merge_head)
 
-        def push(production: Production, may_undo: bool) -> str:
+        def push(production: Production, candidate: str) -> str:
             started.append(time.monotonic())
-            return original_push(production, may_undo)
+            return original_push(production, candidate)
 
         def promote_with_contender(checkout: Path, branch: str, tip: str) -> (
                 merge_checkpoint.PromotionAlreadyAtTip | merge_checkpoint.PromotionOriginPushed |
@@ -849,11 +849,11 @@ with lock.open("a") as held:
             missing_at.append("prepare")
             return original_prepare(production, merge_head, published_tip=published_tip)
 
-        def push_without_refs(production: ProductionDocument, may_undo: bool) -> str:
+        def push_without_refs(production: ProductionDocument, candidate: str) -> str:
             _ = self.git("update-ref", "-d", "refs/remotes/origin/production", cwd=production.checkout)
             self.assertEqual(self.git("for-each-ref", "refs/remotes/origin/production", cwd=production.checkout), "")
             missing_at.append("push")
-            return original_push(production, may_undo)
+            return original_push(production, candidate)
 
         def promote_without_refs(checkout: Path, branch: str, tip: str) -> (
                 merge_checkpoint.PromotionAlreadyAtTip | merge_checkpoint.PromotionOriginPushed |
@@ -1018,6 +1018,7 @@ with lock.open("a") as held:
         sha = self.checkpoint()
         before = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
         subject = f"Merge alpha phase 2 ({sha[:7]}) into production"
+        _ = self.git("switch", "-c", f"{merge_checkpoint.CANDIDATE_PREFIX}example-1")
         _ = self.git("merge", "--no-ff", "-q", "-m", subject, sha, cwd=self.checkout)
         _ = (self.state / "fail-checkpoint-test").touch()
         red = self.run_checkpoint(sha)

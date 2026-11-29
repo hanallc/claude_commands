@@ -212,39 +212,34 @@ class MergeGateCheckpointTests(MergeGateFixture):
                     self.assertEqual(restored, [previous])
 
     def test_checkpoint_retries_its_merge_after_a_stop_before_push(self) -> None:
-        checked = gate.checked_git
-
-        def stop_at_push(repo: Path, *arguments: str) -> str:
-            if arguments == ("push", "origin", "integration"):
-                raise GateRefused("injected stop before push")
-            return checked(repo, *arguments)
-
-        with mock.patch.object(gate, "checked_git", side_effect=stop_at_push):
+        _ = self.git(self.checkout, "branch", "candidate/quiet-9", self.base)
+        _ = self.git(self.checkout, "branch", "candidate/quiet-12", self.base)
+        _ = self.git(self.checkout, "branch", "candidate/other-100", self.base)
+        with mock.patch.object(gate, "push_gate_candidate", side_effect=GateRefused("injected stop before push")):
             stopped = self.run_gate()
         self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertIn("injected stop before push", stopped.stderr)
-        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "candidate/quiet-13")
+        merged = self.git(self.checkout, "rev-parse", "candidate/quiet-13")
         self.assertNotEqual(merged, self.base)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
         self.assert_not_pushed()
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
-        self.assertEqual(self.git(self.origin, "rev-parse", "integration"), merged)
+        tip = self.git(self.checkout, "rev-parse", "candidate/quiet-14")
+        self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-13"), merged)
+        self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "integration")
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), tip)
+        self.assertEqual(self.git(self.origin, "rev-parse", "integration"), tip)
         self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
-                         [merged, self.base, self.checkpoint])
+                         [tip, self.base, self.checkpoint])
+        self.assertEqual(self.git(self.origin, "for-each-ref", "refs/heads/candidate/"), "")
 
     def test_checkpoint_retry_refuses_a_remote_rewound_below_its_base(self) -> None:
         self.write(self.checkout / "published.txt", "published code\n")
         published = self.commit(self.checkout, "published non-doc change")
         _ = self.git(self.checkout, "push", "origin", "integration")
-        checked = gate.checked_git
-
-        def stop_at_push(repo: Path, *arguments: str) -> str:
-            if arguments == ("push", "origin", "integration"):
-                raise GateRefused("injected stop before push")
-            return checked(repo, *arguments)
-
-        with mock.patch.object(gate, "checked_git", side_effect=stop_at_push):
+        with mock.patch.object(gate, "push_gate_candidate", side_effect=GateRefused("injected stop before push")):
             stopped = self.run_gate()
         self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertIn("injected stop before push", stopped.stderr)
@@ -252,32 +247,36 @@ class MergeGateCheckpointTests(MergeGateFixture):
         self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
                          [merged, published, self.checkpoint])
         _ = self.git(self.origin, "update-ref", "refs/heads/integration", self.base, published)
+        self.write(self.checkout / "unit.txt", "unfinished candidate\n")
 
         result = self.run_gate()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("merge HEAD differs from origin merge branch", result.stderr)
+        self.assertIn("merge held: the local merge branch integration is ahead of", result.stderr)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), published)
+        self.assertEqual((self.checkout / "unit.txt").read_text(), "unfinished candidate\n")
         self.assertEqual(self.git(self.origin, "rev-parse", "integration"), self.base)
 
-    def test_checkpoint_retry_refuses_a_recorded_merge_for_another_checkpoint(self) -> None:
-        checked = gate.checked_git
+    def test_non_fast_forward_push_keeps_the_remote_tip_and_the_candidate(self) -> None:
+        remote_tip = self.git(self.origin, "-c", "user.name=Merge Gate Fixture", "-c", "user.email=gate@example.invalid",
+                              "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "A new merge")
+        command = gate.git
 
-        def stop_at_push(repo: Path, *arguments: str) -> str:
-            if arguments == ("push", "origin", "integration"):
-                raise GateRefused("injected push failure")
-            return checked(repo, *arguments)
+        def move_remote(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+            if arguments == ("push", "origin", "refs/heads/integration:refs/heads/integration"):
+                _ = self.git(self.origin, "update-ref", "refs/heads/integration", remote_tip, self.base)
+            return command(repo, *arguments)
 
-        with mock.patch.object(gate, "checked_git", side_effect=stop_at_push):
-            stopped = self.run_gate()
-        self.assertIn("injected push failure", stopped.stderr)
-        merged = self.git(self.checkout, "rev-parse", "HEAD")
-        self.write(self.unit / "next.txt", "next checkpoint\n")
-        checkpoint = self.commit(self.unit, "next checkpoint")
-        _ = self.git(self.unit, "push", "origin", "unit-phase")
-        result = self.run_gate(checkpoint=checkpoint)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
-        self.assert_not_pushed()
+        with mock.patch.object(gate, "git", side_effect=move_remote):
+            result = self.run_gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("merge held: push to origin/integration failed", result.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", "integration"), remote_tip)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
+        self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "candidate/quiet-1")
+        candidate = self.git(self.checkout, "rev-parse", "candidate/quiet-1")
+        self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", candidate).split(),
+                         [candidate, self.base, self.checkpoint])
 
     @gate_suites("folder_from_the_checkout")
     def test_a_folder_without_a_registry_entry_runs_and_is_reported(self) -> None:
@@ -416,8 +415,24 @@ class MergeGateCheckpointTests(MergeGateFixture):
 
     def test_dirty_merge_checkout_is_refused_without_destroying_changes(self) -> None:
         self.write(self.checkout / "subject.txt", "uncommitted\n")
-        self.assert_refused_before_gate(self.run_gate())
-        self.assertEqual((self.checkout / "subject.txt").read_text(), "uncommitted\n")
+        _ = self.git(self.checkout, "add", "subject.txt")
+        self.write(self.checkout / "subject.txt", "unstaged\n")
+        result = self.run_gate()
+        self.assert_refused_before_gate(result)
+        self.assertIn("merge held:", result.stderr)
+        self.assertIn("staged paths", result.stderr)
+        self.assertEqual((self.checkout / "subject.txt").read_text(), "unstaged\n")
+        self.assertEqual(self.git(self.checkout, "show", ":subject.txt"), "uncommitted")
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+
+    def test_open_merge_on_the_merge_branch_is_preserved(self) -> None:
+        _ = self.git(self.checkout, "merge", "--no-ff", "--no-commit", self.checkpoint)
+        result = self.run_gate()
+        self.assert_refused_before_gate(result)
+        self.assertIn("merge held:", result.stderr)
+        self.assertIn("open merge", result.stderr)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "MERGE_HEAD"), self.checkpoint)
+        self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-only"), "unit.txt")
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
 
     def test_untracked_showrunner_log_does_not_block_the_gate(self) -> None:
@@ -440,46 +455,34 @@ class MergeGateCheckpointTests(MergeGateFixture):
         self.assert_refused_before_gate(self.run_gate())
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), local)
 
-    def test_a_local_production_doc_commit_goes_out_with_the_merge(self) -> None:
-        # agents retire, add_unit and promote_showrunner leave their doc commit to the next merge push.
+    def test_local_production_doc_commit_holds_the_merge(self) -> None:
         self.write(self.checkout / "local.txt", "retired\n")
         local = self.commit(self.checkout, "production(fixture): retire alpha")
         result = self.run_gate()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"Local doc commit goes out with this merge: {local[:12]}", result.stdout)
-        head = self.git(self.checkout, "rev-parse", "HEAD")
-        self.assertEqual(self.git(self.origin, "rev-parse", "integration"), head)
-        self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
-                         [head, local, self.checkpoint])
-
-    def test_a_red_gate_keeps_the_local_production_doc_commit(self) -> None:
-        self.write(self.checkout / "local.txt", "retired\n")
-        local = self.commit(self.checkout, "production(fixture): retire alpha")
-        self.write(self.state / "modify-tracked", "modify")
-        result = self.run_gate()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_refused_before_gate(result)
+        self.assertIn("merge held: the local merge branch integration is ahead of", result.stderr)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), local)
-        self.assert_not_pushed()
 
-    def test_a_mac_linux_guest_that_took_no_run_undoes_the_merge_with_one_line(self) -> None:
+    def test_a_mac_linux_guest_that_took_no_run_reports_the_candidate_with_one_line(self) -> None:
         cause = "the guest did not arm the run: fixture SSH refused the connection"
         with mock.patch.object(gate, "run_gate_suites",
                                side_effect=gate.MacLinuxTookNoRun(f"Mac Linux guest took no run: {cause}")):
             result = self.run_gate()
         self.assertEqual(result.returncode, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, result.stdout + result.stderr)
         self.assertEqual(result.stderr.splitlines()[-1:],
-                         [f"Mac Linux guest took no run: {cause}; merge undone, not pushed"])
+                         [f"Mac Linux guest took no run: {cause}. Kept candidate/quiet-1 locally."])
         self.assertNotIn("REFUSED", result.stderr)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
+        self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "candidate/quiet-1")
         self.assert_not_pushed()
 
-    def test_merge_checkout_behind_origin_is_refused(self) -> None:
+    def test_candidate_starts_at_origin_when_the_merge_branch_is_behind(self) -> None:
         _ = self.git(self.unit, "push", "origin", "HEAD:integration")
         result = self.run_gate()
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git(self.origin, "rev-parse", "integration"), self.checkpoint)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
-        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.checkpoint)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-1"), self.checkpoint)
 
     def test_wrong_checkout_branch_is_refused(self) -> None:
         _ = self.git(self.checkout, "checkout", "-b", "wrong-branch")
@@ -631,6 +634,7 @@ class MergeGateCheckpointTests(MergeGateFixture):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         head = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-1"), head)
         self.assertEqual(self.git(self.origin, "rev-parse", "integration"), head)
         notifications = [call["args"] for call in self.calls() if call["tool"] == "style_sync.py"]
         self.assertEqual(notifications, [["notify", "--repo-dir", str(self.checkout), "--branch", "integration", "--tip", head]])

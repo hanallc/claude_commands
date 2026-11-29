@@ -384,6 +384,11 @@ class MergeCheckpointFixture(unittest.TestCase):
             # which waited for a screen click after the test ended. A shell script starts the Python stub.
             self.executable(home_stubs / name, STUB)
             self.executable(directory / name, f'#!/bin/sh\nexec {shlex.quote(str(home_stubs / name))} "$@"\n')
+        push_direct = ('#!/bin/sh\n'
+                       'printf "%s\\n" "$CANCEL_PRIOR" >> "$CHECKPOINT_TEST_STATE/cancel-prior"\n'
+                       'exec git push origin "HEAD:refs/heads/$PUSH_TARGET_BRANCH"\n')
+        self.executable(self.bin / "push_direct.sh", push_direct)
+        self.executable(home / ".claude/scripts/validate_and_push/push_direct.sh", push_direct)
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
             _ = fixture_member("showrunner", name="example")
         self.production_doc()

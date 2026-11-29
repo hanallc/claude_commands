@@ -257,7 +257,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         _ = self.git("add", "unrelated.txt")
         before = self.git("rev-parse", "HEAD")
         staged = self.run_checkpoint(shrink, "--shrink", review=False)
-        self.assertIn("scope: held", staged.process.stdout)
+        self.assertIn("merge: held", staged.process.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "unrelated.txt")
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr
 import io
 import json
 import os
@@ -212,10 +212,9 @@ sys.stdin.read(1)
             stdout, stderr = leader.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(leader.returncode, 0, stdout + stderr)
             folder = self.abandoned_gate(recovery)
-            _ = self.git(self.checkout, "merge", "--no-edit", self.checkpoint)
-            recovery.rollback = self.base
-            recovery.rollback_head = self.git(self.checkout, "rev-parse", "HEAD")
-            recovery.rollback_source = self.checkpoint
+            _ = self.git(self.checkout, "switch", "-c", "candidate/quiet-1")
+            _ = self.git(self.checkout, "merge", "--no-ff", "--no-edit", self.checkpoint)
+            merged = self.git(self.checkout, "rev-parse", "HEAD")
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             try:
                 with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -227,7 +226,8 @@ sys.stdin.read(1)
             self.assert_process_stopped(member)
             self.assertEqual(self.jobserver_tokens(), b"Q")
             self.assertTrue(folder.is_dir())
-            self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+            self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
+            self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
             self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
             self.assertTrue(recovery.path.is_file())
         finally:
@@ -240,48 +240,32 @@ sys.stdin.read(1)
                 except ProcessLookupError:
                     pass
 
-        for live_holder in (False, True):
-            with self.subTest(live_holder=live_holder), mock.patch.dict(os.environ, self.environment, clear=True):
-                with ExitStack() as holder:
-                    if live_holder:
-                        _ = holder.enter_context(gate.gate_recovery(self.checkout))
-                    directory = gate.gate_run_directory(self.checkout)
-                    directory.mkdir(parents=True, exist_ok=True)
-                    recovery = gate.GateRecovery(directory / "dead-owner.json", str(self.checkout),
-                                                       leader.pid, "ended-owner")
-                    folder = self.abandoned_gate(recovery)
-                    _ = self.git(self.checkout, "merge", "--no-edit", self.checkpoint)
-                    merged = self.git(self.checkout, "rev-parse", "HEAD")
-                    recovery.rollback = self.base
-                    recovery.rollback_head = merged
-                    recovery.rollback_source = self.checkpoint
-                    descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
-                    try:
-                        recovery.tokens.append(recovery.token(descriptor, os.read(descriptor, 1)))
-                        recovery.save()
-                    finally:
-                        os.close(descriptor)
-                    if live_holder:
-                        output = io.StringIO()
-                        with redirect_stdout(output):
-                            recovery.recover()
-                        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
-                        record = cast(dict[str, object], json.loads(recovery.path.read_text()))
-                        self.assertEqual(record["rollback"], self.base)
-                        self.assertEqual(record["groups"], {})
-                        self.assertEqual(record["tokens"], [])
-                        self.assertEqual(record["folders"], [str(folder)])
-                        self.assertEqual(len(output.getvalue().splitlines()), 1)
-                        self.assertIn("rollback waits for the live gate", output.getvalue())
-                    else:
-                        with gate.gate_recovery(self.unit):
-                            self.assertEqual(self.jobserver_tokens(), b"Q")
-                    self.assertEqual(self.jobserver_tokens(), b"Q")
-                    self.assertTrue(folder.is_dir())
-                with gate.gate_recovery(self.checkout):
-                    self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
-                    self.assertTrue(recovery.path.is_file())
-                self.assertEqual(list(directory.glob("*.json")), [recovery.path])
+    def test_recovery_of_an_older_gate_record_keeps_the_merge_branch(self) -> None:
+        self.supply_jobserver(b"Q")
+        _ = self.git(self.checkout, "merge", "--no-ff", "--no-edit", self.checkpoint)
+        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            directory = gate.gate_run_directory(self.checkout)
+            directory.mkdir(parents=True, exist_ok=True)
+            recovery = gate.GateRecovery(directory / "dead-owner.json", str(self.checkout), 5_000_001, "ended-owner")
+            folder = self.abandoned_gate(recovery)
+            descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
+            try:
+                recovery.tokens.append(recovery.token(descriptor, os.read(descriptor, 1)))
+                recovery.save()
+            finally:
+                os.close(descriptor)
+            record = cast(dict[str, object], json.loads(recovery.path.read_text()))
+            self.write(recovery.path, json.dumps({**record, "rollback": self.base, "rollback_head": merged,
+                                                  "rollback_source": self.checkpoint}))
+            with gate.gate_recovery(self.unit):
+                self.assertEqual(self.jobserver_tokens(), b"Q")
+            self.assertTrue(folder.is_dir())
+            self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), merged)
+            self.assert_not_pushed()
+            saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
+            self.assertIs(saved["finished"], True)
+            self.assertEqual(list(directory.glob("*.json")), [recovery.path])
 
     def test_recovery_drops_a_non_fifo_token_without_writing(self) -> None:
         pool = self.root / "token-pool"
@@ -460,7 +444,7 @@ gate.run_suites(Path.cwd(), full=True)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(list(parent.iterdir()), [], result.stdout + result.stderr)
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
         self.assert_not_pushed()
 
     def test_stop_after_launch_reaps_child_before_returning_capacity(self) -> None:
@@ -537,9 +521,9 @@ gate.start_gate_job = stop_after_start
             except ProcessLookupError:
                 pass
 
-    def test_termination_signals_roll_back_and_clean_module_groups(self) -> None:
+    def test_termination_signals_keep_candidates_and_clean_module_groups(self) -> None:
         active_runs = self.state / "runner/active-runs"
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for number, sig in enumerate((signal.SIGTERM, signal.SIGINT, signal.SIGHUP), 1):
             with self.subTest(sig=sig):
                 child = 0
                 previous_records = set(active_runs.glob("*/*.json"))
@@ -580,6 +564,11 @@ gate.run_gate_suites = whole_gate
                     fields = Path(f"/proc/{leftover}/stat").read_text().rsplit(")", 1)[1].split()
                     self.assertEqual(fields[2:4], [str(leftover), str(leftover)])
                     self.assertEqual(self.jobserver_tokens(), b"")
+                    candidate = f"candidate/quiet-{number}"
+                    self.assertEqual(self.git(self.checkout, "branch", "--show-current"), candidate)
+                    merged = self.git(self.checkout, "rev-parse", candidate)
+                    self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", merged).split(),
+                                     [merged, self.base, self.checkpoint])
                     process.send_signal(sig)
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, -sig, output + errors)
@@ -591,26 +580,16 @@ gate.run_gate_suites = whole_gate
                     record_path, = records
                     record = cast(dict[str, object], json.loads(record_path.read_text()))
                     self.assertEqual(record["pid"], process.pid)
-                    self.assertEqual(record["rollback"], self.base)
+                    self.assertEqual(record["rollback"], "")
                     folders = [Path(folder) for folder in cast(list[str], record["folders"])]
                     self.assertTrue(folders)
                     self.assertTrue(all(folder.is_dir() for folder in folders))
                     (self.state / "hold-module").unlink()
                     (self.state / "leak-child").unlink()
-                    if sig == signal.SIGTERM:
-                        merged = self.git(self.checkout, "rev-parse", "HEAD")
-                        self.write(self.checkout / "later.txt", "an unrelated later commit")
-                        later = self.commit(self.checkout, "Add an unrelated later commit")
-                        refused = self.run_gate("--tests-only", "--full", own_process=True)
-                        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                        self.assertIn("differs from the recorded merge", refused.stderr)
-                        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), later)
-                        self.assertTrue(record_path.is_file())
-                        _ = self.git(self.checkout, "reset", "--hard", merged)
                     recovered = self.run_gate("--tests-only", "--full", own_process=True)
                     self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-                    self.assertIn("merge undone", recovered.stdout)
-                    self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+                    self.assertEqual(self.git(self.checkout, "rev-parse", candidate), merged)
+                    self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
                     self.assert_process_stopped(child)
                     self.assert_process_stopped(leftover)
                     self.assertTrue(all(folder.is_dir() for folder in folders))
@@ -628,9 +607,8 @@ gate.run_gate_suites = whole_gate
                             send_process_group(child, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
-                    _ = self.git(self.checkout, "reset", "--keep", self.base)
 
-    def test_signal_during_merge_aborts_pending_merge_and_its_hook(self) -> None:
+    def test_next_gate_aborts_the_merge_left_by_an_interrupted_hook(self) -> None:
         ready = self.state / "merge-hook-ready"
         hook = self.checkout / ".git" / "hooks" / "prepare-commit-msg"
         # The pid is published by rename, so the test never reads a created but
@@ -656,14 +634,18 @@ gate.run_gate_suites = whole_gate
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
             hook.unlink()
-            recovered = self.run_gate("--tests-only", "--full", own_process=True)
+            self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "candidate/quiet-1")
+            self.assertEqual(self.git(self.checkout, "rev-parse", "integration"), self.base)
+            self.assertTrue((self.checkout / ".git" / "MERGE_HEAD").exists())
+            self.assert_not_pushed()
+            recovered = self.run_gate(own_process=True)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-            self.assertIn("merge undone", recovered.stdout)
-            self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
+            self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-1"), self.base)
+            self.assertEqual(self.git(self.checkout, "rev-parse", "candidate/quiet-2"),
+                             self.git(self.origin, "rev-parse", "integration"))
             self.assertFalse((self.checkout / ".git" / "MERGE_HEAD").exists())
             self.assert_process_stopped(hook_pid)
             self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
-            self.assert_not_pushed()
         finally:
             if process.poll() is None:
                 process.kill()

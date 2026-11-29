@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 
-from scripts.production import change_review
+from scripts.production import change_review, merge_checkpoint
 from scripts.production.staff_test_support import isolated_staff_file
 
 
@@ -68,7 +68,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("example-style is not attached under example", result.stdout)
         self.assertEqual(len(result.stdout.splitlines()), 1)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/production"), remote)
         self.assertEqual(self.events("send.py"), [])
         self.assertEqual(self.events("style_sync.py"), [])
@@ -81,7 +81,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_handoff(checkpoint)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"checkpoint {checkpoint[:7]} is not on example-style's merge branch alpha-branch", result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.events("send.py"), [])
     def test_root_style_handoff_merges_itself_without_an_attachment(self) -> None:
         _ = self.child_production(parent="")
@@ -127,7 +127,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(len(self.events("send.py")), 2)
         self.assertEqual(self.events("send.py")[0], self.events("send.py")[1])
         self.assertEqual(review.read_bytes(), written)
-    def test_failed_handoff_push_rolls_back_and_retry_acknowledges_only_after_push(self) -> None:
+    def test_failed_handoff_push_keeps_the_candidate_and_retry_acknowledges_after_push(self) -> None:
         _ = self.child_production()
         checkpoint = self.checkpoint()
         before = self.git("rev-parse", "HEAD")
@@ -139,7 +139,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         ))
         failed = self.run_handoff(checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
         self.assertEqual(self.events("send.py"), [])
         self.assertEqual(self.events("style_sync.py"), [])
@@ -176,12 +176,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("push: held", result.stdout)
         self.assertIn("src/alpha.txt, src/beta.txt", result.stdout)
-        self.assertIn("merge origin/main into the merge branch, resolve the conflict, and run the push again",
+        self.assertIn("resolve the conflict on the source branch or on origin/main, then rerun the checkpoint",
                       result.stdout)
         merge_head = self.checkout / self.git("rev-parse", "--git-path", "MERGE_HEAD")
         self.assertFalse(merge_head.exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), remote_before)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), main_before)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main_before)
@@ -195,12 +195,14 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_pushed_child_awaiting_promotion_reports_main_conflict_as_held(self) -> None:
         self.assert_child_push_conflict_is_held(already_pushed=True)
 
-    def test_locally_merged_handoff_is_pushed_before_acknowledgment_without_merging_again(self) -> None:
+    def test_stopped_handoff_runs_on_a_fresh_candidate_before_acknowledgment(self) -> None:
         self.promotions = str(self.promote)
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.production_doc(change_review=review)
         _ = self.child_production()
         checkpoint = self.dated_checkpoint("checkpoint(alpha): recovered handoff\n\nChange-Review: Recovered | Read | Listed | image 012345abcdef")
+        original = f"{merge_checkpoint.CANDIDATE_PREFIX}example-1"
+        _ = self.git("switch", "-c", original)
         _ = self.git("merge", "--no-ff", "-m",
                      f"Merge example-style hand-off ({checkpoint[:7]}) into production", checkpoint)
         merge = self.git("rev-parse", "HEAD")
@@ -208,10 +210,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertNotEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.git("rev-parse", "HEAD"), merge)
+        self.assertEqual(self.git("rev-parse", original), merge)
+        tip = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("rev-parse", "HEAD^2"), checkpoint)
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), count)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        self.assertEqual((self.state / "notified-tip").read_text(), merge)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
+        self.assertEqual((self.state / "notified-tip").read_text(), tip)
         self.assertEqual(len(self.events("send.py")), 1)
         self.assertNotIn("already merged", result.stdout)
         self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Recovered"])
@@ -230,7 +234,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         log = self.state / f"merge_{checkpoint[:7]}_test.log"
         self.assertIn("package_widget_EXIT=0", log.read_text())
         self.assertIn("merge_test_1_EXIT=0", log.read_text())
-    def test_red_handoff_package_test_restores_the_pre_merge_tip(self) -> None:
+    def test_red_handoff_package_test_keeps_the_candidate(self) -> None:
         _ = self.child_production()
         self.write(self.unit, "crates/widget/Cargo.toml", '[package]\nname="widget"\nversion="0.1.0"\n')
         _ = self.git("add", "crates/widget/Cargo.toml", cwd=self.unit)
@@ -240,7 +244,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_handoff(checkpoint)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.events("verify.sh"), [["test", "widget"], ["test", "widget"]])
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
         log = (self.state / f"merge_{checkpoint[:7]}_test.log").read_text()
         self.assertIn("package_widget_EXIT=1", log)
@@ -255,7 +259,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout.strip(),
                          "merge_checkpoint: example-style reports to example; --root-self needs a root")
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.events("send.py"), [])
     def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:
         _ = self.child_production()
@@ -274,7 +278,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 1)
         self.assertIn("staged paths in merge checkout: staged.txt", result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
         self.assertEqual(self.events("send.py"), [])
     def test_handoff_promotes_after_push_before_acknowledgment(self) -> None:
@@ -307,7 +311,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_handoff(self.checkpoint(), "--holds", "1")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout.strip(), "merge_checkpoint: --from-child is separate from unit checkpoint arguments")
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("rev-parse", "production"), before)
         self.assertEqual(self.events("send.py"), [])
 
 
