@@ -48,6 +48,12 @@ class Example(unittest.TestCase):
         print('fixture started', flush=True)
         print('fixture finished', flush=True)
 
+    def test_child_environment(self):
+        import subprocess
+        child = subprocess.run([sys.executable, '-c', 'import os; print(repr(os.environ.get("PYTHONPATH")))'],
+                               capture_output=True, text=True, check=True)
+        print('child PYTHONPATH=' + child.stdout, end='', flush=True)
+
     def test_hang(self):
         import time
         print('fixture started', flush=True)
@@ -258,6 +264,13 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("fixture failure", result.stderr)
         self.assertNotIn(LIMIT_LINE, result.stderr)
+
+    def test_direct_test_children_get_no_inherited_pythonpath(self) -> None:
+        """A gate module has no PYTHONPATH, so a session hook of another checkout reaches no test child."""
+        self.assertIn("session_python_startup", self.environment["PYTHONPATH"])
+        result = self.run_case("test_child_environment")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("child PYTHONPATH=None\n", result.stdout)
 
     def test_live_gate_starts_its_module_without_the_direct_limit(self) -> None:
         case = self.root / "gate_case.py"

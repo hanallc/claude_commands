@@ -541,6 +541,9 @@ def _begin_direct_test() -> None:
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
         return
+    # A gate module has no PYTHONPATH. An inherited session hook selects its own checkout
+    # in a test child whose folder is outside every checkout.
+    _ = os.environ.pop("PYTHONPATH", None)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast
