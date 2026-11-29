@@ -31,7 +31,7 @@ from typing import Literal, TextIO, TypedDict, cast
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.gate import test_module_environment
+from scripts.production.gate import compile_bytecode, test_module_environment
 from scripts.test_times import task_cpu
 
 
@@ -91,13 +91,18 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
     raise task_cpu.MeasurementTimeout(timeout_s, task_cpu.stop_pending())
 
 
-def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, command_rows: bool) -> ModuleCost:
+def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, command_rows: bool,
+            bytecode: Path | None) -> ModuleCost:
     command = runner_command(tree, module)
     with build_folders.tool_folder("module-cost") as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
         environment["TEST_TIMES_OUT"] = str(report)
+        if bytecode is None:
+            _ = environment.pop("PYTHONPYCACHEPREFIX", None)
+        else:
+            environment["PYTHONPYCACHEPREFIX"] = str(bytecode)
         lock_fd = build_folders.build_folder_lock_fd(root)
         with (root / "time.log").open("w+") as output:
             started = time.monotonic()
@@ -145,6 +150,7 @@ class CostArguments(argparse.Namespace):
     modules: list[str]
     tests: int
     commands: int
+    no_bytecode: bool
 
 
 def stop_worker(descriptor: int) -> None:
@@ -324,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--tree", type=Path, required=True)
     _ = parser.add_argument("--tests", type=int, default=0, metavar="N")
     _ = parser.add_argument("--commands", type=int, default=0, metavar="N")
+    _ = parser.add_argument("--no-bytecode", action="store_true",
+                            help="compile no tree first, so each process compiles its imports, as the gate did before 2026-11-28")
     _ = parser.add_argument("modules", nargs="+", metavar="folder/file")
     request = parser.parse_args(argv, namespace=CostArguments())
     try:
@@ -384,8 +392,13 @@ def run_measurements(request: CostArguments, timeout_s: float, stage_updates: in
 
 def report_costs(request: CostArguments, timeout_s: float, stage_updates: int) -> int:
     tree = request.tree.resolve()
-    costs = [measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands))
-             for module in request.modules]
+    with build_folders.tool_folder("module-cost-bytecode") as bytecode_root:
+        # As in a gate: compile the tree once; the test processes read this bytecode and write none.
+        bytecode = None if request.no_bytecode else Path(bytecode_root) / "bytecode"
+        if bytecode is not None:
+            compile_bytecode(tree, bytecode)
+        costs = [measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands), bytecode=bytecode)
+                 for module in request.modules]
     passed = all(cost.passed for cost in costs)
     total = ["total", seconds(sum(cost.cpu_s for cost in costs)),
              str(sum(cost.trace.processes for cost in costs)), str(sum(cost.trace.execs for cost in costs)),
