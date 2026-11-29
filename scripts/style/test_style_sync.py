@@ -18,14 +18,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
 
 from typing import ClassVar, TypedDict, cast, final, override
 from unittest import mock
 
-from scripts.lib.process_group import fixture_process_cleanup, open_descendant_pidfd, signal_descendant
+from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
 from scripts.style import lint_dir, style_plan
 from scripts.style.style_child_test_support import unqueued_style_children
@@ -1306,17 +1306,7 @@ subprocess.Popen = launch_keeper_fixture
                 with self.git_stub(block), self.lint_driver(self.clean_verify()) as caller:
                     self.wait_for_lint_marker(caller, marker)
                     git_pid = int(marker.read_text())
-                    if sys.platform == "linux":
-                        descriptor = open_descendant_pidfd(git_pid)
-                        try:
-                            self.assert_lint_cancels_git(caller, git_pid, slot, step)
-                        finally:
-                            try:
-                                with suppress(ProcessLookupError):
-                                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                            finally:
-                                os.close(descriptor)
-                    else:
+                    with fixture_process_cleanup((git_pid,)):
                         self.assert_lint_cancels_git(caller, git_pid, slot, step)
 
     def test_stop_signals_remove_the_lint_dir_release_the_slot_and_end_verifier_processes(self) -> None:

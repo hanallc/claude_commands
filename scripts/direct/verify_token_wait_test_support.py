@@ -5,6 +5,7 @@ from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, v
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from contextlib import suppress
 from dataclasses import replace
 
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -27,7 +28,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 from typing import ClassVar, cast, override
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import fixture_process_cleanup, send_process_group
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.production import staff
@@ -307,17 +308,16 @@ esac
             return None
 
     def end_group(self, group: int) -> None:
-        try:
-            send_process_group(group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while pids := self.live_group_processes(group):
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
+            try:
+                with fixture_process_cleanup(pids):
                     pass
+            except AttributeError:
+                # A direct child keeps its PID until this test reaps it.
+                with suppress(ChildProcessError, ProcessLookupError):
+                    _ = os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    send_process_group(group, signal.SIGKILL)
             descriptors: list[int] = []
             poll_pids = False
             try:

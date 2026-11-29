@@ -60,6 +60,7 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                 self.assertEqual((lock / "holder").read_text().strip(), "first")
             finally:
                 cleanup.enter_context(fixture_process_cleanup(self.live_group_processes(process.pid)))
+                self.started_groups.discard(process.pid)
                 (self.root / "release").touch()
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -67,7 +68,6 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
             # Check the fixture session for a heartbeat after release.
             survivors = self.live_group_processes(process.pid)
             self.assertEqual(survivors, [], f"Live PIDs in the fixture session: {survivors}")
-            self.started_groups.discard(process.pid)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
         board = self.root / "board"

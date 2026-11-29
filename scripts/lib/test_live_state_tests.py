@@ -803,6 +803,18 @@ def test_home():
         repository = Path(__file__).resolve().parents[2]
         self.assertEqual([finding.message() for finding in check.violations(repository)], [])
 
+    def test_quota_fixture_inherits_private_staff_file(self) -> None:
+        source = """\
+from scripts.production import staff
+from scripts.whoami import quota_alert_test_support as support
+class Tests(support.CodexZeroEpisodeFixture):
+    def test_staff(self):
+        staff.local_snapshot()
+"""
+        self.assertEqual(self.findings(source), [])
+        finding, = self.findings(source.replace("from scripts.whoami", "from scripts.unrelated"))
+        self.assertEqual((finding.line, finding.access), (5, check.Access.STAFF))
+
 
 if __name__ == "__main__":
     _ = unittest.main()

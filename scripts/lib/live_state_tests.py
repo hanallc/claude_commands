@@ -464,7 +464,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/style/test_style_sync.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, pause the verifier PID from the lint fixture report.", (
-        (1379, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
+        (1369, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
     )),
     *kept_sites("scripts/lib/test_build_folders.py", Access.TEMPORARY, Effect.READ,
@@ -767,8 +767,8 @@ class TestSource:
                 inherited, inherited_setup = self.class_methods(self.classes[name])
                 methods.update(inherited)
                 setup.extend(inherited_setup)
-            elif self.target(base).startswith("scripts."):
-                setup.append(name)
+            elif (qualified := self.target(base)).startswith("scripts."):
+                setup.append(qualified)
         own_methods = functions(group.body)
         methods.update(own_methods)
         if "setUp" in own_methods:
@@ -776,8 +776,9 @@ class TestSource:
         return methods, tuple(setup)
 
 
-def case_fixture(name: str, frame: Frame, receiver: str = "self") -> None:
-    if name in STAFF_CASES:
+def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
+    name = qualified.rpartition(".")[2]
+    if name in STAFF_CASES or qualified == "scripts.whoami.quota_alert_test_support.CodexZeroEpisodeFixture":
         frame.isolation.covered.add(Access.STAFF)
     if name in CONFIG_CASES:
         frame.isolation.covered.add(Access.CONFIG)
@@ -1306,7 +1307,7 @@ class TestCaseScan:
         if isinstance(candidate, ast.Call):
             name = self.source.target(candidate.func)
             receiver = assigned_to or dotted(expression)
-            case_fixture(name.rpartition(".")[2], frame, receiver)
+            case_fixture(name, frame, receiver)
             if name == "scripts.review_links.test_review_submissions.ReviewSubmissionTests":
                 frame.isolation.covered.update({Access.CONFIG, Access.STAFF, Access.STATE})
                 home = SavedPath(frozenset({Origin.PRIVATE}), f"{receiver}.root")

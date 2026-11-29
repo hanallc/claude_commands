@@ -28,7 +28,7 @@ from scripts.herdr import herdr
 from scripts.herdr import worker_panes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
-from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker, isolated_staff_file
+from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -114,7 +114,6 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
     def test_exhausted_accounts_retry_stops_and_record_each_new_cleanup(self) -> None:
         proc = self.enterContext(isolated_hard_stop())
-        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": "",
         })))
