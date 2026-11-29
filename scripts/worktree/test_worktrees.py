@@ -218,8 +218,22 @@ class EndResult(TypedDict):
     detail: str
 
 
+def remove_fixture_tree(root: Path) -> None:
+    """Remove a per-test fixture copy, including folders a test made read-only."""
+    def writable(function: Callable[..., object], path: str, _error: BaseException) -> None:
+        os.chmod(os.path.dirname(path), 0o700)
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, 0o700)
+        _ = function(path)
+    if root.exists():
+        shutil.rmtree(root, onexc=writable)
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
+    fixture_base: ClassVar[Path]
+    template: ClassVar[Path | None] = None
+    template_base: ClassVar[str] = ""
     root: Path = Path()
     home: Path = Path()
     origin: Path = Path()
@@ -237,28 +251,44 @@ class WorktreeLifecycleTests(unittest.TestCase):
         home = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="worktree-helpers-"))).resolve()
         _ = copy_helpers(home, *COPY_HELPERS, "scripts/worktree", "config")
         cls.helper_tree = home / ".claude"
+        cls.fixture_base = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="worktree-lifecycle-"))).resolve()
+        cls.template = None
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="worktree-lifecycle-"))).resolve()
+        # Each test gets a fresh copy of one fixture built once per class, at the same absolute path,
+        # so the Git worktree links and the staff record paths stay valid in every copy.
+        self.root = self.fixture_base / "root"
+        # A test that calls setUp again for a new subtest starts over from a fresh copy.
+        remove_fixture_tree(self.root)
+        self.addCleanup(remove_fixture_tree, self.root)
         self.proc = self.root / "proc"
-        (self.proc / "self").mkdir(parents=True)
-        _ = (self.proc / "self" / "status").write_text("CapPrm:\t0000000000000000\n")
-        _ = self.enterContext(patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         self.home = self.root / "home"
-        self.home.mkdir()
-        _ = shutil.copytree(self.helper_tree, self.home / ".claude", symlinks=True)
         self.origin = self.root / "origin.git"
         self.repository = self.root / "clone"
         self.merge_tree = self.root / "integration"
         self.trees = self.root / "trees"
-        self.trees.mkdir()
         self.state = self.root / "worktrees-state"
+        template = type(self).template
+        if template is not None:
+            _ = shutil.copytree(template, self.root, symlinks=True)
+            self.base = type(self).template_base
+        else:
+            self.root.mkdir()
+        self.environment = self.fixture_environment()
+        _ = self.enterContext(patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
+        if template is not None:
+            return
+        self.build_fixture()
+        built = self.fixture_base / "template"
+        _ = shutil.copytree(self.root, built, symlinks=True)
+        type(self).template = built
+        type(self).template_base = self.base
+
+    def fixture_environment(self) -> dict[str, str]:
         config = self.root / "staff.conf"
-        _ = config.write_text("# range: 0.001..\noperation_lock_seconds=5\n"
-                              + "# range: 0.001..\nremote_seconds=5\n")
         staff_file = self.root / "staff.json"
-        self.environment = {
+        return {
             **config_environment(self.root / "settings"),
             "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"), "PATH": os.environ.get("PATH", os.defpath),
             "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -273,6 +303,16 @@ class WorktreeLifecycleTests(unittest.TestCase):
             "GIT_AUTHOR_NAME": "Worktree fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
             "GIT_COMMITTER_NAME": "Worktree fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
+
+    def build_fixture(self) -> None:
+        (self.proc / "self").mkdir(parents=True)
+        _ = (self.proc / "self" / "status").write_text("CapPrm:\t0000000000000000\n")
+        self.home.mkdir()
+        _ = shutil.copytree(self.helper_tree, self.home / ".claude", symlinks=True)
+        self.trees.mkdir()
+        _ = (self.root / "staff.conf").write_text("# range: 0.001..\noperation_lock_seconds=5\n"
+                                                  + "# range: 0.001..\nremote_seconds=5\n")
+        staff_file = self.root / "staff.json"
         _ = self.git(self.root, "init", "--bare", "--initial-branch=main", str(self.origin))
         _ = self.git(self.root, "clone", str(self.origin), str(self.repository))
         _ = (self.repository / "code.txt").write_text("base\n")
