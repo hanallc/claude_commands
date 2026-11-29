@@ -3666,6 +3666,21 @@ raise SystemExit(2)
         self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
         self.assertEqual((tree / "target").readlink(), self.root / "build/origin/demo/probe")
 
+    def test_make_refuses_a_branch_name_that_origin_holds_at_another_commit(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        # rca 261129-3: an old branch with the same name, which the new base does not contain.
+        other = self.git(self.repository, "commit-tree", f"{self.base}^{{tree}}", "-m", "Old branch work")
+        _ = self.git(self.repository, "push", "-q", "origin",
+                     f"{other}:refs/heads/demo-taken", f"{self.base}:refs/heads/demo-kept")
+        with patch.dict(os.environ, self.environment, clear=True):
+            with self.assertRaisesRegex(worktrees.Refused,
+                                        f"make_worktree: branch demo-taken already exists on origin at {other[:10]}"):
+                _ = worktrees.make("origin", "demo", "taken", source)
+            self.assertFalse(os.path.lexists(self.trees / "origin/demo/taken"))
+            kept = worktrees.make("origin", "demo", "kept", source)
+        self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
+
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()
         tree = self.make_layout("demo", "probe")
