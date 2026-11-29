@@ -17,7 +17,7 @@ from scripts.build_queue import placement
 from scripts.build_queue import admission_protocol as wire
 
 from scripts.direct import test_verify_mac_offload as offload_tests
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -100,6 +100,12 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         self.memory: Path = Path()
         self.admission: AdmissionFixture = cast(AdmissionFixture, cast(object, None))
         self.invoke: Path = Path()
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        # One fixture seed and one bytecode cache serve each test; each test still gets a fresh copy.
+        register_fixture_class_cleanup(cls.addClassCleanup, offload_tests.VerifyMacOffloadTests).setUpClass()
 
     @override
     def setUp(self) -> None:
