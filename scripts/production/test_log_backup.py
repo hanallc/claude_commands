@@ -6,6 +6,7 @@ from contextlib import redirect_stderr
 import io
 import os
 import shlex
+import shutil
 import signal
 from dataclasses import replace
 from collections.abc import Callable
@@ -268,6 +269,38 @@ class MirrorSetupTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("is a symbolic link", result.stderr)
                     self.assertEqual(list(target.iterdir()), [])
+
+    def test_mirror_setup_passes_no_dashes_to_a_chmod_that_reads_them_as_paths(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            shims = root / "bin"
+            shims.mkdir()
+            real = shutil.which("chmod")
+            assert real is not None
+            # The Mac's chmod reads each word after the mode as a path, so "--" fails there.
+            chmod = shims / "chmod"
+            _ = chmod.write_text(f'#!/bin/sh\nfor word; do [ "$word" != -- ] || exit 1; done\nexec {real} "$@"\n')
+            chmod.chmod(0o755)
+            environment = {**fixture_git_environment(root), "PATH": f"{shims}:{os.environ['PATH']}"}
+            identity = staff.StaffId("backup-owner")
+            script = log_backup.mirror_setup(shlex.quote(str(root)), PurePosixPath("state/backups"), identity)
+            result = subprocess.run(("sh", "-c", script), env=environment, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "state/backups" / identity / "backup.git/HEAD").is_file())
+
+    def test_a_peer_script_fails_on_its_own_status_while_ssh_exits_zero(self) -> None:
+        def peer(arguments: tuple[str, ...], env: object = None) -> subprocess.CompletedProcess[str]:
+            del env
+            # Run the script here and exit 0, as ssh to the Mac does for every command.
+            ran = subprocess.run(("sh", "-c", arguments[-1]), capture_output=True, text=True, check=False)
+            return subprocess.CompletedProcess(arguments, 0, ran.stdout, ran.stderr)
+
+        with patch.object(log_backup, "limited", side_effect=peer):
+            self.assertEqual(log_backup.on_peer("mac", "echo 12 mirror"), "12 mirror")
+            with self.assertRaisesRegex(OSError, "chmod failed"):
+                _ = log_backup.on_peer("mac", "set -eu\necho chmod failed >&2\nfalse\necho unreachable")
+            with self.assertRaisesRegex(OSError, "log_backup-status=1"):
+                _ = log_backup.on_peer("mac", "test -d /no/such/folder && du -sk /")
 
     def test_publish_prepares_the_mirror_before_the_push(self) -> None:
         events: list[str] = []

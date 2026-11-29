@@ -3724,12 +3724,23 @@ def _workers_move_file() -> Path:
     return moves.store_file().with_name("workers_move.json")
 
 
+def _workers_move_lock_path(purpose: Literal["run", "schedule"]) -> Path:
+    return _workers_move_file().with_suffix(f".{purpose}.lock")
+
+
 @contextmanager
-def _workers_move_lock(purpose: Literal["run", "schedule"]) -> Generator[None]:
-    path = _workers_move_file().with_suffix(f".{purpose}.lock")
+def hold_workers_move_for_stop() -> Generator[file_lock.LockResult]:
+    """Reserve the workers move run lock without waiting."""
+    with _workers_move_lock("run", wait=False) as held:
+        yield held
+
+
+@contextmanager
+def _workers_move_lock(purpose: Literal["run", "schedule"], *, wait: bool = True) -> Generator[file_lock.LockResult]:
+    path = _workers_move_lock_path(purpose)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive(path):
-        yield
+    with file_lock.exclusive(path, wait=wait) as held:
+        yield held
 
 
 def _pending_workers_requests(
@@ -6066,6 +6077,16 @@ def _status_workers_account() -> CodexWorkersAccount:
         raise AccountsError(diagnostic, source=ObservedStateCause(diagnostic,
             ProblemCauseKey(kind, CauseAccount(label), CauseFile(str(selected.home)))))
     return selected_workers
+
+
+def codex_status_labels() -> frozenset[str]:
+    """List the labels that the stored status board shows for Codex."""
+    with role_map.stored_role_map():
+        try:
+            workers_home = _status_workers_account().home
+        except AccountsError:
+            workers_home = accounts_home() / ".codex"
+        return frozenset(status.label for status in codex_statuses(workers_home))
 
 
 def _claude_role_directories(groups: GroupAccounts, *, report_problem: Callable[[AccountsError | str], None],
