@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -66,7 +67,7 @@ class ScriptRepositoryTestCase(unittest.TestCase):
         )
         _ = self.git("init", "--bare", "--quiet", str(self.remote))
         self.initialize_repository(self.repo)
-        _ = self.stub("git", '''import json, os, subprocess, sys
+        failure_check = self.write(self.root / "git-failure-check.py", '''import json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 failure = Path(os.environ["TEST_GIT_FAILURE"])
@@ -83,6 +84,10 @@ if stop and not after:
 code = subprocess.call([os.environ["TEST_REAL_GIT"], *args])
 sys.exit(86 if stop else code)
 ''')
+        # Python starts only while a one-shot failure is set; every other git call runs the real git.
+        git = self.write(self.bin / "git", '#!/bin/sh\n[ -e "$TEST_GIT_FAILURE" ] || exec "$TEST_REAL_GIT" "$@"\n'
+                         + f'exec {shlex.quote(sys.executable)} {shlex.quote(str(failure_check))} "$@"\n')
+        git.chmod(0o755)
         for command in ("gh", "cargo", "cargo-generate", "cargo-mend", "curl", "wget", "ssh", "taplo", "rustup"):
             _ = self.stub(command, 'raise SystemExit("unexpected external command")\n')
 
