@@ -152,9 +152,11 @@ def queue_fixture(root: Path, ssh_source: str = SSH) -> dict[str, str]:
     ssh = root / "ssh"
     _ = ssh.write_text(ssh_source)
     ssh.chmod(0o755)
+    # The caller's copy lease descriptors are not open in this test's children.
     environment = {**os.environ, **config_environment(root / "config"), "FAKE_QUEUE_STATE": str(root),
                    "PATH": str(root) + os.pathsep + os.environ["PATH"], "HOME": str(root),
-                   "MAC_TEST_STATE_DIR": str(root / "mac-test"), "STAFF_FILE": str(root / "staff.json")}
+                   "MAC_TEST_STATE_DIR": str(root / "mac-test"), "STAFF_FILE": str(root / "staff.json"),
+                   "COPIES_COMMAND_LEASE_FDS": ""}
     _ = write_config_fixture(root / "config/mac_gate.conf", "admission_client_command="
                              + shlex.join(["/bin/sh", str(queue)]) + "\n")
     return environment
