@@ -587,7 +587,8 @@ class KnownPlacementStatus:
     state: placement.AssignmentState
     claim: placement.ProviderClaimReference | placement.NoProviderClaim
     permission: placement.LaunchPermission | LaunchPermissionNotReported = LAUNCH_PERMISSION_NOT_REPORTED
-    report: placement.TerminalAttemptReport | placement.NoTerminalReport = placement.NoTerminalReport()
+    report: placement.TerminalAttemptReport | placement.NoTerminalReport = field(
+        default_factory=lambda: placement.NoTerminalReport())
 
 
 @dataclass(frozen=True)
