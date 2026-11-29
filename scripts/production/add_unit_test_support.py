@@ -266,6 +266,8 @@ class AddUnitTestCase(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(patch.object(os, "fsync", return_value=None))
         self.staff = StaffTestCase()
         self.addCleanup(self.staff.doCleanups)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -280,8 +282,6 @@ class AddUnitTestCase(ShutdownTestCase):
             _ = self.enterContext(patch.object(process_identity, "process_start", side_effect=process_start))
             _ = self.enterContext(patch.object(relay_identity, "process_start", side_effect=process_start))
         _ = self.enterContext(private_process_registry())
-        # The fixture files live in a temporary folder; no test reads their durability on disk.
-        _ = self.enterContext(patch.object(os, "fsync", return_value=None))
         _ = self.enterContext(patch.object(os, "kill",
             side_effect=partial(fixture_process_probe, allow_host=not self.fixture_only_processes)))
         # These CLI fixtures prove launcher plumbing; transcript proof is exercised
