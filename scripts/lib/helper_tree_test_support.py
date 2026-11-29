@@ -56,9 +56,10 @@ def runtime_files() -> tuple[Path, ...]:
 @cache
 def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
     """Use the shared runtime catalog for the selected folders."""
-    selected = tuple(Path(name) for name in ("scripts/lib", *folders))
+    # A text match of the first parts gives the result of Path.is_relative_to at a small part of its cost.
+    selected = tuple(Path(name).parts for name in ("scripts/lib", *folders))
     return tuple(relative for relative in runtime_files()
-                 if any(relative.is_relative_to(folder) for folder in selected))
+                 if any(relative.parts[:len(folder)] == folder for folder in selected))
 
 
 def copy_helpers(home: Path, *folders: str) -> Path:
