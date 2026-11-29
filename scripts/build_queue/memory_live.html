@@ -3678,14 +3678,24 @@ document.addEventListener("click", event => {
     placeKillDialog(control);
   }
 });
-$("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
-$("kill-dialog").addEventListener("close", () => {
+function endKillConfirmation() {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
   $("outside-queue").style.removeProperty("--kill-space");
   const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
   button?.focus({preventScroll: true});
+}
+
+// The close event comes later than the close. The confirmation ends at the close, so a Kill click at once opens a new one.
+function closeKillDialog() {
+  $("kill-dialog").close();
+  endKillConfirmation();
+}
+$("kill-cancel").addEventListener("click", closeKillDialog);
+// This event ends a close that the browser makes, such as Escape. A late event after a new open changes nothing.
+$("kill-dialog").addEventListener("close", () => {
+  if (killConfirmation && !$("kill-dialog").open) endKillConfirmation();
 });
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -3695,7 +3705,7 @@ $("kill-form").addEventListener("submit", async event => {
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   killItems.set(reference, item);
-  $("kill-dialog").close();
+  closeKillDialog();
   showKillResults();
   let reason = "";
   try {
