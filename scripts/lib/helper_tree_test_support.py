@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cache
+from itertools import takewhile
 from pathlib import Path
 import os
 import shutil
@@ -70,6 +71,8 @@ def copy_helpers(home: Path, *folders: str) -> Path:
     count = size = 0
     files = helper_files(tuple(folders))
     selected_files = frozenset(files)
+    # A folder that mkdir made or found real stays real: the copy adds links only where no path exists.
+    real_folders: set[Path] = set()
     for relative in files:
         destination = installed / relative
         if destination.is_symlink():
@@ -78,23 +81,25 @@ def copy_helpers(home: Path, *folders: str) -> Path:
                 raise ValueError(f"The fixture helper path leaves the copied tree: {destination}")
             continue
         for parent in destination.parents:
-            if parent == home:
+            if parent == home or parent in real_folders:
                 break
             if parent.is_symlink():
                 raise ValueError(f"The fixture helper path is a link: {parent}")
         destination.parent.mkdir(parents=True, exist_ok=True)
+        real_folders.update(takewhile(lambda parent: parent != home, destination.parents))
         if not destination.exists():
             source = SOURCE / relative
-            target = Path(os.readlink(source)) if source.is_symlink() else None
-            resolved = source.resolve()
-            inside = resolved.is_relative_to(SOURCE) and resolved.relative_to(SOURCE) in selected_files
-            if target is not None and resolved.is_dir():
+            if not source.is_symlink():
+                _ = shutil.copy2(source, destination)
+            elif (resolved := source.resolve()).is_dir():
+                target = Path(os.readlink(source))
                 if (target.is_absolute() or not resolved.is_relative_to(SOURCE)
                         or not any(member.is_relative_to(resolved.relative_to(SOURCE)) for member in files)):
                     raise ValueError(f"The fixture helper directory has no private copy: {source}")
                 copied_directory = installed / resolved.relative_to(SOURCE)
                 destination.symlink_to(os.path.relpath(copied_directory, destination.parent), target_is_directory=True)
-            elif target is not None and not target.is_absolute() and inside:
+            elif (not (target := Path(os.readlink(source))).is_absolute() and resolved.is_relative_to(SOURCE)
+                    and resolved.relative_to(SOURCE) in selected_files):
                 destination.symlink_to(target)
             else:
                 _ = shutil.copy2(source, destination)
