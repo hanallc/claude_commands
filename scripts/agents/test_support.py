@@ -22,7 +22,6 @@ from scripts.agents import remote_control
 from scripts.agents import restart
 from scripts.herdr import herdr
 from scripts.agents import restart_support
-from scripts.agents import shutdown
 from scripts.message import sessions
 from scripts.agents.unit_staff_test_support import isolated_parents
 from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship
@@ -67,10 +66,20 @@ _REAL_LEAF_BINDINGS: dict[ShutdownSendLeaf, tuple[tuple[ModuleType, str, object]
     ShutdownSendLeaf.DELIVER_MESSAGE: (
         (restart_support, "_deliver_message", restart_support._deliver_message),  # pyright: ignore[reportPrivateUsage]
     ),
-    ShutdownSendLeaf.RUN_REMOTE: ((remote, "run_remote", remote.run_remote),
-                                  (shutdown, "run_remote", shutdown.run_remote)),
+    ShutdownSendLeaf.RUN_REMOTE: ((remote, "run_remote", remote.run_remote),),
     ShutdownSendLeaf.LAUNCH_REMOTE_CONTROL_FIXER: ((remote_control, "launch_fixer", remote_control.launch_fixer),),
 }
+# shutdown binds remote.run_remote at its import. Tests that never load shutdown do not pay for it.
+SHUTDOWN_MODULE = "scripts.agents.shutdown"
+_REAL_RUN_REMOTE = remote.run_remote
+
+
+def _leaf_bindings(leaf: ShutdownSendLeaf) -> tuple[tuple[ModuleType, str, object], ...]:
+    bindings = _REAL_LEAF_BINDINGS[leaf]
+    shutdown = sys.modules.get(SHUTDOWN_MODULE)
+    if leaf is ShutdownSendLeaf.RUN_REMOTE and shutdown is not None:
+        bindings += ((shutdown, "run_remote", _REAL_RUN_REMOTE),)
+    return bindings
 
 
 def registry_confirmation(ids: frozenset[str]) -> restart.RegistryConfirmation:
@@ -126,16 +135,24 @@ class ShutdownTestCase(unittest.TestCase):
             ShutdownSendLeaf.RUN_REMOTE: self._block_run_remote,
             ShutdownSendLeaf.LAUNCH_REMOTE_CONTROL_FIXER: self._block_launch_remote_control,
         }
-        for leaf, bindings in _REAL_LEAF_BINDINGS.items():
-            for module, name, _real in bindings:
+        # Registered before the patches, so it runs after their cleanups.
+        self.addCleanup(self._restore_late_shutdown_binding)
+        for leaf in _REAL_LEAF_BINDINGS:
+            for module, name, _real in _leaf_bindings(leaf):
                 _ = self.enterContext(patch.object(module, name, stubs[leaf]))
 
     def allow_leaf(self, leaf: ShutdownSendLeaf) -> None:
         """Restore a leaf whose subprocess the test deliberately fakes."""
         if not isinstance(cast(object, leaf), ShutdownSendLeaf):
             raise TypeError("allow_leaf requires a ShutdownSendLeaf")
-        for module, name, real in _REAL_LEAF_BINDINGS[leaf]:
+        for module, name, real in _leaf_bindings(leaf):
             setattr(module, name, real)
+
+    def _restore_late_shutdown_binding(self) -> None:
+        """A shutdown import during the test binds this test's stub; give it the real function."""
+        shutdown = sys.modules.get(SHUTDOWN_MODULE)
+        if shutdown is not None and cast(object, getattr(shutdown, "run_remote")) == self._block_run_remote:
+            setattr(shutdown, "run_remote", _REAL_RUN_REMOTE)
 
     def _reached_send_leaf(self, leaf: ShutdownSendLeaf, recipient: str) -> Never:
         message = (

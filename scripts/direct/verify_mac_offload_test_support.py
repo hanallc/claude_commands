@@ -1047,6 +1047,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.fixture_paths()
             self.environment = self.fixture_environment.copy()
             self.environment["TEST_ROOT_COMMIT"] = token_hex(20)
+            # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+            self.environment["PYTHONPYCACHEPREFIX"] = str(self.root.parent / "bytecode")
+            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

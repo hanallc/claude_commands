@@ -64,6 +64,7 @@ from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
+    stop_at_staff_write,
     fixture_member,
     fixture_unit_saved_name,
     fixture_worker,
@@ -78,7 +79,7 @@ from scripts.worktree import worktree_records, worktrees
 
 from scripts.production import rename_test_support as support
 from scripts.production.rename_test_support import (
-    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays, stop_at_staff_write,
+    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays,
 )
 from scripts.production.rename_rerun_test_support import file_versions, final_files, saved_fixture
 from scripts.production.cli_fixture import invoke_cli

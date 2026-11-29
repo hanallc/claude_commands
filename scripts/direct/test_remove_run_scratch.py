@@ -23,6 +23,7 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
 SCRIPT = Path(__file__).parent / "remove_run_scratch.py"
@@ -44,6 +45,10 @@ class RemoveRunScratchTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         owner = fixture_member("showrunner", name="demo")
         self.owner_id = fixture_member("unit", name="builders", parent=owner.id).id
+
+    def run_script(self, run: Path) -> subprocess.CompletedProcess[str]:
+        """Run main for one run folder in this process, with the argv and output of a script run."""
+        return invoke_cli(remove_run_scratch, remove_run_scratch.main, [str(run)], dict(os.environ), Path.cwd())
 
     def make_run(self) -> tuple[Path, Path]:
         """A run folder with copies at several depths, and a folder outside it."""
@@ -153,16 +158,14 @@ class RemoveRunScratchTests(unittest.TestCase):
         member = fixture_worker("w7", parent.id, backend=staff.CodexBackend(Path(environment["CODEX_HOME"])))
         _ = record.write_text(json.dumps({"status": "running", "pid": child.pid, "worker": "w7", "staff_id": member.id}))
         with mock.patch.dict(os.environ, environment):
-            result = subprocess.run([sys.executable, str(SCRIPT), str(run)], capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            result = self.run_script(run)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(command_cwd.is_dir(), result.stdout)
             self.assertTrue((run / "scratch" / "export").is_dir())
             self.assertNotIn(f"kept for a manual removal list: {checkout} (", result.stderr)
             self.assertTrue(record.exists())
             _ = record.write_text(json.dumps({"status": "finished", "pid": os.getpid(), "worker": "w7", "staff_id": member.id}))
-            result = subprocess.run([sys.executable, str(SCRIPT), str(run)], capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            result = self.run_script(run)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(checkout.is_dir())
             self.assertIn(f"kept for a manual removal list: {checkout} (", result.stderr)
@@ -223,7 +226,7 @@ class RemoveRunScratchTests(unittest.TestCase):
         self.assertEqual(remove_run_scratch.scratch_folders(linked), [])
         self.assertEqual(remove_run_scratch.scratch_folders(run.parent / "missing"), [])
 
-        result = subprocess.run([sys.executable, str(SCRIPT), str(linked)], check=False, capture_output=True, text=True)
+        result = self.run_script(linked)
 
         self.assertEqual((result.returncode, result.stdout), (0, ""))
         self.assertTrue((run / "verify_cache").is_dir())
@@ -252,7 +255,7 @@ class RemoveRunScratchTests(unittest.TestCase):
     def test_run_keeps_the_worktree_and_its_source_entry(self) -> None:
         source, run, gate = self.worktree_run()
 
-        result = subprocess.run([sys.executable, str(SCRIPT), str(run)], check=False, capture_output=True, text=True)
+        result = self.run_script(run)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(gate.is_dir())
@@ -287,7 +290,7 @@ class RemoveRunScratchTests(unittest.TestCase):
         common.symlink_to(target.name)
         self.assertEqual(git("status", "--porcelain"), "D  tracked\n")
 
-        result = subprocess.run([sys.executable, str(SCRIPT), str(run)], check=False, capture_output=True, text=True)
+        result = self.run_script(run)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"kept for a manual removal list: {gate} (", result.stderr)
@@ -299,7 +302,7 @@ class RemoveRunScratchTests(unittest.TestCase):
         shutil.rmtree(source)
         self.assertIsNone(remove_run_scratch.worktree_source(gate))
 
-        result = subprocess.run([sys.executable, str(SCRIPT), str(run)], check=False, capture_output=True, text=True)
+        result = self.run_script(run)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(gate.is_dir())

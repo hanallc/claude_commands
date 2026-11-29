@@ -23,6 +23,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import math
@@ -32,6 +33,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1193,16 +1195,19 @@ def _user_run_slice_directory() -> Path:
             / "builds.slice" / "builds-detached.slice")
 
 
-def _run_candidates(runs: Path, *, scan_records: bool, slice_units: Collection[str] = ()) -> set[Path]:
-    """Find records that the reader must check."""
+def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = None) -> set[Path]:
+    """Find records that the reader must check.
+
+    `slices` is the run slice folder; a record without an index is read when its slice unit is there.
+    """
     paths: set[Path] = set()
     try:
         with os.scandir(runs) as entries:
             for entry in entries:
                 if entry.name.endswith(_RUN_INDEX_SUFFIXES):
                     paths.add(Path(entry.path).with_suffix(".json"))
-                elif entry.name.endswith(".json") and (scan_records or
-                        (slice_units and _command_slice_unit(entry.name.removesuffix(".json")) in slice_units)):
+                elif entry.name.endswith(".json") and (scan_records or (slices is not None and os.path.lexists(
+                        slices / _command_slice_unit(entry.name.removesuffix(".json"))))):
                     paths.add(Path(entry.path))
     except FileNotFoundError:
         pass
@@ -1821,17 +1826,19 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
     named: dict[Path, set[Path]] = {}
     found: list[RunRecord] = []
     errors: list[LiveRunReadError] = []
-    slice_units: set[str] = set()
+    slices: Path | None = None
     if not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         for path in supervisors:
             if path.parent.name == DETACHED_RUNS_DIR and path.parent.parent in folders:
                 named.setdefault(path.parent.parent, set()).add(path)
     if sys.platform == "linux" and not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         # Older launchers saved the slice identity before they wrote an index.
+        # A check of each unindexed record's unit costs less than a list of the folder: it can hold thousands.
         directory = _user_run_slice_directory()
         try:
-            with os.scandir(directory) as entries:
-                slice_units = {entry.name for entry in entries if entry.name.endswith(".slice")}
+            if not stat.S_ISDIR(os.stat(directory).st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(directory))
+            slices = directory
         except FileNotFoundError:
             pass
         except OSError as error:
@@ -1842,7 +1849,7 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
         try:
             paths = named.get(folder, set()) | _run_candidates(
                 directory, scan_records=isinstance(supervisors, detached_run_process.ProcessTableUnavailable),
-                slice_units=slice_units)
+                slices=slices)
             evidence = _read_live_runs(
                 sorted(paths), lambda raw: isinstance(identity := raw.get("staff_id"), str) and identity in identities,
                 detached_run_process.supervises if isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
