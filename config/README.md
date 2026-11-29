@@ -154,6 +154,12 @@ The gate reads the retry count at use. It must be a whole number of at least zer
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
 An exhausted retry count fails the gate. A failed message does not change the result.
 
+## behavior_check.conf
+
+`enabled = false` skips the required review of changed tests and stops new reviewer launches.
+`enabled = true` enables both operations.
+The check reads the setting on each call. `find` and `status` ignore the setting.
+
 ## context_usage.conf
 
 `message = off` disables the per-call context message for main threads and subagents.
