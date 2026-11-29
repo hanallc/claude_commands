@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
@@ -40,6 +40,7 @@ COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 _BOOTSTRAP_FORM_SECRET = secrets.token_bytes(32)
+_list_producer_availability = the_list.ListProducerAvailabilityCache()
 FIELD_LABELS = {
     "title": "Title", "owner": "Owner", "producer": "Producer", "unit": "Unit", "state": "State",
     "next_check": "Next check", "eta": "ETA", "blocked_by": "Blocked by", "related_to": "Related to",
@@ -2920,7 +2921,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deferred_links = False
     shown = 0
     top_items: list[ListRecord] = []
-    routing = the_list.ListQuestionRouting(members)
+    settings = conf.read("review_links")
+    seconds = settings.number("page_refresh_seconds")
+    availability_seconds = settings.value("list_producer_availability_seconds", float, default=seconds)
+    routing = the_list.ListQuestionRouting(
+        members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
 
     @cache
     def owner_display(identity: the_list.ItemOwner) -> tuple[str, str, str]:
@@ -3007,8 +3012,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col style="width:10%">'
                '<col><col style="width:14%"><col class="list-next-step-column"><col style="width:14%">'
                '<col style="width:8%"></colgroup>')
-    settings = conf.read("review_links")
-    seconds = settings.number("page_refresh_seconds")
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
