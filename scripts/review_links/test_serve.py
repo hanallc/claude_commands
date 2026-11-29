@@ -1426,7 +1426,7 @@ addEventListener('DOMContentLoaded', async () => {
                     # The Studio document keeps the List New item flow.
                     owner_page = "studio" if page in ("list", "studio") else serve.CONSOLE_DOCUMENTS.get(path, page)
                     self.assertIn(f'data-page-owner="{owner_page}"'.encode(), response.body)
-                    label = "New item" if owner_page == "list" else f"New item for {owner.name}"
+                    label = "New item" if owner_page == "studio" else f"New item for {owner.name}"
                     self.assertIn(f'aria-label="{label}"'.encode(), response.body)
                     documents[index] = response.body.replace(b"</body>", probe + b"</body>")
                     fixtures[index] = DialogFixture(self.root)
