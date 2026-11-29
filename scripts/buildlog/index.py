@@ -1306,41 +1306,56 @@ def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
 
 
 def read_started_path_in(root: Path) -> Path:
-    """Return the file that names the index and the time its last completed update started its reads."""
+    """Return the file that counts the updates that started their reads and the updates that completed."""
     return root / READ_STARTED_NAME
 
 
-def read_started_after(root: Path, current: Path, requested: float) -> bool:
-    """Return whether a completed update of the current index started its reads after the request time."""
-    if not current.exists():
-        return False
+@dataclass(frozen=True)
+class ReadCounts:
+    """The index that the last update named, the count of updates that started reads and the count that completed."""
+
+    name: str
+    started: int
+    done: int
+
+
+NO_READ_COUNTS = ReadCounts("", 0, 0)
+
+
+def read_counts_in(root: Path) -> ReadCounts:
+    """Read the update counts. A missing or unreadable file counts no update."""
     try:
-        name, started = read_started_path_in(root).read_text(encoding="utf-8").split()
-        return name == current.name and float(started) > requested
+        name, started, done = read_started_path_in(root).read_text(encoding="utf-8").split()
+        return ReadCounts(name, int(started), int(done))
     except (OSError, ValueError):
-        return False
+        return NO_READ_COUNTS
 
 
-def record_read_started(root: Path, current: Path, started: float) -> None:
-    """Record, under the update lock, the time when the completed update of the current index started its reads."""
+def record_read_counts(root: Path, counts: ReadCounts) -> None:
+    """Replace the update counts in one step, under the update lock."""
     stamp = read_started_path_in(root)
     pending = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    _ = pending.write_text(f"{current.name} {started!r}\n", encoding="utf-8")
+    _ = pending.write_text(f"{counts.name} {counts.started} {counts.done}\n", encoding="utf-8")
     os.replace(pending, stamp)
 
 
 def update_in(root: Path) -> int:
     """Update the index in the selected build log root.
 
-    A caller that waited for the lock while another update read every file after the caller's request
-    reads nothing: that update already holds each line written before the request.
+    A caller that waited for the lock while another update started its reads after the caller's request
+    and completed reads nothing: that update already holds each line written before the request.
+    The counts use no clock, so a clock change or a mocked time cannot skip a needed read.
     """
     root.mkdir(parents=True, exist_ok=True)
-    requested = time.time()
+    requested = read_counts_in(root).started
     with update_lock_in(root):
         current = index_path_in(root)
-        if read_started_after(root, current, requested):
+        counts = read_counts_in(root)
+        if current.exists() and counts.name == current.name and counts.done > requested:
             return 0
+        started = counts.started + 1
+        # This count is written before the first file read. A request that read a lower count can skip after it completes.
+        record_read_counts(root, ReadCounts(current.name, started, counts.done))
         connection = open_for_update(current)
         try:
             now = time.time()
@@ -1379,8 +1394,7 @@ def update_in(root: Path) -> int:
             raise
         finally:
             connection.close()
-        # BEGIN IMMEDIATE came before the first file read, so the reads hold every line written before now.
-        record_read_started(root, current, now)
+        record_read_counts(root, ReadCounts(current.name, started, started))
         cleanup_unused_indexes(root, current, settings)
     return lines
 
