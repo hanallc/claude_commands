@@ -57,7 +57,7 @@ Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 A gate that does not request placement uses natedev.
 
-The AWS scaler is not registered yet. The current registry supplies natedev and mac-linux to Claude gates.
+The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
 If setup fails, the next guest placement request retries it. Other targets remain available.
 To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
