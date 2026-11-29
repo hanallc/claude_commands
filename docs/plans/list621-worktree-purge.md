@@ -2,16 +2,16 @@
 
 ## For nate
 
-1. When a unit's work reaches origin, or the unit is retired, its worktree and its build output are removed. Nobody does it by hand.
-2. Work that is not safe on a remote stops the removal: edits, new files, or commits that are only on this machine.
-3. Then nothing is removed. The unit that owns the worktree gets one message: what is unsaved and how to save it.
-4. You see a List item only when no unit owns the worktree, or the work is still unsaved 2 days after the message. After the work is saved, the next check removes the worktree.
-5. Option for you: build output idle for 2 days is removed too, even when the worktree stays. The next build of that worktree starts from empty.
+1. When a unit's commits reach `origin/main`, or the unit is retired, its worktree and its build output are removed. Nobody does it by hand.
+2. Work that is not safe on main stops the removal: edits, new files, or commits that are not on `origin/main`.
+3. Then nothing is removed for that worktree. bob (the producer) gets one message: what is unsaved and how to save it.
+4. Safe worktrees beside it are still removed. After the work is saved, the next check removes the worktree.
+5. Build output that is idle while its worktree stays is not removed (ruling 5).
 6. Before any removal is switched on, tests prove it in a sealed test box on natedev and on the Mac. They use real git and real folders.
-7. The tests prove that edits, new files and unpushed commits always stay.
-8. You review the test results. Then removal is switched on.
-9. Today 654 GiB of old build output sits on natedev. At most 39 GiB goes at the first check: only worktrees with a recorded end. The rest goes as each unit ends its work, or by the idle rule if you take it.
-10. Times: tests pass about Nov 30 evening; on main about Dec 1; switched on after your review.
+7. The tests prove that edits, new files and commits not on main always stay.
+8. You review the test results. Then removal is switched on. Until then the code only reports what it would remove.
+9. Today 654 GiB of old build output sits on natedev. At most 39 GiB goes at the first check: only worktrees with a recorded end. The rest goes as each unit ends its work.
+10. Times: on main with removal off about Nov 30 22:00 EST; switched on after your review.
 
 ## Rulings (builds, Nov 29 17:35 EST)
 
@@ -25,10 +25,11 @@ These rulings apply nate's limits to this plan. Where the text below differs, th
 3. **Folders that are not safe go to bob.** Committed work not on main, staged or unstaged edits, untracked files:
    the folder stays, and one message goes to bob (the producer) with the reason. It does not stop the removal of safe folders.
    This replaces the unit message and the 2-day List item in "What Nate sees".
-4. **Off switch.** Removal is off on main until nate reviews the test proof (nate, Nov 20).
-   The switch is read at one place only. builds asks bob for a config key for it. Until bob answers, the switch is one
-   module constant at that place, so the key replaces it with no other change.
-5. **Idle build output.** The same rule as ruling 4: off, read at one place.
+4. **Off switch (bob, 17:47 EST).** Removal is off on main until nate reviews the test proof (nate, Nov 20).
+   The switch is one config key, read at one place: `folders.purge_finished_worktrees` in `config/build_folders.conf`,
+   start value `false`. nate picks the final name; the code does not wait. `false` only reports what it would remove.
+5. **Idle build output: out.** Removal works without it, so this plan does not build it. Skip the
+   "Idle build output (nate decides)" section and its bubblewrap cases.
 6. **Mac proof.** Run every phase 1 case that applies on macOS in the `sandbox-exec` fixture, not only five.
    bubblewrap is Linux only.
 7. **Enable.** Removal is switched on only after nate reviews the proof results, not when the proof passes.
