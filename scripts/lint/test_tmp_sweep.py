@@ -24,7 +24,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
-from typing import TextIO, cast, override
+from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
 from scripts.lint import tmp_sweep
@@ -1013,10 +1013,10 @@ class ProcessUseTests(TmpSweepCase):
         _ = (task / "comm").write_text("fixture-thread\n")
         readlink = os.readlink
 
-        def refuse_thread(path: str | bytes) -> str | bytes:
+        def refuse_thread(path: AnyStr) -> AnyStr:
             if os.fsencode(task) in os.fsencode(path):
                 raise PermissionError(EACCES, "denied")
-            return readlink(path) if isinstance(path, str) else readlink(path)
+            return readlink(path)
 
         for capabilities, expected in (
             (0b0001, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), kernel_hidden=(
