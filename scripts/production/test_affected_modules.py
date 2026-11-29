@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 import io
 import json
@@ -20,6 +23,7 @@ from scripts.buildlog import index, store
 from scripts.lib import scratch_tree_test_support as scratch_tree
 from scripts.production import affected_modules as affected
 from scripts.production import gate, mac_gate_process
+from scripts.production.gate_modules import is_test_module
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record_test_support import gate_run
 
@@ -202,7 +206,7 @@ class AffectedModulesTests(unittest.TestCase):
             ('Audit.scan(ROOT)', "scripts/component/subject.py", True),
             ('imported_scan(ROOT)', "scripts/component/subject.py", True),
             ('audit.scan(ROOT)', "scripts/component/subject.py", True),
-            ('audit', "scripts/component/subject.py", False),
+            ('audit', "scripts/component/subject.py", True),
             ('bare_audit.scan(ROOT)', "scripts/component/subject.py", True),
             ('scan_imported_root()', "scripts/component/subject.py", True),
             ('IMPORTED_ROOT.rglob("*.py")', "scripts/component/subject.py", True),
@@ -1038,12 +1042,130 @@ class AffectedModulesTests(unittest.TestCase):
     def test_a_test_only_helper_without_a_support_name_brings_its_scan(self) -> None:
         self.write("scripts/data/input.txt", "before\n")
         self.write("scripts/component/copy_fixture.py", COPY_SCAN)
-        self.write("scripts/component/recorder.py", "from scripts.component import copy_fixture\n")
-        self.add_test("checks/test_copy.py", "from scripts.component import recorder\n")
+        self.write("scripts/component/recorder.py", "from scripts.component import copy_fixture\n"
+                   + "def record():\n    return copy_fixture.copy_data()\n")
+        self.add_test("checks/test_copy.py", "from scripts.component import recorder\nrecorder.record()\n")
+        self.add_test("checks/test_import.py", "from scripts.component import recorder\n")
         self.certify()
         self.write("scripts/data/input.txt", "after\n")
         _ = self.commit()
         self.assertEqual(self.selection().modules, (self.repo / "scripts/checks/test_copy.py",))
+
+    def test_scans_follow_calls_and_keep_unknown_module_uses(self) -> None:
+        self.write("scripts/component/copy_test_support.py", COPY_SCAN
+                   + "def write_tool():\n    pass\n")
+        self.write("scripts/component/relay_test_support.py",
+                   "from scripts.component.copy_test_support import copy_data as copied\n"
+                   + "def relay():\n    return copied()\n"
+                   + "class Fixture:\n    def scan_fixture(self, root):\n        return root.rglob('*')\n")
+        self.write("scripts/component/import_test_support.py", COPY_SCAN + "FILES = copy_data()\n")
+        uses = {
+            "named": "from scripts.component.copy_test_support import copy_data as copy\ncopy()\n",
+            "dotted": "import scripts.component.copy_test_support\nscripts.component.copy_test_support.copy_data()\n",
+            "relay": "from scripts.component import relay_test_support as relay\nrelay.relay()\n",
+            "reexport": "from scripts.component.relay_test_support import copied as copy\ncopy()\n",
+            "unknown_reexport": "from scripts.component import relay_test_support as relay\ngetattr(relay, name)()\n",
+            "star": "from scripts.component.copy_test_support import *\ncopy_data()\n",
+            "getattr": "from scripts.component import copy_test_support as tool\ngetattr(tool, name)()\n",
+            "dictionary": ('from scripts.component import copy_test_support as tool\n'
+                           + 'registry = tool.__dict__\nregistry["copy_data"]()\n'),
+            "passed": "from scripts.component import copy_test_support as tool\ninvoke(tool)\n",
+            "callback": "from scripts.component.copy_test_support import copy_data\ninvoke(copy_data)\n",
+            "import_time": "from scripts.component import import_test_support\n",
+            "fixture_class": ("from scripts.component.relay_test_support import Fixture\n"
+                              + "class TestFixture(Fixture):\n    pass\n"),
+            "unused": "from scripts.component.copy_test_support import copy_data\n",
+            "other_call": "from scripts.component import copy_test_support as tool\ntool.write_tool()\n",
+        }
+        for name, text in uses.items():
+            self.add_test(f"checks/test_{name}.py", text)
+        self.certify()
+        self.write("scripts/data/added.txt", "")
+        self.assertEqual({path.stem for path in self.selection().modules},
+                         {f"test_{name}" for name in uses if name not in {"unused", "other_call", "fixture_class"}})
+
+    def test_real_checkout_copier_callers_keep_the_scan(self) -> None:
+        """Check calls to runtime_files, copy_runtime, helper_files and copy_helpers."""
+        dirty = affected.dirty_paths(ROOT)
+        paths, blobs = affected.worktree_files(ROOT, dirty)
+        copier = {"scripts.lib.runtime_copy_test_support.runtime_files",
+                  "scripts.lib.runtime_copy_test_support.copy_runtime",
+                  "scripts.lib.helper_tree_test_support.helper_files",
+                  "scripts.lib.helper_tree_test_support.copy_helpers"}
+        copier.update(name.rpartition(".")[0] for name in tuple(copier))
+        calls: defaultdict[str, set[str]] = defaultdict(set)
+        tests: dict[str, set[str]] = {}
+
+        def references(node: ast.AST, scope: str) -> Iterator[tuple[str, str]]:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope += "." + node.name
+            if isinstance(node, (ast.Name, ast.Attribute)) and (spelling := affected.dotted_name(node)):
+                yield scope, spelling
+            else:
+                for child in ast.iter_child_nodes(node):
+                    yield from references(child, scope)
+
+        for path in paths:
+            file = Path(path)
+            module = ".".join(file.with_suffix("").parts).removesuffix(".__init__")
+            try:
+                tree = ast.parse((ROOT / path).read_text(encoding="utf-8"), filename=path)
+            except SyntaxError:
+                if is_test_module(path):
+                    raise
+                continue
+            aliases: defaultdict[str, set[str]] = defaultdict(set)
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                package = (file.parent.parts[:len(file.parent.parts) - node.level + 1]
+                           if isinstance(node, ast.ImportFrom) and node.level else ())
+                names = (*package, node.module) if isinstance(node, ast.ImportFrom) and node.module else package
+                for alias in node.names:
+                    key, target = alias.asname or alias.name, ".".join((*names, alias.name))
+                    aliases[key].add(target)
+                    calls[module if key == "*" else f"{module}.{key}"].add(target.removesuffix(".*"))
+            scopes = {module}
+            for scope, spelling in references(tree, module):
+                scopes.add(scope)
+                spelling = spelling.removesuffix(".__dict__")
+                targets = calls[scope]
+                targets.update((spelling, f"{module}.{spelling}"))
+                head, separator, rest = spelling.partition(".")
+                if head in {"self", "cls"}:
+                    targets.add(scope.rpartition(".")[0] + separator + rest)
+                for key, imports in aliases.items():
+                    if spelling.startswith(key + ".") or spelling == key:
+                        targets.update(name + spelling.removeprefix(key) for name in imports)
+                    elif key.startswith(spelling + "."):
+                        targets.update(imports)
+            if is_test_module(path):
+                tests[path] = scopes
+
+        # Add a pattern that only the copier contributes to the graph.
+        pattern = "copyscan-audit-marker.py"
+        extract = affected.extract_facts
+
+        def mark_copier(text: str, path: str) -> affected.SourceFacts:
+            facts = extract(text, path)
+            if path != "scripts/lib/runtime_copy_test_support.py":
+                return facts
+            return replace(facts, scan_scopes=tuple(
+                replace(scope, scans=(*scope.scans, *(replace(scan, pattern=pattern) for scan in scope.scans)))
+                if scope.name == "runtime_files" else scope for scope in facts.scan_scopes))
+
+        with mock.patch.object(affected, "extract_facts", side_effect=mark_copier):
+            graph = affected.graph_for_files(ROOT, paths, blobs, dirty, {}, worktree=True)
+        callers = affected.reaching_files(calls, copier)
+        expected = {path for path, scopes in tests.items() if scopes & callers}
+        self.assertTrue(expected)
+        helpers = affected.test_only_helpers(graph)
+        missing = {path for path in expected if not any(
+            scan.directory == "scripts" and scan.pattern == pattern and scan.recursive
+            for source in affected.fixture_sources(graph.imports, helpers, path)
+            for scan in (graph.repository_scans[source] if source == path
+                         else graph.imported_test_scans.get(source, graph.repository_scans[source])))}
+        self.assertEqual(missing, set())
 
     def test_a_change_selects_through_a_helper_and_two_production_modules(self) -> None:
         self.write("scripts/component/second.py", "VALUE = 1\n")
@@ -1055,6 +1177,18 @@ class AffectedModulesTests(unittest.TestCase):
         self.write("scripts/component/second.py", "VALUE = 2\n")
         _ = self.commit()
         self.assertEqual(self.selection().modules, (self.repo / "scripts/checks/test_through.py",))
+
+    def test_a_called_copier_wrapper_keeps_the_scan_when_production_imports_it(self) -> None:
+        self.write("scripts/component/copy_test_support.py", COPY_SCAN)
+        self.write("scripts/component/wrapper.py", "from scripts.component.copy_test_support import copy_data\n"
+                   + "def copy():\n    return copy_data()\n")
+        self.write("scripts/component/runner.py", "from scripts.component import wrapper\n")
+        imported = "from scripts.component import wrapper\n"
+        self.add_test("checks/test_calls.py", imported + "wrapper.copy()\n")
+        self.add_test("checks/test_imports.py", imported)
+        self.certify()
+        self.write("scripts/data/added.txt", "")
+        self.assertEqual(self.selection().modules, (self.repo / "scripts/checks/test_calls.py",))
 
     def test_a_module_that_production_imports_is_not_followed(self) -> None:
         self.write("scripts/data/input.txt", "before\n")
@@ -1186,7 +1320,8 @@ class RepositoryScanInferenceTests(unittest.TestCase):
         facts = affected.extract_facts(self.HEADER + body, self.PATH)
         cached = cast(object, json.loads(json.dumps(affected.encoded_scan_scopes(facts.scan_scopes))))
         self.assertEqual(affected.decoded_scan_scopes(cached), facts.scan_scopes)
-        return affected.repository_scan_graph(Path("/fixture"), {self.PATH: facts}, {})[self.PATH]
+        scans, _ = affected.repository_scan_graph(Path("/fixture"), {self.PATH: facts}, {})
+        return scans[self.PATH]
 
     def selects(self, body: str, changed: str) -> bool:
         graph = affected.SourceGraph({}, {}, {}, {self.PATH: self.scans(body)})
@@ -1235,13 +1370,46 @@ class RepositoryScanInferenceTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.scans(body), {affected.RepositoryScan(".", "*.py", True)})
 
-    def graph_scans(self, body: str, helper: str, helper_text: str) -> frozenset[affected.RepositoryScan]:
+    def graph_scans(self, body: str, helper: str, helper_text: str, *,
+                    bind_calls: bool = False) -> frozenset[affected.RepositoryScan]:
         """Resolve the scans of the test file with one helper module that it imports."""
         facts = {self.PATH: affected.extract_facts(self.HEADER + body, self.PATH),
                  helper: affected.extract_facts(helper_text, helper)}
-        graph = affected.repository_scan_graph(Path("/fixture"), facts, {})
+        imports = affected.SourceGraph({self.PATH: {helper}, helper: set()}, {}, {}, {})
+        graph, _ = affected.repository_scan_graph(Path("/fixture"), facts, {}, imports if bind_calls else None)
         self.assertEqual(graph[helper], frozenset())
         return graph[self.PATH]
+
+    def test_a_copier_dictionary_call_retains_the_scan(self) -> None:
+        helper = "scripts/lib/runtime_copy_test_support.py"
+        source = (ROOT / helper).read_text(encoding="utf-8")
+        alias = "from scripts.lib import runtime_copy_test_support as tool\n"
+        dotted = "import scripts.lib.runtime_copy_test_support\n"
+        cases = (
+            (alias, 'tool.__dict__["copy_runtime"](temp)'),
+            (alias, 'registry = tool.__dict__\n    registry["copy_runtime"](temp)'),
+            (dotted, 'scripts.lib.__dict__["runtime_copy_test_support"].copy_runtime(temp)'),
+        )
+        for imported, call in cases:
+            with self.subTest(call=call):
+                scans = self.graph_scans(imported + f"def install(temp):\n    {call}\n", helper, source, bind_calls=True)
+                self.assertEqual({scan.directory for scan in scans}, {"scripts", "config"})
+
+    def test_a_method_on_an_imported_string_does_not_add_the_module_scan(self) -> None:
+        helper = "scripts/component/copy_test_support.py"
+        source = COPY_SCAN + "CARGO_STUB = 'cargo --version'\n"
+        imported = "from scripts.component.copy_test_support import CARGO_STUB\n"
+        self.assertEqual(self.graph_scans(imported + "CARGO_STUB.replace('cargo', 'rustc')\n", helper, source,
+                                          bind_calls=True), frozenset())
+
+    def test_an_unknown_argument_keeps_the_scan_of_an_imported_function(self) -> None:
+        helper = "scripts/checks/scan_test_support.py"
+        source = "from pathlib import Path\ndef files(root=Path.cwd()):\n    return root.rglob('*.py')\n"
+        imported = "from scripts.checks.scan_test_support import files\n"
+        for call in ("files()", "files(Path.cwd())"):
+            with self.subTest(call=call):
+                self.assertEqual(self.graph_scans(imported + call, helper, source, bind_calls=True),
+                                 {affected.RepositoryScan(".", "*.py", True)})
 
     def test_a_scratch_tree_call_is_no_repository_scan(self) -> None:
         helper = "scripts/lib/scratch_tree_test_support.py"

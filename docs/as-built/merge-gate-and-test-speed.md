@@ -552,6 +552,12 @@ The selector reads that text only when no earlier rule selects the module.
 A folder scan also selects a test module when the scan can read a changed path.
 The scan can be in the test module or in an imported test-only helper.
 The selector finds `glob`, `rglob`, `os.walk` and `git ls-files` calls, and the helper calls that give them a folder.
+
+An inferred scan in a helper function selects the tests that call it directly or through other helpers.
+Import-time scans still select tests that import the helper.
+The selector keeps all scans in a helper when it cannot identify the called function.
+This includes star imports and calls that get a function through a module value.
+
 A `walk` call on the imported `ast` module is not a folder scan.
 A scan root is known when the code builds it from `__file__`, an absolute path or an imported root.
 A scan with an unknown root, for example `Path.home()` or `Path()`, reads the whole repository.

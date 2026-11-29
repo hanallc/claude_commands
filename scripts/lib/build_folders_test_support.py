@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import cast
 
+from scripts.lib.scratch_tree_test_support import scratch_glob
+
 
 def _tool_name(name: str, tool: str) -> bool:
     """True for <tool> and for <tool>-2, <tool>-3 and up."""
@@ -25,6 +27,6 @@ def tool_folders(parent: Path, tool: str, *, pid: int | None = None, nested: boo
 
     A pid keeps only the folders whose lease names that process.
     """
-    candidates = parent.glob(f"**/{tool}*") if nested else parent.glob(f"{tool}*")
+    candidates = scratch_glob(parent, f"**/{tool}*" if nested else f"{tool}*")
     return [path for path in candidates
             if path.is_dir() and _tool_name(path.name, tool) and (pid is None or _lease_pid(path) == pid)]

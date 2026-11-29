@@ -8,8 +8,9 @@ import ast
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import cache
 from importlib.metadata import packages_distributions
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -71,7 +72,7 @@ def git_output(repo: Path, *arguments: str) -> str:
 
 # Bump the extractor version whenever source-fact semantics change.
 CACHE_FORMAT_VERSION = 3
-EXTRACTOR_VERSION = 18
+EXTRACTOR_VERSION = 22
 PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-/]+")
 
 
@@ -145,6 +146,7 @@ class ScanCall:
     target: str
     arguments: tuple[ScanPath | UnrootedPath, ...]
     keywords: tuple[tuple[str, ScanPath | UnrootedPath], ...]
+    indirect: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,8 @@ class ScanScope:
     scans: tuple[ScanPattern, ...]
     calls: tuple[ScanCall, ...]
     defaults: tuple[tuple[str, ScanPath | UnrootedPath], ...] = ()
+    class_body: bool = False
+    exports: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, order=True)
@@ -181,6 +185,7 @@ class SourceGraph:
     tokens: dict[str, frozenset[str]]
     config_reads: dict[str, frozenset[str]]
     repository_scans: dict[str, frozenset[RepositoryScan]]
+    imported_test_scans: dict[str, frozenset[RepositoryScan]] = field(default_factory=dict)
 
 
 def path_tokens(text: str) -> frozenset[str]:
@@ -605,12 +610,9 @@ def scratch_tree_names(tree: ast.Module) -> frozenset[str]:
     return frozenset(imported - bound)
 
 
-def call_facts(node: ast.Call, name: str, parent: str, definitions: dict[str, Definition],
-               bindings: dict[str, ScanPath | UnrootedPath], aliases: dict[str, str], names: NameFilter,
-               scratch_tree: frozenset[str]) -> tuple[ScanCall | None, ScanPattern | None]:
-    """Give the scope call and the folder scan that one call makes."""
-    target = ast.unparse(node.func)
-    head = target.split(".", 1)[0]
+def scan_target(target: str, name: str, parent: str, definitions: dict[str, Definition],
+                aliases: dict[str, str]) -> tuple[str, bool]:
+    """Resolve a reference to a local scope or an imported name."""
     if target.startswith(("self.", "cls.")):
         target = parent + "." + target.split(".", 1)[1]
     imported = False
@@ -621,8 +623,26 @@ def call_facts(node: ast.Call, name: str, parent: str, definitions: dict[str, De
             break
     for prefix in (name, parent):
         if f"{prefix}.{target}".lstrip(".") in definitions:
-            target = f"{prefix}.{target}".lstrip(".")
-            break
+            return f"{prefix}.{target}".lstrip("."), imported
+    return target, imported
+
+
+def dotted_name(node: ast.Name | ast.Attribute) -> str:
+    """Return a name or an attribute chain that starts with a name."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node.value, (ast.Name, ast.Attribute)) and (parent := dotted_name(node.value)):
+        return f"{parent}.{node.attr}"
+    return ""
+
+
+def call_facts(node: ast.Call, name: str, parent: str, definitions: dict[str, Definition],
+               bindings: dict[str, ScanPath | UnrootedPath], aliases: dict[str, str], names: NameFilter,
+               scratch_tree: frozenset[str]) -> tuple[ScanCall | None, ScanPattern | None]:
+    """Give the scope call and the folder scan that one call makes."""
+    spelling = (dotted_name(node.func) if isinstance(node.func, (ast.Name, ast.Attribute)) else "") or ast.unparse(node.func)
+    head = spelling.split(".", 1)[0]
+    target, imported = scan_target(spelling, name, parent, definitions, aliases)
     if target in SCRATCH_TREE_SCANS:
         if head in scratch_tree:
             return None, None
@@ -635,7 +655,7 @@ def call_facts(node: ast.Call, name: str, parent: str, definitions: dict[str, De
     keywords = tuple((keyword.arg, scan_path(keyword.value, bindings, aliases))
                      for keyword in node.keywords if keyword.arg is not None)
     call = None
-    if (target in definitions or (imported and (arguments or keywords))
+    if (target in definitions or imported
             or any(isinstance(value, ScanPath) for value in (*arguments, *(item[1] for item in keywords)))):
         call = ScanCall(target, arguments, keywords)
     if isinstance(node.func, ast.Attribute) and node.func.attr in {"glob", "rglob"}:
@@ -674,6 +694,10 @@ def source_scan_scopes(tree: ast.Module) -> tuple[ScanScope, ...]:
     definitions_in(tree, "")
     shared = frozenset(declared)
     scratch_tree = scratch_tree_names(tree)
+    strings = {node.targets[0].id for node in tree.body
+               if isinstance(node, ast.Assign) and len(node.targets) == 1
+               and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+               and isinstance(node.value.value, str)} - shared
     scopes: list[ScanScope] = []
     environments: dict[str, tuple[dict[str, ScanPath | UnrootedPath], dict[str, str]]] = {}
     for name, definition in definitions.items():
@@ -702,19 +726,40 @@ def source_scan_scopes(tree: ast.Module) -> tuple[ScanScope, ...]:
             bindings.update((parameter, ScanPath(ParameterRoot(parameter))) for parameter in parameters)
         scans: list[ScanPattern] = []
         calls: list[ScanCall] = []
+        references: set[str] = set()
+        parts: set[ast.AST] = set()
+        rebound: Counter[str] = Counter()
         loops = ScopeLoops(definition, shared)
         for statement in definition.body:
             for node, bound, hidden in loops.nodes(statement, {}):
-                if isinstance(node, ast.Import):
-                    aliases.update((alias.asname or alias.name, alias.name) for alias in node.names)
-                elif isinstance(node, ast.ImportFrom):
-                    module = "." * node.level + (node.module or "")
-                    prefix = module + ("." if node.module else "")
+                if not name and strings:
+                    rebound.update(bound_names(node))
+                    if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+                        strings.clear()
+                if isinstance(node, ast.Call):
+                    parts.add(node.func)
+                elif isinstance(node, ast.Attribute):
+                    parts.add(node.value)
+                if isinstance(node, (ast.Name, ast.Attribute)) and node not in parts and (spelling := dotted_name(node)):
+                    spelling = spelling.removesuffix(".__dict__")
+                    target, imported_ref = scan_target(spelling, name, parent, definitions, aliases)
+                    if imported_ref or target in definitions:
+                        references.add(target)
+                    # A package value can expose a submodule loaded by a dotted import.
+                    references.update(target for key, target in aliases.items() if key.startswith(spelling + "."))
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    module = "." * node.level + (node.module or "") if isinstance(node, ast.ImportFrom) else ""
+                    prefix = module + ("." if module and not module.endswith(".") else "")
                     for alias in node.names:
-                        if module == SCRATCH_TREE_MODULE and alias.name == "*":
-                            aliases.update((function, prefix + function) for function in SCRATCH_TREE_FUNCTIONS)
-                        else:
-                            aliases[alias.asname or alias.name] = prefix + alias.name
+                        key = alias.asname or alias.name
+                        target = prefix + alias.name
+                        if alias.name == "*":
+                            references.add(module)
+                            if module == SCRATCH_TREE_MODULE:
+                                aliases.update((function, prefix + function) for function in SCRATCH_TREE_FUNCTIONS)
+                        elif key in aliases and aliases[key] != target:
+                            references.add(aliases[key])
+                        aliases[key] = target
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                     value = scan_path(node.value, bindings, aliases)
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -728,8 +773,18 @@ def source_scan_scopes(tree: ast.Module) -> tuple[ScanScope, ...]:
                             calls.append(call)
                         if scan is not None:
                             scans.append(scan)
+                elif isinstance(node, ast.Lambda):
+                    for value in ast.walk(node.body):
+                        if isinstance(value, (ast.Name, ast.Attribute)) and (spelling := dotted_name(value)):
+                            target, imported_ref = scan_target(spelling, name, parent, definitions, aliases)
+                            if imported_ref or target in definitions:
+                                references.add(target)
         environments[name] = bindings, aliases
-        scopes.append(ScanScope(name, parameters, tuple(bindings.items()), tuple(scans), tuple(calls), tuple(defaults)))
+        calls.extend(ScanCall(target, (), (), indirect=True) for target in sorted(references))
+        exports = {key: target for key, target in aliases.items() if key not in bindings} if not name else {}
+        exports.update((key, "") for key in sorted(strings) if not name and rebound[key] == 1)
+        scopes.append(ScanScope(name, parameters, tuple(bindings.items()), tuple(scans), tuple(calls), tuple(defaults),
+                                isinstance(definition, ast.ClassDef), tuple(exports.items())))
     return tuple(scopes)
 
 
@@ -853,8 +908,8 @@ def decoded_scan_path(value: object) -> ScanPath | UnrootedPath:
 
 def decoded_scan_scopes(value: object) -> tuple[ScanScope, ...]:
     result: list[ScanScope] = []
-    for name, parameters, bindings, scans, calls, defaults in scan_rows(value, 6):
-        if not isinstance(name, str):
+    for name, parameters, bindings, scans, calls, defaults, class_body, exports in scan_rows(value, 8):
+        if not isinstance(name, str) or not isinstance(class_body, bool):
             raise ValueError("invalid scan scope name")
         paths: list[tuple[str, ScanPath | UnrootedPath]] = []
         for key, path in scan_rows(bindings, 2):
@@ -875,17 +930,19 @@ def decoded_scan_scopes(value: object) -> tuple[ScanScope, ...]:
             patterns.append(ScanPattern(directory, pattern, recursive, NameFilter(scan_strings(excludes), scan_strings(keeps)),
                                         scratch_tree))
         invocations: list[ScanCall] = []
-        for target, arguments, keywords in scan_rows(calls, 3):
-            if not isinstance(target, str) or not isinstance(arguments, list):
+        for target, arguments, keywords, indirect in scan_rows(calls, 4):
+            if not isinstance(target, str) or not isinstance(arguments, list) or not isinstance(indirect, bool):
                 raise ValueError("invalid scan call")
             named: list[tuple[str, ScanPath | UnrootedPath]] = []
             for key, path in scan_rows(keywords, 2):
                 if not isinstance(key, str):
                     raise ValueError("invalid scan keyword")
                 named.append((key, decoded_scan_path(path)))
-            invocations.append(ScanCall(target, tuple(decoded_scan_path(path) for path in cast(list[object], arguments)), tuple(named)))
+            invocations.append(ScanCall(target, tuple(decoded_scan_path(path) for path in cast(list[object], arguments)),
+                                        tuple(named), indirect))
         result.append(ScanScope(name, scan_strings(parameters), tuple(paths), tuple(patterns), tuple(invocations),
-                                tuple(given)))
+                                tuple(given), class_body,
+                                tuple((key, target) for key, target in map(scan_strings, scan_rows(exports, 2)))))
     return tuple(result)
 
 
@@ -896,8 +953,9 @@ def encoded_scan_scopes(scopes: tuple[ScanScope, ...]) -> list[object]:
                scan.scratch_tree]
               for scan in scope.scans],
              [[call.target, [encoded_scan_path(path) for path in call.arguments],
-               [[name, encoded_scan_path(path)] for name, path in call.keywords]] for call in scope.calls],
-             [[name, encoded_scan_path(path)] for name, path in scope.defaults]] for scope in scopes]
+               [[name, encoded_scan_path(path)] for name, path in call.keywords], call.indirect] for call in scope.calls],
+             [[name, encoded_scan_path(path)] for name, path in scope.defaults],
+             scope.class_body, scope.exports] for scope in scopes]
 
 
 def decoded_facts(value: object) -> SourceFacts:
@@ -1014,37 +1072,92 @@ class RepositoryDirectory:
     path: str
 
 
-def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_modules: dict[str, set[str]]
-                          ) -> dict[str, frozenset[RepositoryScan]]:
+type ResolvedScanRoot = RepositoryDirectory | UnrootedPath | OutsideRepository
+
+
+def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_modules: dict[str, set[str]],
+                          graph: SourceGraph | None = None
+                          ) -> tuple[dict[str, frozenset[RepositoryScan]], dict[str, frozenset[RepositoryScan]]]:
     """Resolve scoped scans without following imports beyond a called helper."""
     repository_root = repo.resolve()
     scopes = {path: {scope.name: scope for scope in source.scan_scopes} for path, source in facts.items()}
+    fixtures: frozenset[str] = (test_only_helpers(graph) | {path for path in facts if is_test_module(path)}
+                if graph is not None else frozenset())
+    scanners = {path for path in fixtures if any(scope.scans for scope in scopes[path].values())}
+    reaches_scan: set[str] = reaching_files(graph.imports, scanners) if graph is not None else set()
+    exports = {path: dict(source[""].exports) for path, source in scopes.items() if "" in source}
+    class_bodies: dict[tuple[str, str], list[ScanScope]] = defaultdict(list)
+    for path, source in scopes.items():
+        for scope in source.values():
+            if scope.class_body:
+                class_bodies[path, scope.name.rpartition(".")[0]].append(scope)
     scratch_sources = {path for path, source in facts.items()
                        if any(scan.scratch_tree for scope in source.scan_scopes for scan in scope.scans)}
 
-    def symbols(source: str, target: str) -> Iterator[tuple[str, str]]:
+    @cache
+    def symbols(source: str, target: str) -> tuple[tuple[str, str], ...]:
         level = len(target) - len(target.lstrip("."))
         parts = target.lstrip(".").split(".")
         if level:
             parents = Path(source).parent.parts
             parts = [*parents[:len(parents) - level + 1], *parts]
-        if parts[0] != "scripts":
-            for path in sorted(bare_modules.get(parts[0], set())):
-                yield path, ".".join(parts[1:])
+        bare = tuple((path, ".".join(parts[1:])) for path in sorted(bare_modules.get(parts[0], ()))
+                     if parts[0] != "scripts")
         for size in range(len(parts), 0, -1):
             prefix = "/".join(parts[:size])
-            found = [path for path in (prefix + ".py", prefix + "/__init__.py") if path in scopes]
+            found = tuple((path, ".".join(parts[size:]))
+                          for path in (prefix + ".py", prefix + "/__init__.py") if path in scopes)
             if found:
-                for path in found:
-                    yield path, ".".join(parts[size:])
+                return bare + found
+        return bare
+
+    def target_scopes(path: str, name: str, indirect: bool, seen: set[tuple[str, str, bool]]
+                     ) -> Iterator[tuple[str, str, bool]]:
+        key = path, name, indirect
+        if key in seen:
+            return
+        seen.add(key)
+        source = scopes[path]
+        guard = path == SCRATCH_TREE_MODULE.replace(".", "/") + ".py"
+        if indirect and guard:
+            return
+        if name and (scope := source.get(name)) is not None:
+            yield key
+            if scope.class_body and path in reaches_scan:
+                yield from ((path, child, False) for child in source if child.startswith(name + "."))
+            return
+        if path not in reaches_scan or guard:
+            return
+        first, separator, rest = name.partition(".")
+        module_exports = exports.get(path, {})
+        if first in module_exports:
+            target = module_exports[first]
+            if not target:
                 return
+            if origins := symbols(path, target + separator + rest):
+                for origin, member in origins:
+                    yield from target_scopes(origin, member, indirect, seen)
+                return
+        if path not in fixtures:
+            return
+        whole = path, "", True
+        if whole != key and whole in seen:
+            return
+        seen.add(whole)
+        yield from ((path, member, True) for member in source)
+        for target in filter(None, module_exports.values()):
+            for origin, member in symbols(path, target):
+                yield from target_scopes(origin, member, True, seen)
+
+    @cache
+    def resolved_scopes(path: str, name: str, indirect: bool) -> tuple[tuple[str, str, bool], ...]:
+        return tuple(target_scopes(path, name, indirect, set()))
 
     def directory(source: str, value: ScanPath | UnrootedPath | OutsideRepository,
-                  parameters: dict[str, RepositoryDirectory | UnrootedPath | OutsideRepository], seen: frozenset[tuple[str, str]]
-                  ) -> RepositoryDirectory | UnrootedPath | OutsideRepository:
+                  parameters: dict[str, ResolvedScanRoot], seen: frozenset[tuple[str, str]]) -> ResolvedScanRoot:
         if isinstance(value, (UnrootedPath, OutsideRepository)):
             return value
-        origin: RepositoryDirectory | UnrootedPath | OutsideRepository = UnrootedPath()
+        origin: ResolvedScanRoot = UnrootedPath()
         match value.root:
             case SourceFileRoot():
                 origin = RepositoryDirectory(source)
@@ -1076,7 +1189,9 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
             return OutsideRepository()
         return origin
 
-    def called_scans(source: str, scope: ScanScope, parameters: dict[str, RepositoryDirectory | UnrootedPath | OutsideRepository],
+    examined: set[tuple[str, str, frozenset[tuple[str, ResolvedScanRoot]], bool, bool]] = set()
+
+    def called_scans(source: str, scope: ScanScope, parameters: dict[str, ResolvedScanRoot],
                      follow_imports: bool, seen: frozenset[tuple[str, str]], *,
                      scratch_only: bool = False) -> set[RepositoryScan]:
         key = source, scope.name
@@ -1085,6 +1200,10 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
         seen = seen | {key}
         # A parameter that the call does not give takes its default.
         parameters = {**{name: directory(source, value, {}, frozenset()) for name, value in scope.defaults}, **parameters}
+        frame = source, scope.name, frozenset(parameters.items()), follow_imports, scratch_only
+        if frame in examined:
+            return set()
+        examined.add(frame)
         result: set[RepositoryScan] = set()
         for scan in scope.scans:
             if scratch_only and not scan.scratch_tree:
@@ -1094,30 +1213,50 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
                 result.add(RepositoryScan(".", scan.pattern, True, scan.names))
             elif isinstance(root, RepositoryDirectory):
                 result.add(RepositoryScan(root.path, scan.pattern, scan.recursive, scan.names))
+        for body in class_bodies.get(key, ()):
+            result.update(called_scans(source, body, {}, follow_imports, seen, scratch_only=scratch_only))
         for call in scope.calls:
+            local = call.target in scopes[source]
+            if call.indirect and not (follow_imports and source in reaches_scan):
+                continue
             arguments = [directory(source, value, parameters, frozenset()) for value in call.arguments]
             keywords = {name: directory(source, value, parameters, frozenset()) for name, value in call.keywords}
-            targets = [(source, call.target)] if call.target in scopes[source] else []
-            local = bool(targets)
+            targets = ((source, call.target),) if local else ()
             target_scratch_only = scratch_only
             if not local and follow_imports:
+                imported = symbols(source, call.target)
+                if source in reaches_scan:
+                    targets = tuple((path, name) for path, name in imported if path in reaches_scan)
                 values = (*arguments, *keywords.values())
-                if any(isinstance(value, RepositoryDirectory) for value in values):
-                    targets = list(symbols(source, call.target))
-                elif scratch_sources and any(isinstance(value, UnrootedPath) for value in values):
-                    targets = [(path, name) for path, name in symbols(source, call.target) if path in scratch_sources]
+                if not targets and any(isinstance(value, RepositoryDirectory) for value in values):
+                    targets = imported
+                elif not targets and scratch_sources and any(
+                        isinstance(value, UnrootedPath) for value in values):
+                    targets = tuple((path, name) for path, name in imported if path in scratch_sources)
                     target_scratch_only = True
-            for path, name in targets:
-                callee = scopes[path].get(name)
-                if callee is not None:
-                    bound = {**dict(zip(callee.parameters, arguments)), **keywords}
-                    result.update(called_scans(path, callee, bound, follow_imports and local, seen,
-                                               scratch_only=target_scratch_only))
+            for target_path, target_name in targets:
+                for path, name, unknown in resolved_scopes(target_path, target_name, call.indirect):
+                    callee = scopes[path][name]
+                    bound: dict[str, ResolvedScanRoot] = {**dict(zip(callee.parameters, arguments)), **keywords}
+                    if unknown:
+                        bound = dict.fromkeys(callee.parameters, UnrootedPath())
+                    result.update(called_scans(path, callee, bound, follow_imports and (local or path in reaches_scan),
+                                               seen, scratch_only=target_scratch_only))
         return result
 
-    return {path: frozenset(scan for scope in source.scan_scopes
-                            for scan in called_scans(path, scope, {}, True, frozenset()))
-            for path, source in facts.items()}
+    direct: dict[str, frozenset[RepositoryScan]] = {}
+    imported_test_scans: dict[str, frozenset[RepositoryScan]] = {}
+    for path, source in scopes.items():
+        examined.clear()
+        module = source.get("")
+        eager: set[RepositoryScan] = called_scans(path, module, {}, True, frozenset()) if module is not None else set()
+        if is_test_module(path):
+            imported_test_scans[path] = frozenset(eager)
+            for scope in source.values():
+                if scope.name and not scope.class_body:
+                    eager.update(called_scans(path, scope, {}, True, frozenset()))
+        direct[path] = frozenset(eager)
+    return direct, imported_test_scans
 
 
 def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
@@ -1163,7 +1302,11 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
 
         dependencies.discard(path)
         graph[path] = dependencies
-    return SourceGraph(graph, tokens, config_reads, repository_scan_graph(repo, scan_facts, bare_modules))
+    result = SourceGraph(graph, tokens, config_reads, {})
+    scans, imported_tests = repository_scan_graph(repo, scan_facts, bare_modules, result)
+    result.repository_scans.update(scans)
+    result.imported_test_scans.update(imported_tests)
+    return result
 
 
 def latest_module_reads() -> ModuleReadHistory | LocalModuleReadsUnavailable:
@@ -1339,7 +1482,9 @@ def scans_repository_changes(graph: SourceGraph, sources: set[str], changed: set
         return any(PurePosixPath(path).is_relative_to(folder)
                    for folder in declarations[module] for path in changed)
     for source in sources:
-        for scan in graph.repository_scans.get(source, frozenset()):
+        scans = (graph.repository_scans.get(source, frozenset()) if source == module
+                 else graph.imported_test_scans.get(source, graph.repository_scans.get(source, frozenset())))
+        for scan in scans:
             for path in changed:
                 try:
                     relative = PurePosixPath(path).relative_to(scan.directory)
