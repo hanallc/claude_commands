@@ -39,6 +39,7 @@ from scripts.buildlog import machine_facts, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1040,6 +1041,7 @@ class MacLinuxRouteTests(unittest.TestCase):
              'import sys\n'
              + 'sys.path.insert(0, sys.argv[1])\n'
              + 'from scripts.aws_target import gate_box, ledger\n'
+             + 'from scripts.lib.python_startup import sitecustomize\n'
              + 'from scripts.build_targets import mac_linux\n'
              + 'from scripts.copies import copies\n'
              + 'from scripts.production import gate_modules, gate_routes\n'
@@ -1143,7 +1145,8 @@ if [[ "$1" == "-X" ]]; then
 fi
 """
         self.executable(self.repo / 'scripts/lib/py', shim
-                        + f'cd {package_root}\nexport PYTHONPATH={package_root}\n'
+                        # The startup hook gives each guest start the dataclass code cache, as scripts/lib/py does.
+                        + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
                         + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
