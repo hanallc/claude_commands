@@ -315,11 +315,16 @@ class AddStyleTests(unittest.TestCase):
             del ending
             return (Path(self.env["TEST_LIVE_SESSIONS"]) / name).exists()
 
+        def launch(arguments: list[str]) -> int:
+            # The fixture launcher runs in this process; run_bootstrap_process keeps the launcher process.
+            return run_stub_in_process(["py", str(add_style.LAUNCHER), *arguments], check=False).returncode
+
         with (
             mock.patch.object(production_doc, "GUARD_REPOSITORY", self.repo),
             mock.patch.object(add_style, "LAUNCHER", Path(self.env["ADD_STYLE_LAUNCHER"])),
             mock.patch.object(add_style, "SHOWRUNNERS", Path(self.env["ADD_STYLE_SHOWRUNNERS"])),
             mock.patch.object(add_style, "_run_script", run_script),
+            mock.patch.object(add_style, "_launch", launch),
             mock.patch.object(add_style, "herdr_tab_open", live_session_open),
         ):
             result = invoke_cli(add_style, lambda: add_style.main(argv), argv, self.env, self.repo,
