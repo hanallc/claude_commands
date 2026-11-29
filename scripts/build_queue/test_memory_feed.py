@@ -6,6 +6,7 @@ from scripts.build_queue import admission_records, admission_service, execution_
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
+import functools
 import json
 import io
 from html import unescape
@@ -86,6 +87,12 @@ def needs_all_page_proof_views(repo: Path) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(lease, dict) and cast(dict[str, object], lease).get("work") == "test-nightly"
+
+
+@functools.cache
+def node_executable() -> str:
+    """Find node once for the module. Each glob of /nix/store costs about 15 ms of CPU."""
+    return shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
 
 
 class FeedStopped(Exception):
@@ -1297,7 +1304,7 @@ const shownReading = () => ({leftoverReadings: new Map()});
 renderLeftovers({leftovers: []});
 process.stdout.write($("leftover-rows").innerHTML);
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], text=True, capture_output=True,
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1767,7 +1774,7 @@ process.stdout.write(JSON.stringify({
   tools:[tipText('tools',data)],
   table:$("walk").innerHTML}));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], input=json.dumps(payload), text=True,
             capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2700,7 +2707,7 @@ process.stdout.write(JSON.stringify({
 
     def test_restart_replaces_the_served_page_with_configured_timing(self) -> None:
         self.output.mkdir()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         for seconds, stale in ((0.125, 15), (60.0, 300)):
             with self.subTest(seconds=seconds):
                 self.configure(seconds=seconds)
@@ -2736,7 +2743,7 @@ process.stdout.write(JSON.stringify({
                 assert_status_states(self, page, seconds, payload)
 
     def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
@@ -2832,7 +2839,7 @@ process.stdout.write(JSON.stringify({
         assert options is not None
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
         loader = source[source.index("async function tick("):source.index("let reportVersion =")]
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         payload = (self.output / "memory.json").read_text()
         script = test_page_frame.PageStatusTests.environment(unescape(options[1])) + page_frame.REFRESH_SCRIPT + loader + f"""
 const data = {payload};
@@ -6433,7 +6440,7 @@ class BuildsPageProofTests(unittest.TestCase):
     def run_page_proof(self, *, gate: bool, mode: str | None = None,
                        kill_cell: str = "") -> tuple[Path, dict[str, object]]:
         source = Path(__file__).resolve()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         proof = source.with_name("memory_page_proof.mjs")
         # Chrome needs a short path for its Unix sockets.
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-", dir="/tmp")))
