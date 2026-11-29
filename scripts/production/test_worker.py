@@ -42,7 +42,8 @@ from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.direct import assign, progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own_processes, skip_fsync
+from scripts.production.worker_compaction_fixture import (SUPERVISOR_RECORDS, empty_run_slices, own_processes,
+                                                               skip_fsync)
 from scripts.production import fake_unit_host, staff, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
@@ -93,7 +94,7 @@ def launch_settings_key(args: list[str], options: dict[str, object]) -> tuple[ob
 
 @contextmanager
 def detached_fixture_processes() -> Generator[None]:
-    """Report the synthetic supervisor as absent and scan only this test's processes for supervisors."""
+    """Report the synthetic supervisor as absent; scan only this test's processes and an empty run slice."""
     read = detached_run_process.process_args
 
     def process_args(pid: int) -> (
@@ -104,7 +105,8 @@ def detached_fixture_processes() -> Generator[None]:
         return detached_run_process.ProcessAbsent() if absent else read(pid)
 
     with (patch.object(detached_run_process, "process_args", side_effect=process_args),
-          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes()))):
+          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes())),
+          empty_run_slices()):
         yield
 
 
